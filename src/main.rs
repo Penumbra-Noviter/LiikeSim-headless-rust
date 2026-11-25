@@ -1,0 +1,67 @@
+//! liikesim-rs：LiikeSim 教学仿真器的 Rust headless 重写（最小原型）。
+//!
+//! 当前位置：路网解析 + IDM 微观仿真 + Socket 兼容层（start/simulationStep/
+//! simulationRestart/setRsuSpeedLimit/getRsuReceivedBsms/getAllVehiclesInfo/
+//! getEdgeIdList/getSingleEdgeInfo 等），使 `训练程序/main.py` 可零改动接入。
+//!
+//! 用法：
+//!   liikesim-rs serve --net <路网.xml> --dt 0.1 --port 7000
+
+use std::path::Path;
+
+mod network;
+mod server;
+mod sim;
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
+    match cmd {
+        "serve" => {
+            let mut net = String::new();
+            let mut dt = 0.1;
+            let mut port = 7000u16;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--net" if i + 1 < args.len() => { net = args[i + 1].clone(); i += 2; }
+                    "--dt" if i + 1 < args.len() => { dt = args[i + 1].parse().unwrap_or(0.1); i += 2; }
+                    "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(7000); i += 2; }
+                    _ => i += 1,
+                }
+            }
+            if net.is_empty() {
+                eprintln!("用法: liikesim-rs serve --net <路网.xml> [--dt 0.1] [--port 7000]");
+                std::process::exit(2);
+            }
+            if let Err(e) = server::serve(Path::new(&net), dt, port) {
+                eprintln!("启动失败: {e}");
+                std::process::exit(1);
+            }
+        }
+        "diag" => {
+            // 简易诊断：解析并打印路网
+            let path = args.get(2).map(|s| s.as_str()).unwrap_or("");
+            if path.is_empty() {
+                eprintln!("用法: liikesim-rs diag <路网.xml>");
+                std::process::exit(2);
+            }
+            match network::load_network(Path::new(path)) {
+                Ok(net) => {
+                    println!("roads={} connectors={} car_inputs={} edge_order={:?}",
+                        net.roads.len(), net.connectors.len(), net.car_inputs.len(), net.edge_order);
+                    if let Some(r) = &net.rsu {
+                        println!("rsu={} @ ({:.1},{:.1}) r={:.1}", r.name, r.x, r.y, r.radius);
+                    }
+                }
+                Err(e) => { eprintln!("解析失败: {e}"); std::process::exit(1); }
+            }
+        }
+        _ => {
+            println!("liikesim-rs 0.1.0 — LiikeSim headless 原型");
+            println!("子命令:");
+            println!("  serve --net <路网.xml> [--dt 0.1] [--port 7000]   启动 socket 服务");
+            println!("  diag  <路网.xml>                                  解析诊断");
+        }
+    }
+}

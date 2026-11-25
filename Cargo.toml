@@ -1,0 +1,15 @@
+[package]
+name = "liikesim-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+# XML 路网解析（真实文件为 base64 包装的 UTF-8 XML；解析目标明确）
+quick-xml = "0.37"
+# JSON 协议（socket 兼容层）
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# TCP 服务（单客户端即可，训练程序同时只连一个仿真端）
+# std::net 即可满足数百秒仿真需求，不引入 tokio；保持最小依赖
+
+[dev-dependencies]

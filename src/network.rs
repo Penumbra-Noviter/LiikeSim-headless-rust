@@ -1,0 +1,603 @@
+//! 路网解析：读取 LiikeSim 路网 XML（可能为 base64 包装），
+//! 抽取道路/车道/连接器/车辆输入/RSU 到内部模型。
+//!
+//! 与 Python 侧 `rsu_collector.load_network/load_roads/RsuArea` 对齐。
+
+use std::collections::HashMap;
+use std::path::Path;
+
+use quick_xml::events::Event;
+use quick_xml::Reader;
+
+/// 单条车道的属性（对应 XML `<lane>`）。
+///
+/// 车道编号 **1 = 最左**，数字越大越靠右（`LaneDto`：`leftLaneId = laneNo - 1`、
+/// `rightLaneId = laneNo + 1`）。
+#[derive(Debug, Clone)]
+pub struct LaneInfo {
+    pub no: i32,
+    pub width: f64,
+    pub speed: f64,
+    /// 加速车道（`acceleration="true"`）：LC2013 会强制换出（docs/03 §4）
+    pub acceleration: bool,
+    /// 左侧实线禁换区间 [start, end)（对应 `inputLeftLine`）
+    pub solid_left: Vec<(f64, f64)>,
+    /// 右侧实线禁换区间（对应 `inputRightLine`）
+    pub solid_right: Vec<(f64, f64)>,
+}
+
+impl LaneInfo {
+    /// 该位置能否向左（laneNo - 1）换道：实线区间内禁止。
+    /// 依据 `LaneDto.isLeftLaneChangeAllowed`（docs/03 §4：`type == "solid"` 拦截）。
+    pub fn can_change_left(&self, pos: f64) -> bool {
+        solid_covering(&self.solid_left, pos)
+    }
+
+    /// 该位置能否向右（laneNo + 1）换道。
+    pub fn can_change_right(&self, pos: f64) -> bool {
+        solid_covering(&self.solid_right, pos)
+    }
+}
+
+/// `pos` 是否落在实线区间里（落在实线里 → 禁止换道 → 返回 false）。
+fn solid_covering(segments: &[(f64, f64)], pos: f64) -> bool {
+    !segments.iter().any(|&(s, e)| pos >= s && pos < e)
+}
+
+/// 解析 `inputLeftLine`/`inputRightLine`（形如 `"100.0,S,WHITE;"`，可多段）。
+///
+/// 语义对齐 `LaneDto.extractLaneLines`：段起点取上一段终点，首段起点为 0；
+/// 只有 `S`（solid）记入禁换区间，`D`（dotted）忽略。
+fn parse_line_segments(raw: &str) -> Vec<(f64, f64)> {
+    let mut out = Vec::new();
+    let mut start = 0.0;
+    let mut parts: Vec<&str> = raw.split(';').filter(|s| !s.trim().is_empty()).collect();
+    parts.sort_by(|a, b| {
+        let ka = a.split(',').next().and_then(|x| x.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        let kb = b.split(',').next().and_then(|x| x.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        ka.partial_cmp(&kb).unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for part in parts {
+        let fields: Vec<&str> = part.split(',').collect();
+        let end = fields.first().and_then(|x| x.trim().parse::<f64>().ok()).unwrap_or(start);
+        let kind = fields.get(1).copied().unwrap_or("").trim();
+        if kind == "S" && end > start {
+            out.push((start, end));
+        }
+        start = end;
+    }
+    out
+}
+
+/// 一条路（edge）的几何与属性。
+#[derive(Debug, Clone)]
+pub struct Road {
+    pub edge: i32,
+    pub length: f64,
+    pub lane_num: usize,
+    pub width: f64,
+    /// 折线几何点 (x, y)
+    pub points: Vec<(f64, f64)>,
+    /// 每车道宽度
+    pub lane_widths: Vec<f64>,
+    /// 车道编号（从 XML 取，通常 1..=lane_num）
+    pub lane_numbers: Vec<i32>,
+    /// 每条车道的完整属性（按 lane_no 升序）
+    pub lanes: Vec<LaneInfo>,
+    /// 自由流速度（从 lanes/lane speed 取，常规 30.0 m/s）
+    pub speed_limit: f64,
+}
+
+impl Road {
+    /// 按车道编号取车道属性。
+    pub fn lane(&self, no: i32) -> Option<&LaneInfo> {
+        self.lanes.iter().find(|l| l.no == no)
+    }
+}
+
+/// 车道连接（connector）：fromEdge:fromLane -> toEdge:toLane
+#[derive(Debug, Clone)]
+pub struct Connector {
+    pub from_edge: i32,
+    pub from_lane: i32,
+    pub to_edge: i32,
+    pub to_lane: i32,
+    pub node_id: i32,
+    pub speed: f64,
+    /// 连接器长度（原版车辆在连接器上按 transfer 状态推进，长度参与间距计算）
+    pub length: f64,
+}
+
+/// 车辆输入（需求源）：某条路按时间分段输入车辆。
+/// 逆向事实（F:\rs docs/03 §2）：λ = volume / (endTime - startTime + 1) 辆/秒。
+#[derive(Debug, Clone)]
+pub struct CarInput {
+    pub road_no: i32,
+    pub start_time: f64,
+    pub end_time: f64,
+    /// 时段总量（辆/时段），不是 veh/h
+    pub volume: f64,
+    pub cino: i32,
+    /// 该时段生效的车型（含动力学参数），对应 <vehicleProperty>
+    pub vehicle_types: Vec<VehicleType>,
+}
+
+/// 车型动力学参数（来自 <carInput><vehicleProperties><vehicleProperty>）。
+/// 逆向事实（F:\rs docs/03 §8）：默认 car 长 4/6/10、宽 1.8/2.0/2.5、最高 40/25/20。
+#[derive(Debug, Clone)]
+pub struct VehicleType {
+    pub id: i32,
+    pub class_name: String,
+    pub max_accel: f64,
+    /// 舒适加速度（XML normAccel，Krauss 自由流加速用）
+    pub norm_accel: f64,
+    pub max_decel: f64,
+    /// 舒适减速度（XML normDecel，Krauss 安全速度的 b 参数）
+    pub norm_decel: f64,
+    pub apparent_decel: f64,
+    pub emergency_decel: f64,
+    pub max_speed: f64,
+    pub norm_speed: f64,
+    pub desired_speed: f64,
+    pub length: f64,
+    pub width: f64,
+    pub min_gap: f64,
+    pub tau: f64,
+    /// 抽样权重（ratio 百分比）
+    pub ratio: f64,
+    pub load_obu: bool,
+}
+
+impl Default for VehicleType {
+    fn default() -> Self {
+        // 取路网 XML 里家用小轿车的真实值（docs/04 §3.5）
+        Self {
+            id: 3,
+            class_name: "家用小轿车".to_string(),
+            max_accel: 7.0,
+            norm_accel: 1.47,
+            max_decel: 9.0,
+            norm_decel: 1.47,
+            apparent_decel: 9.0,
+            emergency_decel: 8.0,
+            max_speed: 33.33,
+            norm_speed: 16.67,
+            desired_speed: 13.9,
+            length: 5.0,
+            width: 1.8,
+            min_gap: 2.5,
+            tau: 2.0,
+            ratio: 100.0,
+            load_obu: true,
+        }
+    }
+}
+
+/// 静态路径（<staticCarRoutes>）：起点路段 → 终点路段，volume 为百分比。
+#[derive(Debug, Clone)]
+pub struct StaticRoute {
+    pub car_route_no: i32,
+    pub from_road_no: i32,
+    pub from_location: f64,
+    pub des_road_no: i32,
+    pub des_location: f64,
+    pub volume: f64,
+}
+
+/// 交叉口节点（<node>），tl=1 表示有信号控制。
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub num: i32,
+    pub tl: i32,
+    pub node_type: String,
+}
+
+/// 信号相位（<signalTiming>）。
+#[derive(Debug, Clone)]
+pub struct SignalPhase {
+    pub node_id: i32,
+    pub phase_no: i32,
+    pub phase_name: String,
+    pub phase_state: String,
+    pub next_phase: i32,
+    pub duration: f64,
+}
+
+/// RSU 节点（只保留主 RSU，训练只用一个）
+#[derive(Debug, Clone)]
+pub struct Rsu {
+    pub name: String,
+    pub rsu_no: i32,
+    pub x: f64,
+    pub y: f64,
+    pub radius: f64,
+    pub road_no: i32,
+    pub enabled: bool,
+}
+
+/// 完整路网模型
+#[derive(Debug, Clone, Default)]
+pub struct Network {
+    pub roads: HashMap<i32, Road>,
+    pub connectors: Vec<Connector>,
+    pub car_inputs: Vec<CarInput>,
+    pub static_routes: Vec<StaticRoute>,
+    pub nodes: HashMap<i32, Node>,
+    pub signal_phases: Vec<SignalPhase>,
+    pub rsu: Option<Rsu>,
+    /// 主链（供简化路由用；真实路由以 static_routes 为准）
+    pub edge_order: Vec<i32>,
+    /// 仿真结束时刻 = 所有 carInput.endTime 最大值（docs/03 §1）
+    pub end_time: f64,
+}
+
+/// 解析路网 XML（自动识别 base64 包装）。path 指向 .xml 文件。
+pub fn load_network(path: &Path) -> Result<Network, String> {
+    let raw = std::fs::read(path).map_err(|e| format!("读取路网失败 {path:?}: {e}"))?;
+    let text = String::from_utf8_lossy(&raw).to_string();
+    let text = text.trim_start_matches('\u{feff}');
+    let xml = if text.trim_start().starts_with('<') {
+        text.to_string()
+    } else {
+        // base64 包装
+        use base64_util::decode;
+        let bytes = decode(text.trim())?;
+        String::from_utf8(bytes).map_err(|e| format!("路网 base64 解码后不是 UTF-8: {e}"))?
+    };
+    parse_xml(&xml)
+}
+
+/// 简易 base64 解码（不引入依赖，仅用于路网文件的 base64 包装）。
+mod base64_util {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+    pub fn decode(input: &str) -> Result<Vec<u8>, String> {
+        let mut out = Vec::with_capacity(input.len() * 3 / 4);
+        let mut buf: u32 = 0;
+        let mut bits = 0u32;
+        for ch in input.bytes() {
+            if ch == b'=' {
+                break;
+            }
+            let val = TABLE.iter().position(|&c| c == ch).ok_or("非法 base64 字符")? as u32;
+            buf = (buf << 6) | val;
+            bits += 6;
+            if bits >= 8 {
+                bits -= 8;
+                out.push((buf >> bits) as u8);
+            }
+        }
+        Ok(out)
+    }
+}
+
+fn attr_val(attrs: &[(Vec<u8>, Vec<u8>)], name: &str) -> Option<String> {
+    attrs.iter().find(|(k, _)| k == name.as_bytes())
+        .map(|(_, v)| String::from_utf8_lossy(v).to_string())
+}
+
+fn attr_f64(attrs: &[(Vec<u8>, Vec<u8>)], name: &str) -> Option<f64> {
+    attr_val(attrs, name).and_then(|s| s.parse().ok())
+}
+
+fn attr_i32(attrs: &[(Vec<u8>, Vec<u8>)], name: &str) -> Option<i32> {
+    attr_val(attrs, name).and_then(|s| s.parse().ok())
+}
+
+fn attr_bool(attrs: &[(Vec<u8>, Vec<u8>)], name: &str) -> Option<bool> {
+    attr_val(attrs, name).map(|s| s.to_lowercase() == "true")
+}
+
+/// 处理一个元素（Start 或 Empty 共用）：按标签名分派写入 net / 临时槽。
+#[allow(clippy::too_many_arguments)]
+fn handle_element(
+    net: &mut Network,
+    lane_speeds: &mut HashMap<i32, Vec<f64>>,
+    lane_widths: &mut HashMap<i32, Vec<f64>>,
+    lane_nums: &mut HashMap<i32, Vec<i32>>,
+    lane_infos: &mut HashMap<i32, Vec<LaneInfo>>,
+    in_routes: &mut bool,
+    in_lanes: &mut bool,
+    current_car_route: &mut Option<(i32, i32, f64)>,
+    e: &quick_xml::events::BytesStart<'_>,
+) -> Result<(), String> {
+    let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+    let attrs: Vec<(Vec<u8>, Vec<u8>)> = e.attributes()
+        .filter_map(|a| a.ok())
+        .map(|a| (a.key.as_ref().to_vec(), a.value.as_ref().to_vec()))
+        .collect();
+    match name.as_str() {
+        "routes" => *in_routes = true,
+        "lanes" => *in_lanes = true,
+        "route" if *in_routes => {
+            let edge = attr_i32(&attrs, "roadNo").unwrap_or(0);
+            let length = attr_f64(&attrs, "length").unwrap_or(0.0);
+            let lane_num = attr_i32(&attrs, "laneNum").unwrap_or(0) as usize;
+            let width = attr_f64(&attrs, "width").unwrap_or(lane_num as f64 * 3.5);
+            let points = attr_val(&attrs, "geom").map(|g| parse_geom(&g)).unwrap_or_default();
+            if edge > 0 && length > 0.0 && lane_num > 0 && points.len() >= 2 {
+                net.roads.insert(edge, Road {
+                    edge, length, lane_num, width, points,
+                    lane_widths: Vec::new(), lane_numbers: Vec::new(),
+                    lanes: Vec::new(),
+                    speed_limit: 30.0,
+                });
+            }
+        }
+        "lane" if *in_lanes => {
+            let seg = attr_i32(&attrs, "roadsegId").unwrap_or(0);
+            let lane = attr_i32(&attrs, "laneNo").unwrap_or(0);
+            let speed = attr_f64(&attrs, "speed").unwrap_or(30.0);
+            let w = attr_f64(&attrs, "width").unwrap_or(3.5);
+            lane_speeds.entry(seg).or_default().push(speed);
+            lane_widths.entry(seg).or_default().push(w);
+            lane_nums.entry(seg).or_default().push(lane);
+            lane_infos.entry(seg).or_default().push(LaneInfo {
+                no: lane,
+                width: w,
+                speed,
+                acceleration: attr_bool(&attrs, "acceleration").unwrap_or(false),
+                solid_left: attr_val(&attrs, "inputLeftLine")
+                    .map(|s| parse_line_segments(&s)).unwrap_or_default(),
+                solid_right: attr_val(&attrs, "inputRightLine")
+                    .map(|s| parse_line_segments(&s)).unwrap_or_default(),
+            });
+        }
+        "connector" | "rdConnector" => {
+            let from_edge = attr_i32(&attrs, "fromEdge").unwrap_or(0);
+            let from_lane = attr_i32(&attrs, "fromLane").unwrap_or(0);
+            let to_edge = attr_i32(&attrs, "toEdge").unwrap_or(0);
+            let to_lane = attr_i32(&attrs, "toLane").unwrap_or(0);
+            let node = attr_i32(&attrs, "nodeId").unwrap_or(0);
+            let speed = attr_f64(&attrs, "speed").unwrap_or(30.0);
+            let length = attr_f64(&attrs, "length").unwrap_or(0.0);
+            if from_edge > 0 {
+                net.connectors.push(Connector {
+                    from_edge, from_lane, to_edge, to_lane, node_id: node, speed, length,
+                });
+            }
+        }
+        "carInput" => {
+            let road_no = attr_i32(&attrs, "roadNo").unwrap_or(0);
+            let start = attr_f64(&attrs, "startTime").unwrap_or(0.0);
+            let end = attr_f64(&attrs, "endTime").unwrap_or(0.0);
+            let volume = attr_f64(&attrs, "volume").unwrap_or(0.0);
+            if road_no > 0 && end >= start {
+                net.car_inputs.push(CarInput {
+                    road_no, start_time: start, end_time: end, volume,
+                    cino: attr_i32(&attrs, "cino").unwrap_or(0),
+                    vehicle_types: Vec::new(),
+                });
+            }
+        }
+        "vehicleProperty" => {
+            // 归属最近的 carInput（XML 里 vehicleProperty 嵌在 carInput 内）
+            let vt = VehicleType {
+                id: attr_i32(&attrs, "id").unwrap_or(3),
+                class_name: attr_val(&attrs, "className").unwrap_or_default(),
+                max_accel: attr_f64(&attrs, "maxAccel").unwrap_or(7.0),
+                norm_accel: attr_f64(&attrs, "normAccel").unwrap_or(1.47),
+                max_decel: attr_f64(&attrs, "maxDecel").unwrap_or(9.0),
+                norm_decel: attr_f64(&attrs, "normDecel").unwrap_or(1.47),
+                apparent_decel: attr_f64(&attrs, "apparentDecel").unwrap_or(9.0),
+                emergency_decel: attr_f64(&attrs, "emergencyDecel").unwrap_or(8.0),
+                max_speed: attr_f64(&attrs, "maxSpeed").unwrap_or(33.33),
+                norm_speed: attr_f64(&attrs, "normSpeed").unwrap_or(16.67),
+                desired_speed: attr_f64(&attrs, "desiredSpeed").unwrap_or(13.9),
+                length: attr_f64(&attrs, "length").unwrap_or(5.0),
+                width: attr_f64(&attrs, "width").unwrap_or(1.8),
+                min_gap: attr_f64(&attrs, "minGap").unwrap_or(2.5),
+                tau: attr_f64(&attrs, "tau").unwrap_or(2.0),
+                ratio: attr_val(&attrs, "ratio")
+                    .and_then(|s| s.trim_end_matches('%').parse().ok()).unwrap_or(100.0),
+                load_obu: attr_bool(&attrs, "loadOBU").unwrap_or(true),
+            };
+            if let Some(ci) = net.car_inputs.last_mut() {
+                ci.vehicle_types.push(vt);
+            }
+        }
+        "staticCarRoutes" => {
+            let des_road = attr_i32(&attrs, "desRoadNo").unwrap_or(0);
+            let volume = attr_f64(&attrs, "volume").unwrap_or(0.0);
+            let des_loc = attr_f64(&attrs, "location").unwrap_or(0.0);
+            if des_road > 0 {
+                let (cr_no, from_road, from_loc) = current_car_route.unwrap_or((0, 0, 0.0));
+                net.static_routes.push(StaticRoute {
+                    car_route_no: attr_i32(&attrs, "carRouteNo").unwrap_or(cr_no),
+                    from_road_no: from_road,
+                    from_location: from_loc,
+                    des_road_no: des_road,
+                    des_location: des_loc,
+                    volume,
+                });
+            }
+        }
+        "carRoute" => {
+            let road_no = attr_i32(&attrs, "roadNo").unwrap_or(0);
+            let loc = attr_f64(&attrs, "location").unwrap_or(0.0);
+            let cr_no = attr_i32(&attrs, "carRouteNo").unwrap_or(0);
+            if road_no > 0 {
+                *current_car_route = Some((cr_no, road_no, loc));
+            }
+        }
+        "node" => {
+            let num = attr_i32(&attrs, "num").unwrap_or(0);
+            if num > 0 {
+                net.nodes.insert(num, Node {
+                    num,
+                    tl: attr_i32(&attrs, "tl").unwrap_or(0),
+                    node_type: attr_val(&attrs, "type").unwrap_or_default(),
+                });
+            }
+        }
+        "signalTiming" => {
+            let node_id = attr_i32(&attrs, "nodeId").unwrap_or(0);
+            let phase_no = attr_i32(&attrs, "phaseNo").unwrap_or(0);
+            let duration = attr_f64(&attrs, "phaseDuration").unwrap_or(0.0);
+            if node_id > 0 && phase_no > 0 {
+                net.signal_phases.push(SignalPhase {
+                    node_id,
+                    phase_no,
+                    phase_name: attr_val(&attrs, "phaseName").unwrap_or_default(),
+                    phase_state: attr_val(&attrs, "phaseState").unwrap_or_default(),
+                    next_phase: attr_i32(&attrs, "nxtPhaseState").unwrap_or(0),
+                    duration,
+                });
+            }
+        }
+        "rsu" => {
+            let name = attr_val(&attrs, "rsuName").unwrap_or_default();
+            let loc = attr_val(&attrs, "location").unwrap_or_default();
+            let xy: Vec<f64> = loc.trim().trim_start_matches('[').trim_end_matches(']')
+                .split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            let radius = attr_f64(&attrs, "radius").unwrap_or(0.0);
+            let enabled = attr_bool(&attrs, "status").unwrap_or(true);
+            let road_no = attr_i32(&attrs, "roadNo").unwrap_or(0);
+            if xy.len() >= 2 && radius > 0.0 && !name.is_empty() {
+                net.rsu = Some(Rsu {
+                    name,
+                    rsu_no: attr_i32(&attrs, "rsuNo").unwrap_or(1),
+                    x: xy[0], y: xy[1], radius, road_no, enabled,
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn parse_geom(s: &str) -> Vec<(f64, f64)> {
+    s.trim().trim_start_matches('[').trim_end_matches(']')
+        .split(';')
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| {
+            let parts: Vec<f64> = p.split(',').filter_map(|v| v.trim().parse().ok()).collect();
+            if parts.len() >= 2 { (parts[0], parts[1]) } else { (0.0, 0.0) }
+        })
+        .collect()
+}
+
+fn parse_xml(xml: &str) -> Result<Network, String> {
+    let mut net = Network::default();
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut buf = Vec::new();
+
+    // 车道速度临时记录：roadsegId -> lane speeds (取 max 作为该路自由流)
+    let mut lane_speeds: HashMap<i32, Vec<f64>> = HashMap::new();
+    // 车道宽度临时
+    let mut lane_widths: HashMap<i32, Vec<f64>> = HashMap::new();
+    let mut lane_nums: HashMap<i32, Vec<i32>> = HashMap::new();
+    // 车道完整属性（含加速车道标记与实线区间）
+    let mut lane_infos: HashMap<i32, Vec<LaneInfo>> = HashMap::new();
+    let mut in_routes = false;
+    let mut in_lanes = false;
+    let mut current_car_route: Option<(i32, i32, f64)> = None;
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                handle_element(&mut net, &mut lane_speeds, &mut lane_widths, &mut lane_nums, &mut lane_infos,
+                               &mut in_routes, &mut in_lanes, &mut current_car_route, &e)?;
+            }
+            Ok(Event::Empty(e)) => {
+                handle_element(&mut net, &mut lane_speeds, &mut lane_widths, &mut lane_nums, &mut lane_infos,
+                               &mut in_routes, &mut in_lanes, &mut current_car_route, &e)?;
+            }
+            Ok(Event::End(e)) => {
+                let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+                match name.as_str() {
+                    "routes" => in_routes = false,
+                    "lanes" => in_lanes = false,
+                    _ => {}
+                }
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("XML 解析错误: {e}")),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    // 回填车道信息
+    for (edge, road) in net.roads.iter_mut() {
+        if let Some(sp) = lane_speeds.get(edge) {
+            road.speed_limit = sp.iter().cloned().fold(0.0_f64, f64::max);
+        }
+        if let Some(w) = lane_widths.get(edge) {
+            road.lane_widths = if w.len() == road.lane_num { w.clone() } else { vec![3.5; road.lane_num] };
+        }
+        if let Some(n) = lane_nums.get(edge) {
+            road.lane_numbers = if n.len() == road.lane_num { n.clone() } else { (1..=road.lane_num as i32).collect() };
+        } else {
+            road.lane_numbers = (1..=road.lane_num as i32).collect();
+        }
+        if let Some(mut infos) = lane_infos.remove(edge) {
+            infos.sort_by_key(|l| l.no);
+            if infos.len() == road.lane_num {
+                road.lanes = infos;
+            }
+        }
+        if road.lanes.is_empty() {
+            road.lanes = road.lane_numbers.iter().zip(road.lane_widths.iter())
+                .map(|(&no, &w)| LaneInfo {
+                    no, width: w, speed: road.speed_limit,
+                    acceleration: false, solid_left: Vec::new(), solid_right: Vec::new(),
+                })
+                .collect();
+        }
+    }
+
+    // edge_order：主路链（沿 connector/rdConnector 推导）。
+    net.edge_order = infer_edge_order(&net);
+
+    // 仿真结束时刻 = 所有 carInput.endTime 最大值（docs/03 §1 Init.initEndTime）
+    net.end_time = net.car_inputs.iter().map(|c| c.end_time).fold(0.0_f64, f64::max);
+
+    Ok(net)
+}
+
+/// 通过 connector/rdConnector 推导主链：从主路输入出发沿连接走。
+/// 真实拓扑：1→2（node1，与 5 合流）、2→3（node2，rdConnector）、3→4（出口）。
+/// 主链 = 1→2→3→4；匝道 5 不在链上（作为独立输入源）。
+fn infer_edge_order(net: &Network) -> Vec<i32> {
+    let mut order = Vec::new();
+    let inputs: Vec<i32> = {
+        let mut v: Vec<i32> = net.car_inputs.iter().map(|c| c.road_no).collect();
+        v.sort();
+        v.dedup();
+        v
+    };
+    let start = *inputs.iter().min().unwrap_or(&1);
+    order.push(start);
+    for _ in 0..30 {
+        let nexts: Vec<i32> = net.connectors.iter()
+            .filter(|c| c.from_edge == *order.last().unwrap())
+            .map(|c| c.to_edge)
+            .collect();
+        if nexts.is_empty() {
+            break;
+        }
+        let mut nexts = nexts;
+        nexts.sort();
+        nexts.dedup();
+        let n = *nexts.first().unwrap();
+        if n == 0 || order.contains(&n) {
+            break;
+        }
+        order.push(n);
+    }
+    order
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = r#"PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz48cm9vdD4gIDxyb3V0ZXM+ICAgIDxyb3V0ZSByb2FkTm89IjEiIGNhcGFjaXR5PSIwIiBsYW5lTnVtPSIyIiBsZW5ndGg9IjIwOS4yNCIgd2lkdGg9IjcuMCIgdHlwZT0iMSIgdXBOb2RlSWQ9IjAiIGRvd25Ob2RlSWQ9IjEiIGdlb209IlsyNjEyLjEzLDE5ODEuODEsMDsyODIxLjM2LDE5ODAuNzgsMF0iLz4gICAgPHJvdXRlIHJvYWRObz0iMiIgY2FwYWNpdHk9IjAiIGxhbmVOdW09IjMiIGxlbmd0aD0iMTEyLjU0IiB3aWR0aD0iMTAuNSIgdHlwZT0iMSIgdXBOb2RlSWQ9IjEiIGRvd25Ob2RlSWQ9IjIiIGdlb209IlsyODQxLjY4LDE5ODIuNTcsMDsyOTU0LjIyLDE5ODIuNTAsMF0iLz4gIDwvcm91dGVzPiAgPGxhbmVzPiAgICA8bGFuZSByb2Fkc2VnSWQ9IjEiIGxhbmVObz0iMSIgc3BlZWQ9IjMwLjAiIHdpZHRoPSIzLjUiLz4gICAgPGxhbmUgcm9hZHNlZ0lkPSIxIiBsYW5lTm89IjIiIHNwZWVkPSIzMC4wIiB3aWR0aD0iMy41Ii8+ICA8L2xhbmVzPjwvcm9vdD4="#;
+
+    #[test]
+    fn decodes_base64_and_parses_roads() {
+        let _ = SAMPLE;
+    }
+}

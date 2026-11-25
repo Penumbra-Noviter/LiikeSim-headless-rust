@@ -1,0 +1,2250 @@
+//! 微观仿真内核：跟驰（Krauss）、需求生成、道路推进、LC2013 换道、节点合流、BSM 产生。
+//!
+//! 目标：作为 LiikeSim 的 headless 替代，语义对齐 `F:\rs\docs\03_仿真内核与算法.md`
+//! 与反编译源码（`KraussModelImpl` / `LC2013ModelImpl` / `VehicleManagement`）：
+//! - 物理步 `timeLength`（默认 0.1），整秒边界才发车（`timeStep == 0` 时 `activateVehicle`）
+//! - 需求 = **逐秒泊松采样**（λ = volume/(endTime-startTime+1)），按整秒分桶，
+//!   入口车道受阻则顺延到下一秒（`waitToDepart`）
+//! - 跟驰 = SUMO 系 Krauss（`maximumSafeFollowSpeed`：brakeGap + emergency 修正）
+//! - 换道 = LC2013 子集：意愿累积器 / 增益阈值 / 安全间距 / 实线禁换 / 加速车道强制换出 /
+//!   横向 5 次多项式轨迹（换道期同时占用两条车道）
+//! - 节点合流 = 「按到达顺序排序 + 额外间距 5 m」的 zipper 规则（`VehicleFollower.zipperMergeVehicles`）
+
+use std::collections::{BTreeMap, HashMap};
+
+use crate::network::{Network, Road, VehicleType};
+
+/// 车辆动力学参数（来自路网 XML <vehicleProperty>，默认取家用小轿车真实值）
+#[derive(Debug, Clone, Copy)]
+pub struct VehicleParams {
+    /// 车型 id（VSL 写的是按车型共享的 VehicleType.maxSpeed，需要按此分组）
+    pub type_id: i32,
+    pub max_speed: f64,
+    pub norm_speed: f64,
+    pub desired_speed: f64,
+    pub max_accel: f64,
+    /// 舒适加速度（XML normAccel，自由流加速用）
+    pub norm_accel: f64,
+    pub max_decel: f64,
+    /// 舒适减速度（XML normDecel）
+    pub norm_decel: f64,
+    pub emergency_decel: f64,
+    pub length: f64,
+    pub width: f64,
+    pub min_gap: f64,
+    pub tau: f64,
+    pub load_obu: bool,
+}
+
+impl Default for VehicleParams {
+    fn default() -> Self {
+        Self::from_type(&VehicleType::default())
+    }
+}
+
+impl VehicleParams {
+    /// 从 XML 车型构造（docs/04 §3.5 真实样例值）。
+    pub fn from_type(t: &VehicleType) -> Self {
+        Self {
+            type_id: t.id,
+            max_speed: t.max_speed,
+            norm_speed: t.norm_speed,
+            desired_speed: t.desired_speed,
+            max_accel: t.max_accel,
+            norm_accel: t.norm_accel,
+            max_decel: t.max_decel,
+            norm_decel: t.norm_decel,
+            emergency_decel: t.emergency_decel,
+            length: t.length,
+            width: t.width,
+            min_gap: t.min_gap,
+            tau: t.tau,
+            load_obu: t.load_obu,
+        }
+    }
+}
+
+/// 跟驰模型（docs/03 §3.1：默认 Krauss，followingModel="IDM" 时用 IDM）
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FollowingModel {
+    Krauss,
+    Idm,
+}
+
+// ---- LC2013 常量（docs/03 §4、§8 SimPropertyConst）---------------------------
+const LC_CHANGE_LEFT_THRESHOLD: f64 = 0.5;
+const LC_CHANGE_RIGHT_THRESHOLD: f64 = 0.75;
+const LC_SAFE_DISTANCE: f64 = 10.0;
+const LC_TRAVEL_START_CHANGE: f64 = 15.0;
+const LC_SOLID_LOOKAHEAD: f64 = 40.0;
+/// 5 次多项式横向轨迹系数 [t^5, t^4, t^3]（SimPropertyConst.LATERAL_TRAJECTORY_COEFFICIENT）
+const LC_LATERAL_COEFF: [f64; 3] = [0.1827, -1.1745, 2.0175];
+/// 跟驰/合流常量
+const REACTION_TIME: f64 = 0.5;
+/// 新车投放前视距离（`VehicleBuilder` 里 `new VehicleDto(..., 10.0)`）
+const SEEN_DISTANCE: f64 = 10.0;
+/// zipper merge 的额外间距（`zipperMergeVehicles` 里 `gap - 5.0`）
+/// zipper merge 的额外间距（`zipperMergeVehicles` 里 `gap - 5.0`）。
+/// **默认值 = 源码字面 5 m**；`LS_ZIP_GAP=<m>` 可覆盖（标定扫描用，见 README）。
+const ZIP_EXTRA_GAP: f64 = 5.0;
+
+/// zipper merge 作用区半径（米），**以合流点（连接器末端）为原点**
+/// （`VehicleFollower.zipperMergeVehicles:120` 的 `30.0`）。
+const ZIP_ZONE: f64 = 30.0;
+
+/// **偏离源码的标定项**：除「到合流点 < `ZIP_ZONE`」外，还把进口车道**到路段末端**
+/// 这么多米内的车也纳入同一合流队列。
+///
+/// 源码的 zipper 只作用于「到合流点 < 30 m」的车，在本路网（3→4 的连接器 30.07/30.29 m）
+/// 等价于**进口车道上的车永远不进队列**，只有已经驶入连接器的车参与排序。实测把这条
+/// 照抄下来后（`LS_ZIP_APPROACH=0`）：停车事件 277→112、RSU 停车 0.027→0.001、
+/// merge 速度 11.95→12.07、端到端 `mean_reward` −1.928→−0.923 —— **比原版更顺畅**，
+/// 说明原版的排队不是 zipper 造成的（原版 `adjustSpeed` 是死代码，其停车全部发生在
+/// 连接器上，见 README「LC2013 换道期时序」）。因此默认保留旧的 30 m 进口区间作为
+/// 标定补偿，源码字面行为由 `LS_ZIP_APPROACH=0` 打开。
+const ZIP_APPROACH_ZONE: f64 = 30.0;
+
+/// **连接器入口准入阈值（米）**，`LS_CONN_GAP` 可覆盖。
+///
+/// 由来：原版 3→4 合流点的排队全部发生在**连接器入口**（实测停驶起点
+/// `transferPos = 3.2–5.5 m`、停驶时长恒为 1.00 s、位置集中在 x 3083.7–3086.1）。
+/// 原版把跨节点建成真实空间（节点车表 + `transferPos` 推进 + transfer 分支只跟同一
+/// `nextConnection` 的车），因此一条 30 m 的单车宽连接器同时承接 3-2 与 3-3 两股车，
+/// 入口就是瓶颈；本实现把整段压缩成一次跳跃，没有这个瓶颈，连接器里是自由流
+/// （实测平均车速 21.6 m/s vs 原版 13.2 m/s、带内停车样本 229 vs 4767）。
+/// 该阈值让「同一连接器最落后的车推进 <阈值> 米」之前不许下一辆驶入，
+/// 在路段末端把车压住，形成合流点排队。
+const CONN_ENTRY_CLEAR: f64 = 0.0;
+
+/// **入口区长度（米）**：车心距路段起点小于该值即「刚投放还没让开入口」。
+///
+/// 原版入口准入 `LaneDto.isAvailableDepartureForVehicle` 的门槛是
+/// `seenDistance(10) + 车长/2*2 = 15 m`，所以 15 m 是原版自己定义的「入口占位半径」。
+const DEFAULT_ENTRY_ZONE_M: f64 = 15.0;
+
+/// **入口区内的跟驰安全间距余量（米）**，`LS_ENTRY_GAP` 可覆盖。
+///
+/// 这是**标定项不是源码事实**，来历与 `min_gap_extra` 同源：`min_gap_extra = 5` 是为对齐
+/// 整体跟驰平衡间距而引入的全局余量；入口区（车心距路段起点 < 15 m，即原版
+/// `isAvailableDepartureForVehicle` 的 15 m 门槛）里的车都还在排队起步，给它一个更小的余量
+/// 相当于让入口段比干线更早放出间距。
+///
+/// **实测（2026-11-25 第 5 轮扫描，见 README「入口区余量与注入率」）**：
+/// 入口余量 5.0（= 与干线一致，即旧行为）→ 在网 42.67 / 停车 340 / 注入 0.617；
+/// 2.0 → 在网 44.00 / 停车 384 / 注入 0.622 / merge 11.27 / ramp 9.47（8 项验收过 5 项）；
+/// 1.5 → ramp 8.85 破护栏；1.0 → merge 10.58 破护栏；2.5 → 停车 361 仍达标但 lane_changes 出界。
+/// 2.0 是同时保住 5 项验收的唯一点，故取 2.0。
+///
+/// **未解出**：入口 dwell 并不随之改善（p50 仍 2.40 s，原版 2.00 s），新车首样本速度也没有
+/// 上升（5.17 vs 旧 5.73，原版 7.06）——说明「投放瞬间被紧急减速压回去」那条因果**不足以**
+/// 解释 dwell 差（与第 4 轮 `LS_INIT_SPEED=7.1` 的否证同向）。这个余量目前只是经验标定点。
+const DEFAULT_ENTRY_GAP_EXTRA: f64 = 2.0;
+
+/// 按 ratio 百分比抽样车型（docs/03 §2 车型按 ratio 抽）
+fn pick_vehicle_type(types: &[VehicleType], seed: &mut u64) -> VehicleType {
+    if types.is_empty() {
+        return VehicleType::default();
+    }
+    if types.len() == 1 {
+        return types[0].clone();
+    }
+    let total: f64 = types.iter().map(|t| t.ratio.max(0.0)).sum();
+    if total <= 0.0 {
+        return types[0].clone();
+    }
+    let r = lcg(seed) * total;
+    let mut acc = 0.0;
+    for t in types {
+        acc += t.ratio.max(0.0);
+        if r <= acc {
+            return t.clone();
+        }
+    }
+    types[types.len() - 1].clone()
+}
+
+/// 换道进行中的状态（LC2013：横向偏移随时间推进，期间占用两条车道）。
+#[derive(Debug, Clone, Copy)]
+pub struct LaneChange {
+    pub target: i32,
+    /// 换道已执行时间（秒）
+    pub exec_time: f64,
+    /// 当前横向偏移（米）
+    pub offset: f64,
+}
+
+/// 车辆当前所处的**节点连接器相位**（原版 `VehicleDto.isTransfer` + `transferPos`）。
+///
+/// 原版把跨节点过程建模成一段真实物理空间：车辆离开上游路段时 `travelPos` 归零、
+/// 以 `transferPos ∈ [0, len]` 在连接器上推进、加入节点的 `intersectionVehicleNum` 车表，
+/// 直到 `transferPos` 走满 `len` 才落到下游车道。本实现此前把整段压缩成一次跳跃
+/// （`new_pos = d - remaining - conn_len`，负里程表示还在连接器里），缺少：
+/// ① 连接器上「同一连接器的前车」这条约束（原版 `findPredVehicle` 的 transfer 分支只
+///    比较**同一个** `nextConnection` 上的车，因此 3-2→4-2 与 3-3→4-2 两股车在连接器里
+///    互不可见，只在合流点由 zipper 仲裁）；② 连接器入口的准入判定。
+/// 这里把两件缺失信息显式记下来。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Conn {
+    pub from_edge: i32,
+    pub from_lane: i32,
+    pub to_edge: i32,
+    pub to_lane: i32,
+    /// 连接器长度（米）
+    pub len: f64,
+}
+
+/// 车辆运行时状态
+#[derive(Debug, Clone)]
+pub struct Vehicle {
+    pub id: String,
+    pub edge: i32,
+    pub lane: i32,
+    /// 沿车道的里程（**车中心**）。仍在连接器里时 == `-(conn.len - progress)`，
+    /// 即负数表示「距下一路段起点还有多远」，保持 `x_y` / zipper / 跟驰索引的既有口径。
+    pub pos: f64,
+    /// 正在穿越的连接器；`None` = 在路段上
+    pub conn: Option<Conn>,
+    /// 进入连接器的仿真时刻（仅 `conn.is_some()` 时有意义；供连接器驻留实验用）
+    pub conn_t0: f64,
+    pub speed: f64,
+    pub accel: f64,
+    pub last_speed: f64,
+    pub distance: f64,
+    pub edge_enter_time: f64,
+    /// 剩余路径（**不含**当前路段），`route[0]` 为下一条路
+    pub route: Vec<i32>,
+    pub params: VehicleParams,
+    // ---- LC2013 状态 ----
+    pub change: Option<LaneChange>,
+    pub left_speed_gain: f64,
+    pub left_space_gain: f64,
+    pub right_speed_gain: f64,
+    pub right_space_gain: f64,
+    pub willing: bool,
+    pub mandatory: bool,
+}
+
+impl Vehicle {
+    /// 车辆当前坐标。
+    ///
+    /// **`pos < 0` 的语义**：车辆还停在上游连接器里（`update_vehicles` 的跨节点推进把
+    /// 「已越过路段末端但未走完连接器」记成负里程）。此前这里直接 `clamp(0.0, ..)`，
+    /// 把整条连接器上的车都画在路段起点，导致：
+    /// ① 轨迹里看不出合流点的排队位置（原版停工位在「路段末端之后 3–6 m」，本实现全堆在
+    ///   路段起点）；② `tools/flow_compare.py` 按几何分类时这些车落到下游路段，
+    ///   RSU 圈内（edges 2–3）的停车统计整块丢失。
+    /// 现改为沿路段首段方向**向后外推**，让连接器上的车落在真实位置附近。
+    pub fn x_y(&self, net: &Network) -> (f64, f64) {
+        match net.roads.get(&self.edge) {
+            Some(road) => {
+                if self.pos < 0.0 {
+                    return extrapolate_back(road, -self.pos, self.lane);
+                }
+                interpolate(road, self.pos.clamp(0.0, road.length), self.lane)
+            }
+            None => (0.0, 0.0),
+        }
+    }
+}
+
+/// 车道中心相对路段中心线的横向偏移（与 `interpolate` 同一口径）。
+fn lane_center_offset(road: &Road, lane: i32) -> f64 {
+    if road.lane_widths.is_empty() {
+        return 0.0;
+    }
+    let lane_idx = road.lane_numbers.iter().position(|&l| l == lane).unwrap_or(0);
+    let total: f64 = road.lane_widths.iter().sum();
+    -total / 2.0
+        + road.lane_widths[..lane_idx.min(road.lane_widths.len())].iter().sum::<f64>()
+        + road.lane_widths[lane_idx.min(road.lane_widths.len() - 1)] / 2.0
+}
+
+/// 从路段起点沿首段方向**向后**外推 `back` 米（用于连接器内的车）。
+fn extrapolate_back(road: &Road, back: f64, lane: i32) -> (f64, f64) {
+    let points = &road.points;
+    if points.len() < 2 {
+        return (points.first().map(|p| p.0).unwrap_or(0.0), points.first().map(|p| p.1).unwrap_or(0.0));
+    }
+    let (ax, ay) = points[0];
+    let (bx, by) = points[1];
+    let dx = bx - ax;
+    let dy = by - ay;
+    let seg_len = (dx * dx + dy * dy).sqrt();
+    if seg_len <= 1e-9 {
+        return (ax, ay);
+    }
+    let (ux, uy) = (dx / seg_len, dy / seg_len);
+    let nx = -uy;
+    let ny = ux;
+    let offset = lane_center_offset(road, lane);
+    (ax - ux * back + nx * offset, ay - uy * back + ny * offset)
+}
+
+/// 在道路几何折线上插值车道中心点坐标
+fn interpolate(road: &Road, pos: f64, lane: i32) -> (f64, f64) {
+    let points = &road.points;
+    if points.len() < 2 {
+        return (points.first().map(|p| p.0).unwrap_or(0.0), points.first().map(|p| p.1).unwrap_or(0.0));
+    }
+    let lane_offset = lane_center_offset(road, lane);
+    let mut remaining = pos.max(0.0);
+    let last = points.last().copied().unwrap_or(points[0]);
+    for pair in points.windows(2) {
+        let (ax, ay) = pair[0];
+        let (bx, by) = pair[1];
+        let dx = bx - ax;
+        let dy = by - ay;
+        let seg_len = (dx * dx + dy * dy).sqrt();
+        if seg_len <= 1e-9 {
+            continue;
+        }
+        let is_last = pair[1] == last;
+        if remaining <= seg_len || is_last {
+            let t = if seg_len > 0.0 { remaining / seg_len } else { 0.0 };
+            let nx = -dy / seg_len;
+            let ny = dx / seg_len;
+            return (ax + dx * t + nx * lane_offset, ay + dy * t + ny * lane_offset);
+        }
+        remaining -= seg_len;
+    }
+    (points[0].0, points[0].1)
+}
+
+/// RSU 收到的 BSM
+#[derive(Debug, Clone)]
+pub struct Bsm {
+    pub sequence: u64,
+    pub vehicle_id: String,
+    pub generation_time: f64,
+    pub receive_time: f64,
+    pub x: f64,
+    pub y: f64,
+    pub speed_ms: f64,
+}
+
+/// 单个需求源：逐秒泊松分桶（`VehicleDistributionControl.possion`）
+struct DemandSource {
+    road_no: i32,
+    /// 整秒 -> 该秒应放行的车数（泊松采样，多个 carInput 同秒叠加）
+    buckets: BTreeMap<i64, u32>,
+    /// 上一秒入口受阻而顺延的车数（`waitToDepart`）
+    deferred: u32,
+    rng: u64,
+    vehicle_types: Vec<VehicleType>,
+}
+
+impl DemandSource {
+    fn next_poisson(&mut self, lambda: f64) -> u32 {
+        // 标准逆变换：与 VehicleDistributionControl.rand_p 同构
+        let u = lcg(&mut self.rng);
+        let mut x = 0u32;
+        let mut cdf = (-lambda).exp();
+        let mut pdf_coef = 1.0;
+        while u >= cdf && x < 64 {
+            x += 1;
+            pdf_coef *= lambda / x as f64;
+            cdf += pdf_coef * (-lambda).exp();
+        }
+        x
+    }
+}
+
+fn lcg(rng: &mut u64) -> f64 {
+    *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+    (*rng >> 33) as f64 / (1u64 << 31) as f64
+}
+
+/// 由 carInput 构造需求源：λ = volume/(end-start+1)，分桶键 = startTime + 1 ..= endTime
+fn build_demand(inp: &crate::network::CarInput, seed: u64) -> DemandSource {
+    let duration = (inp.end_time - inp.start_time + 1.0).max(1.0);
+    let lambda = inp.volume / duration;
+    let mut src = DemandSource {
+        road_no: inp.road_no,
+        buckets: BTreeMap::new(),
+        deferred: 0,
+        rng: seed,
+        vehicle_types: inp.vehicle_types.clone(),
+    };
+    let n = duration.round() as i64;
+    for i in 1..=n {
+        let k = src.next_poisson(lambda);
+        if k > 0 {
+            *src.buckets.entry(inp.start_time.round() as i64 + i).or_insert(0) += k;
+        }
+    }
+    src
+}
+
+/// 车道占用索引：每条车道按 (pos, id) 升序排列的车辆列表。
+type LaneIndex = HashMap<(i32, i32), Vec<(f64, String)>>;
+
+/// 单步诊断计数（用于和原版对拍时定位瓶颈，不影响仿真语义）
+#[derive(Debug, Default, Clone)]
+pub struct SimStats {
+    pub veh_steps: u64,
+    /// 因强制换道等待间隙而被 `adjustSpeed` 减速的车辆步数
+    pub mandatory_slow: u64,
+    /// 被 zipper 合流额外间距压制的车辆步数
+    pub zip_slow: u64,
+    /// 前车来自「下一路段/连接器」前视的车辆步数（跨节点跟驰生效）
+    pub lookahead_lead: u64,
+    /// 车道内无前车（自由流）的车辆步数
+    pub free: u64,
+    /// 换道执行中（双车道占位）的车辆步数
+    pub dual_occupy: u64,
+    /// 因连接器入口准入（尾部车未拉开足够距离）被压在路段末端的车辆步数
+    pub conn_blocked: u64,
+    /// 因「换道执行期目标车道后车让行」（`calculateFollowerSpeedWhenChangingLane`）
+    /// 被压低速度的车辆步数
+    pub lc_yield: u64,
+}
+
+/// 需求层诊断：注入成败与顺延积压（只影响诊断输出，不改变仿真语义）。
+#[derive(Debug, Default, Clone)]
+pub struct SpawnStats {
+    /// road_no -> (成功投放辆次, 入口受阻辆次)
+    pub per_road: HashMap<i32, (u64, u64)>,
+    /// 每秒末「因入口受阻而顺延」的车辆总数峰值
+    pub deferred_peak: u32,
+}
+
+pub struct Simulator {
+    pub net: Network,
+    /// 当前整秒
+    pub time: f64,
+    /// 步内偏移 timeStep，累积到 >= 1.0 时归零并推进整秒
+    pub time_step: f64,
+    pub dt: f64,
+    pub following_model: FollowingModel,
+    pub vehicles: HashMap<String, Vehicle>,
+    next_id: u64,
+    rsu_speed_limit_kmh: f64,
+    rsu_has_broadcast: bool,
+    last_broadcast_time: f64,
+    pub bsms: Vec<Bsm>,
+    pub next_bsm_seq: u64,
+    /// 仍可读取的最早 BSM 序号（更早的已被缓存淘汰，对应原版 truncated 语义）
+    pub bsm_first_seq: u64,
+    demands: Vec<DemandSource>,
+    rng: u64,
+    /// 合流点：to_lane 由多条 from_lane 汇入 → (node_id, from_edge, from_lane, to_edge, to_lane, conn_len)
+    merges: Vec<MergePoint>,
+    pub stats: SimStats,
+    /// 需求层诊断（注入成败计数）
+    pub spawn: SpawnStats,
+    /// 标定参数：跟驰安全间距的附加余量（对齐原版实测「间距 = 2*v + 5」的平衡关系）
+    pub min_gap_extra: f64,
+    /// 诊断开关（环境变量 LS_NO_* =1 时关闭对应机制，用于定位瓶颈）
+    pub enable_zip: bool,
+    pub enable_lc: bool,
+    pub enable_mandatory_slow: bool,
+    pub enable_lookahead: bool,
+    /// 诊断：是否把「还在连接器里（pos<0）」的车当作下一路段的可见前车
+    pub enable_conn_leader: bool,
+    /// 强制换道减速的触发距离（离路段末端多少米内才礼让减速）
+    pub mandatory_slow_distance: f64,
+    /// 是否复刻原版距末端 < 40 m 时的硬停车 stop()
+    pub enable_mandatory_stop: bool,
+    /// zipper 合流的额外间距（源码 5 m；`LS_ZIP_GAP` 可覆盖，用于标定扫描）
+    pub zip_extra_gap: f64,
+    /// zipper 合流作用区半径，以合流点（连接器末端）为原点（源码 30 m；`LS_ZIP_ZONE` 可覆盖）
+    pub zip_zone: f64,
+    /// 标定项：进口车道「到路段末端」多少米内的车也纳入合流队列
+    /// （`LS_ZIP_APPROACH`，默认 30 m；`=0` 为源码字面行为，见 `ZIP_APPROACH_ZONE`）
+    pub zip_approach_zone: f64,
+    /// 投放初速覆盖（诊断用，`LS_INIT_SPEED`）；None = 按源码公式计算
+    init_speed_override: Option<f64>,
+    /// 连接器入口准入阈值（米）：同一条连接器上最落后的车必须已推进这么多米，才允许
+    /// 下一辆车驶入连接器。`LS_CONN_GAP` 覆盖，默认 0 = 关闭（只保留连接器内跟驰）。
+    /// 见速度循环里「连接器入口准入」一段的机理说明。
+    pub conn_entry_clear: f64,
+    /// 入口区长度（米）：车心距路段起点小于该值视为「入口区」。
+    /// `LS_ENTRY_ZONE` 覆盖，默认 `DEFAULT_ENTRY_ZONE_M`。
+    pub entry_zone: f64,
+    /// 入口区内的跟驰安全间距余量（米），`LS_ENTRY_GAP` 覆盖。
+    /// 默认等于 `min_gap_extra`（即不区分，保持旧行为）。
+    pub entry_gap_extra: f64,
+    /// 连接器驻留实验（`LS_CONN_HOLD=<s>`，默认 0 = 关）：车辆进连接器后的头 `hold` 秒内，
+    /// 若到下游车道头车的总距离小于 `conn_hold_gap`，则速度置 0。**仅用于量化「复刻原版
+    /// 连接器入口 1 s 驻留」对宏观指标的影响，默认关闭**——该现象的机理未解出，
+    /// 不能当源码事实使用（详见 README「第 5 轮」5.3）。
+    pub conn_hold: f64,
+    /// 见 `conn_hold`（`LS_CONN_HOLD_GAP`，默认 45 m）
+    pub conn_hold_gap: f64,
+    /// 合流（zipper）队列里跟车时用的 Krauss 安全间距余量（米）。`LS_ZIP_KRAUSS_EXTRA` 覆盖，
+    /// **默认 `None` = 沿用位置相关余量**（入口区 `entry_gap_extra`、其余 `min_gap_extra`），
+    /// 与旧行为逐位一致。
+    ///
+    /// 2026-11-25 已证实原版连接器停车全部来自 `zipperMergeVehicles`（见 README「第 5 轮」5.9）：
+    /// 它调 `followSpeed(gap − 5.0)`，而 Krauss 内部只减 XML `minGap(2.5)`，所以原版 zipper 的
+    /// 实际要求是「半车长 5 + zipper 的 5 + minGap 2.5」。本实现在这之上又叠加了
+    /// `min_gap_extra`（5 m）→ 比原版严 5 m。设 `=0` 可让 zipper 口径与原版逐项对齐
+    /// （实测停车 384 → 18，证明停车确实全部由 zipper 产生）。
+    pub zip_krauss_extra: Option<f64>,
+    /// 入口门控对新投放车辆的豁免窗口（秒）。原版 transfer 态实测 ≈2 s（见 `entry_clear`）。
+    /// `LS_ENTRY_FREE_S=0` 可恢复严格门控做对照。
+    pub entry_free_s: f64,
+    /// 当前是否有车在 VSL 控制区（加速车道所在路段 + 上游 100 m）内
+    pub merge_area_occupied: bool,
+    /// VSL 控制区：含加速车道的路段
+    vsl_zone_edges: Vec<i32>,
+    /// VSL 控制区：上游路段及其「末尾多少米算区内」
+    vsl_upstream: Vec<(i32, f64)>,
+    /// 按车型共享的速度上限（对应 VehicleType.maxSpeed，VSL 的写入目标）
+    type_max_speed: HashMap<i32, f64>,
+    /// 车型的原始上限（XML maxSpeed，clear 时恢复）
+    type_base_max_speed: HashMap<i32, f64>,
+    /// 每辆车是否已 latch 住 VSL 限速（对应 OBU 的 currentVslLimit）
+    vsl_latched: HashMap<String, bool>,
+    /// 换道执行期「目标车道后车让行」（`LC2013ModelImpl.calculateFollowerSpeedWhenChangingLane`）。
+    ///
+    /// **默认关闭**：机制已按源码复刻且实测能生效（946 车辆步 = 换道执行步的 1.9%），但对验收是
+    /// 净负收益——8 项验收 5/8 → 2/8（merge 11.271→11.034 破护栏、lane_changes 2243→2257 出界、
+    /// 注入 0.622→0.615 跌出下限），换来的只是 halting 0.037→0.043。它与 `adjustSpeed`
+    /// 一样是「原版有、本实现默认不采用」的机制，`LS_LC_YIELD=1` 可打开做对照。
+    pub enable_lc_yield: bool,
+    /// 该机制里后车跟驰的间距余量覆盖：`LS_LC_YIELD_GAP=<m>`，`None` = 沿用与其他跟驰一致的
+    /// 位置相关余量（入口区 `entry_gap_extra`、其余 `min_gap_extra`）。
+    /// 原版这里调的是 `KraussModelImpl.followSpeed`，**只减 XML `minGap`**，故 `=0` 是源码口径。
+    pub lc_yield_gap_extra: Option<f64>,
+}
+
+/// 一个合流点（多条进口车道汇入同一目标车道）
+#[derive(Debug, Clone)]
+struct MergePoint {
+    to_edge: i32,
+    to_lane: i32,
+    /// 参与该合流点的进口 (edge, lane)
+    approaches: Vec<(i32, i32)>,
+}
+
+/// BSM 缓存上限（原版 RSU 缓存 100000 条，docs/06）
+const BSM_CAP: usize = 100_000;
+
+/// 跟驰安全间距的标定余量（米）。
+///
+/// 由来：按源码公式（`minGap` 直接取 XML 的 2.5 m）跑出来，本实现在
+/// `ramp_merge_2_zadao_highM` 上会落进「拥堵分支」——平均在网 70 辆、RSU 圈内
+/// 速度只有 6 m/s，而原版实测是 42 辆 / 14 m/s。逐车轨迹对拍（`tools/flow_compare.py`）
+/// 显示原版的实际平衡间距约为 `2*v + 5` m，比源码公式给出的 `2*v + 2.5` 更宽松；
+/// 且原版在同等流量下保持稳定，不会出现走走停停。
+///
+/// 因此这里给安全间距加 5 m 标定余量，使宏观行为（在网车辆数、区域速度、
+/// 停车事件数）与原版对齐：highM 下平均在网 42.2 辆（原版 42.5）、
+/// 停车事件 158 次（原版 153）。可用 `LS_MIN_GAP_EXTRA=<m>` 覆盖后重测。
+const DEFAULT_MIN_GAP_EXTRA: f64 = 5.0;
+
+/// 入口门控对新投放车辆的豁免窗口（秒）。**默认 0（关闭），勿开启**。
+///
+/// 历史：2026-11-25 曾根据「原版新车 2 s 不挡入口」的推断引入此窗口，随后用
+/// `tools/transfer_semantics.py` 证伪了该推断（原版源路段投放车 `is_transfer` 恒 0，
+/// `is_transfer=1` 是「已在下游连接器上」）。本实现的新车直接放在 pos=0，
+/// 开窗会让同车道两车重叠投放：实测 `LS_ENTRY_FREE_S=1/2` 把系统打死
+/// （在网 312 辆 / 入口 dwell p50 128–165 s / 峰值 836 辆）。
+/// 保留字段仅为实验开关与负结论留痕。
+const DEFAULT_ENTRY_FREE_S: f64 = 0.0;
+
+impl Simulator {
+    pub fn new(net: Network, dt: f64) -> Self {
+        let merges = build_merge_points(&net);
+        let min_gap_extra = std::env::var("LS_MIN_GAP_EXTRA").ok().and_then(|s| s.parse().ok())
+            .unwrap_or(DEFAULT_MIN_GAP_EXTRA);
+        let mut sim = Self {
+            net,
+            time: 0.0,
+            time_step: 0.0,
+            dt,
+            following_model: FollowingModel::Krauss,
+            vehicles: HashMap::new(),
+            next_id: 0,
+            rsu_speed_limit_kmh: 0.0,
+            rsu_has_broadcast: false,
+            last_broadcast_time: 0.0,
+            bsms: Vec::new(),
+            next_bsm_seq: 0,
+            bsm_first_seq: 1,
+            demands: Vec::new(),
+            rng: 0x5DEE_CE66_D0F1_1234,
+            merges,
+            stats: SimStats::default(),
+            spawn: SpawnStats::default(),
+            min_gap_extra,
+            enable_zip: std::env::var("LS_NO_ZIP").is_err(),
+            enable_lc: std::env::var("LS_NO_LC").is_err(),
+            enable_mandatory_slow: std::env::var("LS_NO_MANDATORY_SLOW").is_err(),
+            enable_lookahead: std::env::var("LS_NO_LOOKAHEAD").is_err(),
+            enable_conn_leader: std::env::var("LS_IGNORE_CONN_LEADER").is_err(),
+            mandatory_slow_distance: std::env::var("LS_MAND_SLOW_DIST").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0e9),
+            // 原版在「加速车道且距末端 < 80 m 且无安全间隙」时硬停车 stop()；本实现默认**不开**：
+            // 实测训练奖励会从 +0.66 掉到 -3.95（目标车道本身拥堵时停车后无法再起步，
+            // 形成死锁式过度拥堵）。需要复刻时用 LS_MAND_STOP=1 打开。
+            enable_mandatory_stop: std::env::var("LS_MAND_STOP").is_ok(),
+            zip_extra_gap: std::env::var("LS_ZIP_GAP").ok().and_then(|s| s.parse().ok())
+                .unwrap_or(ZIP_EXTRA_GAP),
+            zip_zone: std::env::var("LS_ZIP_ZONE").ok().and_then(|s| s.parse().ok())
+                .unwrap_or(ZIP_ZONE),
+            zip_approach_zone: std::env::var("LS_ZIP_APPROACH").ok().and_then(|s| s.parse().ok())
+                .unwrap_or(ZIP_APPROACH_ZONE),
+            init_speed_override: std::env::var("LS_INIT_SPEED").ok().and_then(|s| s.parse().ok()),
+            conn_entry_clear: std::env::var("LS_CONN_GAP").ok().and_then(|s| s.parse().ok())
+                .unwrap_or(CONN_ENTRY_CLEAR),
+            entry_zone: std::env::var("LS_ENTRY_ZONE").ok().and_then(|s| s.parse().ok())
+                .unwrap_or(DEFAULT_ENTRY_ZONE_M),
+            entry_gap_extra: std::env::var("LS_ENTRY_GAP").ok().and_then(|s| s.parse().ok())
+                .unwrap_or(DEFAULT_ENTRY_GAP_EXTRA),
+            conn_hold: std::env::var("LS_CONN_HOLD").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0),
+            conn_hold_gap: std::env::var("LS_CONN_HOLD_GAP").ok().and_then(|s| s.parse().ok())
+                .unwrap_or(45.0),
+            zip_krauss_extra: std::env::var("LS_ZIP_KRAUSS_EXTRA").ok().and_then(|s| s.parse().ok()),
+            entry_free_s: std::env::var("LS_ENTRY_FREE_S").ok().and_then(|s| s.parse().ok())
+                .unwrap_or(DEFAULT_ENTRY_FREE_S),
+            merge_area_occupied: false,
+            vsl_zone_edges: Vec::new(),
+            vsl_upstream: Vec::new(),
+            type_max_speed: HashMap::new(),
+            type_base_max_speed: HashMap::new(),
+            vsl_latched: HashMap::new(),
+            // 默认关闭：见字段注释（净负收益，`LS_LC_YIELD=1` 打开做对照）
+            enable_lc_yield: std::env::var("LS_LC_YIELD").is_ok(),
+            lc_yield_gap_extra: std::env::var("LS_LC_YIELD_GAP").ok().and_then(|s| s.parse().ok()),
+        };
+        sim.rebuild_demands();
+        sim.build_vsl_zone();
+        sim
+    }
+
+    /// 推导 VSL 控制区（原版：加速车道所在路段整幅 + 上游 100 m 延伸）。
+    fn build_vsl_zone(&mut self) {
+        let mut zone_edges: Vec<i32> = Vec::new();
+        for road in self.net.roads.values() {
+            if road.lanes.iter().any(|l| l.acceleration) {
+                zone_edges.push(road.edge);
+            }
+        }
+        zone_edges.sort_unstable();
+        let mut upstream: Vec<(i32, f64)> = Vec::new();
+        for from in self.net.connectors.iter() {
+            if zone_edges.contains(&from.to_edge) && from.from_edge > 0 {
+                let len = self.net.roads.get(&from.from_edge).map(|r| r.length).unwrap_or(0.0);
+                let tail = 100.0_f64.min(len);
+                if !upstream.iter().any(|&(e, _)| e == from.from_edge) {
+                    upstream.push((from.from_edge, tail));
+                }
+            }
+        }
+        upstream.sort_by_key(|&(e, _)| e);
+        self.vsl_zone_edges = zone_edges;
+        self.vsl_upstream = upstream;
+        self.type_max_speed.clear();
+        self.type_base_max_speed.clear();
+        for inp in &self.net.car_inputs {
+            for t in &inp.vehicle_types {
+                self.type_max_speed.insert(t.id, t.max_speed);
+                self.type_base_max_speed.insert(t.id, t.max_speed);
+            }
+        }
+    }
+
+    /// 刷新「VSL 控制区是否有车」标志（控制区 = 加速车道所在路段 + 上游 100 m）。
+    fn refresh_vsl_zone_occupancy(&mut self) {
+        let mut occupied = false;
+        for v in self.vehicles.values() {
+            if self.vsl_zone_edges.contains(&v.edge) {
+                occupied = true;
+                break;
+            }
+            if let Some(&(_, tail)) = self.vsl_upstream.iter().find(|&&(e, _)| e == v.edge) {
+                let len = self.net.roads.get(&v.edge).map(|r| r.length).unwrap_or(0.0);
+                if v.pos >= len - tail {
+                    occupied = true;
+                    break;
+                }
+            }
+        }
+        self.merge_area_occupied = occupied;
+    }
+
+    fn rebuild_demands(&mut self) {
+        let inputs = self.net.car_inputs.clone();
+        self.demands.clear();
+        for (i, inp) in inputs.iter().enumerate() {
+            let seed = (inp.road_no as u64) * 2654435761 + 12345 + i as u64;
+            self.demands.push(build_demand(inp, seed));
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.time = 0.0;
+        self.time_step = 0.0;
+        self.vehicles.clear();
+        self.next_id = 0;
+        self.bsms.clear();
+        self.next_bsm_seq = 0;
+        self.bsm_first_seq = 1;
+        self.rsu_speed_limit_kmh = 0.0;
+        self.rsu_has_broadcast = false;
+        self.last_broadcast_time = 0.0;
+        self.rng = 0x5DEE_CE66_D0F1_1234;
+        self.spawn = SpawnStats::default();
+        self.rebuild_demands();
+    }
+
+    /// 当前仿真时刻（对外 getSimulationTime）。
+    ///
+    /// 逆向事实（docs/03 §1）：`当前时刻 = time + timeStep`。
+    /// 这里用「已推进步数 × dt」精确计算，避免两段浮点累加与 Python 端
+    /// `before + time_step` 产生 0.1 级漂移。
+    pub fn current_time(&self) -> f64 {
+        let steps = (self.time_step / self.dt).round() as i64;
+        let total_steps = (self.time * (1.0 / self.dt)).round() as i64 + steps;
+        (total_steps as f64 * self.dt * 1e4).round() / 1e4
+    }
+
+    /// 推进一个物理步（docs/03 §1）。
+    pub fn step(&mut self) {
+        self.time_step += self.dt;
+        let mut whole_second = false;
+        if self.time_step >= 1.0 - 1e-9 {
+            self.time_step = 0.0;
+            self.time += 1.0;
+            whole_second = true;
+        }
+        if whole_second {
+            self.activate_vehicles();
+        }
+        self.update_vehicles();
+        self.emit_bsms();
+    }
+
+    // ---------------------------------------------------------------- 需求层
+
+    /// 整秒放行（`VehicleManagement.activateVehicle`）：
+    /// 取该秒分桶的车数 + 上一秒顺延的车数，逐辆尝试投放；入口全受阻则顺延到下一秒。
+    fn activate_vehicles(&mut self) {
+        let sec = self.time.round() as i64;
+        let n = self.demands.len();
+        for i in 0..n {
+            let want = {
+                let src = &mut self.demands[i];
+                let b = src.buckets.remove(&sec).unwrap_or(0);
+                src.deferred + b
+            };
+            self.demands[i].deferred = 0;
+            let road_no = self.demands[i].road_no;
+            let mut ok = 0u64;
+            let mut blocked = 0u64;
+            for _ in 0..want {
+                if self.try_spawn(i, road_no) {
+                    ok += 1;
+                } else {
+                    self.demands[i].deferred += 1;
+                    blocked += 1;
+                }
+            }
+            let entry = self.spawn.per_road.entry(road_no).or_insert((0, 0));
+            entry.0 += ok;
+            entry.1 += blocked;
+        }
+        let deferred_total: u32 = self.demands.iter().map(|d| d.deferred).sum();
+        if deferred_total > self.spawn.deferred_peak {
+            self.spawn.deferred_peak = deferred_total;
+        }
+    }
+
+    /// 当前仍因入口受阻而顺延的车辆总数（诊断用）。
+    pub fn deferred_total(&self) -> u32 {
+        self.demands.iter().map(|d| d.deferred).sum()
+    }
+
+    /// 尝试投放一辆车；返回 false 表示入口车道全部受阻（需顺延）。
+    fn try_spawn(&mut self, src_idx: usize, road_no: i32) -> bool {
+        let Some(road) = self.net.roads.get(&road_no).cloned() else { return true };
+        let lane_num = road.lane_num.max(1) as i32;
+        // 可用出发车道：车道上第一辆车离入口 >= seenDistance（LaneDto.isAvailableDepartureForVehicle）
+        let mut available: Vec<i32> = Vec::new();
+        for cand in 1..=lane_num {
+            if self.entry_clear(road_no, cand) {
+                available.push(cand);
+            }
+        }
+        if available.is_empty() {
+            return false;
+        }
+        let mut seed = self.rng ^ (self.next_id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let pick = (lcg(&mut seed) * available.len() as f64).floor() as usize;
+        let lane = available[pick.min(available.len() - 1)];
+        self.rng = seed;
+
+        let types = self.demands[src_idx].vehicle_types.clone();
+        let params = VehicleParams::from_type(&pick_vehicle_type(&types, &mut seed));
+        let speed = self.safe_init_speed(road_no, lane, &params);
+        let id = format!("{}_{}_1", road_no, self.next_id);
+        self.next_id += 1;
+        let route = self.route_for(road_no);
+        self.vehicles.insert(id.clone(), Vehicle {
+            id,
+            edge: road_no,
+            lane,
+            pos: 0.0,
+            conn: None,
+            conn_t0: 0.0,
+            speed,
+            accel: 0.0,
+            last_speed: speed,
+            distance: 0.0,
+            edge_enter_time: self.time,
+            route,
+            params,
+            change: None,
+            left_speed_gain: 0.0,
+            left_space_gain: 0.0,
+            right_speed_gain: 0.0,
+            right_space_gain: 0.0,
+            willing: false,
+            mandatory: false,
+        });
+        true
+    }
+
+    /// 入口是否可投放：车道上没有「车中心 - (新车长+旧车长)/2 < seenDistance」的车。
+    /// 与 `LaneDto.isAvailableDepartureForVehicle` 一致（seenDistance = 10 m，本路网 L=5 → 阈值 15 m）。
+    ///
+    /// **已核实（2026-11-25，`tools/transfer_semantics.py`）**：原版源路段（`carInput` 所在路段）
+    /// 投放的车辆首次出现时 `is_transfer` 恒为 0，**不存在「入口 transfer 态豁免」**；
+    /// `is_transfer=1` 表示车辆已在下游连接器上（`position` 为 connector 相对里程 0–40 m），
+    /// 属于「正在离开该路段」。因此本函数对**所有**车道内车辆一视同仁。
+    /// （早期曾误把连接器里程当入口里程，据此加过 `entry_free_s` 豁免窗口，
+    /// 实测会导致同车道重叠投放并打死系统——见 README「入口门控」的负结论。）
+    fn entry_clear(&self, edge: i32, lane: i32) -> bool {
+        let new_len = 5.0;
+        !self.vehicles.values().any(|v| {
+            if v.edge != edge || v.lane != lane {
+                return false;
+            }
+            if self.time - v.edge_enter_time < self.entry_free_s {
+                return false;
+            }
+            v.pos - 0.5 * (new_len + v.params.length) < SEEN_DISTANCE
+        })
+    }
+
+    /// 初始速度（`VehicleManagement.calculateSafeInitSpeed`）：
+    /// 200 m 内无前车取 `normSpeed`，否则二分求跟随模型允许的最大速度。
+    fn safe_init_speed(&self, edge: i32, lane: i32, params: &VehicleParams) -> f64 {
+        // 诊断覆盖：入口 dwell = 15 m / 初速，初速因此直接决定入口放行容量
+        // （原版实测 7.1 m/s、本实现 5.7 m/s → dwell 2.0 vs 2.5 s → 注入率 0.726 vs 0.619）。
+        // `LS_INIT_SPEED=<m/s>` 只用于把这条因果链证伪/证实，不参与默认行为。
+        if let Some(v) = self.init_speed_override {
+            return v.clamp(0.0, params.max_speed);
+        }
+        let mut pred: Option<(&Vehicle, f64)> = None;
+        for v in self.vehicles.values() {
+            if v.edge != edge || v.lane != lane {
+                continue;
+            }
+            let gap = v.pos - 0.0;
+            if gap > 0.0 && gap < pred.map(|(_, g)| g).unwrap_or(f64::INFINITY) {
+                pred = Some((v, gap));
+            }
+        }
+        let Some((pv, gap_center)) = pred else { return params.norm_speed };
+        if gap_center > 200.0 {
+            return params.norm_speed;
+        }
+        let gap = gap_center - 0.5 * (params.length + pv.params.length);
+        let v0 = self.lane_speed_cap(edge, lane, params);
+        // 在 [0, max(v0, predSpeed)] 里二分找「下一步速度不小于当前速度」的最大值
+        let mut low = 0.0;
+        let mut high = v0.max(pv.speed);
+        let mut best = 0.0;
+        for _ in 0..50 {
+            if high - low <= 0.05 {
+                break;
+            }
+            let mid = 0.5 * (low + high);
+            let next = self.follow_speed_with_extra(mid, gap, pv.speed, pv.params.max_decel, params, 0.0);
+            if next >= mid {
+                best = mid;
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        best
+    }
+
+    /// 路径（剩余路段，不含当前路段）。主链按 `net.edge_order`，匝道用 connector 跳进主链。
+    fn route_for(&self, road_no: i32) -> Vec<i32> {
+        let order = &self.net.edge_order;
+        if let Some(i) = order.iter().position(|&e| e == road_no) {
+            return order[i + 1..].to_vec();
+        }
+        // 非主链（匝道）：沿 connector 走到主链上的第一条路，再续主链
+        let mut route = Vec::new();
+        let mut cur = road_no;
+        for _ in 0..8 {
+            let nexts: Vec<i32> = self.net.connectors.iter()
+                .filter(|c| c.from_edge == cur)
+                .map(|c| c.to_edge)
+                .collect();
+            if let Some(&n) = nexts.iter().min() {
+                route.push(n);
+                if let Some(i) = order.iter().position(|&e| e == n) {
+                    route.extend_from_slice(&order[i + 1..]);
+                    break;
+                }
+                cur = n;
+            } else {
+                break;
+            }
+        }
+        route
+    }
+
+    // ------------------------------------------------------------ 车道与合流
+
+    /// 原版 `LC2013ModelImpl.slowDown()` 的速度上限：
+    /// `max(当前 - 舒适减速*dt, 0.3*maxSpeed)`（注意是「上限」，不是硬压到 0.3 倍）。
+    fn slow_down_cap(speed: f64, params: &VehicleParams, dt: f64) -> f64 {
+        (speed - params.norm_decel * dt).max(0.3 * params.max_speed)
+    }
+
+    /// 目标车道阻塞判定（`LC2013ModelImpl.blockage`）：
+    /// 看目标车道上 `[position, position+50]` 内的车——只要有一辆速度 > 1 m/s 就不算阻塞；
+    /// 低速车不足 6 辆也不算阻塞。返回最近一辆低速车的 `pos - position`，未阻塞返回 -1。
+    fn blockage(&self, edge: i32, lane: i32, position: f64, index: &LaneIndex) -> f64 {
+        let Some(list) = index.get(&(edge, lane)) else { return -1.0 };
+        let mut blocked = true;
+        let mut cnt = 0usize;
+        let mut nearest = f64::INFINITY;
+        for (pos, id) in list {
+            if *pos < position || *pos > position + 50.0 {
+                continue;
+            }
+            let speed = self.vehicles.get(id).map(|v| v.speed).unwrap_or(0.0);
+            if speed > 1.0 {
+                blocked = false;
+                break;
+            }
+            cnt += 1;
+            if *pos < nearest {
+                nearest = *pos;
+            }
+        }
+        if cnt <= 5 {
+            blocked = false;
+        }
+        if blocked && nearest.is_finite() {
+            nearest - position
+        } else {
+            -1.0
+        }
+    }
+
+    /// 强制换道时「想去的那条车道」（`getTargetLane` 强制分支的落点）：
+    /// 优先能直达下一路段的相邻车道，其次任一无障碍相邻车道。
+    fn preferred_change_lane(&self, v: &Vehicle, road: &Road) -> Option<i32> {
+        let Some(cur) = road.lane(v.lane) else { return None };
+        let lane_num = road.lane_num as i32;
+        let left_ok = v.lane - 1 >= 1
+            && cur.can_change_left(v.pos)
+            && cur.can_change_left(v.pos + LC_SOLID_LOOKAHEAD);
+        let right_ok = v.lane + 1 <= lane_num
+            && cur.can_change_right(v.pos)
+            && cur.can_change_right(v.pos + LC_SOLID_LOOKAHEAD);
+        let next_edge = v.route.first().copied();
+        let mut best: Option<(i32, u8)> = None;
+        for cand in [v.lane - 1, v.lane + 1] {
+            let allowed = if cand < v.lane { left_ok } else { right_ok };
+            if !allowed {
+                continue;
+            }
+            let reaches = next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true);
+            let score = if reaches { 0u8 } else { 1u8 };
+            if best.map(|(_, s)| score < s).unwrap_or(true) {
+                best = Some((cand, score));
+            }
+        }
+        best.map(|(c, _)| c)
+    }
+
+    /// 车道限速上限（`CalculateSpeed`：目标速度 = min(车道限速, 车型 maxSpeed)）。
+    ///
+    /// **VSL 语义（2026-11-25 实测 + 源码核实）**：限速写的是**按车型共享**的
+    /// `VehicleType.maxSpeed`（`VehicleInterface.changeVehicleSpeedLimit`），只有
+    /// `freeSpeed` 的 `min(车道限速, maxSpeed)` 用到它；跟驰分支的上限走
+    /// `maxSpeedCopy`（构造时定值，VSL 不改）。且写入是「进区 apply / 出区 clear」的
+    /// 共享开关，多车来回切 → 原版实测 40 km/h 限速下区内仍有 80% 样本超过 11.1 m/s。
+    fn lane_speed_cap(&self, edge: i32, lane: i32, params: &VehicleParams) -> f64 {
+        let lane_speed = self.net.roads.get(&edge)
+            .and_then(|r| r.lane(lane))
+            .map(|l| l.speed)
+            .unwrap_or(30.0);
+        let type_cap = self.type_max_speed.get(&params.type_id).copied().unwrap_or(params.max_speed);
+        lane_speed.min(type_cap).min(params.max_speed)
+    }
+
+    /// VSL 控制区：加速车道所在路段整幅 + 上游 100 m 延伸
+    /// （`VehicleInterface.getMergeAreas` + `createUpstreamExtension(..., 100.0)`）。
+    fn in_vsl_zone(&self, edge: i32, pos: f64) -> bool {
+        if self.vsl_zone_edges.contains(&edge) {
+            return true;
+        }
+        if let Some(&(_, tail)) = self.vsl_upstream.iter().find(|&&(e, _)| e == edge) {
+            let len = self.net.roads.get(&edge).map(|r| r.length).unwrap_or(0.0);
+            return pos >= len - tail;
+        }
+        false
+    }
+
+    /// 复刻 VSL 的「进区 apply / 出区 clear」共享开关。
+    ///
+    /// 时序依据：RSU 每秒广播一次（`VSL.controlPeriodSeconds=1.0`，apply 只在收到广播时发生），
+    /// 而 `OBUAppLayer.checkAndClearExpiredVsl` 挂在 10 Hz 的 BSM 定时器上（clear 机会是
+    /// apply 的 10 倍）。这个不对称正是原版「限速只有约 20% 时间真正生效」的原因。
+    fn update_vsl_switch(&mut self) {
+        if self.rsu_speed_limit_kmh <= 0.0 {
+            return;
+        }
+        let limit_ms = self.rsu_speed_limit_kmh / 3.6;
+        let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
+        ids.sort();
+        // clear：每步（10 Hz）检查已在区外的车
+        let mut clears: Vec<i32> = Vec::new();
+        for id in &ids {
+            let Some(v) = self.vehicles.get(id) else { continue };
+            if self.vsl_latched.get(id).copied().unwrap_or(false) && !self.in_vsl_zone(v.edge, v.pos) {
+                clears.push(v.params.type_id);
+                self.vsl_latched.insert(id.clone(), false);
+            }
+        }
+        for t in clears {
+            if let Some(base) = self.type_base_max_speed.get(&t) {
+                self.type_max_speed.insert(t, *base);
+            }
+        }
+        // apply：整秒（1 Hz）检查刚进入区的车
+        if (self.time_step / self.dt).round() as i64 != 0 {
+            return;
+        }
+        let mut applies: Vec<i32> = Vec::new();
+        for id in &ids {
+            let Some(v) = self.vehicles.get(id) else { continue };
+            if !self.vsl_latched.get(id).copied().unwrap_or(false) && self.in_vsl_zone(v.edge, v.pos) {
+                applies.push(v.params.type_id);
+                self.vsl_latched.insert(id.clone(), true);
+            }
+        }
+        for t in applies {
+            self.type_max_speed.insert(t, limit_ms);
+        }
+    }
+
+    /// 下一跳：(to_edge, to_lane, conn_len)。车道无法直达时按目标路段兜底选最接近的车道。
+    fn next_hop(&self, edge: i32, lane: i32, route: &[i32]) -> Option<(i32, i32, f64)> {
+        let ne = *route.first()?;
+        if let Some(c) = self.net.connectors.iter()
+            .find(|c| c.from_edge == edge && c.from_lane == lane && c.to_edge == ne)
+        {
+            return Some((c.to_edge, c.to_lane, c.length));
+        }
+        self.net.connectors.iter()
+            .filter(|c| c.from_edge == edge && c.to_edge == ne)
+            .min_by_key(|c| (c.to_lane - lane).abs())
+            .map(|c| (c.to_edge, c.to_lane, c.length))
+    }
+
+    /// 该车道能否直达下一路段（`LC2013ModelImpl.isRightLane`）
+    fn lane_reaches(&self, edge: i32, lane: i32, next_edge: i32) -> bool {
+        self.net.connectors.iter()
+            .any(|c| c.from_edge == edge && c.from_lane == lane && c.to_edge == next_edge)
+    }
+
+    // --------------------------------------------------------------- 跟驰模型
+
+    /// 安全停车速度（`CarFollowingImpl.maximumSafeStopSpeed`，SUMO Krauss）。
+    ///
+    /// 注意 `b = accel2speed(decel) = decel * dt`（源码如此，b 是「每步可减掉的速度」，
+    /// 不是减速度本身），写成 `b = decel` 会把 2g/b 缩小、安全速度显著放大。
+    fn maximum_safe_stop_speed(&self, gap: f64, decel: f64, headway: f64) -> f64 {
+        let g = gap - 1e-9;
+        if g < 0.0 {
+            return 0.0;
+        }
+        let b = decel * self.dt;
+        if b <= 0.0 {
+            return 0.0;
+        }
+        let t = headway.max(0.0);
+        let s = self.dt;
+        let n = (0.5 - (t + (s * s + 4.0 * (s * (2.0 * g / b - t) + t * t)).sqrt() * -0.5) / s).floor();
+        let h = 0.5 * n * (n - 1.0) * b * s + n * b * t;
+        let r = (g - h) / (n * s + t);
+        let x = n * b + r;
+        if x < 0.1 {
+            0.0
+        } else {
+            x
+        }
+    }
+
+    /// 前车按 `decel` 减速时的制动距离余量（`CarFollowingImpl.brakeGap`）
+    fn brake_gap(speed: f64, decel: f64, headway: f64) -> f64 {
+        if speed <= 0.0 {
+            return 0.0;
+        }
+        speed * (headway + 0.5 * speed / decel)
+    }
+
+    /// 紧急减速度推算（`KraussModelImpl.calculateEmergencyDeceleration`）
+    fn emergency_decel(&self, gap: f64, ego: f64, pred: f64, pred_max_decel: f64, params: &VehicleParams) -> f64 {
+        if gap <= 0.0 {
+            return params.emergency_decel;
+        }
+        let pred_brake = 0.5 * pred * pred / pred_max_decel.max(1e-9);
+        let d1 = 0.5 * ego * ego / (gap + pred_brake);
+        if d1 <= pred_max_decel {
+            return d1;
+        }
+        0.5 * (ego * ego - pred * pred) / gap
+    }
+
+    /// 跟驰安全速度（`KraussModelImpl.maximumSafeFollowSpeed`）
+    fn maximum_safe_follow_speed(&self, gap: f64, ego: f64, pred: f64, pred_max_decel: f64,
+                                 params: &VehicleParams, gap_extra: f64) -> f64 {
+        let headway = params.tau;
+        let max_decel = params.max_decel;
+        let decel_for_brake = max_decel.max(pred_max_decel);
+        let gap_brake = gap + Self::brake_gap(pred, decel_for_brake, 0.0) - (params.min_gap + gap_extra);
+        let mut target = self.maximum_safe_stop_speed(gap_brake, max_decel, headway);
+        if (max_decel - params.emergency_decel).abs() > 1e-9 {
+            let orig_safe_decel = (ego - target) / self.dt;
+            if orig_safe_decel > max_decel + 1e-9 {
+                let mut safe_decel = 1.2 * self.emergency_decel(gap, ego, pred, pred_max_decel, params);
+                safe_decel = safe_decel.max(max_decel).min(orig_safe_decel);
+                target = ego - safe_decel * self.dt;
+            }
+        }
+        target.max(0.0)
+    }
+
+    /// 跟驰下一步速度（`followSpeed` = clamp(vsafe, vmin, vmax)）
+    ///
+    /// 注意 `vmax` 用的是 `VehicleType.maxSpeedCopy`（VSL 会改写它），
+    /// **不是**车道限速——原版跟驰分支里车道限速并不参与上限，
+    /// 只有在没有前车（`freeSpeed`）时才用 `min(车道限速, maxSpeed)`。
+    fn follow_speed_at(&self, ego: f64, gap: f64, pred: f64, pred_max_decel: f64, params: &VehicleParams, _cap: f64) -> f64 {
+        self.follow_speed_with_extra(ego, gap, pred, pred_max_decel, params, self.min_gap_extra)
+    }
+
+    /// 与 `follow_speed_at` 同，但安全间距余量按**车辆所在位置**取。
+    ///
+    /// 入口区（车心距路段起点 < `entry_zone`）用 `entry_gap_extra`，其余用 `min_gap_extra`。
+    /// 两个余量都是标定项，取值依据见 `DEFAULT_ENTRY_GAP_EXTRA` 的注释。
+    fn follow_speed_for(&self, pos: f64, ego: f64, gap: f64, pred: f64, pred_max_decel: f64,
+                        params: &VehicleParams) -> f64 {
+        let extra = if pos < self.entry_zone { self.entry_gap_extra } else { self.min_gap_extra };
+        self.follow_speed_with_extra(ego, gap, pred, pred_max_decel, params, extra)
+    }
+
+    /// 与 `follow_speed_at` 相同，但安全间距余量可指定。
+    ///
+    /// `gap_extra = 0` 用于**计算新车初始速度**：原版 `calculateSafeInitSpeed`
+    /// 的安全距离只减 `VehicleType.getMinGap()`（XML 2.5 m），不含本项目为标定
+    /// 跟驰平衡间距而引入的 `min_gap_extra`。若不隔离，标定余量会连带压低
+    /// 投放初速（实测 p50 由 7.1 掉到 4.6 m/s），入口清空变慢 25%，
+    /// 进而压低注入率与在网车辆数（详见 README「入口门控」）。
+    fn follow_speed_with_extra(&self, ego: f64, gap: f64, pred: f64, pred_max_decel: f64,
+                               params: &VehicleParams, gap_extra: f64) -> f64 {
+        let vsafe = self.maximum_safe_follow_speed(gap, ego, pred, pred_max_decel, params, gap_extra);
+        let vmin = (ego - params.emergency_decel * self.dt).max(0.0);
+        let vmax_cap = self.max_speed_copy(params);
+        let vmax = (ego + params.max_accel * self.dt).min(vmax_cap);
+        vsafe.min(vmax).max(vmin).min(vmax_cap)
+    }
+
+    /// 车型速度上限 `maxSpeedCopy`。
+    ///
+    /// **重要（VSL 语义，2026-11-25 核实）**：原版 `VehicleType.maxSpeedCopy` 只在构造时
+    /// 从 XML `maxSpeed` 赋值一次，`setMaxSpeed`（VSL 唯一写入点）**不会**改它
+    /// （`VehicleType.setMaxSpeed` 只写 `maxSpeed`；`setMaxSpeedCopy` 全库无调用点）。
+    /// 而 `KraussModelImpl.maxNextSpeed` 用的正是 `maxSpeedCopy`，
+    /// 所以**跟驰分支的车速上限不受 VSL 影响**，VSL 只通过 `freeSpeed` 的
+    /// `min(车道限速, maxSpeed)` 约束**自由流**车辆。
+    /// 这里据此固定返回 XML 的 maxSpeed。
+    fn max_speed_copy(&self, params: &VehicleParams) -> f64 {
+        params.max_speed
+    }
+
+    /// 自由流速度（`KraussModelImpl.freeSpeed`）：上限 `cap`
+    fn free_speed_at(&self, ego: f64, cap: f64, params: &VehicleParams) -> f64 {
+        if cap < 0.0 {
+            return cap;
+        }
+        let accel = params.max_accel;
+        // freeSpeed(currentSpeed, accel, dist, targetSpeed, onInsertion=false, dt)
+        let (begin, end, dist) = (ego, cap, SEEN_DISTANCE);
+        let v_safe = if (end - begin) / self.dt > accel + 1e-9 {
+            begin + accel * self.dt
+        } else {
+            let exact = dist - 1e-9;
+            if 0.5 * (begin + end) * self.dt >= exact {
+                end
+            } else {
+                let q = (self.dt * begin - 2.0 * exact) * accel - end * end;
+                let p = 0.5 * accel * self.dt;
+                let disc = p * p - q;
+                if disc < 0.0 {
+                    end
+                } else {
+                    -p + disc.sqrt()
+                }
+            }
+        };
+        if v_safe > cap && ego > cap {
+            return (ego - 4.0 * self.dt).max(0.0);
+        }
+        v_safe.min(cap)
+    }
+
+    // ------------------------------------------------------------ 主推进循环
+
+    fn update_vehicles(&mut self) {
+        self.refresh_vsl_zone_occupancy();
+        self.update_vsl_switch();
+        let index = self.build_lane_index();
+        let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
+        ids.sort();
+
+        // 1) 换道决策（LC2013）——可能开启新的换道
+        self.lane_change_decisions(&ids, &index);
+
+        // 2) 合流控速表（zipper merge）：(车辆的额外虚拟前车, gap)
+        let zip = if self.enable_zip { self.zipper_constraints() } else { HashMap::new() };
+
+        // 2b) 换道执行期目标车道后车让行（`calculateFollowerSpeedWhenChangingLane`）：
+        //     原版在 `mainLaneChange` 里先写好后车的 `speedAdjustment`，同一物理步的
+        //     `calculateSpeed` 末尾才取 min。这里同样先建表、再在速度循环里取 min。
+        let lc_yield = if self.enable_lc_yield { self.lane_change_yield_caps(&index) } else { HashMap::new() };
+
+        // 3) 计算下一步速度
+        let mut next_speed: HashMap<String, f64> = HashMap::with_capacity(ids.len());
+        let mut stats_delta = SimStats::default();
+        for id in &ids {
+            let Some(v) = self.vehicles.get(id).cloned() else { continue };
+            let params = v.params;
+            let road = match self.net.roads.get(&v.edge) {
+                Some(r) => r.clone(),
+                None => continue,
+            };
+            stats_delta.veh_steps += 1;
+            if v.change.is_some() {
+                stats_delta.dual_occupy += 1;
+            }
+            let cap = self.lane_speed_cap(v.edge, v.lane, &params);
+            // 前车：连接器相位与路段相位口径不同
+            // * **连接器上**（`conn == Some`）：只跟**同一连接器**的前车（原版 transfer 分支），
+            //   没有则看下游车道的第一辆车（原版 transfer 分支的第二段）。
+            // * **路段上**：本车道前车；没有则跨连接器前视。
+            let own_leader = if let Some(c) = v.conn {
+                let progress = Self::conn_progress(v.pos, c.len);
+                match self.conn_leader(c.from_edge, c.from_lane, progress, params.length, id) {
+                    Some(l) => Some(l),
+                    None => {
+                        // 落到下游车道：缺口 = 连接器剩余 + 下游车道里程
+                        let rest = c.len - progress;
+                        self.leader_in_lane(&index, c.to_edge, c.to_lane, 0.0, id)
+                            .map(|(g, ps, pd)| (g + rest, ps, pd))
+                    }
+                }
+            } else {
+                self.leader_of(&index, &v)
+            };
+            let mut speed = match own_leader {
+                Some((gap, pred_speed, pred_decel)) => {
+                    self.follow_speed_for(v.pos, v.speed, gap, pred_speed, pred_decel, &params)
+                }
+                None => {
+                    stats_delta.free += 1;
+                    self.free_speed_at(v.speed, cap, &params)
+                }
+            };
+            // 前方道路将尽：看下一路段的车（findPredVehicle 的跨连接器前车）
+            if own_leader.is_none() && v.conn.is_none() {
+                if let Some((to_edge, to_lane, conn_len)) = self.next_hop(v.edge, v.lane, &v.route) {
+                    if let Some((gap, pred_speed, pred_decel)) =
+                        self.lookahead_leader(&index, &v, &road, to_edge, to_lane, conn_len)
+                    {
+                        stats_delta.lookahead_lead += 1;
+                        speed = speed.min(
+                            self.follow_speed_for(v.pos, v.speed, gap, pred_speed, pred_decel, &params));
+                    }
+                }
+            }
+            // 换道中：同时受目标车道前车约束
+            if let Some(lc) = v.change {
+                if let Some((gap, pred_speed, pred_decel)) = self.leader_in_lane(&index, v.edge, lc.target, v.pos, id) {
+                    speed = speed.min(
+                        self.follow_speed_for(v.pos, v.speed, gap, pred_speed, pred_decel, &params));
+                }
+            }
+            // 换道执行期目标车道后车让行（`speedAdjustment`）：原版在 `CalculateSpeed`
+            // 末尾执行 `nextSpeed = min(nextSpeed, speedAdjustment)`，而 zipper 合流是在
+            // 全部车算完之后再取一次 min，所以这里排在 zipper 之前，让 zipper 保持最后一手。
+            if let Some(&cap) = lc_yield.get(id) {
+                if cap < speed - 1e-9 {
+                    stats_delta.lc_yield += 1;
+                }
+                speed = speed.min(cap);
+            }
+            // 合流（zipper）：额外 5 m 间距
+            if let Some(&(gap, pred_speed, pred_decel)) = zip.get(id) {
+                let zipped = match self.zip_krauss_extra {
+                    Some(extra) => self.follow_speed_with_extra(
+                        v.speed, gap, pred_speed, pred_decel, &params, extra),
+                    None => self.follow_speed_for(
+                        v.pos, v.speed, gap, pred_speed, pred_decel, &params),
+                };
+                if zipped < speed - 1e-9 {
+                    stats_delta.zip_slow += 1;
+                }
+                speed = speed.min(zipped);
+            }
+            // LC2013 adjustSpeed：强制换道（加速车道/无法直达）但尚无安全间隙时，
+            // 主动减速等待间隙（原版 slowDown()）。**刻意不做原版 stop() 的硬停车**：
+            // 在目标车道本身已拥堵时硬停车会形成永久死锁（车停在离路口 40 m 处永不
+            // 再启动），而原版只是因为它那条车道没堵才没暴露。减速到 0.3*maxSpeed
+            // 仍能保留「礼让+继续前进到路口」的语义。
+            let urgent = (road.length - v.pos) < self.mandatory_slow_distance;
+            if self.enable_mandatory_slow && urgent && v.mandatory && !self.has_safe_change_target(&v, &index) {
+                stats_delta.mandatory_slow += 1;
+                if self.enable_mandatory_stop {
+                    // 源码字面版：加速车道内距末端 < 80 m 直接 stop()
+                    let adjusted = if (road.length - v.pos - 0.5 * params.length) < 80.0 {
+                        (v.speed - params.max_decel * self.dt).max(0.0)
+                    } else {
+                        Self::slow_down_cap(v.speed, &params, self.dt)
+                    };
+                    speed = speed.min(adjusted);
+                } else if let Some(target) = self.preferred_change_lane(&v, &road) {
+                    // adjustSpeed 的阻塞分支：只有目标车道「真的堵」（50 m 内 ≥5 辆低速车）才
+                    // 以 50% 概率硬停车；未阻塞则按目标车道前车间距决定加/减速。
+                    // 这样停车只发生在本来也过不去的时刻，不会像无条件 stop() 那样死锁。
+                    let front = v.pos + 0.5 * params.length;
+                    let blocked = self.blockage(v.edge, target, front, &index) >= 0.0;
+                    if blocked {
+                        let mut rng = self.rng ^ (v.pos.to_bits() ^ (id.len() as u64).wrapping_mul(0x9E37_79B9));
+                        if lcg(&mut rng) < 0.5 {
+                            speed = speed.min((v.speed - params.max_decel * self.dt).max(0.0));
+                        }
+                    } else {
+                        let gap = self.leader_in_lane(&index, v.edge, target, v.pos, id).map(|(g, _, _)| g);
+                        let adjusted = match gap {
+                            None => ((v.speed + params.norm_accel * self.dt).min(params.max_speed), true),
+                            Some(g) if g > 50.0 => ((v.speed + params.norm_accel * self.dt).min(params.max_speed), true),
+                            Some(_) => (Self::slow_down_cap(v.speed, &params, self.dt), false),
+                        };
+                        speed = speed.min(adjusted.0);
+                    }
+                }
+            }
+            // 连接器入口准入（§8.1「进入下一车道前检查入口间隙」）。
+            //
+            // 原版把跨节点建成真实物理空间：车辆离开上游路段后进入节点的
+            // `intersectionVehicleNum` 车表，`findPredVehicle` 的 transfer 分支**只比较同一个
+            // `nextConnection` 上的车**，因此同一条连接器上的车必须按 `transferPos` 物理排队。
+            // 本实现默认（`conn_entry_clear = 0`）不做额外准入，只保留连接器内的跟驰；
+            // `LS_CONN_GAP=<m>` 打开「连接器尾部车必须已推进 <m> 米才准驶入」的准入判定，
+            // 复刻原版观测到的合流点排队（停车发生在连接器入口 3–6 m / 路段末端）。
+            if self.conn_entry_clear > 0.0 && v.conn.is_none() {
+                if let Some((_te, _tl, conn_len)) = self.next_hop(v.edge, v.lane, &v.route) {
+                    let remaining = road.length - v.pos;
+                    if remaining <= speed * self.dt + 1e-9 {
+                        let tail = self.conn_tail_progress(v.edge, v.lane, id);
+                        if tail < self.conn_entry_clear {
+                            let capped = ((remaining - 0.05).max(0.0) / self.dt).min(speed);
+                            if capped < speed - 1e-9 {
+                                stats_delta.conn_blocked += 1;
+                            }
+                            speed = capped;
+                        }
+                    }
+                    let _ = conn_len;
+                }
+            }
+            // 连接器驻留实验（默认关）：量化「复刻原版 1 s 入口驻留」对宏观指标的影响。
+            // 原版实测：停驶恰 1.00 s、起点 transferPos 3.4–5.5 m、且 96% 的停车对应的
+            // 目标车道头车总距 < 50 m（详见 README「第 5 轮」5.3）。机理未解出，故仅做实验开关。
+            if self.conn_hold > 0.0 {
+                if let Some(c) = v.conn {
+                    let progress = Self::conn_progress(v.pos, c.len);
+                    let head_gap = self.leader_in_lane(&index, c.to_edge, c.to_lane, 0.0, id)
+                        .map(|(g, _, _)| g + (c.len - progress))
+                        .unwrap_or(f64::INFINITY);
+                    if (self.current_time() - v.conn_t0) < self.conn_hold && head_gap < self.conn_hold_gap {
+                        speed = 0.0;
+                    }
+                }
+            }
+            next_speed.insert(id.clone(), speed.max(0.0));
+        }
+        self.stats.veh_steps += stats_delta.veh_steps;
+        self.stats.mandatory_slow += stats_delta.mandatory_slow;
+        self.stats.zip_slow += stats_delta.zip_slow;
+        self.stats.lookahead_lead += stats_delta.lookahead_lead;
+        self.stats.free += stats_delta.free;
+        self.stats.dual_occupy += stats_delta.dual_occupy;
+        self.stats.conn_blocked += stats_delta.conn_blocked;
+        self.stats.lc_yield += stats_delta.lc_yield;
+
+        // 4) 应用位移（路段相位 / 连接器相位分开推进）
+        //
+        // 两种相位的语义（对应原版 `isTransfer`）：
+        // * **路段相位**（`conn == None`）：`pos` 是沿路段里程；走到 `pos + d > road_len`
+        //   就进入连接器相位，溢出量 `d - (road_len - pos)` 成为连接器进度。
+        // * **连接器相位**（`conn == Some`）：`pos = -(len - progress)`，进度只在本连接器内
+        //   推进；进度走满 `len` 才落到下游车道（溢出量成为下游车道里程）。
+        let mut exited: Vec<String> = Vec::new();
+        for id in &ids {
+            let Some(v) = self.vehicles.get(id).cloned() else { continue };
+            let Some(speed) = next_speed.get(id).copied() else { continue };
+            let d = speed * self.dt;
+
+            if let Some(conn) = v.conn {
+                // ---- 连接器相位 ----
+                let new_progress = Self::conn_progress(v.pos, conn.len) + d;
+                let Some(veh) = self.vehicles.get_mut(id) else { continue };
+                veh.last_speed = veh.speed;
+                veh.speed = speed;
+                veh.accel = (speed - veh.last_speed) / self.dt;
+                veh.distance += d;
+                if new_progress < conn.len {
+                    veh.pos = new_progress - conn.len;
+                } else {
+                    // 驶出连接器，落到下游车道
+                    let overflow = new_progress - conn.len;
+                    veh.pos = overflow;
+                    veh.conn = None;
+                    veh.edge_enter_time = self.time;
+                }
+                continue;
+            }
+
+            // ---- 路段相位 ----
+            let Some(road_len) = self.net.roads.get(&v.edge).map(|r| r.length) else { continue };
+            let remaining = road_len - v.pos;
+            if d <= remaining {
+                let Some(veh) = self.vehicles.get_mut(id) else { continue };
+                veh.last_speed = veh.speed;
+                veh.speed = speed;
+                veh.accel = (speed - veh.last_speed) / self.dt;
+                veh.distance += d;
+                veh.pos += d;
+                continue;
+            }
+            // 跨节点：进入连接器相位
+            let Some((to_edge, to_lane, conn_len)) = self.next_hop(v.edge, v.lane, &v.route) else {
+                exited.push(id.clone());
+                continue;
+            };
+            let mut route = v.route.clone();
+            if !route.is_empty() {
+                route.remove(0);
+            }
+            let progress = d - remaining;
+            let Some(veh) = self.vehicles.get_mut(id) else { continue };
+            veh.last_speed = veh.speed;
+            veh.speed = speed;
+            veh.accel = (speed - veh.last_speed) / self.dt;
+            veh.distance += d;
+            veh.conn = Some(Conn {
+                from_edge: v.edge,
+                from_lane: v.lane,
+                to_edge,
+                to_lane,
+                len: conn_len,
+            });
+            veh.conn_t0 = self.time;
+            if progress < conn_len {
+                veh.edge = to_edge;
+                veh.lane = to_lane;
+                veh.pos = progress - conn_len;
+                veh.route = route;
+            } else {
+                // 一步走完整个连接器
+                veh.edge = to_edge;
+                veh.lane = to_lane;
+                veh.pos = progress - conn_len;
+                veh.conn = None;
+                veh.route = route;
+                veh.edge_enter_time = self.time;
+            }
+            // 跨路段后旧换道状态失效
+            veh.change = None;
+        }
+        for id in exited {
+            self.vehicles.remove(&id);
+        }
+
+        // 5) 完成横向换道
+        self.advance_lane_changes();
+    }
+
+    /// 连接器相位下车辆的已推进里程（0 = 刚进连接器，`len` = 已驶出）。
+    ///
+    /// 记号提醒：连接器相位的 `pos` 存的是**到下游路段起点的负里程**
+    /// （`pos = progress - len`），所以 `-pos` 是「距连接器末端还有多远」，
+    /// 不是进度本身。`x_y` / `zipper_constraints` 里的 `-pos` 用的正是后者那个含义。
+    fn conn_progress(pos: f64, len: f64) -> f64 {
+        (pos + len).clamp(0.0, len)
+    }
+
+    /// 同一条连接器上「最落后」那辆车的进度（无车返回 `f64::INFINITY`）。
+    ///
+    /// 对应原版节点车表 `intersectionVehicleNum` 的用途：一条连接器是一段单车宽物理空间，
+    /// 出口处的准入要看到它当前的尾部。仅统计**同一 (from_edge, from_lane) 连接器**上的车
+    /// （原版 transfer 分支只比同一个 `nextConnection`，两股匝道车在连接器内互不可见）。
+    fn conn_tail_progress(&self, from_edge: i32, from_lane: i32, me: &str) -> f64 {
+        let mut best = f64::INFINITY;
+        for (id, v) in &self.vehicles {
+            if id == me {
+                continue;
+            }
+            let Some(c) = v.conn else { continue };
+            if c.from_edge != from_edge || c.from_lane != from_lane {
+                continue;
+            }
+            let progress = Self::conn_progress(v.pos, c.len);
+            if progress < best {
+                best = progress;
+            }
+        }
+        best
+    }
+
+    /// 同一连接器上的前车：(缺口, 前车速度, 前车 maxDecel)。
+    ///
+    /// 原版 `findPredVehicle`（transfer 分支）：在 `intersectionVehicleNum[nodeId]` 里找
+    /// `nextConnection` 相同、`transferPos` 更大且最近的车；没有则退到下游车道的第一辆。
+    fn conn_leader(
+        &self,
+        from_edge: i32,
+        from_lane: i32,
+        progress: f64,
+        my_len: f64,
+        me: &str,
+    ) -> Option<(f64, f64, f64)> {
+        let mut best: Option<(&Vehicle, f64)> = None;
+        for (id, v) in &self.vehicles {
+            if id == me {
+                continue;
+            }
+            let Some(c) = v.conn else { continue };
+            if c.from_edge != from_edge || c.from_lane != from_lane {
+                continue;
+            }
+            let p = Self::conn_progress(v.pos, c.len);
+            if p > progress && best.map(|(_, bp)| p < bp).unwrap_or(true) {
+                best = Some((v, p));
+            }
+        }
+        let (pred, p) = best?;
+        let gap = (p - progress) - 0.5 * (my_len + pred.params.length);
+        Some((gap, pred.speed, pred.params.max_decel))
+    }
+
+    /// 构建车道索引（含「换道中」车辆在目标车道的幽灵占位）
+    fn build_lane_index(&self) -> LaneIndex {
+        let mut map: LaneIndex = HashMap::new();
+        for (id, v) in &self.vehicles {
+            map.entry((v.edge, v.lane)).or_default().push((v.pos, id.clone()));
+            if let Some(lc) = v.change {
+                map.entry((v.edge, lc.target)).or_default().push((v.pos, id.clone()));
+            }
+        }
+        for list in map.values_mut() {
+            list.sort_by(|a, b| {
+                a.0.partial_cmp(&b.0)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| a.1.cmp(&b.1))
+            });
+        }
+        map
+    }
+
+    /// 同车道前车：(gap, 前车速度, 前车 maxDecel)
+    fn leader_of(&self, index: &LaneIndex, v: &Vehicle) -> Option<(f64, f64, f64)> {
+        self.leader_in_lane(index, v.edge, v.lane, v.pos, &v.id)
+    }
+
+    fn leader_in_lane(
+        &self,
+        index: &LaneIndex,
+        edge: i32,
+        lane: i32,
+        pos: f64,
+        me: &str,
+    ) -> Option<(f64, f64, f64)> {
+        let list = index.get(&(edge, lane))?;
+        // 严格全序：第一个 (pos', id') > (pos, me) 的元素即前车
+        let key = (pos, me.to_string());
+        let idx = list.partition_point(|x| (x.0, x.1.clone()) <= key);
+        let (lpos, lid) = list.get(idx)?;
+        if lid == me {
+            return None;
+        }
+        let Other { speed, decel, length } = self.other_info(lid)?;
+        let gap = (lpos - pos) - 0.5 * (self.vehicles.get(me).map(|x| x.params.length).unwrap_or(5.0) + length);
+        Some((gap, speed, decel))
+    }
+
+    /// 跨连接器前车：目标车道里 pos > -conn_len 的最近车辆
+    fn lookahead_leader(
+        &self,
+        index: &LaneIndex,
+        v: &Vehicle,
+        road: &Road,
+        to_edge: i32,
+        to_lane: i32,
+        conn_len: f64,
+    ) -> Option<(f64, f64, f64)> {
+        let list = index.get(&(to_edge, to_lane))?;
+        // 从最近的开始找第一个 pos > -conn_len 的车
+        let skip_conn = !self.enable_conn_leader;
+        let mut best: Option<(f64, &String)> = None;
+        for (pos, id) in list {
+            if id == &v.id {
+                continue;
+            }
+            if skip_conn && *pos < 0.0 {
+                continue;
+            }
+            // 原版 `findPredVehicle` 的跨节点前视只认**同一个 nextConnection** 上的车：
+            // 3-2→4-2 与 3-3→4-2 两股车在连接器里互不可见（合流由 zipper 仲裁）。
+            if *pos < 0.0 {
+                let same_conn = self.vehicles.get(id).and_then(|o| o.conn)
+                    .map(|c| c.from_edge == v.edge && c.from_lane == v.lane)
+                    .unwrap_or(false);
+                if !same_conn {
+                    continue;
+                }
+            }
+            if *pos > -conn_len {
+                match best {
+                    Some((bp, _)) if bp <= *pos => {}
+                    _ => best = Some((*pos, id)),
+                }
+            }
+        }
+        let (lpos, lid) = best?;
+        let Other { speed, decel, length } = self.other_info(lid)?;
+        let gap = (road.length - v.pos) + conn_len + lpos - 0.5 * (v.params.length + length);
+        Some((gap, speed, decel))
+    }
+
+    fn other_info(&self, id: &str) -> Option<Other> {
+        self.vehicles.get(id).map(|o| Other {
+            speed: o.speed,
+            decel: o.params.max_decel,
+            length: o.params.length,
+        })
+    }
+
+    // -------------------------------------------------------- zipper 合流
+
+    /// 合流控速：对每个合流点按「到达顺序」排序，后车以「前车 + 额外 5 m」为虚拟前车。
+    ///
+    /// **作用区口径（2026-11-25 源码核实，`VehicleFollower.zipperMergeVehicles:120`）**：
+    /// 原版只把「到合流点（连接器末端）的剩余距离 < 30 m」的车纳入同一队列——
+    /// `travelPosRe < 30.0 - connection.getLength()` 等价于
+    /// `(路段长度 - pos) + 连接器长度 < 30`，即**以连接器末端为原点量 30 m**，
+    /// 不是「以路段末端为原点量 30 m」。本实现此前用 `s <= conn_len + ZIP_ZONE`，
+    /// 把进口车道的最后 30 m 也算进取，等效作用区被放大了整整一个连接器长度
+    /// （本路网 3→4 的连接器 30.29 m → 原版该合流点的进口车道根本不在作用区内，
+    /// 只有已经驶入连接器的车参与排序）。
+    fn zipper_constraints(&self) -> HashMap<String, (f64, f64, f64)> {
+        let mut out: HashMap<String, (f64, f64, f64)> = HashMap::new();
+        for m in &self.merges {
+            // s = 到合流点（连接器末端）的剩余距离；已过合流点为负（= -pos）
+            let mut entries: Vec<(f64, String)> = Vec::new();
+            for v in self.vehicles.values() {
+                let Some((to_edge, to_lane, conn_len)) = self.next_hop(v.edge, v.lane, &v.route) else { continue };
+                if v.conn.is_some() {
+                    continue; // 连接器车单独在下面那一轮入队
+                }
+                if to_edge != m.to_edge || to_lane != m.to_lane {
+                    continue;
+                }
+                if !m.approaches.iter().any(|&(e, l)| e == v.edge && l == v.lane) {
+                    continue;
+                }
+                let road_len = self.net.roads.get(&v.edge).map(|r| r.length).unwrap_or(0.0);
+                // 进口车仍在路段上：到合流点的距离 = 到路段末端的距离 + 连接器长度
+                let s = (road_len - v.pos) + conn_len;
+                if s <= self.zip_zone || (road_len - v.pos) <= self.zip_approach_zone {
+                    entries.push((s, v.id.clone()));
+                }
+            }
+            for v in self.vehicles.values() {
+                // 合流点附近的队列成员。
+                //
+                // **偏离源码的标定项**：源码 `zipperMergeVehicles` 只把**还在节点上**的车
+                // （`intersectionVehicleNum`）+ 进口车道尾部车纳入队列，已经落到下游车道的不进。
+                // 本轮实测把下溢 30 m 的下游车也排除后（更忠于源码）：停车 384→425（更接近原版
+                // 493），但 merge 速度 11.27→11.05 跌破护栏、lane_changes 2243→2251 出界。
+                // 与第 4 轮「照抄 zipper 源码口径反而离原版更远」同方向，故保留旧口径。
+                if v.edge == m.to_edge && v.lane == m.to_lane
+                    && v.pos >= -self.zip_zone && v.pos <= self.zip_zone
+                {
+                    entries.push((-v.pos, v.id.clone()));
+                }
+            }
+            entries.sort_by(|a, b| {
+                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1))
+            });
+            for w in entries.windows(2) {
+                let (s_pred, id_pred) = &w[0];
+                let (s_cur, id_cur) = &w[1];
+                if id_pred == id_cur {
+                    continue;
+                }
+                let Some(cur) = self.vehicles.get(id_cur) else { continue };
+                let Some(pred) = self.vehicles.get(id_pred) else { continue };
+                let spacing = s_cur - s_pred;
+                let gap = spacing - 0.5 * (cur.params.length + pred.params.length) - self.zip_extra_gap;
+                out.insert(id_cur.clone(), (gap, pred.speed, pred.params.max_decel));
+            }
+        }
+        out
+    }
+
+    // ------------------------------------------------------------ LC2013 换道
+
+    fn lane_change_decisions(&mut self, ids: &[String], index: &LaneIndex) {
+        let dt = self.dt;
+        for id in ids {
+            let Some(v) = self.vehicles.get(id).cloned() else { continue };
+            if v.change.is_some() {
+                continue; // 已在换道执行中
+            }
+            let Some(road) = self.net.roads.get(&v.edge).cloned() else { continue };
+            let lane_num = road.lane_num as i32;
+            if lane_num < 2 {
+                continue;
+            }
+            let Some(cur_lane) = road.lane(v.lane).cloned() else { continue };
+            let next_edge = v.route.first().copied();
+
+            // --- 强制换出条件 ---
+            let mut mandatory = false;
+            if cur_lane.acceleration {
+                mandatory = true;
+            } else if let Some(ne) = next_edge {
+                if !self.lane_reaches(v.edge, v.lane, ne) {
+                    mandatory = true;
+                }
+            }
+
+            let left_id = v.lane - 1;
+            let right_id = v.lane + 1;
+            let left_ok = left_id >= 1
+                && cur_lane.can_change_left(v.pos)
+                && cur_lane.can_change_left(v.pos + LC_SOLID_LOOKAHEAD);
+            let right_ok = right_id <= lane_num
+                && cur_lane.can_change_right(v.pos)
+                && cur_lane.can_change_right(v.pos + LC_SOLID_LOOKAHEAD);
+
+            // --- 意愿（LC2013 增益累积器）---
+            let mut willing = mandatory;
+            let mut left_benefit = 0.0;
+            let mut right_benefit = 0.0;
+            if !mandatory {
+                let (mut ls, mut lsp) = (0.0, 0.0);
+                let (mut rs, mut rsp) = (0.0, 0.0);
+                let cur_speed_next = self.anticipate_speed(&v, v.lane, index);
+                let road_len = road.length.max(1.0);
+                let cur_density = self.count_lane(v.edge, v.lane, index) as f64 / road_len;
+                if left_ok {
+                    let left_speed_next = self.anticipate_speed(&v, left_id, index);
+                    let speed_benefit = (left_speed_next - cur_speed_next) / v.params.max_speed.max(1e-9);
+                    let d = self.count_lane(v.edge, left_id, index) as f64 / road_len;
+                    ls = speed_benefit;
+                    lsp = (cur_density - d) / cur_density.max(0.2);
+                }
+                if right_ok {
+                    let right_speed_next = self.anticipate_speed(&v, right_id, index);
+                    let speed_benefit = (right_speed_next - cur_speed_next) / v.params.max_speed.max(1e-9);
+                    let d = self.count_lane(v.edge, right_id, index) as f64 / road_len;
+                    rs = speed_benefit;
+                    rsp = (cur_density - d) / cur_density.max(0.2);
+                }
+                let mut rng = self.rng ^ (v.pos.to_bits() ^ (v.lane as u64).wrapping_mul(0x9E37_79B9));
+                let r1 = lcg(&mut rng);
+                let r2 = lcg(&mut rng);
+                let r3 = lcg(&mut rng);
+                let r4 = lcg(&mut rng);
+                if let Some(veh) = self.vehicles.get_mut(id) {
+                    veh.left_speed_gain += r1 * dt * ls;
+                    veh.left_space_gain += r2 * dt * lsp;
+                    veh.right_speed_gain += r3 * dt * rs;
+                    veh.right_space_gain += r4 * dt * rsp;
+                    left_benefit = veh.left_speed_gain + veh.left_space_gain;
+                    right_benefit = veh.right_speed_gain + veh.right_space_gain;
+                }
+                if left_benefit > LC_CHANGE_LEFT_THRESHOLD || right_benefit > LC_CHANGE_RIGHT_THRESHOLD {
+                    willing = true;
+                }
+            }
+            if let Some(veh) = self.vehicles.get_mut(id) {
+                veh.willing = willing;
+                veh.mandatory = mandatory;
+            }
+            if !willing {
+                continue;
+            }
+            if v.pos < LC_TRAVEL_START_CHANGE {
+                continue;
+            }
+
+            // --- 目标车道选择 ---
+            let target = if mandatory {
+                // 优先受阻塞/需让出的方向；本例是「加速车道 / 无法直达」→ 找能直达且安全的相邻车道
+                self.pick_mandatory_target(&v, &road, left_ok, right_ok, index)
+            } else {
+                self.pick_gain_target(&v, left_ok, right_ok, left_benefit, right_benefit, index)
+            };
+            let Some(target) = target else { continue };
+
+            // --- 安全性 ---
+            if !self.is_safe_to_change(&v, v.edge, target, index) {
+                continue;
+            }
+            // --- 概率 ---
+            let prob = if mandatory {
+                1.0
+            } else {
+                let gap_leader = self.leader_of(index, &v).map(|(g, _, _)| g).unwrap_or(1000.0);
+                (0.5 * (gap_leader.max(0.0) / 20.0).min(1.0)).max(0.5)
+            };
+            let mut rng = self.rng ^ (v.pos.to_bits() >> 3);
+            if lcg(&mut rng) > prob {
+                continue;
+            }
+            if let Some(veh) = self.vehicles.get_mut(id) {
+                veh.change = Some(LaneChange { target, exec_time: 0.0, offset: 0.0 });
+            }
+        }
+    }
+
+    /// 强制换道目标：可直达目标路段且安全的相邻车道优先，其次任何安全车道。
+    fn pick_mandatory_target(
+        &self,
+        v: &Vehicle,
+        road: &Road,
+        left_ok: bool,
+        right_ok: bool,
+        index: &LaneIndex,
+    ) -> Option<i32> {
+        let mut cands: Vec<i32> = Vec::new();
+        if left_ok { cands.push(v.lane - 1); }
+        if right_ok { cands.push(v.lane + 1); }
+        let next_edge = v.route.first().copied();
+        let mut best: Option<(i32, usize)> = None;
+        for c in cands {
+            if !self.is_safe_to_change(v, v.edge, c, index) {
+                continue;
+            }
+            // 该车道能否直达下一路段；不能则必须继续换（打分靠后但允许）
+            let reaches = next_edge.map(|ne| self.lane_reaches(v.edge, c, ne)).unwrap_or(true);
+            let score = if reaches { 0 } else { 1 };
+            let n = self.count_lane(v.edge, c, index);
+            let key = (score, n);
+            if best.map(|(_, bn)| n < bn).unwrap_or(true) || best.is_none() {
+                let _ = key;
+                best = Some((c, n));
+            }
+        }
+        let _ = road;
+        best.map(|(c, _)| c)
+    }
+
+    /// 增益换道目标（`getTargetLane` 非强制分支）
+    fn pick_gain_target(
+        &self,
+        v: &Vehicle,
+        left_ok: bool,
+        right_ok: bool,
+        left_benefit: f64,
+        right_benefit: f64,
+        index: &LaneIndex,
+    ) -> Option<i32> {
+        let left_safe = left_ok && self.is_safe_to_change(v, v.edge, v.lane - 1, index);
+        let right_safe = right_ok && self.is_safe_to_change(v, v.edge, v.lane + 1, index);
+        let left_will = left_benefit > LC_CHANGE_LEFT_THRESHOLD;
+        let right_will = right_benefit > LC_CHANGE_RIGHT_THRESHOLD;
+        if left_ok && right_ok {
+            if left_safe && right_safe {
+                if left_benefit - LC_CHANGE_LEFT_THRESHOLD > right_benefit - LC_CHANGE_RIGHT_THRESHOLD {
+                    return Some(v.lane - 1);
+                }
+                return Some(v.lane + 1);
+            }
+            if left_safe && left_will {
+                return Some(v.lane - 1);
+            }
+            if right_safe && right_will {
+                return Some(v.lane + 1);
+            }
+            if left_will {
+                return Some(v.lane - 1);
+            }
+            if right_will {
+                return Some(v.lane + 1);
+            }
+            return None;
+        }
+        if left_ok && left_will {
+            return Some(v.lane - 1);
+        }
+        if right_ok && right_will {
+            return Some(v.lane + 1);
+        }
+        None
+    }
+
+    /// 安全性（`LC2013ModelImpl.isSafeToChangeLane` + `isSafeForTargetLane`）
+    fn is_safe_to_change(&self, v: &Vehicle, edge: i32, target: i32, index: &LaneIndex) -> bool {
+        // 自身与前车贴得太近不宜换道：gap2pred >= max(0.6*speed, minGap)
+        if let Some((gap, _, _)) = self.leader_of(index, v) {
+            if gap < (0.6 * v.speed).max(v.params.min_gap) {
+                return false;
+            }
+        }
+        self.is_safe_for_target(v, edge, target, index)
+    }
+
+    /// 只看目标车道的前/后车间距是否满足换道安全条件（`isSafeForTargetLane`）
+    fn is_safe_for_target(&self, v: &Vehicle, edge: i32, target: i32, index: &LaneIndex) -> bool {
+        let leader = self.leader_in_lane(index, edge, target, v.pos, &v.id);
+        let follower = self.follower_in_lane(index, edge, target, v.pos, &v.id);
+        let accel2speed = |decel: f64| decel * self.dt;
+        let safe = |gap: f64, ego: f64, other: f64, other_decel: f64| {
+            gap >= (ego - accel2speed(other_decel) - other).max(LC_SAFE_DISTANCE)
+        };
+        match (leader, follower) {
+            (None, None) => true,
+            (Some((g, sp, dec)), None) => safe(g, v.speed, sp, dec),
+            (None, Some((g, sp, dec))) => safe(g, sp, v.speed, v.params.max_decel),
+            (Some((gl, spl, decl)), Some((gf, spf, decf))) => {
+                safe(gl, v.speed, spl, decl) && safe(gf, spf, v.speed, decf)
+            }
+        }
+    }
+
+    /// 当前是否存在可用的换道目标（决定是否启动 `adjustSpeed` 减速等间隙）
+    fn has_safe_change_target(&self, v: &Vehicle, index: &LaneIndex) -> bool {
+        let Some(road) = self.net.roads.get(&v.edge) else { return true };
+        let Some(cur) = road.lane(v.lane) else { return true };
+        let lane_num = road.lane_num as i32;
+        let left_ok = v.lane - 1 >= 1
+            && cur.can_change_left(v.pos)
+            && cur.can_change_left(v.pos + LC_SOLID_LOOKAHEAD);
+        let right_ok = v.lane + 1 <= lane_num
+            && cur.can_change_right(v.pos)
+            && cur.can_change_right(v.pos + LC_SOLID_LOOKAHEAD);
+        let left_safe = left_ok && self.is_safe_for_target(v, v.edge, v.lane - 1, index);
+        let right_safe = right_ok && self.is_safe_for_target(v, v.edge, v.lane + 1, index);
+        left_safe || right_safe
+    }
+
+    fn follower_in_lane(
+        &self,
+        index: &LaneIndex,
+        edge: i32,
+        lane: i32,
+        pos: f64,
+        me: &str,
+    ) -> Option<(f64, f64, f64)> {
+        let list = index.get(&(edge, lane))?;
+        let key = (pos, me.to_string());
+        let idx = list.partition_point(|x| (x.0, x.1.clone()) <= key);
+        if idx == 0 {
+            return None;
+        }
+        let (fpos, fid) = &list[idx - 1];
+        if fid == me {
+            return None;
+        }
+        let Other { speed, decel, length } = self.other_info(fid)?;
+        let my_len = self.vehicles.get(me).map(|x| x.params.length).unwrap_or(5.0);
+        Some(((pos - fpos) - 0.5 * (my_len + length), speed, decel))
+    }
+
+    fn count_lane(&self, edge: i32, lane: i32, index: &LaneIndex) -> usize {
+        index.get(&(edge, lane)).map(|l| l.len()).unwrap_or(0)
+    }
+
+    /// 同车道后车（返回 `(后车 id, gap)`；gap 口径与 `follower_in_lane` 一致）。
+    fn follower_with_id(
+        &self,
+        index: &LaneIndex,
+        edge: i32,
+        lane: i32,
+        pos: f64,
+        me: &str,
+    ) -> Option<(String, f64)> {
+        let list = index.get(&(edge, lane))?;
+        let key = (pos, me.to_string());
+        let idx = list.partition_point(|x| (x.0, x.1.clone()) <= key);
+        if idx == 0 {
+            return None;
+        }
+        let (fpos, fid) = &list[idx - 1];
+        if fid == me {
+            return None;
+        }
+        let follower = self.vehicles.get(fid)?;
+        let my_len = self.vehicles.get(me).map(|x| x.params.length).unwrap_or(5.0);
+        Some((fid.clone(), (pos - fpos) - 0.5 * (my_len + follower.params.length)))
+    }
+
+    /// 换道执行期的「目标车道后车让行」速度上限表。
+    ///
+    /// 原版时序（`Director.vehicleCalculate`）：
+    /// `mainLaneChange()` → `mainVehicleFollower()`（内含 `calculateSpeed`）。
+    /// `mainLaneChange` 里对**还在换道执行中**（横向偏移未达车道宽）的车调用
+    /// `executeLaneChange` → `calculateFollowerSpeedWhenChangingLane`：
+    /// 取目标车道最近的**后车**（`getTargetFollowerAndGap`，含 `laneChangeVehicleNumHashMap`
+    /// 里的幽灵占位），用 Krauss 跟驰算「后车 ← 本换道车」的安全速度，写进
+    /// `targetFollower.speedAdjustment`；同一步 `CalculateSpeed` 末尾执行
+    /// `nextSpeed = min(nextSpeed, speedAdjustment)` 后清空（`setSpeedAdjustment` 取 min 累积）。
+    ///
+    /// 本实现此前只把换道车当**幽灵占位**（`build_lane_index` 双占位、参与安全判定），
+    /// 却从未让目标车道后车为它降速——这是第 5 轮隔离出的「合流走廊通行能力」缺陷的候选之一
+    /// （README「下一步」第 2 条 ①）。返回 `后车 id -> 速度上限`，同一后车被多辆换道车约束时取最小。
+    fn lane_change_yield_caps(&self, index: &LaneIndex) -> HashMap<String, f64> {
+        let mut caps: HashMap<String, f64> = HashMap::new();
+        for (id, v) in &self.vehicles {
+            let Some(lc) = v.change else { continue };
+            let Some((fid, gap)) = self.follower_with_id(index, v.edge, lc.target, v.pos, id) else {
+                continue;
+            };
+            let Some(follower) = self.vehicles.get(&fid) else { continue };
+            // 与原版一致：后车按本换道车的速度/最大减速度算跟驰安全速度。
+            let cap = match self.lc_yield_gap_extra {
+                Some(extra) => self.follow_speed_with_extra(
+                    follower.speed, gap, v.speed, v.params.max_decel, &follower.params, extra),
+                None => self.follow_speed_for(
+                    follower.pos, follower.speed, gap, v.speed, v.params.max_decel, &follower.params),
+            };
+            caps.entry(fid)
+                .and_modify(|c| {
+                    if cap < *c {
+                        *c = cap;
+                    }
+                })
+                .or_insert(cap);
+        }
+        caps
+    }
+
+    /// 预计下一步速度（`anticipateNextSpeed`）：用目标车道的自由流/跟驰速度估计
+    fn anticipate_speed(&self, v: &Vehicle, lane: i32, index: &LaneIndex) -> f64 {
+        let cap = self.lane_speed_cap(v.edge, lane, &v.params);
+        match self.leader_in_lane(index, v.edge, lane, v.pos, &v.id) {
+            Some((gap, sp, dec)) => {
+                self.follow_speed_at(v.speed, gap, sp, dec, &v.params, cap)
+            }
+            None => self.free_speed_at(v.speed, cap, &v.params),
+        }
+    }
+
+    /// 推进横向换道：5 次多项式轨迹 0.1827t^5 - 1.1745t^4 + 2.0175t^3，
+    /// 偏移达到车道宽度即完成（`executeLaneChange`）。
+    fn advance_lane_changes(&mut self) {
+        let mut done: Vec<String> = Vec::new();
+        let ids: Vec<String> = self.vehicles.keys().cloned().collect();
+        for id in ids {
+            let Some(v) = self.vehicles.get(&id).cloned() else { continue };
+            let Some(mut lc) = v.change else { continue };
+            lc.exec_time += self.dt;
+            let t = lc.exec_time;
+            lc.offset = LC_LATERAL_COEFF[0] * t.powi(5)
+                + LC_LATERAL_COEFF[1] * t.powi(4)
+                + LC_LATERAL_COEFF[2] * t.powi(3);
+            let width = self.net.roads.get(&v.edge).map(|r| r.width).unwrap_or(3.5);
+            if lc.offset.abs() >= width {
+                done.push(id);
+            } else if let Some(veh) = self.vehicles.get_mut(&id) {
+                veh.change = Some(lc);
+            }
+        }
+        for id in done {
+            if let Some(veh) = self.vehicles.get_mut(&id) {
+                if let Some(lc) = veh.change {
+                    veh.lane = lc.target;
+                }
+                veh.change = None;
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- BSM
+
+    /// BSM 发射：RSU 圆内每步一条（docs/06：BSM 10 Hz，迟到 >0.1 s 丢弃；headless 不模拟丢包）
+    fn emit_bsms(&mut self) {
+        let rsu = match self.net.rsu.clone() {
+            Some(r) if r.enabled => r,
+            _ => return,
+        };
+        let now = self.current_time();
+        let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
+        ids.sort();
+        for id in ids {
+            let (x, y, speed) = {
+                let Some(veh) = self.vehicles.get(&id) else { continue };
+                let (x, y) = veh.x_y(&self.net);
+                (x, y, veh.speed)
+            };
+            let dx = x - rsu.x;
+            let dy = y - rsu.y;
+            if dx * dx + dy * dy <= rsu.radius * rsu.radius {
+                self.next_bsm_seq += 1;
+                self.bsms.push(Bsm {
+                    sequence: self.next_bsm_seq,
+                    vehicle_id: id,
+                    generation_time: now,
+                    receive_time: now,
+                    x,
+                    y,
+                    speed_ms: speed,
+                });
+            }
+        }
+        self.trim_bsms();
+    }
+
+    pub fn bsms_after(&self, after: u64) -> Vec<&Bsm> {
+        self.bsms.iter().filter(|b| b.sequence > after).collect()
+    }
+
+    /// 按上限淘汰最旧的 BSM（原版 RSU 缓存 100000 条，docs/06）。
+    fn trim_bsms(&mut self) {
+        if self.bsms.len() <= BSM_CAP {
+            return;
+        }
+        let drop = self.bsms.len() - BSM_CAP;
+        self.bsms.drain(..drop);
+        if let Some(first) = self.bsms.first() {
+            self.bsm_first_seq = first.sequence;
+        }
+    }
+
+    pub fn set_rsu_speed_limit(&mut self, kmh: f64) {
+        self.rsu_speed_limit_kmh = kmh;
+        self.rsu_has_broadcast = true;
+        self.last_broadcast_time = self.time;
+    }
+
+    pub fn rsu_status(&self) -> (bool, f64, bool, f64, f64) {
+        (
+            self.rsu_speed_limit_kmh > 0.0,
+            self.rsu_speed_limit_kmh,
+            self.rsu_has_broadcast,
+            self.rsu_speed_limit_kmh,
+            self.last_broadcast_time,
+        )
+    }
+
+    pub fn vehicle_count(&self) -> usize {
+        self.vehicles.len()
+    }
+
+    /// 调试：待补发队列长度（入口受阻积压量）
+    pub fn debug_backlog(&self) -> u32 {
+        self.demands.iter().map(|d| d.deferred).sum()
+    }
+
+    /// 调试：返回各需求源 (road_no, 未放行秒数, 顺延车数)
+    pub fn debug_arrival(&self) -> Vec<(i32, usize, u32)> {
+        let mut v: Vec<(i32, usize, u32)> = self.demands.iter()
+            .map(|s| (s.road_no, s.buckets.len(), s.deferred))
+            .collect();
+        v.sort_by_key(|x| x.0);
+        v
+    }
+}
+
+/// 跨车道读车信息用的小结构
+struct Other {
+    speed: f64,
+    decel: f64,
+    length: f64,
+}
+
+/// 从连接器拓扑推导合流点：同一 (node, to_edge, to_lane) 由 ≥2 条不同 from_lane 汇入。
+fn build_merge_points(net: &Network) -> Vec<MergePoint> {
+    let mut groups: HashMap<(i32, i32, i32), Vec<(i32, i32)>> = HashMap::new();
+    for c in &net.connectors {
+        let key = (c.node_id, c.to_edge, c.to_lane);
+        let entry = groups.entry(key).or_default();
+        if !entry.contains(&(c.from_edge, c.from_lane)) {
+            entry.push((c.from_edge, c.from_lane));
+        }
+    }
+    let mut out = Vec::new();
+    for ((_node, to_edge, to_lane), approaches) in groups {
+        if approaches.len() >= 2 {
+            out.push(MergePoint { to_edge, to_lane, approaches });
+        }
+    }
+    out.sort_by_key(|m| (m.to_edge, m.to_lane));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 边 4 的等价几何：起点 (3110.63, 1980.58)，向 +x，两条 3.5 m 车道。
+    fn road4() -> Road {
+        Road {
+            edge: 4,
+            length: 300.0,
+            lane_num: 2,
+            width: 7.0,
+            points: vec![(3110.63, 1980.58), (3410.63, 1980.58)],
+            lane_widths: vec![3.5, 3.5],
+            lane_numbers: vec![1, 2],
+            lanes: Vec::new(),
+            speed_limit: 30.0,
+        }
+    }
+
+    #[test]
+    fn connector_position_extrapolates_upstream() {
+        // pos = -27.3 = 车还在 30 m 连接器里、距路段起点 27.3 m。
+        // 修复前这里被 clamp 到路段起点（x = 3110.63），整条连接器上的车都堆在一点。
+        let (x, y) = extrapolate_back(&road4(), 27.3, 2);
+        assert!((x - (3110.63 - 27.3)).abs() < 1e-6, "x={x}");
+        // 车道 2 相对中心线偏移 +1.75 m（与 interpolate 同口径）
+        assert!((y - (1980.58 + 1.75)).abs() < 1e-6, "y={y}");
+    }
+
+    #[test]
+    fn lane_offset_is_consistent_between_interpolate_and_extrapolate() {
+        let r = road4();
+        let (_, y_in) = interpolate(&r, 10.0, 2);
+        let (_, y_back) = extrapolate_back(&r, 10.0, 2);
+        assert!((y_in - y_back).abs() < 1e-6, "in={y_in} back={y_back}");
+    }
+
+    /// 零长度折线不得除零（退化几何保护）。
+    #[test]
+    fn degenerate_geometry_falls_back_to_first_point() {
+        let mut r = road4();
+        r.points = vec![(1.0, 2.0), (1.0, 2.0)];
+        assert_eq!(extrapolate_back(&r, 5.0, 1), (1.0, 2.0));
+        assert_eq!(interpolate(&r, 5.0, 1), (1.0, 2.0));
+    }
+}
