@@ -44,6 +44,18 @@ fn solid_covering(segments: &[(f64, f64)], pos: f64) -> bool {
     !segments.iter().any(|&(s, e)| pos >= s && pos < e)
 }
 
+/// `pos` 是否落在路段 `[0, length]` 上（区间两端闭）。
+///
+/// 源码依据 `LaneDto.isLeftLaneChangeAllowed:117-119` / `isRightLaneChangeAllowed`
+/// 的第一道边界：位置不是路段里程时两个方向都判「禁止换道」——`pos < 0` 是车还在连接器
+/// 相位（原版 `isTransfer`），`pos > length` 是已越过路段末端。
+///
+/// 非有限值（`NaN`）按「不在路段内」处理：位置不可信时不放行换道。仿真里 `pos` 由有限
+/// 几何点与有限速度推进得出，该分支实测不可达，故不构成对源码语义的偏离。
+pub fn pos_within_road(pos: f64, length: f64) -> bool {
+    pos >= 0.0 && pos <= length
+}
+
 /// 解析 `inputLeftLine`/`inputRightLine`（形如 `"100.0,S,WHITE;"`，可多段）。
 ///
 /// 语义对齐 `LaneDto.extractLaneLines`：段起点取上一段终点，首段起点为 0；
@@ -599,5 +611,30 @@ mod tests {
     #[test]
     fn decodes_base64_and_parses_roads() {
         let _ = SAMPLE;
+    }
+
+    // ---------------- 位置边界（`pos` 是否落在路段 `[0, length]` 上） ----------------
+    //
+    // 期望值直接取自源码谓词（`LaneDto.isLeftLaneChangeAllowed:117-119` 的第一道边界）：
+    // 位置为负（车还在连接器里）或越过路段末端 → 两个方向都判「禁止换道」。
+    // 断言只看布尔结果，不重算实现表达式。
+
+    /// 区间两端闭、外侧开：`pos < 0` 与 `pos > length` 判越界，`0` 与 `length` 放行。
+    #[test]
+    fn pos_within_road_covers_closed_interval_boundaries() {
+        for (pos, expect) in [
+            (-0.1, false),  // 负里程：车在连接器相位（`pos<0`），源码判禁换
+            (0.0, true),    // 路段起点，闭区间
+            (300.0, true),  // 路段终点，闭区间
+            (300.1, false), // 越过路段末端，源码判禁换
+        ] {
+            assert_eq!(pos_within_road(pos, 300.0), expect, "pos={pos}");
+        }
+    }
+
+    /// 非有限位置（`NaN`）按「不在路段内」处理：位置不可信时不放行换道（保守方向）。
+    #[test]
+    fn pos_within_road_treats_nan_as_outside() {
+        assert!(!pos_within_road(f64::NAN, 300.0));
     }
 }

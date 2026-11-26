@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::network::{LaneInfo, Network, Road, VehicleType};
+use crate::network::{pos_within_road, LaneInfo, Network, Road, VehicleType};
 
 /// 车辆动力学参数（来自路网 XML <vehicleProperty>，默认取家用小轿车真实值）
 #[derive(Debug, Clone, Copy)]
@@ -452,6 +452,11 @@ pub struct SimStats {
     pub lc_nt_both_blocked: u64,
     /// 增益分支「至少一侧可用、但意愿所在的那一侧不可用」而无目标的车辆步数
     pub lc_nt_dir_not_allowed: u64,
+    /// 位置边界（`pos ∉ [0, 路段长度]`）否决了**至少一个原本被实线判定放行**的方向的车辆步数。
+    ///
+    /// 只在 `lane_change_decisions` 这一处计数（不在礼让减速与安全目标探测处计数）。
+    /// 只有 `LS_LC_LINE_BOUND=1` 时才可能非零；开关关闭（默认）时恒为 0。
+    pub lc_line_bound_hit: u64,
 }
 
 /// 需求层诊断：注入成败与顺延积压（只影响诊断输出，不改变仿真语义）。
@@ -576,6 +581,13 @@ pub struct Simulator {
     /// `LC2013ModelImpl.java:1069`（`executeLaneChange` 走完横向偏移时分）会调
     /// `initAllParameter`，其 141-152 行清掉 `left/right` × `speed/space` 四个累积量。
     pub lc_reset_gain: bool,
+    /// 车道线位置边界：`pos` 不在路段 `[0, length]` 上时两个方向都判「禁止换道」
+    /// （源码 `LaneDto.isLeftLaneChangeAllowed:117-119` 的第一道边界，`LS_LC_LINE_BOUND=1` 打开）。
+    ///
+    /// 默认关：本实现此前只做实线区间判定，缺这条边界——连接器相位（`pos < 0`）的车因此
+    /// 获得了源码里没有的换道许可。先实测触发量再决定是否入默认（共识 §4 阶段 3 +
+    /// 用户拍板 Q2「默认关，先测」）。命中次数见 `SimStats::lc_line_bound_hit`。
+    pub lc_line_bound: bool,
 }
 
 /// 一个合流点（多条进口车道汇入同一目标车道）
@@ -751,18 +763,17 @@ fn pick_lane_candidate(candidates: &[LaneCandidate], tie_break: LaneTieBreak) ->
 ///
 /// 前两个字段对应源码 `LaneDto.isLeftLaneChangeAllowed` / `isRightLaneChangeAllowed`
 /// 的两道条件（邻车道存在、实线禁换区间）；第三个字段是源码第三道条件
-/// （`pos` 落在路段 `[0, length]` 内）的预留返回位，供 T-001e 做命中计数。
+/// （`pos` 落在路段 `[0, length]` 内）的否决标记，供 T-001e 的命中计数使用。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LaneChangeAllowance {
     /// 左邻车道存在且当前位置/前方 40 m 都未踩左侧实线 → 可以向左换道
     left_ok: bool,
     /// 右邻车道存在且当前位置/前方 40 m 都未踩右侧实线 → 可以向右换道
     right_ok: bool,
-    /// 被「路段长度上界」否决（`pos` 不在 `[0, length]` 内）。
+    /// 被「路段长度上界」否决（`pos` 不在 `[0, length]` 内）：两个方向都判禁换。
     ///
-    /// **本票所有调用点都传 `None`，故本提交中恒 `false`**；T-001e 才会接开关并读它做
-    /// 命中计数，故此处显式放行「字段未读取」告警。
-    #[allow(dead_code)]
+    /// 只有调用点传入 `road_length = Some(..)` 时可能为真——即 `LS_LC_LINE_BOUND=1` 打开时；
+    /// 开关关闭（默认）时调用点一律传 `None`，该字段恒 `false`。
     blocked_by_road_bound: bool,
 }
 
@@ -772,8 +783,8 @@ struct LaneChangeAllowance {
 /// 1. 邻车道存在（左 `lane − 1 ≥ 1`、右 `lane + 1 ≤ lane_num`）；
 /// 2. 当前位置与前方 40 m（`LC_SOLID_LOOKAHEAD`）都不在实线禁换区间内；
 /// 3. 给了路段长度上界时，`pos` 必须落在 `[0, length]` 内
-///    （`LaneDto.isLeftLaneChangeAllowed` 的第一道边界；**T-001e 才把开关接到这里**，
-///    本票三处调用点一律传 `None`，故第 3 步在本提交中不可达）。
+///    （`LaneDto.isLeftLaneChangeAllowed` 的第一道边界，谓词由网络层的
+///    `pos_within_road` 给出；`LS_LC_LINE_BOUND=1` 时才由调用点传入上界）。
 ///
 /// 纯函数：不读 `self`、不碰车辆状态。实线区间经 `cur`（网络层的车道数据）给出，
 /// 实线谓词本身不在这里复制一份。
@@ -784,7 +795,7 @@ fn lane_change_allowance(
     pos: f64,
     road_length: Option<f64>,
 ) -> LaneChangeAllowance {
-    if road_length.is_some_and(|len| pos < 0.0 || pos > len) {
+    if road_length.is_some_and(|len| !pos_within_road(pos, len)) {
         return LaneChangeAllowance {
             left_ok: false,
             right_ok: false,
@@ -867,6 +878,7 @@ impl Simulator {
             lc_yield_gap_extra: std::env::var("LS_LC_YIELD_GAP").ok().and_then(|s| s.parse().ok()),
             lc_prob_source: std::env::var("LS_LC_PROB").is_ok(),
             lc_reset_gain: std::env::var("LS_LC_RESET_GAIN").is_ok(),
+            lc_line_bound: std::env::var("LS_LC_LINE_BOUND").is_ok(),
         };
         sim.rebuild_demands();
         sim.build_vsl_zone();
@@ -1207,8 +1219,8 @@ impl Simulator {
     fn preferred_change_lane(&self, v: &Vehicle, road: &Road) -> Option<i32> {
         let Some(cur) = road.lane(v.lane) else { return None };
         let lane_num = road.lane_num as i32;
-        // 方向可用性只由 S3 一处判定（T-001e 的位置边界将在那里加）
-        let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, None);
+        // 方向可用性只由 S3 一处判定；位置边界只在 `LS_LC_LINE_BOUND=1` 时传入路段长度
+        let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, self.lc_line_bound.then_some(road.length));
         let next_edge = v.route.first().copied();
         let mut candidates: Vec<LaneCandidate> = Vec::new();
         for (cand, allowed) in [(v.lane - 1, allow.left_ok), (v.lane + 1, allow.right_ok)] {
@@ -1667,6 +1679,7 @@ impl Simulator {
         self.stats.lc_nt_mand_unsafe += stats_delta.lc_nt_mand_unsafe;
         self.stats.lc_nt_both_blocked += stats_delta.lc_nt_both_blocked;
         self.stats.lc_nt_dir_not_allowed += stats_delta.lc_nt_dir_not_allowed;
+        self.stats.lc_line_bound_hit += stats_delta.lc_line_bound_hit;
 
         // 4) 应用位移（路段相位 / 连接器相位分开推进）
         //
@@ -2019,8 +2032,21 @@ impl Simulator {
 
             let left_id = v.lane - 1;
             let right_id = v.lane + 1;
-            // 方向可用性只由 S3 一处判定（T-001e 的位置边界将在那里加）
-            let allow = lane_change_allowance(v.lane, lane_num, &cur_lane, v.pos, None);
+            // 方向可用性只由 S3 一处判定。位置边界只在 `LS_LC_LINE_BOUND=1` 时接上：
+            // 先算「只看实线」的基线，再接上路段长度上界，两者之差即本次被否决的方向。
+            // 命中量**只在这里记**一次（礼让减速与安全目标探测处不计数）。
+            let solid_only = lane_change_allowance(v.lane, lane_num, &cur_lane, v.pos, None);
+            let allow = match self.lc_line_bound.then_some(road.length) {
+                Some(len) => {
+                    let bounded = lane_change_allowance(v.lane, lane_num, &cur_lane, v.pos, Some(len));
+                    // 口径：位置边界否决了**至少一个原本被实线判定放行**的方向才记一次
+                    if bounded.blocked_by_road_bound && (solid_only.left_ok || solid_only.right_ok) {
+                        stats_delta.lc_line_bound_hit += 1;
+                    }
+                    bounded
+                }
+                None => solid_only,
+            };
             let left_ok = allow.left_ok;
             let right_ok = allow.right_ok;
 
@@ -2311,8 +2337,9 @@ impl Simulator {
         let Some(road) = self.net.roads.get(&v.edge) else { return true };
         let Some(cur) = road.lane(v.lane) else { return true };
         let lane_num = road.lane_num as i32;
-        // 方向可用性只由 S3 一处判定（T-001e 的位置边界将在那里加）
-        let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, None);
+        // 方向可用性只由 S3 一处判定；位置边界只在 `LS_LC_LINE_BOUND=1` 时传入路段长度
+        // （此处不计数：命中量只在 `lane_change_decisions` 记，避免三处重复计数）
+        let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, self.lc_line_bound.then_some(road.length));
         let left_safe = allow.left_ok && self.is_safe_for_target(v, v.edge, v.lane - 1, index);
         let right_safe = allow.right_ok && self.is_safe_for_target(v, v.edge, v.lane + 1, index);
         left_safe || right_safe

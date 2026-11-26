@@ -50,10 +50,10 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/bin/traj_diag.rs` | 57 |
 | `src/lib.rs` | 5 |
 | `src/main.rs` | 67 |
-| `src/network.rs` | 603 |
+| `src/network.rs` | 640 |
 | `src/server.rs` | 324 |
-| `src/sim.rs` | 2957 |
-| **合计** | **4073** |
+| `src/sim.rs` | 2984 |
+| **合计** | **4137** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -222,6 +222,7 @@ maxSpeed / maxAccel / maxDecel / vehicleType`（共 21 个）。
 | `LS_LC_YIELD_GAP=<m>` | 上述机制的跟驰安全间距余量覆盖（默认沿用位置相关余量；**`=0` = 源码口径**，只减 XML `minGap`） |
 | `LS_LC_RESET_GAIN=1` | 换道完成时把四个增益累积器归零（原版 `executeLaneChange` → `initAllParameter`）。实测归一化误差 4.77→4.30，方向对但幅度不够 |
 | `LS_LC_PROB=1` | 换道概率改用源码 `calculateLaneChangeProbability`。**与 `LS_LC_RESET_GAIN` 同开会把系统打死**（halting 0.175 / stops 933），两者不可同开 |
+| `LS_LC_LINE_BOUND=1` | 补源码 `LaneDto.isLeftLaneChangeAllowed:117-119` 的**位置边界**：`pos ∉ [0, 路段长度]` 时左右两个方向都判禁换。本路网实测**不是死规则**：命中 `116,530` 车辆步；但开关打开后 `merge_speed_ms` 11.271→10.87、`inject_edge1` 0.622→0.613 两项由 ✓ 变 ✗ → **判负、不入默认**（数字见开发日志 T-001e 节） |
 
 ### 6.4 实验/对照开关
 
@@ -234,7 +235,7 @@ maxSpeed / maxAccel / maxDecel / vehicleType`（共 21 个）。
 | `LS_NO_LC=1` / `LS_NO_ZIP=1` / `LS_NO_LOOKAHEAD=1` / `LS_IGNORE_CONN_LEADER=1` | 分别关闭换道 / zipper 合流 / 跨连接器前视 / 把连接器内车辆当前车 |
 
 <!-- doc_sync:begin env_switch_count -->
-源码中出现的 `LS_*` 开关名去重后共 **23** 个，本文件登记 **23** 个。
+源码中出现的 `LS_*` 开关名去重后共 **24** 个，本文件登记 **24** 个。
 
 登记完整：源码与文档的开关集合一致。
 <!-- doc_sync:end -->
@@ -360,7 +361,7 @@ sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
 
 ```powershell
 cargo build --release                 # 必须干净（无 error）
-cargo test --release                  # 14/14 通过
+cargo test --release                  # 25/25 通过
 ```
 
 ### 机械标记：测试清单
@@ -368,38 +369,42 @@ cargo test --release                  # 14/14 通过
 <!-- doc_sync:begin test_list -->
 | 测试 | 位置 |
 |---|---|
-| `decodes_base64_and_parses_roads` | `src/network.rs:599` |
-| `connector_position_extrapolates_upstream` | `src/sim.rs:2596` |
-| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:2606` |
-| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:2615` |
-| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:2629` |
-| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:2655` |
-| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:2693` |
-| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:2725` |
-| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:2742` |
-| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:2774` |
-| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:2788` |
-| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:2802` |
-| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:2814` |
-| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:2825` |
-| `leftmost_lane_has_no_left_direction` | `src/sim.rs:2851` |
-| `rightmost_lane_has_no_right_direction` | `src/sim.rs:2860` |
-| `middle_lane_has_both_directions` | `src/sim.rs:2869` |
-| `solid_line_at_position_blocks_only_that_side` | `src/sim.rs:2878` |
-| `solid_line_within_lookahead_blocks_even_when_position_is_clear` | `src/sim.rs:2888` |
-| `solid_line_behind_position_does_not_block` | `src/sim.rs:2898` |
-| `road_length_bound_none_falls_back_to_solid_line_semantics` | `src/sim.rs:2908` |
-| `road_length_bound_blocks_both_directions_outside_road` | `src/sim.rs:2934` |
-| `single_lane_road_disables_both_directions` | `src/sim.rs:2951` |
+| `decodes_base64_and_parses_roads` | `src/network.rs:611` |
+| `pos_within_road_covers_closed_interval_boundaries` | `src/network.rs:623` |
+| `pos_within_road_treats_nan_as_outside` | `src/network.rs:636` |
+| `connector_position_extrapolates_upstream` | `src/sim.rs:2623` |
+| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:2633` |
+| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:2642` |
+| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:2656` |
+| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:2682` |
+| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:2720` |
+| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:2752` |
+| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:2769` |
+| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:2801` |
+| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:2815` |
+| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:2829` |
+| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:2841` |
+| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:2852` |
+| `leftmost_lane_has_no_left_direction` | `src/sim.rs:2878` |
+| `rightmost_lane_has_no_right_direction` | `src/sim.rs:2887` |
+| `middle_lane_has_both_directions` | `src/sim.rs:2896` |
+| `solid_line_at_position_blocks_only_that_side` | `src/sim.rs:2905` |
+| `solid_line_within_lookahead_blocks_even_when_position_is_clear` | `src/sim.rs:2915` |
+| `solid_line_behind_position_does_not_block` | `src/sim.rs:2925` |
+| `road_length_bound_none_falls_back_to_solid_line_semantics` | `src/sim.rs:2935` |
+| `road_length_bound_blocks_both_directions_outside_road` | `src/sim.rs:2961` |
+| `single_lane_road_disables_both_directions` | `src/sim.rs:2978` |
 
-共 **23** 个测试，分布在 `src/network.rs`, `src/sim.rs`。
+共 **25** 个测试，分布在 `src/network.rs`, `src/sim.rs`。
 <!-- doc_sync:end -->
 
-现有 14 个测试全部是**纯函数**测试，无一构造仿真状态：前 4 个是几何/解析
-（1 个在 `network.rs`，3 个在 `sim.rs` 的 `mod tests`，只测 `interpolate`/`extrapolate_back`
-这类纯几何函数），中间 5 个测换道增益分支的目标分类器 `classify_gain_target`
-（输入布尔量/增益 → 期望的侧向或「无目标原因」枚举），最后 5 个测相邻车道候选选择器
-`pick_lane_candidate`（输入候选的「能否直达」/车辆数 + 次级比较键 → 期望的车道号）。
+现有 25 个测试全部是**纯函数**测试，无一构造仿真状态：`network.rs` 3 个（base64 解包解析 +
+位置边界 `pos_within_road` 的闭区间四点与 `NaN` 各 1 个），`sim.rs` 22 个——几何/解析 3 个、
+换道增益分支的目标分类器 `classify_gain_target` 5 个（输入布尔量/增益 → 期望的侧向或
+「无目标原因」枚举）、相邻车道候选选择器 `pick_lane_candidate` 5 个（候选的「能否直达」/
+车辆数 + 次级比较键 → 期望的车道号）、左右方向允许判定 `lane_change_allowance` 9 个
+（邻车道存在 / 实线区间 / 前视窗口 / 可选路段长度上界；后 2 个锁的是 `Some(..)` 分支语义，
+`LS_LC_LINE_BOUND=1` 打开时才由调用点传上界）。
 **物理内核（跟驰/zipper/需求/换道执行）仍无单元测试**——它依赖车道占用索引与步骤时序，
 无法在不构造仿真的前提下断言，其正确性靠「默认构建逐字节可复现 + 两侧轨迹对拍」保障，
 见 PROJECT_REFERENCE「验收基线」。补测试的候选方向登记在 `TECH_DEBT.md` TD-03。
@@ -436,8 +441,13 @@ python scripts/doc_sync.py --write    # 重算并写回机械标记
 - `SimStats` 全部字段（`veh_steps`、`mandatory_slow`、`zip_slow`、`lookahead_lead`、`free`、
   `dual_occupy`、`conn_blocked`、`lc_yield`、`lc_will_left/right`、`lc_left/right_unsafe`、
   `lc_start_left/right`、`lc_no_target`、`lc_try_mand/gain`、`lc_nt_mand/gain`、
-  `lc_nt_mand_unsafe`、`lc_nt_both_blocked`、`lc_nt_dir_not_allowed`）都是**每步计数累计**，
-  用于定位瓶颈而非语义。
+  `lc_nt_mand_unsafe`、`lc_nt_both_blocked`、`lc_nt_dir_not_allowed`、`lc_line_bound_hit`）
+  都是**每步计数累计**，用于定位瓶颈而非语义。
+- `lc_line_bound_hit` 的口径：本次换道决策中，位置边界（`pos ∉ [0, 路段长度]`，见
+  `network.rs::pos_within_road`）否决了**至少一个原本被实线判定放行**的方向的车辆步数。
+  **只在 `lane_change_decisions` 这一处计数**（`preferred_change_lane` / `has_safe_change_target`
+  两处虽同样接上界，但不计数，避免同一车辆步被记多次）。只有 `LS_LC_LINE_BOUND=1` 时才可能
+  非零；开关关闭（默认）时恒为 0。
 - `lc_no_target` 的拆分口径（`lc_try_*` = 进入目标选择的车辆步数，`lc_nt_*` = 其中返回「无目标」的车辆步数）：
   `lc_nt_mand + lc_nt_gain == lc_no_target`；`lc_nt_both_blocked + lc_nt_dir_not_allowed == lc_nt_gain`。
   后两者的划界由纯函数 `classify_gain_target` 唯一给出（「两侧方向都不可用」vs「意愿侧方向不可用」）。
