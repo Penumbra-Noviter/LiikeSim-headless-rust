@@ -67,6 +67,7 @@ cd tools; python r5_accept.py ..\runs\smoke.csv:smoke
 | `DEV_LOG.md` | 每轮的动机/改动/实测表/**否证清单** | **动手前必读**（已否证 20+ 条捷径） |
 | `TO-TICKETS.md` | 活跃工单 + 已完成归档 | 认领任务 |
 | `TECH_DEBT.md` | 未立项候选 + 复核关闭表 + 处置记录 | 提新候选前查重 |
+| `KNOWLEDGE_BASE.md` | 知识库登记（vault / `project:` 字段 / persona 路径） | 预检、蒸馏选库 |
 
 机械防漂移：`python scripts/doc_sync.py --check`（收尾必跑；无 git hook，靠出口门强制）
 
