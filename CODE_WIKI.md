@@ -52,8 +52,8 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/main.rs` | 67 |
 | `src/network.rs` | 603 |
 | `src/server.rs` | 324 |
-| `src/sim.rs` | 2758 |
-| **合计** | **3874** |
+| `src/sim.rs` | 2783 |
+| **合计** | **3899** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -369,19 +369,19 @@ cargo test --release                  # 14/14 通过
 | 测试 | 位置 |
 |---|---|
 | `decodes_base64_and_parses_roads` | `src/network.rs:599` |
-| `connector_position_extrapolates_upstream` | `src/sim.rs:2524` |
-| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:2534` |
-| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:2543` |
-| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:2557` |
-| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:2583` |
-| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:2621` |
-| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:2653` |
-| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:2670` |
-| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:2702` |
-| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:2716` |
-| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:2730` |
-| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:2742` |
-| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:2753` |
+| `connector_position_extrapolates_upstream` | `src/sim.rs:2549` |
+| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:2559` |
+| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:2568` |
+| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:2582` |
+| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:2608` |
+| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:2646` |
+| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:2678` |
+| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:2695` |
+| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:2727` |
+| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:2741` |
+| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:2755` |
+| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:2767` |
+| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:2778` |
 
 共 **14** 个测试，分布在 `src/network.rs`, `src/sim.rs`。
 <!-- doc_sync:end -->
@@ -432,4 +432,11 @@ python scripts/doc_sync.py --write    # 重算并写回机械标记
 - `lc_no_target` 的拆分口径（`lc_try_*` = 进入目标选择的车辆步数，`lc_nt_*` = 其中返回「无目标」的车辆步数）：
   `lc_nt_mand + lc_nt_gain == lc_no_target`；`lc_nt_both_blocked + lc_nt_dir_not_allowed == lc_nt_gain`。
   后两者的划界由纯函数 `classify_gain_target` 唯一给出（「两侧方向都不可用」vs「意愿侧方向不可用」）。
+- **安全拒绝的归属（T-001c 起的口径）**：目标选择只回答「想去哪」，安全判定只在执行闸门
+  一处（源码两段式：`getTargetLane:389-393` 返回车道 → `changeLane:87` 一票否决）。因此：
+  - `lc_left_unsafe` / `lc_right_unsafe` = **选定了方向但闸门拒绝**，**含强制分支**；
+  - `lc_no_target` = 只剩「方向不可用」一类，**不含**任何安全拒绝；
+  - `lc_nt_mand_unsafe` **恒为 0**（强制分支不再在选目标层过滤不安全候选）；
+  - 恒等式：`lc_nt_mand_unsafe == 0`，且 `lc_no_target` 的下降必然伴随
+    `lc_left_unsafe` 等量的上升（重分类，非行为变化——核对口径见 `PROJECT_REFERENCE.md` §2.3.1）。
 - 跑着 `liikesim-rs.exe` 时 `cargo build` 会因 exe 占用失败 → 先 `Stop-Process`。

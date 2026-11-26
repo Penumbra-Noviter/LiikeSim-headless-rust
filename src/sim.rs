@@ -413,24 +413,40 @@ pub struct SimStats {
     pub lc_will_left: u64,
     /// 非强制换道里，右增益超过阈值（`rightBenefit > 0.75`）的车辆步数
     pub lc_will_right: u64,
-    /// 选定向左目标但被安全判定拒绝的车辆步数
+    /// 选定向左目标但被**执行闸门**的安全判定拒绝的车辆步数。
+    ///
+    /// 含强制分支：`getTargetLane:389-393` 只说「想去左车道」，`changeLane:87` 的
+    /// `isSafeToChangeLane` 才一票否决。强制换道但左车道间隙不够的车辆步数记在这里，
+    /// **不记入 `lc_no_target`**（T-001c 重分类）。
     pub lc_left_unsafe: u64,
-    /// 选定向右目标但被安全判定拒绝的车辆步数
+    /// 选定向右目标但被**执行闸门**的安全判定拒绝的车辆步数（口径同 `lc_left_unsafe`）
     pub lc_right_unsafe: u64,
     /// 实际发起换道的车辆步数（按方向）
     pub lc_start_left: u64,
     pub lc_start_right: u64,
-    /// 目标车道选不出来的车辆步数（willing 但目标选择返回「无目标」）
+    /// 目标车道选不出来的车辆步数（willing 但目标选择返回「无目标」）。
+    ///
+    /// T-001c 后只剩「方向不可用」这一类：强制分支的「候选不安全」改由执行闸门否决并
+    /// 计入 `lc_left_unsafe` / `lc_right_unsafe`；因此 `lc_no_target == lc_nt_mand + lc_nt_gain`
+    /// 仍成立，但 `lc_nt_mand` 只数「两侧方向都不可用」。
     pub lc_no_target: u64,
     /// 强制换道分支进入目标选择的车辆步数
     pub lc_try_mand: u64,
     /// 增益（非强制）换道分支进入目标选择的车辆步数
     pub lc_try_gain: u64,
-    /// 强制分支返回「无目标」的车辆步数
+    /// 强制分支返回「无目标」的车辆步数。
+    ///
+    /// T-001c 后该分支**不再做安全过滤**，故只剩「两侧方向都不可用」一种原因。
+    /// 本路网实测为 0（强制换道只出现在 `edge3 lane3`，该处左邻方向可用）；
+    /// 与 `lc_no_target` 的关系仍是 `lc_nt_mand + lc_nt_gain == lc_no_target`。
     pub lc_nt_mand: u64,
     /// 增益分支返回「无目标」的车辆步数
     pub lc_nt_gain: u64,
-    /// 强制分支「至少一侧方向可用、但所有候选都不安全」而无目标的车辆步数
+    /// 强制分支「至少一侧方向可用、但所有候选都不安全」而无目标的车辆步数。
+    ///
+    /// **T-001c 起恒为 0**：强制分支不再在选目标层过滤不安全候选，该类无目标已不存在。
+    /// 字段保留是为了 `SimStats` 接口稳定（公开结构 + stderr 全量打印，删字段会破坏
+    /// 历史 `[stats]` 行的可比性），本票的验收点之一就是它实测为 0。
     pub lc_nt_mand_unsafe: u64,
     /// 增益分支「两侧方向都不可用」而无目标的车辆步数
     pub lc_nt_both_blocked: u64,
@@ -2015,20 +2031,22 @@ impl Simulator {
                 continue;
             }
 
-            // --- 目标车道选择 ---
+            // --- 目标车道选择（源码两段式的第一段：只回答「想去哪」）---
             // 拆分计数器与会话口径：`lc_try_*` 是「进入目标选择」的车辆步数，
             // `lc_nt_*` 是其中返回「无目标」的车辆步数；`lc_no_target` 保持原口径
             // （= 两类无目标之和），两者恒等由 `DEV_LOG` 的实测恒等式核对。
+            //
+            // **T-001c 记账纠正**：两条分支都**不在选目标层做安全过滤**——
+            // 源码 `getTargetLane` 返回车道后，由 `changeLane:87` 的闸门一票否决。
+            // 于是「候选不安全」不再被错记为「无目标」，而是落到下方安全性段的
+            // `lc_left_unsafe` / `lc_right_unsafe`。
             let target: Option<i32> = if mandatory {
-                // 优先受阻塞/需让出的方向；本例是「加速车道 / 无法直达」→ 找能直达且安全的相邻车道
                 stats_delta.lc_try_mand += 1;
-                let picked = self.pick_mandatory_target(&v, &road, left_ok, right_ok, index);
+                let picked = self.pick_mandatory_target(&v, left_ok, right_ok, index);
                 if picked.is_none() {
+                    // 选目标层已无安全过滤，故 None 只剩「两侧方向都不可用」一种原因；
+                    // `lc_nt_mand_unsafe`（候选不安全导致的无目标）因此恒为 0。
                     stats_delta.lc_nt_mand += 1;
-                    // 「至少一侧方向可用、但候选全不安全」；两侧都不可用则不计入
-                    if left_ok || right_ok {
-                        stats_delta.lc_nt_mand_unsafe += 1;
-                    }
                 }
                 picked
             } else {
@@ -2054,7 +2072,11 @@ impl Simulator {
                 continue;
             };
 
-            // --- 安全性 ---
+            // --- 安全性（源码两段式的第二段：执行闸门一票否决）---
+            // `LC2013ModelImpl.changeLane:87` 拿到 `getTargetLane` 返回的车道后，才用
+            // `isSafeToChangeLane` 决定是否真的换。**这是唯一的安全判定点**：
+            // 强制分支也不再在 `pick_mandatory_target` 里预筛（T-001c），
+            // 于是「强制换道但目标车道间隙不够」计为不安全，而不是无目标。
             if !self.is_safe_to_change(&v, v.edge, target, index) {
                 if target < v.lane {
                     stats_delta.lc_left_unsafe += 1;
@@ -2088,12 +2110,19 @@ impl Simulator {
         stats_delta
     }
 
-    /// 强制换道目标：安全过滤后的相邻车道里，委托纯函数 `pick_lane_candidate`
+    /// 强制换道**想去哪**：方向可用的相邻车道里，委托纯函数 `pick_lane_candidate`
     /// 按「能直达下一路段优先、同优先级取车辆数少者」的字典序选一条。
+    ///
+    /// **本源码两段式**（`LC2013ModelImpl`）：本函数只对应第一段——
+    /// `getTargetLane:389-393` 只要 `!isLeftLaneObstructed`（本路网恒真）就返回 `leftLane`，
+    /// **不查目标车道间隙**；间隙不够由第二段 `changeLane:87` 的
+    /// `isSafeToChangeLane` 一票否决（否决点见 `lane_change_decisions` 的安全性段）。
+    ///
+    /// 因此这里**不做安全过滤**：做了会把「不安全」错记成「无目标」（T-001c 修的记账谎言），
+    /// 也让 `lc_left_unsafe` / `lc_right_unsafe` 收不到强制分支的安全拒绝。
     fn pick_mandatory_target(
         &self,
         v: &Vehicle,
-        road: &Road,
         left_ok: bool,
         right_ok: bool,
         index: &LaneIndex,
@@ -2104,16 +2133,12 @@ impl Simulator {
             if !allowed {
                 continue;
             }
-            if !self.is_safe_to_change(v, v.edge, cand, index) {
-                continue;
-            }
             cands.push(LaneCandidate {
                 lane: cand,
                 reaches_next: next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true),
                 vehicle_count: self.count_lane(v.edge, cand, index),
             });
         }
-        let _ = road;
         pick_lane_candidate(&cands, LaneTieBreak::FewerVehicles)
     }
 

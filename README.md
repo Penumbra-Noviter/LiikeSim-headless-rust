@@ -11,15 +11,16 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 - **验收 5/8**（8 项硬指标见 `PROJECT_REFERENCE.md` §2）。落在带外的是
   `rsu_mean_halting`（0.037 vs 目标 0.10–0.13）与 `mean_vehicle_count`（44.0 vs 48.7）。
 - 默认构建**确定性**（sd = 0），基线轨迹 `runs/r5/final.csv`（SHA256 `FE8A93B2…DD58E19`）。
-- 主线未解问题：**换道请求有 98.5% 卡在目标车道选择**（`lc_no_target` 12.7 万车辆步
-  vs 真实换道 1,981 次），见 `TO-TICKETS.md` T-001。
+- 主线未解问题：**换道瓶颈在合流走廊的间隙/安全判定，不在目标车道选择**——
+  早前记的「98.5% 卡在目标选择」是计数器归属错误造成的度量谎言（详见 `DEV_LOG.md`
+  的 T-001a / T-001c 两节）。
 
 ## 快速开始
 
 ```powershell
 # 1) 编译 + 测试
 cargo build --release
-cargo test --release          # 4/4
+cargo test --release          # 14/14
 
 # 2) 启动 socket 服务（对应原版 startup - socket.bat）
 .\target\release\liikesim-rs.exe serve `
