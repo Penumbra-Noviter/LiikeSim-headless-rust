@@ -12,7 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use crate::network::{Network, Road, VehicleType};
+use crate::network::{LaneInfo, Network, Road, VehicleType};
 
 /// 车辆动力学参数（来自路网 XML <vehicleProperty>，默认取家用小轿车真实值）
 #[derive(Debug, Clone, Copy)]
@@ -745,6 +745,63 @@ fn pick_lane_candidate(candidates: &[LaneCandidate], tie_break: LaneTieBreak) ->
     candidates.iter().min_by_key(|c| key(c)).map(|c| c.lane)
 }
 
+// ---- 左右方向允许判定（S3：`left_ok` / `right_ok` 的唯一实现点）---------------
+
+/// 「能不能向左 / 向右换道」的判定结果——决策点的即时量，**不含任何仿真状态**。
+///
+/// 前两个字段对应源码 `LaneDto.isLeftLaneChangeAllowed` / `isRightLaneChangeAllowed`
+/// 的两道条件（邻车道存在、实线禁换区间）；第三个字段是源码第三道条件
+/// （`pos` 落在路段 `[0, length]` 内）的预留返回位，供 T-001e 做命中计数。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LaneChangeAllowance {
+    /// 左邻车道存在且当前位置/前方 40 m 都未踩左侧实线 → 可以向左换道
+    left_ok: bool,
+    /// 右邻车道存在且当前位置/前方 40 m 都未踩右侧实线 → 可以向右换道
+    right_ok: bool,
+    /// 被「路段长度上界」否决（`pos` 不在 `[0, length]` 内）。
+    ///
+    /// **本票所有调用点都传 `None`，故本提交中恒 `false`**；T-001e 才会接开关并读它做
+    /// 命中计数，故此处显式放行「字段未读取」告警。
+    #[allow(dead_code)]
+    blocked_by_road_bound: bool,
+}
+
+/// 左右方向判定的**唯一实现点**（spec §4.2 第 4 条 / seam S3）。
+///
+/// 判定顺序与源码一致：
+/// 1. 邻车道存在（左 `lane − 1 ≥ 1`、右 `lane + 1 ≤ lane_num`）；
+/// 2. 当前位置与前方 40 m（`LC_SOLID_LOOKAHEAD`）都不在实线禁换区间内；
+/// 3. 给了路段长度上界时，`pos` 必须落在 `[0, length]` 内
+///    （`LaneDto.isLeftLaneChangeAllowed` 的第一道边界；**T-001e 才把开关接到这里**，
+///    本票三处调用点一律传 `None`，故第 3 步在本提交中不可达）。
+///
+/// 纯函数：不读 `self`、不碰车辆状态。实线区间经 `cur`（网络层的车道数据）给出，
+/// 实线谓词本身不在这里复制一份。
+fn lane_change_allowance(
+    lane: i32,
+    lane_num: i32,
+    cur: &LaneInfo,
+    pos: f64,
+    road_length: Option<f64>,
+) -> LaneChangeAllowance {
+    if road_length.is_some_and(|len| pos < 0.0 || pos > len) {
+        return LaneChangeAllowance {
+            left_ok: false,
+            right_ok: false,
+            blocked_by_road_bound: true,
+        };
+    }
+    // 邻车道存在：左 `lane − 1 ≥ 1` ⟺ `lane > 1`，右 `lane + 1 ≤ lane_num` ⟺ `lane < lane_num`
+    // （写成比较而非加减，避免车道号取极端值时溢出）。
+    let left_ok = lane > 1 && cur.can_change_left(pos) && cur.can_change_left(pos + LC_SOLID_LOOKAHEAD);
+    let right_ok = lane < lane_num && cur.can_change_right(pos) && cur.can_change_right(pos + LC_SOLID_LOOKAHEAD);
+    LaneChangeAllowance {
+        left_ok,
+        right_ok,
+        blocked_by_road_bound: false,
+    }
+}
+
 impl Simulator {
     pub fn new(net: Network, dt: f64) -> Self {
         let merges = build_merge_points(&net);
@@ -1150,15 +1207,11 @@ impl Simulator {
     fn preferred_change_lane(&self, v: &Vehicle, road: &Road) -> Option<i32> {
         let Some(cur) = road.lane(v.lane) else { return None };
         let lane_num = road.lane_num as i32;
-        let left_ok = v.lane - 1 >= 1
-            && cur.can_change_left(v.pos)
-            && cur.can_change_left(v.pos + LC_SOLID_LOOKAHEAD);
-        let right_ok = v.lane + 1 <= lane_num
-            && cur.can_change_right(v.pos)
-            && cur.can_change_right(v.pos + LC_SOLID_LOOKAHEAD);
+        // 方向可用性只由 S3 一处判定（T-001e 的位置边界将在那里加）
+        let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, None);
         let next_edge = v.route.first().copied();
         let mut candidates: Vec<LaneCandidate> = Vec::new();
-        for (cand, allowed) in [(v.lane - 1, left_ok), (v.lane + 1, right_ok)] {
+        for (cand, allowed) in [(v.lane - 1, allow.left_ok), (v.lane + 1, allow.right_ok)] {
             if !allowed {
                 continue;
             }
@@ -1966,12 +2019,10 @@ impl Simulator {
 
             let left_id = v.lane - 1;
             let right_id = v.lane + 1;
-            let left_ok = left_id >= 1
-                && cur_lane.can_change_left(v.pos)
-                && cur_lane.can_change_left(v.pos + LC_SOLID_LOOKAHEAD);
-            let right_ok = right_id <= lane_num
-                && cur_lane.can_change_right(v.pos)
-                && cur_lane.can_change_right(v.pos + LC_SOLID_LOOKAHEAD);
+            // 方向可用性只由 S3 一处判定（T-001e 的位置边界将在那里加）
+            let allow = lane_change_allowance(v.lane, lane_num, &cur_lane, v.pos, None);
+            let left_ok = allow.left_ok;
+            let right_ok = allow.right_ok;
 
             // --- 意愿（LC2013 增益累积器）---
             let mut willing = mandatory;
@@ -2260,14 +2311,10 @@ impl Simulator {
         let Some(road) = self.net.roads.get(&v.edge) else { return true };
         let Some(cur) = road.lane(v.lane) else { return true };
         let lane_num = road.lane_num as i32;
-        let left_ok = v.lane - 1 >= 1
-            && cur.can_change_left(v.pos)
-            && cur.can_change_left(v.pos + LC_SOLID_LOOKAHEAD);
-        let right_ok = v.lane + 1 <= lane_num
-            && cur.can_change_right(v.pos)
-            && cur.can_change_right(v.pos + LC_SOLID_LOOKAHEAD);
-        let left_safe = left_ok && self.is_safe_for_target(v, v.edge, v.lane - 1, index);
-        let right_safe = right_ok && self.is_safe_for_target(v, v.edge, v.lane + 1, index);
+        // 方向可用性只由 S3 一处判定（T-001e 的位置边界将在那里加）
+        let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, None);
+        let left_safe = allow.left_ok && self.is_safe_for_target(v, v.edge, v.lane - 1, index);
+        let right_safe = allow.right_ok && self.is_safe_for_target(v, v.edge, v.lane + 1, index);
         left_safe || right_safe
     }
 
@@ -2779,5 +2826,132 @@ mod tests {
     fn pick_lane_candidate_returns_none_for_empty_candidates() {
         assert_eq!(pick_lane_candidate(&[], LaneTieBreak::FewerVehicles), None);
         assert_eq!(pick_lane_candidate(&[], LaneTieBreak::FirstSeen), None);
+    }
+
+    // ---------------- 左右方向允许判定（S3：left_ok / right_ok 的唯一实现点） ----------------
+    //
+    // 期望值手算自源码的两道条件：① 邻车道存在（左 lane−1≥1、右 lane+1≤lane_num）；
+    // ② 当前位置与前方 40 m 都不落在实线禁换区间 [start, end) 内。
+    // 断言只看「哪一侧可用」这个外部可观察结果，不重算实现表达式。
+
+    /// 车道实线配置的可测形态：`left` / `right` 是该车道左/右方向的实线禁换区间
+    /// `[start, end)`。判定只读这两个字段，其它字段填占位值。
+    fn lane_with(left: &[(f64, f64)], right: &[(f64, f64)]) -> LaneInfo {
+        LaneInfo {
+            no: 1,
+            width: 3.5,
+            speed: 30.0,
+            acceleration: false,
+            solid_left: left.to_vec(),
+            solid_right: right.to_vec(),
+        }
+    }
+
+    /// 最左车道（lane 1）左侧没有邻车道 → 左方向不可用；右方向不受车道号边界限制。
+    #[test]
+    fn leftmost_lane_has_no_left_direction() {
+        let lane = lane_with(&[], &[]);
+        let allow = lane_change_allowance(1, 3, &lane, 50.0, None);
+        assert!(!allow.left_ok, "lane 1 左边没有车道（lane−1=0），左方向必须不可用");
+        assert!(allow.right_ok, "lane 1 右侧有车道且无实线，右方向应可用");
+    }
+
+    /// 最右车道（lane 3 / lane_num 3）右侧没有邻车道 → 右方向不可用。
+    #[test]
+    fn rightmost_lane_has_no_right_direction() {
+        let lane = lane_with(&[], &[]);
+        let allow = lane_change_allowance(3, 3, &lane, 50.0, None);
+        assert!(allow.left_ok, "lane 3 左侧有车道且无实线，左方向应可用");
+        assert!(!allow.right_ok, "lane 3 = lane_num（lane+1=4），右方向必须不可用");
+    }
+
+    /// 中间车道两侧都有邻车道且无实线 → 两侧都可用。
+    #[test]
+    fn middle_lane_has_both_directions() {
+        let lane = lane_with(&[], &[]);
+        let allow = lane_change_allowance(2, 3, &lane, 50.0, None);
+        assert_eq!((allow.left_ok, allow.right_ok), (true, true));
+    }
+
+    /// 当前位置踩在实线内 → 封的只是那一侧（本路网 (edge2, lane3) 的形态：
+    /// `inputLeftLine="100.0,S,WHITE;"` → 左侧实线 `[0,100)`）。
+    #[test]
+    fn solid_line_at_position_blocks_only_that_side() {
+        let lane = lane_with(&[(0.0, 100.0)], &[]);
+        // pos = 50：50 ∈ [0,100)，50+40 = 90 ∈ [0,100) → 左封；右侧无实线 → 右开。
+        let allow = lane_change_allowance(2, 3, &lane, 50.0, None);
+        assert!(!allow.left_ok, "pos=50 踩在左实线 [0,100) 内，左方向必须不可用");
+        assert!(allow.right_ok, "右侧无实线，右方向应可用");
+    }
+
+    /// 当前位置本身没踩实线，但前方 40 m 内踩到 → 同样封该侧（前视窗口生效）。
+    #[test]
+    fn solid_line_within_lookahead_blocks_even_when_position_is_clear() {
+        let lane = lane_with(&[(50.0, 200.0)], &[]);
+        // pos = 20：20 ∉ [50,200)，但 20+40 = 60 ∈ [50,200) → 左封。
+        let allow = lane_change_allowance(2, 3, &lane, 20.0, None);
+        assert!(!allow.left_ok, "前方 40 m 内有左实线，左方向必须不可用");
+        assert!(allow.right_ok, "右侧无实线，右方向应可用");
+    }
+
+    /// 实线区间已在车身后方（驶过）→ 不封该侧。
+    #[test]
+    fn solid_line_behind_position_does_not_block() {
+        let lane = lane_with(&[(0.0, 40.0)], &[]);
+        // pos = 100：100 ∉ [0,40)，100+40 = 140 ∉ [0,40) → 左开。
+        let allow = lane_change_allowance(2, 3, &lane, 100.0, None);
+        assert!(allow.left_ok, "已驶过实线区间，左方向应可用");
+    }
+
+    /// 上界传 `None`（本票三处调用点都如此）时，判定完全等价于
+    /// 「邻车道存在 + 实线区间」，且不得判「被长度上界否决」。
+    #[test]
+    fn road_length_bound_none_falls_back_to_solid_line_semantics() {
+        // 左侧实线 [0,100)、右侧无实线；车道 2 / 3。
+        let lane = lane_with(&[(0.0, 100.0)], &[]);
+        // 手算 left_ok = (pos ∉ [0,100)) && (pos+40 ∉ [0,100))
+        for (pos, expect_left) in [
+            (0.0, false),   // 0 ∈ [0,100)
+            (59.9, false),  // 59.9 ∈ [0,100)
+            (60.0, false),  // 60 ∈ [0,100)（前视点 100 已在区间外，但当前位置就封）
+            (100.0, true),  // 100 ∉ [0,100)（右端开区间）、140 ∉ → 放行
+            (140.0, true),  // 位置与前视都已在实线后方
+            (-5.0, false),  // 位置在路段外，但 −5+40 = 35 ∈ [0,100) 仍封：传 None 不做位置边界
+        ] {
+            let allow = lane_change_allowance(2, 3, &lane, pos, None);
+            assert_eq!(allow.left_ok, expect_left, "pos={pos} 的左方向判定不符");
+            assert!(allow.right_ok, "pos={pos}: 右侧无实线，右方向应可用");
+            assert!(
+                !allow.blocked_by_road_bound,
+                "pos={pos}: 上界为 None 时不得判「被长度上界否决」"
+            );
+        }
+    }
+
+    /// 上界给定时 `pos` 必须落在 `[0, length]` 内。
+    ///
+    /// 本票没有调用点传 `Some`（开关属 T-001e），此测试锁住预留语义，避免参数空转。
+    #[test]
+    fn road_length_bound_blocks_both_directions_outside_road() {
+        let lane = lane_with(&[], &[]);
+        for (pos, expect_blocked) in [
+            (-0.1, true),   // 车还在连接器里（pos<0）
+            (0.0, false),   // 路段起点，闭区间
+            (300.0, false), // 路段终点，闭区间
+            (300.1, true),  // 已越过路段终点
+        ] {
+            let allow = lane_change_allowance(2, 3, &lane, pos, Some(300.0));
+            assert_eq!(allow.blocked_by_road_bound, expect_blocked, "pos={pos}");
+            assert_eq!(allow.left_ok, !expect_blocked, "pos={pos}: 左方向");
+            assert_eq!(allow.right_ok, !expect_blocked, "pos={pos}: 右方向");
+        }
+    }
+
+    /// 单车道（`lane_num = 1`）两侧都没有邻车道 → 两侧都不可用（不 panic）。
+    #[test]
+    fn single_lane_road_disables_both_directions() {
+        let lane = lane_with(&[], &[]);
+        let allow = lane_change_allowance(1, 1, &lane, 10.0, None);
+        assert_eq!((allow.left_ok, allow.right_ok), (false, false));
     }
 }

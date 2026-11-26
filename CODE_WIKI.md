@@ -52,8 +52,8 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/main.rs` | 67 |
 | `src/network.rs` | 603 |
 | `src/server.rs` | 324 |
-| `src/sim.rs` | 2783 |
-| **合计** | **3899** |
+| `src/sim.rs` | 2957 |
+| **合计** | **4073** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -369,21 +369,30 @@ cargo test --release                  # 14/14 通过
 | 测试 | 位置 |
 |---|---|
 | `decodes_base64_and_parses_roads` | `src/network.rs:599` |
-| `connector_position_extrapolates_upstream` | `src/sim.rs:2549` |
-| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:2559` |
-| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:2568` |
-| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:2582` |
-| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:2608` |
-| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:2646` |
-| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:2678` |
-| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:2695` |
-| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:2727` |
-| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:2741` |
-| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:2755` |
-| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:2767` |
-| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:2778` |
+| `connector_position_extrapolates_upstream` | `src/sim.rs:2596` |
+| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:2606` |
+| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:2615` |
+| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:2629` |
+| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:2655` |
+| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:2693` |
+| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:2725` |
+| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:2742` |
+| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:2774` |
+| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:2788` |
+| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:2802` |
+| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:2814` |
+| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:2825` |
+| `leftmost_lane_has_no_left_direction` | `src/sim.rs:2851` |
+| `rightmost_lane_has_no_right_direction` | `src/sim.rs:2860` |
+| `middle_lane_has_both_directions` | `src/sim.rs:2869` |
+| `solid_line_at_position_blocks_only_that_side` | `src/sim.rs:2878` |
+| `solid_line_within_lookahead_blocks_even_when_position_is_clear` | `src/sim.rs:2888` |
+| `solid_line_behind_position_does_not_block` | `src/sim.rs:2898` |
+| `road_length_bound_none_falls_back_to_solid_line_semantics` | `src/sim.rs:2908` |
+| `road_length_bound_blocks_both_directions_outside_road` | `src/sim.rs:2934` |
+| `single_lane_road_disables_both_directions` | `src/sim.rs:2951` |
 
-共 **14** 个测试，分布在 `src/network.rs`, `src/sim.rs`。
+共 **23** 个测试，分布在 `src/network.rs`, `src/sim.rs`。
 <!-- doc_sync:end -->
 
 现有 14 个测试全部是**纯函数**测试，无一构造仿真状态：前 4 个是几何/解析
