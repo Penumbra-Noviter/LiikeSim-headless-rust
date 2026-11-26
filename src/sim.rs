@@ -79,6 +79,18 @@ const LC_TRAVEL_START_CHANGE: f64 = 15.0;
 const LC_SOLID_LOOKAHEAD: f64 = 40.0;
 /// 5 次多项式横向轨迹系数 [t^5, t^4, t^3]（SimPropertyConst.LATERAL_TRAJECTORY_COEFFICIENT）
 const LC_LATERAL_COEFF: [f64; 3] = [0.1827, -1.1745, 2.0175];
+/// 驾驶员礼貌度（`polite`，`VehicleDto` 里 `DriverType` 的 `politeness`）。
+///
+/// **源码常量，不是标定项**：原版 `new DriverType(1, "普通驾驶员", "平稳型", 0.5f, 0.8f)`
+/// 全库**只有 `VehicleDto` 字段初始化一处**（`ChangeVehicleState` 只 set 目标车道，不换驾驶员），
+/// 路网 XML 也没有按车型分化驾驶风格的入口。所以整个仿真里每辆车都是这一组参数。
+const LC_POLITENESS: f64 = 0.5;
+/// 驾驶风格权重（`factorDrivingStyle`，同上一处 `DriverType`）。
+const LC_FACTOR_DRIVING_STYLE: f64 = 0.8;
+/// `calculateLaneChangeProbability` 的返回值下界（源码 `Math.max(0.5, p)`）。
+/// **注意这是「换道概率」的下界，与 `LC_CHANGE_LEFT_THRESHOLD`（意愿阈值）不是同一个量**，
+/// 只是数值都是 0.5。
+const LC_PROB_FLOOR: f64 = 0.5;
 /// 跟驰/合流常量
 const REACTION_TIME: f64 = 0.5;
 /// 新车投放前视距离（`VehicleBuilder` 里 `new VehicleDto(..., 10.0)`）
@@ -397,6 +409,19 @@ pub struct SimStats {
     /// 因「换道执行期目标车道后车让行」（`calculateFollowerSpeedWhenChangingLane`）
     /// 被压低速度的车辆步数
     pub lc_yield: u64,
+    /// 非强制换道里，左增益超过阈值（`leftBenefit > 0.5`）的车辆步数
+    pub lc_will_left: u64,
+    /// 非强制换道里，右增益超过阈值（`rightBenefit > 0.75`）的车辆步数
+    pub lc_will_right: u64,
+    /// 选定向左目标但被安全判定拒绝的车辆步数
+    pub lc_left_unsafe: u64,
+    /// 选定向右目标但被安全判定拒绝的车辆步数
+    pub lc_right_unsafe: u64,
+    /// 实际发起换道的车辆步数（按方向）
+    pub lc_start_left: u64,
+    pub lc_start_right: u64,
+    /// 目标车道选不出来的车辆步数（willing 但 `pick_*_target` 返回 None）
+    pub lc_no_target: u64,
 }
 
 /// 需求层诊断：注入成败与顺延积压（只影响诊断输出，不改变仿真语义）。
@@ -507,6 +532,20 @@ pub struct Simulator {
     /// 位置相关余量（入口区 `entry_gap_extra`、其余 `min_gap_extra`）。
     /// 原版这里调的是 `KraussModelImpl.followSpeed`，**只减 XML `minGap`**，故 `=0` 是源码口径。
     pub lc_yield_gap_extra: Option<f64>,
+    /// 换道概率用源码字面公式 `calculateLaneChangeProbability`（`LS_LC_PROB=1` 打开）。
+    ///
+    /// 默认关：本实现此前用近似式 `0.5·min(gap_leader/20,1)+0.5`（恒 ≥ 0.5）。原版公式是
+    /// `max(0.5, (1−f)·exp(gap_follower − v_follower) + f·gap_leader/gap2pred)`，
+    /// 其中 `f = factorDrivingStyle = 0.8`（源码常量，见 `LC_FACTOR_DRIVING_STYLE`）。
+    /// 两者形状完全不同：原版在「目标车道后有紧贴的后车」时把概率抬高（该后车已让出空间），
+    /// 在本实现里没有任何对应项。这是 README「下一步」① 的候选之一。
+    pub lc_prob_source: bool,
+    /// 换道完成时把四个增益累积器归零（原版 `initAllParameter`，`LS_LC_RESET_GAIN=1` 打开）。
+    ///
+    /// 默认关：本实现此前从不重置，增益单调累积 → 「意愿」一旦为真就永久为真。
+    /// `LC2013ModelImpl.java:1069`（`executeLaneChange` 走完横向偏移时分）会调
+    /// `initAllParameter`，其 141-152 行清掉 `left/right` × `speed/space` 四个累积量。
+    pub lc_reset_gain: bool,
 }
 
 /// 一个合流点（多条进口车道汇入同一目标车道）
@@ -607,6 +646,8 @@ impl Simulator {
             // 默认关闭：见字段注释（净负收益，`LS_LC_YIELD=1` 打开做对照）
             enable_lc_yield: std::env::var("LS_LC_YIELD").is_ok(),
             lc_yield_gap_extra: std::env::var("LS_LC_YIELD_GAP").ok().and_then(|s| s.parse().ok()),
+            lc_prob_source: std::env::var("LS_LC_PROB").is_ok(),
+            lc_reset_gain: std::env::var("LS_LC_RESET_GAIN").is_ok(),
         };
         sim.rebuild_demands();
         sim.build_vsl_zone();
@@ -1217,7 +1258,7 @@ impl Simulator {
         ids.sort();
 
         // 1) 换道决策（LC2013）——可能开启新的换道
-        self.lane_change_decisions(&ids, &index);
+        let lc_stats = self.lane_change_decisions(&ids, &index);
 
         // 2) 合流控速表（zipper merge）：(车辆的额外虚拟前车, gap)
         let zip = if self.enable_zip { self.zipper_constraints() } else { HashMap::new() };
@@ -1229,7 +1270,7 @@ impl Simulator {
 
         // 3) 计算下一步速度
         let mut next_speed: HashMap<String, f64> = HashMap::with_capacity(ids.len());
-        let mut stats_delta = SimStats::default();
+        let mut stats_delta = lc_stats;
         for id in &ids {
             let Some(v) = self.vehicles.get(id).cloned() else { continue };
             let params = v.params;
@@ -1396,6 +1437,13 @@ impl Simulator {
         self.stats.dual_occupy += stats_delta.dual_occupy;
         self.stats.conn_blocked += stats_delta.conn_blocked;
         self.stats.lc_yield += stats_delta.lc_yield;
+        self.stats.lc_will_left += stats_delta.lc_will_left;
+        self.stats.lc_will_right += stats_delta.lc_will_right;
+        self.stats.lc_left_unsafe += stats_delta.lc_left_unsafe;
+        self.stats.lc_right_unsafe += stats_delta.lc_right_unsafe;
+        self.stats.lc_start_left += stats_delta.lc_start_left;
+        self.stats.lc_start_right += stats_delta.lc_start_right;
+        self.stats.lc_no_target += stats_delta.lc_no_target;
 
         // 4) 应用位移（路段相位 / 连接器相位分开推进）
         //
@@ -1720,8 +1768,9 @@ impl Simulator {
 
     // ------------------------------------------------------------ LC2013 换道
 
-    fn lane_change_decisions(&mut self, ids: &[String], index: &LaneIndex) {
+    fn lane_change_decisions(&mut self, ids: &[String], index: &LaneIndex) -> SimStats {
         let dt = self.dt;
+        let mut stats_delta = SimStats::default();
         for id in ids {
             let Some(v) = self.vehicles.get(id).cloned() else { continue };
             if v.change.is_some() {
@@ -1794,6 +1843,12 @@ impl Simulator {
                 if left_benefit > LC_CHANGE_LEFT_THRESHOLD || right_benefit > LC_CHANGE_RIGHT_THRESHOLD {
                     willing = true;
                 }
+                if left_benefit > LC_CHANGE_LEFT_THRESHOLD {
+                    stats_delta.lc_will_left += 1;
+                }
+                if right_benefit > LC_CHANGE_RIGHT_THRESHOLD {
+                    stats_delta.lc_will_right += 1;
+                }
             }
             if let Some(veh) = self.vehicles.get_mut(id) {
                 veh.willing = willing;
@@ -1813,15 +1868,27 @@ impl Simulator {
             } else {
                 self.pick_gain_target(&v, left_ok, right_ok, left_benefit, right_benefit, index)
             };
-            let Some(target) = target else { continue };
+            let Some(target) = target else {
+                if willing {
+                    stats_delta.lc_no_target += 1;
+                }
+                continue;
+            };
 
             // --- 安全性 ---
             if !self.is_safe_to_change(&v, v.edge, target, index) {
+                if target < v.lane {
+                    stats_delta.lc_left_unsafe += 1;
+                } else {
+                    stats_delta.lc_right_unsafe += 1;
+                }
                 continue;
             }
             // --- 概率 ---
             let prob = if mandatory {
                 1.0
+            } else if self.lc_prob_source {
+                self.lane_change_probability_source(&v, &road, target, index)
             } else {
                 let gap_leader = self.leader_of(index, &v).map(|(g, _, _)| g).unwrap_or(1000.0);
                 (0.5 * (gap_leader.max(0.0) / 20.0).min(1.0)).max(0.5)
@@ -1833,7 +1900,13 @@ impl Simulator {
             if let Some(veh) = self.vehicles.get_mut(id) {
                 veh.change = Some(LaneChange { target, exec_time: 0.0, offset: 0.0 });
             }
+            if target < v.lane {
+                stats_delta.lc_start_left += 1;
+            } else {
+                stats_delta.lc_start_right += 1;
+            }
         }
+        stats_delta
     }
 
     /// 强制换道目标：可直达目标路段且安全的相邻车道优先，其次任何安全车道。
@@ -1910,6 +1983,67 @@ impl Simulator {
             return Some(v.lane + 1);
         }
         None
+    }
+
+    /// 换道概率的**源码字面**版本（`LC2013ModelImpl.calculateLaneChangeProbability:771-801`）。
+    ///
+    /// 源码（`isMandatoryLaneChange()` 已在调用点短路为 1.0）：
+    ///
+    /// ```text
+    /// if (leftLane 是加速车道且非空) || (rightLane 是加速车道且非空)   -> return politeness (0.5)
+    /// if (getPredVehicle() == null)                                  -> return 0.0
+    /// targetFollower = getTargetFollowerAndGap(targetLane).key
+    /// targetLeader   = getTargetLeaderAndGap(targetLane).key
+    /// 若 targetFollower == null: followerSpeed = 1.0, safeDistance = 本车 travelPos
+    /// 否则                     : followerSpeed = 后车速度, safeDistance = 后车间距 gap
+    /// leaderGap = 前车为 null ? (路段长 − travelPos) : 前车间距
+    /// f = factorDrivingStyle = 0.8
+    /// p = (1 − f)·exp(safeDistance − followerSpeed) + f·leaderGap / gap2pred
+    /// return max(0.5, p)
+    /// ```
+    ///
+    /// 注意 `exp(safeDistance − followerSpeed)`：`safeDistance` 是**米**、`followerSpeed` 是
+    /// **m/s**，两者直接相减是源码原样（量纲混用）。间距 20 m、后车 10 m/s 时这一项 = e^10，
+    /// 远远溢出 1 → 概率被 `max(0.5, ·)` 抬到极高值。这条只有照抄才能复现原版的车道分流。
+    fn lane_change_probability_source(
+        &self,
+        v: &Vehicle,
+        road: &Road,
+        target: i32,
+        index: &LaneIndex,
+    ) -> f64 {
+        // 相邻车道是「加速车道且有车」→ 直接返回礼貌度
+        for cand in [v.lane - 1, v.lane + 1] {
+            if cand < 1 || cand > road.lane_num as i32 {
+                continue;
+            }
+            let Some(l) = road.lane(cand) else { continue };
+            if l.acceleration && self.count_lane(v.edge, cand, index) > 0 {
+                return LC_POLITENESS;
+            }
+        }
+        // 当前车道无前车 → 不换道
+        if self.leader_of(index, v).is_none() {
+            return 0.0;
+        }
+        let (follower_speed, safe_distance) =
+            match self.follower_in_lane(index, v.edge, target, v.pos, &v.id) {
+                Some((gap, sp, _dec)) => (sp, gap),
+                None => (1.0, v.pos),
+            };
+        let leader_gap = self
+            .leader_in_lane(index, v.edge, target, v.pos, &v.id)
+            .map(|(g, _, _)| g)
+            .unwrap_or(road.length - v.pos);
+        let gap2pred = self.leader_of(index, v).map(|(g, _, _)| g).unwrap_or(0.0);
+        let f = LC_FACTOR_DRIVING_STYLE;
+        let p = if gap2pred.abs() < 1e-9 {
+            // 源码此处会 0/0；本实现取「只用速度项」，避免 NaN 污染随机数比较。
+            (1.0 - f) * (safe_distance - follower_speed).exp()
+        } else {
+            (1.0 - f) * (safe_distance - follower_speed).exp() + f * leader_gap / gap2pred
+        };
+        p.max(LC_PROB_FLOOR)
     }
 
     /// 安全性（`LC2013ModelImpl.isSafeToChangeLane` + `isSafeForTargetLane`）
@@ -2085,6 +2219,17 @@ impl Simulator {
                     veh.lane = lc.target;
                 }
                 veh.change = None;
+                // 原版 `executeLaneChange` 在横向偏移走满车道宽时调
+                // `initAllParameter(vehicleDto)` —— 它除了清换道状态，**还把四个增益累积器
+                // 全部归零**（`LC2013ModelImpl.java:141-152`）。本实现此前只清 `change`，
+                // 增益只增不减，车辆换过一次道后「意愿」永久为真，于是会反复左右换道。
+                // 这条由 `LS_LC_RESET_GAIN` 打开做对照（默认关 = 保持既有标定行为）。
+                if self.lc_reset_gain {
+                    veh.left_speed_gain = 0.0;
+                    veh.left_space_gain = 0.0;
+                    veh.right_speed_gain = 0.0;
+                    veh.right_space_gain = 0.0;
+                }
             }
         }
     }

@@ -1,0 +1,301 @@
+#!/usr/bin/env python
+"""doc_sync —— liikesim-rs 文档机械防漂移。
+
+只维护**机械标记**（可机器复算的事实），不生成任何叙述：
+
+    src_size           src/ 各文件行数（CODE_WIKI.md §1）
+    test_list          测试函数清单与位置（CODE_WIKI.md §9）
+    env_switch_count   源码里的 `LS_*` 开关与文档登记的差异（CODE_WIKI.md §6）
+    tools_count        tools/ 脚本数与文档登记的差异（CODE_WIKI.md §7）
+
+另有不做标记的**引用自检**：所有文档里反引号包住的仓库相对路径必须真实存在。
+
+用法：
+    python scripts/doc_sync.py --check     # 漂移则非零退出（收尾/CI 用）
+    python scripts/doc_sync.py --write     # 重算并写回机械标记
+    python scripts/doc_sync.py --verbose   # 额外打印引用自检明细
+
+标记格式（写在 CODE_WIKI.md 里，``--write`` 会替换 begin/end 之间的内容）::
+
+    <!-- doc_sync:begin src_size -->
+    ...
+    <!-- doc_sync:end -->
+
+叙述部分的防漂移**不归本脚本管**（规模悖论）：那靠文件级引用校验 + code review。
+"""
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from pathlib import Path
+
+__all__ = [
+    "MARKER_BEGIN",
+    "MARKER_END",
+    "SCAN_ROOTS",
+    "DocSync",
+    "main",
+]
+
+MARKER_BEGIN = "<!-- doc_sync:begin {name} -->"
+MARKER_END = "<!-- doc_sync:end -->"
+
+#: 会被扫描到的文档（README 只做导航，但仍校验它的链接）
+DOCS = ("README.md", "CODE_WIKI.md", "PROJECT_REFERENCE.md", "DEV_LOG.md",
+        "TO-TICKETS.md", "TECH_DEBT.md", "AGENTS.md")
+
+#: 引用自检时视为「仓库相对路径」的根。
+#: 注意**不含 `docs/`**：本项目文档里的 `docs/03` 指逆向源 `F:\rs\docs`，不在本仓库内。
+SCAN_ROOTS = ("src/", "tools/", "scripts/", "bin/", "runs/")
+
+
+class DocSync:
+    """对单个仓库根做文档机械校验与标记写回。"""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        self.wiki = root / "CODE_WIKI.md"
+
+    # ---------------------------------------------------------------- 采集
+
+    def src_files(self) -> list[tuple[str, int]]:
+        """返回 `[(相对路径, 行数)]`，按路径排序（含 `src/bin/`）。"""
+        out: list[tuple[str, int]] = []
+        for p in sorted((self.root / "src").rglob("*.rs")):
+            rel = p.relative_to(self.root).as_posix()
+            out.append((rel, len(p.read_text(encoding="utf-8").splitlines())))
+        return out
+
+    def tests(self) -> list[tuple[str, str]]:
+        """返回 `[(测试函数名, "文件:行号")]`。"""
+        out: list[tuple[str, str]] = []
+        pat = re.compile(r"#\[test\]\s*\n\s*(?:async\s+)?fn\s+(\w+)")
+        for p in sorted((self.root / "src").rglob("*.rs")):
+            rel = p.relative_to(self.root).as_posix()
+            text = p.read_text(encoding="utf-8")
+            for m in pat.finditer(text):
+                line = text[: m.start()].count("\n") + 1
+                out.append((m.group(1), f"{rel}:{line}"))
+        return out
+
+    #: 开关名的正则。**末尾不能是下划线、也不能紧跟下划线**，否则文档里的通配写法
+    #: （`LS_NO_*` / `LS_LC_*`）会被截断成 `LS_NO` / `LS_LC` 这类假开关名，造成假漂移。
+    SWITCH_RE = re.compile(r"LS_[A-Z][A-Z0-9_]*[A-Z0-9](?!_)")
+
+    def src_switches(self) -> set[str]:
+        """源码里出现过的 `LS_*` 开关名（去重）。"""
+        names: set[str] = set()
+        for p in sorted((self.root / "src").rglob("*.rs")):
+            names |= set(self.SWITCH_RE.findall(p.read_text(encoding="utf-8")))
+        return names
+
+    def doc_switches(self) -> set[str]:
+        """文档里登记过的 `LS_*` 开关名（去重）。
+
+        **必须剔除机械标记区**：`env_switch_count` 的内容本身会列出「未登记」的开关名，
+        若把它算进来，下一次校验就会认为自己已登记 → 自指漂移。
+        """
+        text = self.wiki.read_text(encoding="utf-8")
+        return set(self.SWITCH_RE.findall(self._strip_markers(text)))
+
+    @staticmethod
+    def _strip_markers(text: str) -> str:
+        """去掉所有 `<!-- doc_sync:begin ... -->` … `<!-- doc_sync:end -->` 区块。"""
+        return re.sub(r"<!-- doc_sync:begin [^>]+-->.*?<!-- doc_sync:end -->",
+                      "", text, flags=re.S)
+
+    def tools(self) -> list[str]:
+        """`tools/` 下的脚本相对路径（不含 `shadow/` 下的辅助文件）。"""
+        out: list[str] = []
+        for p in sorted((self.root / "tools").glob("*")):
+            if p.is_file() and p.suffix in (".py", ".ps1"):
+                out.append(p.relative_to(self.root).as_posix())
+        return out
+
+    def documented_tools(self) -> set[str]:
+        """文档里以 `tools/<name>` 出现的脚本名（剔除机械标记区）。"""
+        text = self._strip_markers(self.wiki.read_text(encoding="utf-8"))
+        return {Path(m).name for m in re.findall(r"tools/[A-Za-z0-9_.\-]+\.(?:py|ps1)", text)}
+
+    # ---------------------------------------------------------------- 渲染
+
+    def render(self, name: str) -> str:
+        """生成本仓库 `name` 对应的标记内容（不含 begin/end 行）。"""
+        if name == "src_size":
+            rows = self.src_files()
+            total = sum(n for _f, n in rows)
+            lines = ["| 文件 | 行数 |", "|---|---|"]
+            lines += [f"| `{f}` | {n} |" for f, n in rows]
+            lines.append(f"| **合计** | **{total}** |")
+            return "\n".join(lines)
+
+        if name == "test_list":
+            rows = self.tests()
+            if not rows:
+                return "_（当前没有测试）_"
+            lines = ["| 测试 | 位置 |", "|---|---|"]
+            lines += [f"| `{n}` | `{loc}` |" for n, loc in rows]
+            files = sorted({loc.split(":")[0] for _n, loc in rows})
+            lines.append("")
+            lines.append(f"共 **{len(rows)}** 个测试，分布在 {', '.join(f'`{f}`' for f in files)}。")
+            return "\n".join(lines)
+
+        if name == "env_switch_count":
+            src = self.src_switches()
+            doc = self.doc_switches()
+            missing = sorted(src - doc)
+            stale = sorted(doc - src)
+            lines = [f"源码中出现的 `LS_*` 开关名去重后共 **{len(src)}** 个，"
+                     f"本文件登记 **{len(doc & src)}** 个。"]
+            if missing:
+                lines.append("")
+                lines.append("**未登记（源码有、文档无）**："
+                             + ", ".join(f"`{m}`" for m in missing))
+            if stale:
+                lines.append("")
+                lines.append("**文档有、源码无（疑似过时）**："
+                             + ", ".join(f"`{s}`" for s in stale))
+            if not missing and not stale:
+                lines.append("")
+                lines.append("登记完整：源码与文档的开关集合一致。")
+            return "\n".join(lines)
+
+        if name == "tools_count":
+            rows = self.tools()
+            doc = self.documented_tools()
+            actual = {Path(r).name for r in rows}
+            missing = sorted(actual - doc)
+            stale = sorted(doc - actual)
+            lines = [f"`tools/` 下脚本共 **{len(rows)}** 个，本文件 §7 登记 **{len(actual & doc)}** 个。"]
+            if missing:
+                lines.append("")
+                lines.append("**未登记**：" + ", ".join(f"`{m}`" for m in missing))
+            if stale:
+                lines.append("")
+                lines.append("**已登记但文件不存在**：" + ", ".join(f"`{s}`" for s in stale))
+            if not missing and not stale:
+                lines.append("")
+                lines.append("登记完整。")
+            return "\n".join(lines)
+
+        raise KeyError(f"未知标记名: {name}")
+
+    # ---------------------------------------------------------------- 标记读写
+
+    def apply(self, name: str, text: str) -> str:
+        """把 `name` 标记区替换成 `text`；标记不存在则报错。"""
+        begin = MARKER_BEGIN.format(name=name)
+        if begin not in text:
+            raise KeyError(f"CODE_WIKI.md 里找不到标记 {begin}")
+        start = text.index(begin) + len(begin)
+        end = text.index(MARKER_END, start)
+        return f"{text[:start]}\n{text[start:end].strip()}\n{text[end:]}" if text[start:end].strip() \
+            else f"{text[:start]}\n{text[start:end]}{text[end:]}"
+
+    def write(self) -> list[str]:
+        """重算并写回全部机械标记，返回被更新的标记名。"""
+        text = self.wiki.read_text(encoding="utf-8")
+        updated: list[str] = []
+        for name in ("src_size", "test_list", "env_switch_count", "tools_count"):
+            begin = MARKER_BEGIN.format(name=name)
+            start = text.index(begin) + len(begin)
+            end = text.index(MARKER_END, start)
+            body = self.render(name)
+            new_block = f"{begin}\n{body}\n{MARKER_END}"
+            old_block = text[text.index(begin):end + len(MARKER_END)]
+            if new_block != old_block:
+                updated.append(name)
+            text = text[:text.index(begin)] + new_block + text[end + len(MARKER_END):]
+        if updated:
+            self.wiki.write_text(text, encoding="utf-8")
+        return updated
+
+    def check(self) -> list[str]:
+        """校验全部机械标记与引用；返回问题清单（空 = 通过）。"""
+        problems: list[str] = []
+        text = self.wiki.read_text(encoding="utf-8")
+        for name in ("src_size", "test_list", "env_switch_count", "tools_count"):
+            begin = MARKER_BEGIN.format(name=name)
+            if begin not in text:
+                problems.append(f"CODE_WIKI.md 缺少标记 {begin}")
+                continue
+            start = text.index(begin) + len(begin)
+            end = text.index(MARKER_END, start)
+            actual = text[start:end].strip()
+            want = self.render(name).strip()
+            if actual != want:
+                problems.append(f"标记 `{name}` 漂移（跑 --write 重算）")
+        problems += self.check_refs()
+        return problems
+
+    def check_refs(self) -> list[str]:
+        """文档里反引号包住的仓库相对路径必须存在。
+
+        跳过：含空白（如 ``tools/x.py --flag``）、含 `<>`/`*`/`...`（占位符）、
+        以及带 `:行号` 后缀的引用（只校验文件本身）。
+        """
+        problems: list[str] = []
+        seen: set[tuple[Path, str]] = set()
+        for doc in DOCS:
+            path = self.root / doc
+            if not path.exists():
+                problems.append(f"缺少文档 {doc}")
+                continue
+            text = self._strip_markers(path.read_text(encoding="utf-8"))
+            for raw in re.findall(r"`([^`\n]+)`", text):
+                ref = raw.strip()
+                if not ref.startswith(SCAN_ROOTS):
+                    continue
+                if any(ch in ref for ch in " \t<>*") or "..." in ref:
+                    continue
+                # 去掉 `:行号` 后缀（`src/network.rs:599` → `src/network.rs`）
+                ref_file = ref.split(":", 1)[0]
+                # `bin/x.rs` 在仓库里实际是 `src/bin/x.rs`
+                target = self.root / ("src/" + ref_file if ref_file.startswith("bin/")
+                                      else ref_file)
+                if (target, ref) in seen:
+                    continue
+                seen.add((target, ref))
+                if not target.exists():
+                    problems.append(f"{doc}: 引用不存在 `{ref}`")
+        return problems
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 入口。返回 0 = 通过，1 = 有漂移/引用问题。"""
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--write", action="store_true", help="重算并写回机械标记")
+    ap.add_argument("--check", action="store_true", help="只校验，非零退出表示漂移")
+    ap.add_argument("--verbose", action="store_true", help="打印引用自检明细")
+    ap.add_argument("--root", default=None, help="仓库根（默认取本脚本的上一级）")
+    args = ap.parse_args(argv)
+
+    root = Path(args.root) if args.root else Path(__file__).resolve().parent.parent
+    sync = DocSync(root)
+    if not sync.wiki.exists():
+        print(f"错误：找不到 {sync.wiki}", file=sys.stderr)
+        return 1
+
+    if args.write:
+        updated = sync.write()
+        print(f"已更新标记：{', '.join(updated) if updated else '（无需更新）'}")
+        return 0
+
+    problems = sync.check()
+    if problems:
+        print(f"发现 {len(problems)} 个问题：", file=sys.stderr)
+        for p in problems:
+            print(f"  - {p}", file=sys.stderr)
+        return 1
+
+    print("doc_sync: 通过（机械标记与引用一致）")
+    if args.verbose:
+        print(f"  源码文件 {len(sync.src_files())} 个 / 测试 {len(sync.tests())} 个 / "
+              f"开关 {len(sync.src_switches())} 个 / 工具 {len(sync.tools())} 个")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

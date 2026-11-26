@@ -1,4 +1,6 @@
 /target
 /runs
+/.scratch
+/.worktrees
 __pycache__/
 *.pyc
