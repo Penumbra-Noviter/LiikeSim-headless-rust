@@ -52,8 +52,8 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/main.rs` | 67 |
 | `src/network.rs` | 603 |
 | `src/server.rs` | 324 |
-| `src/sim.rs` | 2646 |
-| **合计** | **3762** |
+| `src/sim.rs` | 2758 |
+| **合计** | **3874** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -360,7 +360,7 @@ sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
 
 ```powershell
 cargo build --release                 # 必须干净（无 error）
-cargo test --release                  # 9/9 通过
+cargo test --release                  # 14/14 通过
 ```
 
 ### 机械标记：测试清单
@@ -369,22 +369,28 @@ cargo test --release                  # 9/9 通过
 | 测试 | 位置 |
 |---|---|
 | `decodes_base64_and_parses_roads` | `src/network.rs:599` |
-| `connector_position_extrapolates_upstream` | `src/sim.rs:2478` |
-| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:2488` |
-| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:2497` |
-| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:2511` |
-| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:2537` |
-| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:2575` |
-| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:2607` |
-| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:2624` |
+| `connector_position_extrapolates_upstream` | `src/sim.rs:2524` |
+| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:2534` |
+| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:2543` |
+| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:2557` |
+| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:2583` |
+| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:2621` |
+| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:2653` |
+| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:2670` |
+| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:2702` |
+| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:2716` |
+| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:2730` |
+| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:2742` |
+| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:2753` |
 
-共 **9** 个测试，分布在 `src/network.rs`, `src/sim.rs`。
+共 **14** 个测试，分布在 `src/network.rs`, `src/sim.rs`。
 <!-- doc_sync:end -->
 
-现有 9 个测试全部是**纯函数**测试，无一构造仿真状态：前 4 个是几何/解析
+现有 14 个测试全部是**纯函数**测试，无一构造仿真状态：前 4 个是几何/解析
 （1 个在 `network.rs`，3 个在 `sim.rs` 的 `mod tests`，只测 `interpolate`/`extrapolate_back`
-这类纯几何函数），后 5 个测换道增益分支的目标分类器 `classify_gain_target`
-（输入布尔量/增益 → 期望的侧向或「无目标原因」枚举）。
+这类纯几何函数），中间 5 个测换道增益分支的目标分类器 `classify_gain_target`
+（输入布尔量/增益 → 期望的侧向或「无目标原因」枚举），最后 5 个测相邻车道候选选择器
+`pick_lane_candidate`（输入候选的「能否直达」/车辆数 + 次级比较键 → 期望的车道号）。
 **物理内核（跟驰/zipper/需求/换道执行）仍无单元测试**——它依赖车道占用索引与步骤时序，
 无法在不构造仿真的前提下断言，其正确性靠「默认构建逐字节可复现 + 两侧轨迹对拍」保障，
 见 PROJECT_REFERENCE「验收基线」。补测试的候选方向登记在 `TECH_DEBT.md` TD-03。

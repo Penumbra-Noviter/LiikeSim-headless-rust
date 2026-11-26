@@ -681,6 +681,54 @@ fn classify_gain_target(inp: GainInputs) -> GainChoice {
     GainChoice::NoTarget(reason)
 }
 
+// ---- LC2013 相邻车道候选选择（纯函数，不含仿真状态）-------------------------
+
+/// 一个相邻车道候选——决策点的即时量，**不含任何仿真状态**。
+///
+/// 只承载选择器需要的三件事：车道号、能否直达下一路段、车道当前车辆数；
+/// 因此可以脱离仿真单元测试（见 `mod tests`）。
+#[derive(Debug, Clone, Copy)]
+struct LaneCandidate {
+    /// 候选车道号
+    lane: i32,
+    /// 该车道能否直达下一路段（`LC2013ModelImpl.isRightLane` 的退化形态）
+    reaches_next: bool,
+    /// 该车道当前车辆数（`LaneInfo` 口径，含换道执行期的双占位）
+    vehicle_count: usize,
+}
+
+/// 候选优先级相同时的次级比较键。
+///
+/// 两处调用点的语义**不同，不得统一**：
+/// - 强制换道要真正换出去 → 同分取车辆数少的车道（`FewerVehicles`）；
+/// - 强制换道礼让减速只回答「想去哪」→ 同分保留先出现的候选（`FirstSeen`，即左优先）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LaneTieBreak {
+    /// 同优先级取车道车辆数少者
+    FewerVehicles,
+    /// 同优先级保留先出现的候选（调用点按 `[左邻, 右邻]` 顺序给出候选）
+    FirstSeen,
+}
+
+/// 相邻车道候选的字典序选择：**能直达下一路段者优先，同一优先级再按次级键比较**。
+///
+/// 打分与次级比较分成两层，正是为了不再出现「算了优先级却拿车辆数比较」的复制走样：
+/// 强制换道（`pick_mandatory_target`）与礼让减速的目标车道（`preferred_change_lane`）
+/// 共用这里的打分，只以 `tie_break` 参数区分同分语义。
+fn pick_lane_candidate(candidates: &[LaneCandidate], tie_break: LaneTieBreak) -> Option<i32> {
+    // 排序键 = (优先级, 次级键)：优先级恒为第一层；次级键按 `tie_break` 取车辆数，
+    // 或取恒定 0（= 同分时保留先出现的候选）。`min_by_key` 遇等值返回首个，故左优先天然成立。
+    let key = |c: &LaneCandidate| {
+        let priority = u8::from(!c.reaches_next);
+        let secondary = match tie_break {
+            LaneTieBreak::FewerVehicles => c.vehicle_count,
+            LaneTieBreak::FirstSeen => 0,
+        };
+        (priority, secondary)
+    };
+    candidates.iter().min_by_key(|c| key(c)).map(|c| c.lane)
+}
+
 impl Simulator {
     pub fn new(net: Network, dt: f64) -> Self {
         let merges = build_merge_points(&net);
@@ -1081,7 +1129,8 @@ impl Simulator {
     }
 
     /// 强制换道时「想去的那条车道」（`getTargetLane` 强制分支的落点）：
-    /// 优先能直达下一路段的相邻车道，其次任一无障碍相邻车道。
+    /// 委托给纯函数 `pick_lane_candidate`（能直达下一路段优先，同优先级保留先出现的候选 =
+    /// 左优先）。本处只把仿真状态翻译成候选集，判定逻辑不在本处复写。
     fn preferred_change_lane(&self, v: &Vehicle, road: &Road) -> Option<i32> {
         let Some(cur) = road.lane(v.lane) else { return None };
         let lane_num = road.lane_num as i32;
@@ -1092,19 +1141,19 @@ impl Simulator {
             && cur.can_change_right(v.pos)
             && cur.can_change_right(v.pos + LC_SOLID_LOOKAHEAD);
         let next_edge = v.route.first().copied();
-        let mut best: Option<(i32, u8)> = None;
-        for cand in [v.lane - 1, v.lane + 1] {
-            let allowed = if cand < v.lane { left_ok } else { right_ok };
+        let mut candidates: Vec<LaneCandidate> = Vec::new();
+        for (cand, allowed) in [(v.lane - 1, left_ok), (v.lane + 1, right_ok)] {
             if !allowed {
                 continue;
             }
-            let reaches = next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true);
-            let score = if reaches { 0u8 } else { 1u8 };
-            if best.map(|(_, s)| score < s).unwrap_or(true) {
-                best = Some((cand, score));
-            }
+            candidates.push(LaneCandidate {
+                lane: cand,
+                reaches_next: next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true),
+                // `FirstSeen` 不读车辆数：此处没有车道索引，填 0 只占位
+                vehicle_count: 0,
+            });
         }
-        best.map(|(c, _)| c)
+        pick_lane_candidate(&candidates, LaneTieBreak::FirstSeen)
     }
 
     /// 车道限速上限（`CalculateSpeed`：目标速度 = min(车道限速, 车型 maxSpeed)）。
@@ -2039,7 +2088,8 @@ impl Simulator {
         stats_delta
     }
 
-    /// 强制换道目标：可直达目标路段且安全的相邻车道优先，其次任何安全车道。
+    /// 强制换道目标：安全过滤后的相邻车道里，委托纯函数 `pick_lane_candidate`
+    /// 按「能直达下一路段优先、同优先级取车辆数少者」的字典序选一条。
     fn pick_mandatory_target(
         &self,
         v: &Vehicle,
@@ -2048,27 +2098,23 @@ impl Simulator {
         right_ok: bool,
         index: &LaneIndex,
     ) -> Option<i32> {
-        let mut cands: Vec<i32> = Vec::new();
-        if left_ok { cands.push(v.lane - 1); }
-        if right_ok { cands.push(v.lane + 1); }
+        let mut cands: Vec<LaneCandidate> = Vec::new();
         let next_edge = v.route.first().copied();
-        let mut best: Option<(i32, usize)> = None;
-        for c in cands {
-            if !self.is_safe_to_change(v, v.edge, c, index) {
+        for (cand, allowed) in [(v.lane - 1, left_ok), (v.lane + 1, right_ok)] {
+            if !allowed {
                 continue;
             }
-            // 该车道能否直达下一路段；不能则必须继续换（打分靠后但允许）
-            let reaches = next_edge.map(|ne| self.lane_reaches(v.edge, c, ne)).unwrap_or(true);
-            let score = if reaches { 0 } else { 1 };
-            let n = self.count_lane(v.edge, c, index);
-            let key = (score, n);
-            if best.map(|(_, bn)| n < bn).unwrap_or(true) || best.is_none() {
-                let _ = key;
-                best = Some((c, n));
+            if !self.is_safe_to_change(v, v.edge, cand, index) {
+                continue;
             }
+            cands.push(LaneCandidate {
+                lane: cand,
+                reaches_next: next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true),
+                vehicle_count: self.count_lane(v.edge, cand, index),
+            });
         }
         let _ = road;
-        best.map(|(c, _)| c)
+        pick_lane_candidate(&cands, LaneTieBreak::FewerVehicles)
     }
 
     /// 增益换道目标（`getTargetLane` 非强制分支）——**委托给纯函数 `classify_gain_target`**，
@@ -2642,5 +2688,71 @@ mod tests {
             right_benefit: 1.0,
         });
         assert_eq!(only_right, GainChoice::Side(1));
+    }
+
+    // ---------------- 强制分支候选选择（S2：能直达优先 / 同优先级比车辆数） ----------------
+    //
+    // 期望值手算自「能直达 = 优先级 0，不能直达 = 优先级 1」的字典序：
+    // 先比优先级，优先级相同才看次级键（车辆数或出现顺序），不是只比车辆数。
+
+    /// 能直达但车多的候选**必须**胜过不能直达但车少的候选。
+    ///
+    /// 这条锁住「打分真的参与比较」：旧实现算了优先级却只用车辆数比较，
+    /// 会选车少的 lane 2，故断言 lane 3。
+    #[test]
+    fn pick_lane_candidate_prefers_reaching_lane_over_crowded_one() {
+        // lane 3 能直达但 9 辆；lane 2 不能直达但 1 辆。
+        let picked = pick_lane_candidate(
+            &[
+                LaneCandidate { lane: 2, reaches_next: false, vehicle_count: 1 },
+                LaneCandidate { lane: 3, reaches_next: true, vehicle_count: 9 },
+            ],
+            LaneTieBreak::FewerVehicles,
+        );
+        assert_eq!(picked, Some(3), "能直达的 lane 3 应胜过车少的 lane 2");
+    }
+
+    /// 优先级相同（都不能直达）时取车辆数少者。
+    #[test]
+    fn pick_lane_candidate_picks_fewer_vehicles_when_priority_ties() {
+        let picked = pick_lane_candidate(
+            &[
+                LaneCandidate { lane: 1, reaches_next: false, vehicle_count: 7 },
+                LaneCandidate { lane: 2, reaches_next: false, vehicle_count: 2 },
+            ],
+            LaneTieBreak::FewerVehicles,
+        );
+        assert_eq!(picked, Some(2), "同优先级应取车少的 lane 2");
+    }
+
+    /// 优先级与车辆数都相同时，`FirstSeen` 保留先出现的候选（左优先），
+    /// `FewerVehicles` 也退化到「先出现的候选」——两者此时结果相同。
+    #[test]
+    fn pick_lane_candidate_keeps_first_seen_on_full_tie() {
+        let candidates = [
+            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: 4 },
+            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: 4 },
+        ];
+        assert_eq!(pick_lane_candidate(&candidates, LaneTieBreak::FirstSeen), Some(2));
+        assert_eq!(pick_lane_candidate(&candidates, LaneTieBreak::FewerVehicles), Some(2));
+    }
+
+    /// `FirstSeen` 与 `FewerVehicles` 在「同优先级、车辆数不同」时给出**不同**结果：
+    /// 这正是两处调用点不得统一成一种语义的证明。
+    #[test]
+    fn pick_lane_candidate_tie_break_semantics_stay_distinct() {
+        let candidates = [
+            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: 5 },
+            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: 1 },
+        ];
+        assert_eq!(pick_lane_candidate(&candidates, LaneTieBreak::FirstSeen), Some(2));
+        assert_eq!(pick_lane_candidate(&candidates, LaneTieBreak::FewerVehicles), Some(3));
+    }
+
+    /// 空候选集 → 无目标（不 panic）。
+    #[test]
+    fn pick_lane_candidate_returns_none_for_empty_candidates() {
+        assert_eq!(pick_lane_candidate(&[], LaneTieBreak::FewerVehicles), None);
+        assert_eq!(pick_lane_candidate(&[], LaneTieBreak::FirstSeen), None);
     }
 }
