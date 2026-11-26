@@ -319,7 +319,7 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 | 项 | 值 |
 |---|---|
 | 工作区 | `D:\Desktop\ai-course\liikesim-rs` |
-| 版本控制 | **非 git 仓库**（`.git` 存在但 0 commit）；基线靠文件 SHA256 |
+| 版本控制 | **git 仓库**（`master`，2026-11-26 起有提交历史）；基线 = `git rev-parse HEAD` + `src/sim.rs` SHA256 双记 |
 | 逆向源 | `F:\rs`（`decompiled`=CFR、`decompiled_vf`=Vineflower、`decompiled_cfr_fullcp`=CFR 全类路径） |
 | 路网 | `D:\Desktop\ai-course\高速公路_RSU_学生版（本科）\训练程序\roadNet\ramp_merge_2_zadao_highM.xml`（**base64 包装的 XML**） |
 | 训练程序 | `...\训练程序\main.py`，用 `D:\Desktop\ai-course\venv38\Scripts\python.exe` |

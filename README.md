@@ -67,7 +67,7 @@ cd tools; python r5_accept.py ..\runs\smoke.csv:smoke
 | `TO-TICKETS.md` | 活跃工单 + 已完成归档 | 认领任务 |
 | `TECH_DEBT.md` | 未立项候选 + 复核关闭表 + 处置记录 | 提新候选前查重 |
 
-机械防漂移：`python scripts/doc_sync.py --check`（收尾必跑；本仓库非 git，无 hook，靠出口门强制）
+机械防漂移：`python scripts/doc_sync.py --check`（收尾必跑；无 git hook，靠出口门强制）
 
 ## 目录
 
