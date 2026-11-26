@@ -94,6 +94,9 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 > **别把它当探针**：真正能反映安全拒绝的字段是 `lc_left_unsafe` / `lc_right_unsafe`
 > （T-001c 起含强制分支）。
 
+> 另 4 个计数器（`lc_line_bound_hit` / `lc_esc_will` / `lc_esc_start` / `lc_esc_unsafe`）
+> 绑定**默认关闭**的开关，默认构建恒为 0（上表未列）；口径见 `CODE_WIKI.md` §10。
+
 ## 3. 标定参数（偏离源码，都是"标定项"不是"源码事实"）
 
 ### 3.1 `min_gap_extra = 5.0 m`（`LS_MIN_GAP_EXTRA`）
