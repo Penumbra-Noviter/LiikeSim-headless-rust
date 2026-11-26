@@ -194,6 +194,17 @@ maxSpeed / maxAccel / maxDecel / vehicleType`（共 21 个）。
 
 全部为环境变量（不是 CLI 参数），`=1` 或数值。**默认值即当前标定构建**。
 
+> **本节（`LS_*`）的布尔开关按「环境变量存在即开启」判定，不是「`=1` 才开启」。** 它们一律用
+> `std::env::var(..).is_ok()`（或 `.is_err()` 取反）判**存在性**，取值内容完全不参与判断：
+> 因此 `LS_LC_YIELD=0`、`LS_LC_RESET_GAIN=0`、`LS_LC_LINE_BOUND=-1`、`LS_LC_ACCEL_ESCAPE=abc`、
+> `LS_NO_LC=999` **全部视为开启**。想关闭就**删除该变量 / 不设它**，不要写 `=0`——
+> 写 `=0` 是最容易误判的一种「以为关了其实开着」（实测见 `DEV_LOG.md` T-001 批次与期末审核）。
+>
+> **数值型开关走另一套判定，不要套用上面这条。** 用
+> `std::env::var(..).ok().and_then(|s| s.parse().ok())` 解析，`=0` 是**有效数值**
+> （`LS_ZIP_APPROACH=0`、`LS_ENTRY_GAP=0`、`LS_LC_YIELD_GAP=0` 等多处正是「源码字面口径」）；
+> 解析失败（如 `=abc`）则**静默回落默认值或默认逻辑**（`Option` 型开关落 `None`），不是报错。
+
 ### 6.1 标定项（偏离源码，勿当源码事实）
 
 | 开关 | 作用 |
@@ -469,7 +480,9 @@ python scripts/doc_sync.py --write    # 重算并写回机械标记
   一处（源码两段式：`getTargetLane:389-393` 返回车道 → `changeLane:87` 一票否决）。因此：
   - `lc_left_unsafe` / `lc_right_unsafe` = **选定了方向但闸门拒绝**，**含强制分支**；
   - `lc_no_target` = 只剩「方向不可用」一类，**不含**任何安全拒绝；
-  - `lc_nt_mand_unsafe` **恒为 0**（强制分支不再在选目标层过滤不安全候选）；
-  - 恒等式：`lc_nt_mand_unsafe == 0`，且 `lc_no_target` 的下降必然伴随
+  - `lc_nt_mand_unsafe` **恒为 0**（强制分支不再在选目标层过滤不安全候选）；恒 0 是**代码结构
+    的后果**（T-001c 删掉了唯一计数点，字段此后无写入点），**不是恒等式、不是可证伪的探针**——
+    不要拿它做回归校验，口径见 `PROJECT_REFERENCE.md` §2.3.1；
+  - `lc_no_target` 的下降必然伴随
     `lc_left_unsafe` 等量的上升（重分类，非行为变化——核对口径见 `PROJECT_REFERENCE.md` §2.3.1）。
 - 跑着 `liikesim-rs.exe` 时 `cargo build` 会因 exe 占用失败 → 先 `Stop-Process`。

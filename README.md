@@ -20,7 +20,7 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 ```powershell
 # 1) 编译 + 测试
 cargo build --release
-cargo test --release          # 14/14
+cargo test --release          # 29/29
 
 # 2) 启动 socket 服务（对应原版 startup - socket.bat）
 .\target\release\liikesim-rs.exe serve `

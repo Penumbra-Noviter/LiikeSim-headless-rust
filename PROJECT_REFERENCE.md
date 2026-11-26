@@ -84,8 +84,15 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 | `lc_nt_dir_not_allowed` | 59,106 | 增益分支「意愿侧方向不可用」 |
 
 恒等式（收尾校验口径）：`lc_nt_mand + lc_nt_gain == lc_no_target`；
-`lc_nt_both_blocked + lc_nt_dir_not_allowed == lc_nt_gain`；
-`lc_nt_mand_unsafe == 0`。
+`lc_nt_both_blocked + lc_nt_dir_not_allowed == lc_nt_gain`。
+
+> **`lc_nt_mand_unsafe == 0` 不是恒等式、也不是可证伪的验收项。** 该字段自 T-001c 起
+> **没有任何写入点**（只剩声明 / 聚合 / 注释），按**构造**不可能取非零值，所以「恒 0」
+> 是代码结构的直接后果，**验不出回归**。它保留下来只为接口兼容与历史 `[stats]` 行可比性。
+> 恢复强制分支在 pick 内的安全过滤时它**也不会自动变非零**——旧计数点已随 T-001c 删除，
+> 复活该行为必须同时把计数点写回去（否则拿它当探针会得到「没变化」的假阴性）。
+> **别把它当探针**：真正能反映安全拒绝的字段是 `lc_left_unsafe` / `lc_right_unsafe`
+> （T-001c 起含强制分支）。
 
 ## 3. 标定参数（偏离源码，都是"标定项"不是"源码事实"）
 
