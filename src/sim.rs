@@ -420,8 +420,22 @@ pub struct SimStats {
     /// 实际发起换道的车辆步数（按方向）
     pub lc_start_left: u64,
     pub lc_start_right: u64,
-    /// 目标车道选不出来的车辆步数（willing 但 `pick_*_target` 返回 None）
+    /// 目标车道选不出来的车辆步数（willing 但目标选择返回「无目标」）
     pub lc_no_target: u64,
+    /// 强制换道分支进入目标选择的车辆步数
+    pub lc_try_mand: u64,
+    /// 增益（非强制）换道分支进入目标选择的车辆步数
+    pub lc_try_gain: u64,
+    /// 强制分支返回「无目标」的车辆步数
+    pub lc_nt_mand: u64,
+    /// 增益分支返回「无目标」的车辆步数
+    pub lc_nt_gain: u64,
+    /// 强制分支「至少一侧方向可用、但所有候选都不安全」而无目标的车辆步数
+    pub lc_nt_mand_unsafe: u64,
+    /// 增益分支「两侧方向都不可用」而无目标的车辆步数
+    pub lc_nt_both_blocked: u64,
+    /// 增益分支「至少一侧可用、但意愿所在的那一侧不可用」而无目标的车辆步数
+    pub lc_nt_dir_not_allowed: u64,
 }
 
 /// 需求层诊断：注入成败与顺延积压（只影响诊断输出，不改变仿真语义）。
@@ -582,6 +596,90 @@ const DEFAULT_MIN_GAP_EXTRA: f64 = 5.0;
 /// （在网 312 辆 / 入口 dwell p50 128–165 s / 峰值 836 辆）。
 /// 保留字段仅为实验开关与负结论留痕。
 const DEFAULT_ENTRY_FREE_S: f64 = 0.0;
+
+// ---- LC2013 增益分支目标分类（纯函数，不含仿真状态）-------------------------
+
+/// 增益（非强制）换道目标分类器的输入——决策点的即时量，**不含任何仿真状态**。
+///
+/// 方向可用性来自实线区间判定、安全性来自目标车道前/后车间距、增益来自意愿累积器；
+/// 分类器只读这些量，因此可以脱离仿真单元测试（见 `mod tests`）。
+#[derive(Debug, Clone, Copy)]
+struct GainInputs {
+    /// 左邻车道存在且当前路段没有实线禁换
+    left_ok: bool,
+    /// 右邻车道存在且当前路段没有实线禁换
+    right_ok: bool,
+    /// 左邻车道通过换道安全间距判定（`left_ok` 为假时不评估，保持短路求值）
+    left_safe: bool,
+    /// 右邻车道通过换道安全间距判定（`right_ok` 为假时不评估）
+    right_safe: bool,
+    /// 左向意愿累积器原文（`left_speed_gain + left_space_gain`）
+    left_benefit: f64,
+    /// 右向意愿累积器原文（`right_speed_gain + right_space_gain`）
+    right_benefit: f64,
+}
+
+/// 增益分支「无目标」的两种原因，与 `SimStats::lc_nt_both_blocked` /
+/// `SimStats::lc_nt_dir_not_allowed` 一一对应。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GainNoTargetReason {
+    /// 两侧方向都不可用（两侧实线禁换 / 车道编号越界）
+    BothBlocked,
+    /// 至少一侧方向可用，但意愿所在的那一侧不可用
+    DirNotAllowed,
+}
+
+/// 增益分支的目标选择结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GainChoice {
+    /// 车道号偏移：`-1` = 左邻，`+1` = 右邻
+    Side(i32),
+    /// 选不出目标，附带原因
+    NoTarget(GainNoTargetReason),
+}
+
+/// 增益分支的目标选择（`LC2013ModelImpl.getTargetLane` 非强制分支的退化形态）。
+///
+/// 判定顺序与源码一致：两侧方向都可用时先要求「两侧都安全」→ 比意愿余量
+/// （`benefit − 阈值`，左 0.5 / 右 0.75）取大者；不满足则逐级放宽为
+/// 「安全且有意愿」→「有意愿」→ 无目标。**分类（含无目标原因）只有这一处实现**，
+/// 车道选择与拆分计数器都从这里取值，避免选择器与分类器各写一份而漂移。
+fn classify_gain_target(inp: GainInputs) -> GainChoice {
+    let left_will = inp.left_benefit > LC_CHANGE_LEFT_THRESHOLD;
+    let right_will = inp.right_benefit > LC_CHANGE_RIGHT_THRESHOLD;
+    if inp.left_ok && inp.right_ok {
+        if inp.left_safe && inp.right_safe {
+            let left_margin = inp.left_benefit - LC_CHANGE_LEFT_THRESHOLD;
+            let right_margin = inp.right_benefit - LC_CHANGE_RIGHT_THRESHOLD;
+            return GainChoice::Side(if left_margin > right_margin { -1 } else { 1 });
+        }
+        if inp.left_safe && left_will {
+            return GainChoice::Side(-1);
+        }
+        if inp.right_safe && right_will {
+            return GainChoice::Side(1);
+        }
+        if left_will {
+            return GainChoice::Side(-1);
+        }
+        if right_will {
+            return GainChoice::Side(1);
+        }
+    } else {
+        if inp.left_ok && left_will {
+            return GainChoice::Side(-1);
+        }
+        if inp.right_ok && right_will {
+            return GainChoice::Side(1);
+        }
+    }
+    let reason = if !inp.left_ok && !inp.right_ok {
+        GainNoTargetReason::BothBlocked
+    } else {
+        GainNoTargetReason::DirNotAllowed
+    };
+    GainChoice::NoTarget(reason)
+}
 
 impl Simulator {
     pub fn new(net: Network, dt: f64) -> Self {
@@ -1444,6 +1542,13 @@ impl Simulator {
         self.stats.lc_start_left += stats_delta.lc_start_left;
         self.stats.lc_start_right += stats_delta.lc_start_right;
         self.stats.lc_no_target += stats_delta.lc_no_target;
+        self.stats.lc_try_mand += stats_delta.lc_try_mand;
+        self.stats.lc_try_gain += stats_delta.lc_try_gain;
+        self.stats.lc_nt_mand += stats_delta.lc_nt_mand;
+        self.stats.lc_nt_gain += stats_delta.lc_nt_gain;
+        self.stats.lc_nt_mand_unsafe += stats_delta.lc_nt_mand_unsafe;
+        self.stats.lc_nt_both_blocked += stats_delta.lc_nt_both_blocked;
+        self.stats.lc_nt_dir_not_allowed += stats_delta.lc_nt_dir_not_allowed;
 
         // 4) 应用位移（路段相位 / 连接器相位分开推进）
         //
@@ -1862,11 +1967,36 @@ impl Simulator {
             }
 
             // --- 目标车道选择 ---
-            let target = if mandatory {
+            // 拆分计数器与会话口径：`lc_try_*` 是「进入目标选择」的车辆步数，
+            // `lc_nt_*` 是其中返回「无目标」的车辆步数；`lc_no_target` 保持原口径
+            // （= 两类无目标之和），两者恒等由 `DEV_LOG` 的实测恒等式核对。
+            let target: Option<i32> = if mandatory {
                 // 优先受阻塞/需让出的方向；本例是「加速车道 / 无法直达」→ 找能直达且安全的相邻车道
-                self.pick_mandatory_target(&v, &road, left_ok, right_ok, index)
+                stats_delta.lc_try_mand += 1;
+                let picked = self.pick_mandatory_target(&v, &road, left_ok, right_ok, index);
+                if picked.is_none() {
+                    stats_delta.lc_nt_mand += 1;
+                    // 「至少一侧方向可用、但候选全不安全」；两侧都不可用则不计入
+                    if left_ok || right_ok {
+                        stats_delta.lc_nt_mand_unsafe += 1;
+                    }
+                }
+                picked
             } else {
-                self.pick_gain_target(&v, left_ok, right_ok, left_benefit, right_benefit, index)
+                stats_delta.lc_try_gain += 1;
+                match self.pick_gain_target(&v, left_ok, right_ok, left_benefit, right_benefit, index) {
+                    GainChoice::Side(offset) => Some(v.lane + offset),
+                    GainChoice::NoTarget(reason) => {
+                        stats_delta.lc_nt_gain += 1;
+                        match reason {
+                            GainNoTargetReason::BothBlocked => stats_delta.lc_nt_both_blocked += 1,
+                            GainNoTargetReason::DirNotAllowed => {
+                                stats_delta.lc_nt_dir_not_allowed += 1;
+                            }
+                        }
+                        None
+                    }
+                }
             };
             let Some(target) = target else {
                 if willing {
@@ -1941,7 +2071,8 @@ impl Simulator {
         best.map(|(c, _)| c)
     }
 
-    /// 增益换道目标（`getTargetLane` 非强制分支）
+    /// 增益换道目标（`getTargetLane` 非强制分支）——**委托给纯函数 `classify_gain_target`**，
+    /// 本函数只负责把仿真状态翻译成分类器输入，判定逻辑不在本处复写。
     fn pick_gain_target(
         &self,
         v: &Vehicle,
@@ -1950,39 +2081,17 @@ impl Simulator {
         left_benefit: f64,
         right_benefit: f64,
         index: &LaneIndex,
-    ) -> Option<i32> {
+    ) -> GainChoice {
         let left_safe = left_ok && self.is_safe_to_change(v, v.edge, v.lane - 1, index);
         let right_safe = right_ok && self.is_safe_to_change(v, v.edge, v.lane + 1, index);
-        let left_will = left_benefit > LC_CHANGE_LEFT_THRESHOLD;
-        let right_will = right_benefit > LC_CHANGE_RIGHT_THRESHOLD;
-        if left_ok && right_ok {
-            if left_safe && right_safe {
-                if left_benefit - LC_CHANGE_LEFT_THRESHOLD > right_benefit - LC_CHANGE_RIGHT_THRESHOLD {
-                    return Some(v.lane - 1);
-                }
-                return Some(v.lane + 1);
-            }
-            if left_safe && left_will {
-                return Some(v.lane - 1);
-            }
-            if right_safe && right_will {
-                return Some(v.lane + 1);
-            }
-            if left_will {
-                return Some(v.lane - 1);
-            }
-            if right_will {
-                return Some(v.lane + 1);
-            }
-            return None;
-        }
-        if left_ok && left_will {
-            return Some(v.lane - 1);
-        }
-        if right_ok && right_will {
-            return Some(v.lane + 1);
-        }
-        None
+        classify_gain_target(GainInputs {
+            left_ok,
+            right_ok,
+            left_safe,
+            right_safe,
+            left_benefit,
+            right_benefit,
+        })
     }
 
     /// 换道概率的**源码字面**版本（`LC2013ModelImpl.calculateLaneChangeProbability:771-801`）。
@@ -2391,5 +2500,147 @@ mod tests {
         r.points = vec![(1.0, 2.0), (1.0, 2.0)];
         assert_eq!(extrapolate_back(&r, 5.0, 1), (1.0, 2.0));
         assert_eq!(interpolate(&r, 5.0, 1), (1.0, 2.0));
+    }
+
+    // ---------------- 增益分支目标选择（S1：选哪一侧 / 无目标原因分类） ----------------
+    //
+    // 期望值全部手算自 LC2013 的两条意愿阈值（左 0.5 / 右 0.75）与「两侧都安全时比
+    // 阈值余量」规则；断言用枚举成员名与车道侧向（−1 左 / +1 右），不依赖实现表达式。
+
+    /// 两侧方向都可用、两侧也都安全 → 比「增益 − 阈值」的余量决定侧向。
+    #[test]
+    fn gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe() {
+        // 左余量 1.0 − 0.5 = 0.50 > 右余量 1.0 − 0.75 = 0.25 → 左。
+        let left_wins = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: true,
+            left_safe: true,
+            right_safe: true,
+            left_benefit: 1.0,
+            right_benefit: 1.0,
+        });
+        assert_eq!(left_wins, GainChoice::Side(-1));
+
+        // 左余量 0.6 − 0.5 = 0.10 < 右余量 1.0 − 0.75 = 0.25 → 右。
+        let right_wins = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: true,
+            left_safe: true,
+            right_safe: true,
+            left_benefit: 0.6,
+            right_benefit: 1.0,
+        });
+        assert_eq!(right_wins, GainChoice::Side(1));
+    }
+
+    /// 两侧方向都可用、但两侧都不安全 → 退到「意愿」选边（不安全照选，交执行闸门否决）。
+    #[test]
+    fn gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe() {
+        // 两侧都安全为假、两侧都有意愿 → 先看左，得左（−1）。
+        let both_willing = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: true,
+            left_safe: false,
+            right_safe: false,
+            left_benefit: 1.0,
+            right_benefit: 1.0,
+        });
+        assert_eq!(both_willing, GainChoice::Side(-1));
+
+        // 只有右侧有意愿 → 得右（+1），尽管右侧不安全。
+        let only_right_willing = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: true,
+            left_safe: false,
+            right_safe: false,
+            left_benefit: 0.0,
+            right_benefit: 1.0,
+        });
+        assert_eq!(only_right_willing, GainChoice::Side(1));
+
+        // 两侧都有意愿、但只有右侧安全 → 优先「安全且有意愿」的右侧（+1），
+        // 而不是按「两侧都有意愿就先取左」。这条锁住安全优先级高于判定顺序。
+        let both_willing_right_safe = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: true,
+            left_safe: false,
+            right_safe: true,
+            left_benefit: 1.0,
+            right_benefit: 1.0,
+        });
+        assert_eq!(both_willing_right_safe, GainChoice::Side(1));
+    }
+
+    /// 单侧方向可用、意愿却落在不可用那侧 → 无目标，原因「意愿侧方向不可用」。
+    #[test]
+    fn gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one() {
+        // 左侧可用、右侧被封；只有右侧有意愿 → 无目标。
+        let left_open_right_blocked = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: false,
+            left_safe: true,
+            right_safe: false,
+            left_benefit: 0.0,
+            right_benefit: 2.0,
+        });
+        assert_eq!(
+            left_open_right_blocked,
+            GainChoice::NoTarget(GainNoTargetReason::DirNotAllowed)
+        );
+
+        // 右侧可用、左侧被封；只有左侧有意愿 → 无目标。
+        let right_open_left_blocked = classify_gain_target(GainInputs {
+            left_ok: false,
+            right_ok: true,
+            left_safe: false,
+            right_safe: true,
+            left_benefit: 2.0,
+            right_benefit: 0.0,
+        });
+        assert_eq!(
+            right_open_left_blocked,
+            GainChoice::NoTarget(GainNoTargetReason::DirNotAllowed)
+        );
+    }
+
+    /// 两侧方向都不可用 → 无目标，原因「两侧皆封」。
+    #[test]
+    fn gain_choice_reports_both_directions_blocked_when_neither_side_is_legal() {
+        let blocked = classify_gain_target(GainInputs {
+            left_ok: false,
+            right_ok: false,
+            left_safe: false,
+            right_safe: false,
+            left_benefit: 3.0,
+            right_benefit: 3.0,
+        });
+        assert_eq!(
+            blocked,
+            GainChoice::NoTarget(GainNoTargetReason::BothBlocked)
+        );
+    }
+
+    /// 可用的一侧正好就是有意愿的一侧 → 有目标，侧向按该侧给出。
+    #[test]
+    fn gain_choice_picks_the_sole_legal_side_when_it_is_also_willing() {
+        let only_left = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: false,
+            left_safe: true,
+            right_safe: false,
+            left_benefit: 1.0,
+            right_benefit: 0.0,
+        });
+        assert_eq!(only_left, GainChoice::Side(-1));
+
+        let only_right = classify_gain_target(GainInputs {
+            left_ok: false,
+            right_ok: true,
+            left_safe: false,
+            right_safe: true,
+            left_benefit: 0.0,
+            right_benefit: 1.0,
+        });
+        assert_eq!(only_right, GainChoice::Side(1));
     }
 }

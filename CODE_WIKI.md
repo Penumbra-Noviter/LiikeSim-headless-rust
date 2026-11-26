@@ -52,8 +52,8 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/main.rs` | 67 |
 | `src/network.rs` | 603 |
 | `src/server.rs` | 324 |
-| `src/sim.rs` | 2395 |
-| **合计** | **3511** |
+| `src/sim.rs` | 2646 |
+| **合计** | **3762** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -360,7 +360,7 @@ sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
 
 ```powershell
 cargo build --release                 # 必须干净（无 error）
-cargo test --release                  # 4/4 通过
+cargo test --release                  # 9/9 通过
 ```
 
 ### 机械标记：测试清单
@@ -369,16 +369,24 @@ cargo test --release                  # 4/4 通过
 | 测试 | 位置 |
 |---|---|
 | `decodes_base64_and_parses_roads` | `src/network.rs:599` |
-| `connector_position_extrapolates_upstream` | `src/sim.rs:2369` |
-| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:2379` |
-| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:2388` |
+| `connector_position_extrapolates_upstream` | `src/sim.rs:2478` |
+| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:2488` |
+| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:2497` |
+| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:2511` |
+| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:2537` |
+| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:2575` |
+| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:2607` |
+| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:2624` |
 
-共 **4** 个测试，分布在 `src/network.rs`, `src/sim.rs`。
+共 **9** 个测试，分布在 `src/network.rs`, `src/sim.rs`。
 <!-- doc_sync:end -->
 
-现有 4 个测试**全是几何/解析**（1 个在 `network.rs`，3 个在 `sim.rs` 的 `mod tests`
-但同样只测 `interpolate`/`extrapolate_back` 这类纯几何函数）——**物理内核（跟驰/换道/zipper/
-需求）尚无单元测试**，其正确性目前靠「默认构建逐字节可复现 + 两侧轨迹对拍」保障，
+现有 9 个测试全部是**纯函数**测试，无一构造仿真状态：前 4 个是几何/解析
+（1 个在 `network.rs`，3 个在 `sim.rs` 的 `mod tests`，只测 `interpolate`/`extrapolate_back`
+这类纯几何函数），后 5 个测换道增益分支的目标分类器 `classify_gain_target`
+（输入布尔量/增益 → 期望的侧向或「无目标原因」枚举）。
+**物理内核（跟驰/zipper/需求/换道执行）仍无单元测试**——它依赖车道占用索引与步骤时序，
+无法在不构造仿真的前提下断言，其正确性靠「默认构建逐字节可复现 + 两侧轨迹对拍」保障，
 见 PROJECT_REFERENCE「验收基线」。补测试的候选方向登记在 `TECH_DEBT.md` TD-03。
 
 ### 主入口冒烟（不做端到端时的最快验证）
@@ -412,5 +420,10 @@ python scripts/doc_sync.py --write    # 重算并写回机械标记
   `[spawn] peak_deferred=... per_road=...`（口径见 §8.4）。
 - `SimStats` 全部字段（`veh_steps`、`mandatory_slow`、`zip_slow`、`lookahead_lead`、`free`、
   `dual_occupy`、`conn_blocked`、`lc_yield`、`lc_will_left/right`、`lc_left/right_unsafe`、
-  `lc_start_left/right`、`lc_no_target`）都是**每步计数累计**，用于定位瓶颈而非语义。
+  `lc_start_left/right`、`lc_no_target`、`lc_try_mand/gain`、`lc_nt_mand/gain`、
+  `lc_nt_mand_unsafe`、`lc_nt_both_blocked`、`lc_nt_dir_not_allowed`）都是**每步计数累计**，
+  用于定位瓶颈而非语义。
+- `lc_no_target` 的拆分口径（`lc_try_*` = 进入目标选择的车辆步数，`lc_nt_*` = 其中返回「无目标」的车辆步数）：
+  `lc_nt_mand + lc_nt_gain == lc_no_target`；`lc_nt_both_blocked + lc_nt_dir_not_allowed == lc_nt_gain`。
+  后两者的划界由纯函数 `classify_gain_target` 唯一给出（「两侧方向都不可用」vs「意愿侧方向不可用」）。
 - 跑着 `liikesim-rs.exe` 时 `cargo build` 会因 exe 占用失败 → 先 `Stop-Process`。
