@@ -457,6 +457,21 @@ pub struct SimStats {
     /// 只在 `lane_change_decisions` 这一处计数（不在礼让减速与安全目标探测处计数）。
     /// 只有 `LS_LC_LINE_BOUND=1` 时才可能非零；开关关闭（默认）时恒为 0。
     pub lc_line_bound_hit: u64,
+    /// 逃逸规则（`isWillingToChangeLane:187-191`）把「增益未达阈值、本不愿换道」的车
+    /// 抬成愿意换道的车辆步数。
+    ///
+    /// 只有 `LS_LC_ACCEL_ESCAPE=1` 时才可能非零；开关关闭（默认）时恒为 0。
+    pub lc_esc_will: u64,
+    /// 逃逸规则（`getTargetLane:564-574`）选定的目标车道**实际发起**换道的车辆步数。
+    ///
+    /// 口径与 `lc_start_*` 一致：过了执行闸门与概率闸门才计。开关关闭时恒为 0。
+    pub lc_esc_start: u64,
+    /// 逃逸规则选定的目标车道被**执行闸门**（`is_safe_to_change`，源码 `changeLane:87`）
+    /// 否决的车辆步数。
+    ///
+    /// `lc_esc_unsafe / (lc_esc_start + lc_esc_unsafe)` 是 `DEV_LOG.md` T-001f 的前置判据
+    /// （逃逸是否空转）。开关关闭时恒为 0。
+    pub lc_esc_unsafe: u64,
 }
 
 /// 需求层诊断：注入成败与顺延积压（只影响诊断输出，不改变仿真语义）。
@@ -588,6 +603,13 @@ pub struct Simulator {
     /// 获得了源码里没有的换道许可。先实测触发量再决定是否入默认（共识 §4 阶段 3 +
     /// 用户拍板 Q2「默认关，先测」）。命中次数见 `SimStats::lc_line_bound_hit`。
     pub lc_line_bound: bool,
+    /// 逃离被占用加速车道：相邻车道是加速车道且有车时，无条件想换到该加速车道的**另一侧**
+    /// （源码 `getTargetLane:564-574` 的目标车道 + `isWillingToChangeLane:187-191` 的意愿触发）。
+    ///
+    /// 默认关：这是 T-001 批唯一有真实轨迹位移的机制，而 `lane_changes` 验收带余量仅 0.013%。
+    /// 规则本身**不做安全判定**（只看「那边是加速车道且非空」），安全性交给执行闸门一票否决；
+    /// 是否入默认由 `DEV_LOG.md` T-001f 节的前置判据 + 7 项验收决定。
+    pub lc_accel_escape: bool,
 }
 
 /// 一个合流点（多条进口车道汇入同一目标车道）
@@ -813,6 +835,31 @@ fn lane_change_allowance(
     }
 }
 
+// ---- 逃离被占用加速车道（S4：逃往哪一侧的唯一实现点）-------------------------
+
+/// 逃逸规则「逃往哪一侧」——只吃两个布尔量，**不含任何仿真状态**。
+///
+/// **源码依据**（`LC2013ModelImpl`，两处判定共用同一个条件
+/// `lane != null && lane.isAcceleration() && !lane.getVehicleDtos().isEmpty()`，判定顺序也一致）：
+/// - 意愿触发 `isWillingToChangeLane:187-191`：命中即 `willing = true`、`mandatory = false`；
+/// - 目标车道 `getTargetLane:564-574`：**先看左邻**加速车道（有车 → 逃往右邻 `rightLane`），
+///   再看右邻（有车 → 逃往左邻 `leftLane`）。两处都是命中即 `return`，因此两侧都是
+///   「有车的加速车道」时**左邻优先**（右邻分支根本不会进入）。
+///
+/// 本函数只回答「逃往哪一侧」：`+1` = 右邻、`-1` = 左邻、`None` = 规则不触发。
+/// **不做任何安全判定**，也不判「要逃往的那一侧方向是否可用」——
+/// 源码这条分支里没有 `isSafeForTargetLane`（安全性在 `changeLane:87` 的闸门），
+/// 而方向可用性由调用点用 `left_ok` / `right_ok`（S3 单点）给出，不在这里复制。
+fn accel_escape_side(left_accel_occupied: bool, right_accel_occupied: bool) -> Option<i32> {
+    if left_accel_occupied {
+        return Some(1);
+    }
+    if right_accel_occupied {
+        return Some(-1);
+    }
+    None
+}
+
 impl Simulator {
     pub fn new(net: Network, dt: f64) -> Self {
         let merges = build_merge_points(&net);
@@ -879,6 +926,7 @@ impl Simulator {
             lc_prob_source: std::env::var("LS_LC_PROB").is_ok(),
             lc_reset_gain: std::env::var("LS_LC_RESET_GAIN").is_ok(),
             lc_line_bound: std::env::var("LS_LC_LINE_BOUND").is_ok(),
+            lc_accel_escape: std::env::var("LS_LC_ACCEL_ESCAPE").is_ok(),
         };
         sim.rebuild_demands();
         sim.build_vsl_zone();
@@ -1680,6 +1728,9 @@ impl Simulator {
         self.stats.lc_nt_both_blocked += stats_delta.lc_nt_both_blocked;
         self.stats.lc_nt_dir_not_allowed += stats_delta.lc_nt_dir_not_allowed;
         self.stats.lc_line_bound_hit += stats_delta.lc_line_bound_hit;
+        self.stats.lc_esc_will += stats_delta.lc_esc_will;
+        self.stats.lc_esc_start += stats_delta.lc_esc_start;
+        self.stats.lc_esc_unsafe += stats_delta.lc_esc_unsafe;
 
         // 4) 应用位移（路段相位 / 连接器相位分开推进）
         //
@@ -2050,6 +2101,25 @@ impl Simulator {
             let left_ok = allow.left_ok;
             let right_ok = allow.right_ok;
 
+            // --- 逃离被占用加速车道（源码 `getTargetLane:564-574` / `isWillingToChangeLane:187-191`）---
+            // 相邻车道是加速车道且有车 → 无条件想换到该加速车道的另一侧，**不做安全判定**。
+            //
+            // **规则位置**：源码里这条分支位于「受阻/加速车道」（→ 本实现的 `mandatory`）之后，
+            // 故强制换道优先于逃逸。`(edge3, lane3)` 自身是加速车道（mandatory）、它右侧也没有
+            // 邻车道，因此不会走逃逸路径；本路网命中的是 `(edge3, lane2)`：右邻 lane3 是加速
+            // 车道且有车 → 目标 lane1。插错顺序会让 `(edge3, lane3)` 也走逃逸路径。
+            //
+            // 两侧「是加速车道且有车」的判定与判定顺序都委托纯函数 `accel_escape_side`
+            // （源码条件 `lane != null && lane.isAcceleration() && !getVehicleDtos().isEmpty()`，
+            // 确定性占用口径复用 `count_lane`）。
+            let escape_side: Option<i32> = if self.lc_accel_escape && !mandatory {
+                let occupied_accel =
+                    |adj: i32| road.lane(adj).is_some_and(|l| l.acceleration) && self.count_lane(v.edge, adj, index) > 0;
+                accel_escape_side(occupied_accel(v.lane - 1), occupied_accel(v.lane + 1))
+            } else {
+                None
+            };
+
             // --- 意愿（LC2013 增益累积器）---
             let mut willing = mandatory;
             let mut left_benefit = 0.0;
@@ -2096,6 +2166,13 @@ impl Simulator {
                 if right_benefit > LC_CHANGE_RIGHT_THRESHOLD {
                     stats_delta.lc_will_right += 1;
                 }
+                // 源码 `isWillingToChangeLane:187-191`：相邻加速车道有车 → 无条件 willing
+                // （并置 `mandatory = false`，本处已在非强制分支内）。这条触发在源码里属于
+                // **意愿判定**而不属于目标车道选择，必须在这里复刻——否则逃逸规则永远不会被触发。
+                if escape_side.is_some() && !willing {
+                    willing = true;
+                    stats_delta.lc_esc_will += 1;
+                }
             }
             if let Some(veh) = self.vehicles.get_mut(id) {
                 veh.willing = willing;
@@ -2117,6 +2194,8 @@ impl Simulator {
             // 源码 `getTargetLane` 返回车道后，由 `changeLane:87` 的闸门一票否决。
             // 于是「候选不安全」不再被错记为「无目标」，而是落到下方安全性段的
             // `lc_left_unsafe` / `lc_right_unsafe`。
+            // 逃逸规则选定的目标车道标记：下方执行闸门与发起处据此归因 `lc_esc_*`。
+            let mut from_escape = false;
             let target: Option<i32> = if mandatory {
                 stats_delta.lc_try_mand += 1;
                 let picked = self.pick_mandatory_target(&v, left_ok, right_ok, index);
@@ -2128,18 +2207,37 @@ impl Simulator {
                 picked
             } else {
                 stats_delta.lc_try_gain += 1;
-                match self.pick_gain_target(&v, left_ok, right_ok, left_benefit, right_benefit, index) {
-                    GainChoice::Side(offset) => Some(v.lane + offset),
-                    GainChoice::NoTarget(reason) => {
-                        stats_delta.lc_nt_gain += 1;
-                        match reason {
-                            GainNoTargetReason::BothBlocked => stats_delta.lc_nt_both_blocked += 1,
-                            GainNoTargetReason::DirNotAllowed => {
-                                stats_delta.lc_nt_dir_not_allowed += 1;
-                            }
+                match escape_side {
+                    // 源码 `getTargetLane:564-574`：逃逸分支位于「受阻/加速车道」之后、
+                    // 增益比较之前。条件里只保留「逃往的那一侧方向可用」
+                    // （源码 `isAllow*LaneChange && !is*LaneObstructed && isVehicleTypeAllowed* && is*LaneRight`；
+                    // 本路网后三项恒真 → 退化为 S3 给出的方向可用性），**不做安全判定**。
+                    Some(side) => {
+                        let dir_ok = if side < 0 { left_ok } else { right_ok };
+                        if dir_ok {
+                            from_escape = true;
+                            Some(v.lane + side)
+                        } else {
+                            // 与增益分支同样记账，保持公开恒等式 `lc_no_target == lc_nt_mand + lc_nt_gain`：
+                            // 「逃往的那一侧方向不可用」归 `DirNotAllowed`（本路网不可达，见 DEV_LOG）。
+                            stats_delta.lc_nt_gain += 1;
+                            stats_delta.lc_nt_dir_not_allowed += 1;
+                            None
                         }
-                        None
                     }
+                    None => match self.pick_gain_target(&v, left_ok, right_ok, left_benefit, right_benefit, index) {
+                        GainChoice::Side(offset) => Some(v.lane + offset),
+                        GainChoice::NoTarget(reason) => {
+                            stats_delta.lc_nt_gain += 1;
+                            match reason {
+                                GainNoTargetReason::BothBlocked => stats_delta.lc_nt_both_blocked += 1,
+                                GainNoTargetReason::DirNotAllowed => {
+                                    stats_delta.lc_nt_dir_not_allowed += 1;
+                                }
+                            }
+                            None
+                        }
+                    },
                 }
             };
             let Some(target) = target else {
@@ -2155,6 +2253,9 @@ impl Simulator {
             // 强制分支也不再在 `pick_mandatory_target` 里预筛（T-001c），
             // 于是「强制换道但目标车道间隙不够」计为不安全，而不是无目标。
             if !self.is_safe_to_change(&v, v.edge, target, index) {
+                if from_escape {
+                    stats_delta.lc_esc_unsafe += 1;
+                }
                 if target < v.lane {
                     stats_delta.lc_left_unsafe += 1;
                 } else {
@@ -2182,6 +2283,9 @@ impl Simulator {
                 stats_delta.lc_start_left += 1;
             } else {
                 stats_delta.lc_start_right += 1;
+            }
+            if from_escape {
+                stats_delta.lc_esc_start += 1;
             }
         }
         stats_delta
@@ -2980,5 +3084,39 @@ mod tests {
         let lane = lane_with(&[], &[]);
         let allow = lane_change_allowance(1, 1, &lane, 10.0, None);
         assert_eq!((allow.left_ok, allow.right_ok), (false, false));
+    }
+
+    // ---------------- 逃离被占用加速车道（S4：逃往哪一侧的唯一实现点） ----------------
+    //
+    // 期望值手算自源码两条同条件判定：`isWillingToChangeLane:187-191`（意愿）与
+    // `getTargetLane:564-574`（目标车道）都先看左邻加速车道、再看右邻，且都是一命中就
+    // `return` —— 所以两侧都是「有车的加速车道」时左邻优先，逃往右侧。
+    // 断言只看「逃往哪一侧」这个外部可观察结果，不重算实现表达式。
+
+    /// 右邻是「有车的加速车道」→ 逃往**左**（本路网 `(edge3, lane2)` 的形态：
+    /// 右邻 lane3 是加速车道且有车 → 目标 lane1）。
+    #[test]
+    fn accel_escape_moves_away_from_occupied_right_acceleration_lane() {
+        assert_eq!(accel_escape_side(false, true), Some(-1));
+    }
+
+    /// 左邻是「有车的加速车道」→ 逃往**右**。
+    #[test]
+    fn accel_escape_moves_away_from_occupied_left_acceleration_lane() {
+        assert_eq!(accel_escape_side(true, false), Some(1));
+    }
+
+    /// 两侧都是「有车的加速车道」→ **左邻优先**（源码先判左邻并 `return`），逃往右侧。
+    ///
+    /// 这条锁住判定顺序：若实现改成「右邻优先」或「按车辆数挑」，此处即红。
+    #[test]
+    fn accel_escape_checks_left_neighbour_first_when_both_sides_occupied() {
+        assert_eq!(accel_escape_side(true, true), Some(1));
+    }
+
+    /// 相邻车道都不是「有车的加速车道」→ 不逃逸（规则不触发）。
+    #[test]
+    fn accel_escape_does_not_trigger_without_occupied_acceleration_lane() {
+        assert_eq!(accel_escape_side(false, false), None);
     }
 }
