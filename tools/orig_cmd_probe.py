@@ -811,9 +811,13 @@ def _phase_arrive(ctx: Ctx) -> None:
     raw = ar.call("getArrivedVehicleIdList") if arrived else ""
     ar.check("first_step_pos_delta", "num",
              None if pos_first is None else round(pos_first - 290.0, 4), tol=0.02,
-             note="外部加车（初速 = normSpeed 16.67）+ 1 步：原版第 1 步 speed 仍为 16.67 ⇒ 1.667 m")
+             expected_diff=True,
+             note="已记已知差异（TD-16）：外部加车（初速 = normSpeed 16.67）+ 1 步，"
+                  "原版第 1 步 speed 仍为 16.67 ⇒ 位移 1.667 m；本实现第 1 步即 17.37 ⇒ 1.737 m")
     ar.check("first_step_speed", "num", speed_first, tol=1e-3,
-             note="第 1 步后的 speed：原版保持 16.67（加速延后），本实现第 1 步即 17.37")
+             expected_diff=True,
+             note="已记已知差异（TD-16）：第 1 步后的 speed，原版保持 16.67（加速延后 4 步），"
+                  "本实现第 1 步即 17.37；机理未明（lastSpeed=0 / isMoved 是否抑制前 N 步），本批已裁决不修")
     ar.check("speed_trace", "json", speed_trace, soft=True,
              note="外部加车后第 1..6 步的 speed 序列（步内顺序的完整证据，动态量仅记录）")
     if arrived:

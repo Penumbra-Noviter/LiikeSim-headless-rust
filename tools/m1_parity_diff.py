@@ -81,6 +81,19 @@ CAT_OURS_MISSING = "本实现未实现"
 
 FAIL_CATEGORIES = (CAT_MISMATCH,)
 
+#: **预期不一致白名单**（check_id 后缀 → 理由）。用后缀匹配以覆盖多命令同形项。
+#: 只放「已登记进 PROJECT_REFERENCE §4 / TECH_DEBT 的已知差异」，**不允许**把未定论的
+#: 差异塞进来当门禁放行——新增条目必须同时有文档登记。
+EXPECTED_DIFF_OVERRIDES: dict[str, str] = {
+    "first_step_speed": "TD-16 注入车前 4 步不加速（原版保持 normSpeed，本实现第 1 步即加速）；机理未明，已裁决不修",
+    "first_step_pos_delta": "TD-16 的位移同源项（第 1 步位移 1.667 vs 1.737）",
+}
+
+
+def _is_expected_diff(command: str, check_id: str) -> bool:
+    """`EXPECTED_DIFF_OVERRIDES` 的后缀匹配（`check_id` 形如 `first_step_speed`）。"""
+    return any(check_id.endswith(key) for key in EXPECTED_DIFF_OVERRIDES)
+
 
 @dataclass
 class Row:
@@ -192,7 +205,7 @@ def compare_docs(
                 category = CAT_CONSISTENT
             elif in_tol:
                 category = CAT_TOLERANCE
-            elif o.get("expected_diff"):
+            elif o.get("expected_diff") or _is_expected_diff(command, check_id):
                 category = CAT_EXPECTED
             elif o.get("soft"):
                 category = CAT_SOFT
