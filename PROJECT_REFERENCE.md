@@ -418,3 +418,12 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 | 训练程序 | `...\训练程序\main.py`，用 `D:\Desktop\ai-course\venv38\Scripts\python.exe` |
 | 基准轨迹（**勿删**） | `runs/orig_sock_highM/`、`runs/orig_dist/`、`runs/r5/base.csv`、`runs/r5/final.csv` |
 | 交接文档目录 | `D:\Desktop\Craft\handoff` |
+
+## 8. 外部调研的落点
+
+外部生态调研（「Rust 里有没有对标物、能借鉴什么」）**不属本项目事实**，独立成文：
+
+- `research/rust-traffic-sim-landscape-2026-11.md`（2026-11-27 核实）
+
+该文件只承载**外部项目的能力与许可**，会随生态变化过期；
+本文件只承载**本项目自己的**验收状态、标定取舍、已知差异与决策记录。
