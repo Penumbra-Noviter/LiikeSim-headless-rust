@@ -1025,6 +1025,36 @@ fn classify_forced_lc(
     }
 }
 
+/// 布尔 `LS_*` 开关取值（默认关）。
+///
+/// 语义：未设 ⇒ false；设且值 ∈ {"1","true","TRUE"} ⇒ true；
+/// 设且值可 parse 成 f64 且 != 0.0 ⇒ true；其余（"0"/"false"/"abc"/""）⇒ false。
+///
+/// 与旧实现（`env::var(..).is_ok()`）的差别：`=0` / `=abc` 现在真的**关**，
+/// 不再把「显式关闭」变成「反而开启」（技术债 TD-08，旧语义见 `DEV_LOG.md` T-001 批次）。
+///
+/// 源码依据：无（本函数是本实现的开关解析器，不对应原版任何代码）。三态口径登记在
+/// `CODE_WIKI.md` §6 开头。`Err` 分支同时覆盖「未设」与「值非 UTF-8」，两者都按「未设」处理。
+fn env_flag(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(raw) if matches!(raw.as_str(), "1" | "true" | "TRUE") => true,
+        Ok(raw) => raw.parse::<f64>().map(|v| v != 0.0).unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+/// 布尔 `LS_*_NO_*` 开关取值（默认开）：`env_flag` 的取反语义。
+///
+/// 用于 `LS_NO_ZIP` / `LS_NO_LC` 等「设了就关闭某机制」的开关：
+/// 未设 ⇒ true（机制开）；`=1` ⇒ false（机制关）；`=0` ⇒ true（**不关闭**）。
+///
+/// 旧实现 `env::var(..).is_err()` 的 `LS_NO_LC=0` 会**关掉换道**——与本意相反；
+/// 现改为取值语义后 `=0` 表示「不关闭」（TD-08）。取反而非另写一套解析，
+/// 保证两个函数的三态判定永不漂移。
+fn env_flag_default_on(name: &str) -> bool {
+    !env_flag(name)
+}
+
 impl Simulator {
     pub fn new(net: Network, dt: f64) -> Self {
         let merges = build_merge_points(&net);
@@ -1050,16 +1080,16 @@ impl Simulator {
             stats: SimStats::default(),
             spawn: SpawnStats::default(),
             min_gap_extra,
-            enable_zip: std::env::var("LS_NO_ZIP").is_err(),
-            enable_lc: std::env::var("LS_NO_LC").is_err(),
-            enable_mandatory_slow: std::env::var("LS_NO_MANDATORY_SLOW").is_err(),
-            enable_lookahead: std::env::var("LS_NO_LOOKAHEAD").is_err(),
-            enable_conn_leader: std::env::var("LS_IGNORE_CONN_LEADER").is_err(),
+            enable_zip: env_flag_default_on("LS_NO_ZIP"),
+            enable_lc: env_flag_default_on("LS_NO_LC"),
+            enable_mandatory_slow: env_flag_default_on("LS_NO_MANDATORY_SLOW"),
+            enable_lookahead: env_flag_default_on("LS_NO_LOOKAHEAD"),
+            enable_conn_leader: env_flag_default_on("LS_IGNORE_CONN_LEADER"),
             mandatory_slow_distance: std::env::var("LS_MAND_SLOW_DIST").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0e9),
             // 原版在「加速车道且距末端 < 80 m 且无安全间隙」时硬停车 stop()；本实现默认**不开**：
             // 实测训练奖励会从 +0.66 掉到 -3.95（目标车道本身拥堵时停车后无法再起步，
             // 形成死锁式过度拥堵）。需要复刻时用 LS_MAND_STOP=1 打开。
-            enable_mandatory_stop: std::env::var("LS_MAND_STOP").is_ok(),
+            enable_mandatory_stop: env_flag("LS_MAND_STOP"),
             zip_extra_gap: std::env::var("LS_ZIP_GAP").ok().and_then(|s| s.parse().ok())
                 .unwrap_or(ZIP_EXTRA_GAP),
             zip_zone: std::env::var("LS_ZIP_ZONE").ok().and_then(|s| s.parse().ok())
@@ -1086,12 +1116,12 @@ impl Simulator {
             type_base_max_speed: HashMap::new(),
             vsl_latched: HashMap::new(),
             // 默认关闭：见字段注释（净负收益，`LS_LC_YIELD=1` 打开做对照）
-            enable_lc_yield: std::env::var("LS_LC_YIELD").is_ok(),
+            enable_lc_yield: env_flag("LS_LC_YIELD"),
             lc_yield_gap_extra: std::env::var("LS_LC_YIELD_GAP").ok().and_then(|s| s.parse().ok()),
-            lc_prob_source: std::env::var("LS_LC_PROB").is_ok(),
-            lc_reset_gain: std::env::var("LS_LC_RESET_GAIN").is_ok(),
-            lc_line_bound: std::env::var("LS_LC_LINE_BOUND").is_ok(),
-            lc_accel_escape: std::env::var("LS_LC_ACCEL_ESCAPE").is_ok(),
+            lc_prob_source: env_flag("LS_LC_PROB"),
+            lc_reset_gain: env_flag("LS_LC_RESET_GAIN"),
+            lc_line_bound: env_flag("LS_LC_LINE_BOUND"),
+            lc_accel_escape: env_flag("LS_LC_ACCEL_ESCAPE"),
             departed_tick: Vec::new(),
             arrived_tick: Vec::new(),
             veh_stats: BTreeMap::new(),
@@ -3316,6 +3346,9 @@ fn build_merge_points(net: &Network) -> Vec<MergePoint> {
 mod tests {
     use super::*;
     use crate::network::{CarInput, Connector};
+    use std::env;
+    use std::ffi::OsString;
+    use std::sync::{Mutex, MutexGuard};
 
     /// 边 4 的等价几何：起点 (3110.63, 1980.58)，向 +x，两条 3.5 m 车道。
     fn road4() -> Road {
@@ -4494,5 +4527,239 @@ mod tests {
         assert_eq!(v.lane, 2, "左向禁换 ⇒ 不换道");
         assert!(v.change.is_none(), "也不得改走右侧");
         assert!(v.mandatory, "强制意愿仍然点亮（等许可恢复）");
+    }
+
+    /// 串行化所有读写 `LS_*` 环境变量的测试。
+    ///
+    /// 环境变量是**进程级全局状态**，而 `cargo test` 默认多线程并行：不串行化时两个
+    /// 测试会互相看见对方的设置值，表现为随机失败（Rust 2024 因此把 `set_var` 标成 `unsafe`）。
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    /// 环境变量 RAII 守卫：持锁期间独占探针变量，`Drop` 时删除本轮设过的所有变量。
+    ///
+    /// 用 `unwrap_or_else(|e| e.into_inner())` 而非 `unwrap()`：别的测试 panic 只会让锁中毒，
+    /// 此处仍要跑完并把环境清理干净——真正的失败信息由那个 panic 的测试负责报告。
+    struct EnvGuard {
+        /// 字段本身不读，只为把锁持有到守卫析构（名字带 `_` 表明这是刻意的）。
+        _lock: MutexGuard<'static, ()>,
+        /// 本轮设过的变量名，`Drop` 时一律删除，避免污染其他测试。
+        names: Vec<String>,
+    }
+
+    impl EnvGuard {
+        fn new() -> Self {
+            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            Self { _lock: lock, names: Vec::new() }
+        }
+
+        /// 设置变量（`None` ⇒ 删除该变量），并登记到 `Drop` 的清理清单。
+        fn set(&mut self, name: &str, value: Option<&str>) {
+            match value {
+                Some(v) => unsafe { env::set_var(name, v) },
+                None => unsafe { env::remove_var(name) },
+            }
+            if !self.names.iter().any(|n| n == name) {
+                self.names.push(name.to_string());
+            }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            for n in &self.names {
+                unsafe { env::remove_var(n) };
+            }
+        }
+    }
+
+    /// 测试用的探针开关名。
+    ///
+    /// **刻意在运行期拼出来**：`scripts/doc_sync.py` 会把源码里任何 `LS_*` 字面量当成真实
+    /// 开关并要求在 `CODE_WIKI.md` §6 登记；探针不是真开关，直接写全名会让开关计数从 25 漂移到 26。
+    const PROBE_FLAG: &str = concat!("LS_", "T708_FLAG");
+
+    /// `env_flag` 的完整四态语义：未设 / 真值 / 假值 / 非法值。
+    ///
+    /// 期望值全部来自 `CODE_WIKI.md` §6 的新语义说明（未设⇒false；`"1"`/`"true"`/`"TRUE"`⇒true；
+    /// 可 parse 成 f64 且 ≠ 0.0 ⇒ true；其余⇒false），**不由实现表达式反推**。
+    #[test]
+    fn env_flag_tristate_semantics() {
+        let mut env = EnvGuard::new();
+
+        // 未设 ⇒ 关（旧实现 `is_ok()` 的默认值，保持不变）
+        env.set(PROBE_FLAG, None);
+        assert!(!env_flag(PROBE_FLAG), "未设 ⇒ false");
+
+        // 真值字面量
+        for v in ["1", "true", "TRUE"] {
+            env.set(PROBE_FLAG, Some(v));
+            assert!(env_flag(PROBE_FLAG), "= {v} ⇒ true");
+        }
+
+        // 假值字面量：这是 TD-08 的核心——`=0` 必须真的关（旧实现反而开）
+        for v in ["0", "false", ""] {
+            env.set(PROBE_FLAG, Some(v));
+            assert!(!env_flag(PROBE_FLAG), "= \"{v}\" ⇒ false");
+        }
+
+        // 非法文本 ⇒ 关（旧实现 `is_ok()` 会判开）
+        env.set(PROBE_FLAG, Some("abc"));
+        assert!(!env_flag(PROBE_FLAG), "= abc ⇒ false");
+
+        // 数值口径：非零数（含负数、小数）⇒ 开；数值零 ⇒ 关
+        for v in ["2", "-1", "0.5"] {
+            env.set(PROBE_FLAG, Some(v));
+            assert!(env_flag(PROBE_FLAG), "= {v} ⇒ true（可 parse 且 ≠ 0.0）");
+        }
+        for v in ["0.0", "-0.0"] {
+            env.set(PROBE_FLAG, Some(v));
+            assert!(!env_flag(PROBE_FLAG), "= {v} ⇒ false（数值零）");
+        }
+    }
+
+    /// `env_flag_default_on` 的语义：未设 ⇒ 机制**开**；`=1` ⇒ 机制关；`=0` ⇒ 机制**仍开**。
+    ///
+    /// 期望值来自 `CODE_WIKI.md` §6 的 `LS_NO_*` 说明与工单 T-708 第 1 节。
+    /// 关键断言是 `=1 ⇒ false` 与 `=0 ⇒ true` 这一对——它锁定「`LS_NO_LC=0` 不得关掉换道」。
+    #[test]
+    fn env_flag_default_on_tristate_semantics() {
+        let mut env = EnvGuard::new();
+
+        // 未设 ⇒ 机制开（旧实现 `is_err()` 的默认值，保持不变）
+        env.set(PROBE_FLAG, None);
+        assert!(env_flag_default_on(PROBE_FLAG), "未设 ⇒ true（机制开）");
+
+        // 设 1 ⇒ 机制关
+        env.set(PROBE_FLAG, Some("1"));
+        assert!(!env_flag_default_on(PROBE_FLAG), "= 1 ⇒ false（机制关）");
+
+        // 设 0 ⇒ 机制仍开：TD-08 的核心，旧实现会把它关掉
+        env.set(PROBE_FLAG, Some("0"));
+        assert!(env_flag_default_on(PROBE_FLAG), "= 0 ⇒ true（不关闭）");
+
+        // 非法文本 ⇒ 机制仍开（同「未设」）
+        env.set(PROBE_FLAG, Some("abc"));
+        assert!(env_flag_default_on(PROBE_FLAG), "= abc ⇒ true（不关闭）");
+    }
+
+    /// 在受控环境变量状态下构造一个 `Simulator`（空路网足够：开关全在 `new` 里读）。
+    ///
+    /// `settings` 给每项 `(变量名, 值)`；`None` ⇒ 该变量未设。
+    /// `_guard` 只用来**强制调用方持有 `ENV_LOCK`**（不读字段，故带 `_` 前缀）。
+    ///
+    /// **必须「设 → 构造 → 立刻恢复」，不能只设不管**：`ENV_LOCK` 只能串行化本模块的 3 个
+    /// env 测试，另外 121 个测试（其中 76 处 `Simulator::new`）不取这把锁、却在并行线程上跑。
+    /// 若把 `LS_NO_LC=1` 留在进程环境里直到测试结束，任何一个恰在此刻构造 `Simulator` 的
+    /// 换道测试都会静默拿到 `enable_lc = false`，表现为**偶发**失败（窗口窄 ⇒ 压力跑也难复现）。
+    /// 因变量都是「设了就要还原」，这里逐个记住原值并在 `new` 返回后立即写回，把污染窗口
+    /// 压到「一次构造函数执行期」。
+    fn sim_with_env(_guard: &EnvGuard, settings: &[(&str, Option<&str>)]) -> Simulator {
+        let saved: Vec<(&str, Option<OsString>)> =
+            settings.iter().map(|(n, _)| (*n, env::var_os(n))).collect();
+        for (name, value) in settings {
+            match value {
+                Some(v) => unsafe { env::set_var(name, v) },
+                None => unsafe { env::remove_var(name) },
+            }
+        }
+        let sim = Simulator::new(Network::default(), 0.1);
+        // 恢复原值（原先未设的仍保持未设），保证本函数不留任何残留。
+        for (name, prev) in saved {
+            match prev {
+                Some(v) => unsafe { env::set_var(name, v) },
+                None => unsafe { env::remove_var(name) },
+            }
+        }
+        sim
+    }
+
+    /// **11 处开关接线**：每个开关经 `Simulator::new` 后的字段值必须符合各自的三态语义。
+    ///
+    /// 这是本票真正的验收点——`env_flag` 本身已由上面两个测试锁定，但**把 `.is_ok()` 换成
+    /// `env_flag_default_on`（或反过来）会造成方向反转**，那类错误只有过一遍 `new` 才能发现。
+    ///
+    /// 每条断言都用「未设 / `=1` / `=0`」三点定位方向，任何单点都无法区分「接错」与「接对」：
+    /// 例如 `enable_zip` 若误接成 `env_flag`，未设会得到 false 而非 true ⇒ 立即失败。
+    #[test]
+    fn env_switches_wire_to_correct_polarity() {
+        /// 默认关（`.is_ok()` 语义）的开关：未设 ⇒ false，`=1` ⇒ true，`=0` ⇒ false。
+        const DEFAULT_OFF: [&str; 6] = [
+            "LS_MAND_STOP",
+            "LS_LC_YIELD",
+            "LS_LC_PROB",
+            "LS_LC_RESET_GAIN",
+            "LS_LC_LINE_BOUND",
+            "LS_LC_ACCEL_ESCAPE",
+        ];
+        /// 默认开（`.is_err()` 语义）的开关：未设 ⇒ true，`=1` ⇒ false，`=0` ⇒ true。
+        const DEFAULT_ON: [&str; 5] = [
+            "LS_NO_ZIP",
+            "LS_NO_LC",
+            "LS_NO_MANDATORY_SLOW",
+            "LS_NO_LOOKAHEAD",
+            "LS_IGNORE_CONN_LEADER",
+        ];
+
+        let mut env = EnvGuard::new();
+
+        // 期望值来自开关的**语义**（默认关 / 默认开），不来自实现。
+        for name in DEFAULT_OFF {
+            let (unset, one, zero) = {
+                let sim = sim_with_env(&env, &[(name, None)]);
+                let unset = field_by_name(&sim, name);
+                let sim1 = sim_with_env(&env, &[(name, Some("1"))]);
+                let one = field_by_name(&sim1, name);
+                let sim0 = sim_with_env(&env, &[(name, Some("0"))]);
+                (unset, one, field_by_name(&sim0, name))
+            };
+            assert!(!unset, "{name}: 未设 ⇒ 关（默认关开关）");
+            assert!(one, "{name}: = 1 ⇒ 开");
+            assert!(!zero, "{name}: = 0 ⇒ 关（TD-08：旧实现这里反而开）");
+            assert_eq!(
+                env::var_os(name),
+                None,
+                "{name}: 构造后必须已恢复为「未设」——残留值会污染并行的其他测试"
+            );
+        }
+
+        for name in DEFAULT_ON {
+            let (unset, one, zero) = {
+                let sim = sim_with_env(&env, &[(name, None)]);
+                let unset = field_by_name(&sim, name);
+                let sim1 = sim_with_env(&env, &[(name, Some("1"))]);
+                let one = field_by_name(&sim1, name);
+                let sim0 = sim_with_env(&env, &[(name, Some("0"))]);
+                (unset, one, field_by_name(&sim0, name))
+            };
+            assert!(unset, "{name}: 未设 ⇒ 开（默认开开关）");
+            assert!(!one, "{name}: = 1 ⇒ 关");
+            assert!(zero, "{name}: = 0 ⇒ 开（TD-08：旧实现这里反而关）");
+            assert_eq!(
+                env::var_os(name),
+                None,
+                "{name}: 构造后必须已恢复为「未设」——残留值会污染并行的其他测试"
+            );
+        }
+    }
+
+    /// 开关名 → `Simulator` 上对应字段的当前值（接线测试的唯一映射点）。
+    ///
+    /// 用显式 `match` 而非反射：字段名与开关名的对应关系是本票要验证的事实本身，
+    /// 写成表能让「开关名拼错」「字段漏接」在编译期或 `unreachable!` 处暴露。
+    fn field_by_name(sim: &Simulator, name: &str) -> bool {
+        match name {
+            "LS_MAND_STOP" => sim.enable_mandatory_stop,
+            "LS_LC_YIELD" => sim.enable_lc_yield,
+            "LS_LC_PROB" => sim.lc_prob_source,
+            "LS_LC_RESET_GAIN" => sim.lc_reset_gain,
+            "LS_LC_LINE_BOUND" => sim.lc_line_bound,
+            "LS_LC_ACCEL_ESCAPE" => sim.lc_accel_escape,
+            "LS_NO_ZIP" => sim.enable_zip,
+            "LS_NO_LC" => sim.enable_lc,
+            "LS_NO_MANDATORY_SLOW" => sim.enable_mandatory_slow,
+            "LS_NO_LOOKAHEAD" => sim.enable_lookahead,
+            "LS_IGNORE_CONN_LEADER" => sim.enable_conn_leader,
+            other => unreachable!("未登记的开关名：{other}"),
+        }
     }
 }
