@@ -911,7 +911,9 @@ struct LaneChangeAllowance {
     /// 被「路段长度上界」否决（`pos` 不在 `[0, length]` 内）：两个方向都判禁换。
     ///
     /// 只有调用点传入 `road_length = Some(..)` 时可能为真——即 `LS_LC_LINE_BOUND=1` 打开时；
-    /// 开关关闭（默认）时调用点一律传 `None`，该字段恒 `false`。
+    /// 开关关闭（**默认**）时调用点一律传 `None`，位置边界整条判定被跳过，该字段恒 `false`。
+    /// 即源码那条「`pos ∉ [0, length]` 判禁换」在默认构建里不执行（已知差异见
+    /// `PROJECT_REFERENCE.md` §4 #20）。
     blocked_by_road_bound: bool,
 }
 
@@ -922,7 +924,13 @@ struct LaneChangeAllowance {
 /// 2. 当前位置与前方 40 m（`LC_SOLID_LOOKAHEAD`）都不在实线禁换区间内；
 /// 3. 给了路段长度上界时，`pos` 必须落在 `[0, length]` 内
 ///    （`LaneDto.isLeftLaneChangeAllowed` 的第一道边界，谓词由网络层的
-///    `pos_within_road` 给出；`LS_LC_LINE_BOUND=1` 时才由调用点传入上界）。
+///    `pos_within_road` 给出）。
+///
+/// **第 3 步受 `LS_LC_LINE_BOUND` 门控，默认路径不参与判定**：上界只在
+/// `self.lc_line_bound == true` 时由调用点传入，默认（开关关）一路传 `None`。
+/// 因此源码那条位置边界在默认构建里**根本不执行**，连同 `pos_within_road` 的
+/// `NaN` 保守性一起不生效——这是有意的已知差异，不是"实测不可达"。
+/// 开关打开后的实测为判负（见 `PROJECT_REFERENCE.md` §4 #20、`CODE_WIKI.md` §6.3）。
 ///
 /// 纯函数：不读 `self`、不碰车辆状态。实线区间经 `cur`（网络层的车道数据）给出，
 /// 实线谓词本身不在这里复制一份。

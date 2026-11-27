@@ -263,6 +263,15 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
     且该分支只在**设过目标车道**的车上生效（默认运行无一辆车设过），不触及默认轨迹与验收指标。
     这是本批**两处入默认的偏离**之一（另一处见 #17），按 `AGENTS.md` §3.1 在此登记；
     不加开关的理由见 `CODE_WIKI.md` §6 的边界澄清。
+20. **默认路径不做 `pos ∈ [0, length]` 位置边界判定（源码有该判定）**。源码
+    `LaneDto.isLeftLaneChangeAllowed:117-119` / `isRightLaneChangeAllowed` 的第一道边界是
+    「位置不是路段里程时两个方向都判禁换」；本实现的谓词 `network::pos_within_road` 已按此实现
+    （且 `NaN` 按「不在路段内」保守处理），但**上界只在 `LS_LC_LINE_BOUND=1` 时由调用点传入**
+    （`sim::lane_change_allowance` 的 `road_length` 参数），**默认构建一路传 `None` ⇒
+    该判定整条不执行**，`NaN` 保守性也随之不生效。
+    **为什么保持默认关**：开关打开后已实测判负——`merge_speed_ms` 与 `inject_edge1` 两项由 ✓ 变 ✗
+    （完整数字见 `CODE_WIKI.md` §6.3 的 `LS_LC_LINE_BOUND` 条目与 `DEV_LOG.md` T-001e 节）。
+    该行为**已否证**，不要为了"更贴近源码"把它改成默认做位置检查——那会改机理并打破基线轨迹。
 
 ## 5. 基准数据
 
