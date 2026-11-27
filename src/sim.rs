@@ -3652,10 +3652,13 @@ mod tests {
         assert!(before > 0, "跨边前 edge1 已有样本");
     }
 
-    /// 删掉 `lane_speed_cap` 末尾 `.min(params.max_speed)` 的验收点：
-    /// 共享上限**可以调高**（旧实现会被 XML 常量夹住，调高无效）。
+    /// `lane_speed_cap` 删掉末尾 `.min(params.max_speed)` 的验收点（T-104 验收 6）：
+    ///
+    /// 1. **默认构建**下与旧「三路 min」逐位相同（`type_max_speed == XML == params.max_speed`
+    ///    ⇒ 第三个 `.min` 是恒等，删除无影响 —— 这是 G1 之外的单测背书）；
+    /// 2. 共享上限**可以调高**：调到车道限速时上限真的抬到车道限速（旧实现会被 XML 常量夹住）。
     #[test]
-    fn lane_speed_cap_follows_shared_type_cap() {
+    fn lane_speed_cap_matches_type_cap_at_default() {
         let mut net = straight_net(1, 300.0, 2, 0.0);
         // 车道限速抬到 100，让「按车型共享的上限」成为约束项
         for road in net.roads.values_mut() {
@@ -3668,9 +3671,15 @@ mod tests {
         }
         let mut sim = Simulator::new(net, 0.1);
         let params = VehicleParams::default(); // type_id 3, max_speed 33.33（XML 原值）
+        // (1) 与旧三路 min 逐位相同
+        let old_formula = 100.0_f64.min(params.max_speed).min(params.max_speed);
+        assert_eq!(sim.lane_speed_cap(1, 1, &params), old_formula, "默认下第三个 .min 是恒等");
         assert!((sim.lane_speed_cap(1, 1, &params) - 33.33).abs() < 1e-9, "默认 = XML 上限");
-        // 调高：共享上限真的生效（旧 `.min(params.max_speed)` 会把它夹回 33.33）
+        // (2) 调高：共享上限真的生效（旧 `.min(params.max_speed)` 会把它夹回 33.33）
         sim.type_max_speed.insert(3, 40.0);
         assert!((sim.lane_speed_cap(1, 1, &params) - 40.0).abs() < 1e-9, "调高必须生效");
+        // 调到车道限速：上限 = 车道限速（共享上限不再是天花板）
+        sim.type_max_speed.insert(3, 100.0);
+        assert_eq!(sim.lane_speed_cap(1, 1, &params), 100.0, "抬到车道限速");
     }
 }

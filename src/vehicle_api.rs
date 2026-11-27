@@ -283,6 +283,221 @@ fn get_multiple_vehicles_info(params: &Value, sim: &Simulator) -> String {
     serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
 }
 
+// ---------------------------------------------------------------- 写入 6 条
+//
+// speed / acceleration / maxSpeed × 单/多。三条单车主各一条前缀串，多条主共用同一套
+// 「列表校验 → 逐项执行 → 收集失败」内核（`run_multi`），不写 3 份几乎相同的校验链。
+//
+// 源码依据：`ClientRequest` 的 6 个 case → `ChangeVehicleState.setVehicleSpeed` /
+// `setVehicleAcceleration` / `setVehicleMaxSpeed`；批量版在原版是「逐项循环调用同一门面」。
+
+/// 取一个**有限**数字参数；缺失/非数字/`NaN`/`±∞` 都算「不是数字类型」。
+///
+/// 非有限值无法用 JSON 数字表达（`serde_json` 把 `NaN`/`±∞` 落成 `null`），此处再显式拦截
+/// 一次，避免任何路径把 `NaN` 写进 `inject_next_speed`/共享上限（那会让后续浮点比较全假）。
+/// 原版对应 `Float.parseFloat(param.get(k).toString())` 的 `NumberFormatException`，
+/// 内层文案本实现自定（前缀逐字保留）。
+fn num_param(params: &Value, key: &str) -> Result<f64, String> {
+    params
+        .get(key)
+        .and_then(|v| v.as_f64())
+        .filter(|x| x.is_finite())
+        .ok_or_else(|| format!("{key}不是数字类型"))
+}
+
+/// 取 `vehicleId`（缺失/非字符串 → 空 id，于是报「车辆不在路网中」；原版此处 NPE，
+/// 本实现不复刻异常）。
+fn id_param(params: &Value) -> String {
+    params.get("vehicleId").and_then(|v| v.as_str()).unwrap_or("").to_string()
+}
+
+/// 数字列表（批量命令的价值列）：列表类型 → 元素类型（含有限性）两段校验。
+fn number_list(params: &Value, key: &str) -> Result<Vec<f64>, String> {
+    let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
+        return Err(format!("{key}不是列表类型"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        match item.as_f64().filter(|x| x.is_finite()) {
+            Some(x) => out.push(x),
+            None => return Err(format!("{key}中包含非数字类型")),
+        }
+    }
+    Ok(out)
+}
+
+/// 批量命令的规格（每条命令的串文案与「空列表是否算错」各不相同，实测见
+/// `spike-orig-online.md` §9.1）。
+struct BatchSpec {
+    /// 价值列表的键名（`speedList` / `accelerationList` / `maxSpeedList`）
+    value_key: &'static str,
+    /// 空列表是否算错：`speed`/`acceleration` 算错（串带「或为空」），`maxSpeed` **不算**（实测成功）
+    empty_is_error: bool,
+    /// 长度校验失败串（各命令逐字不同）
+    length_msg: &'static str,
+    /// 失败前缀（`设置车辆速度失败：` 等）
+    prefix: &'static str,
+    /// 成功串
+    success: &'static str,
+}
+
+/// 批量命令的**唯一执行内核**：列表校验 → 长度校验 → 逐项执行并收集失败 id。
+///
+/// 三条原版语义在此落地：
+/// 1. 校验顺序 = 列表类型 → 元素类型 → 长度（共识 §1.1 #2 的六种失败串顺序）；
+/// 2. **部分失败不回滚**（已生效的车保持生效）；
+/// 3. 错误串**只列不存在的 id**（Java `List.toString()` 形态 `[a, b]`，`", "` 分隔）。
+fn run_multi(
+    params: &Value,
+    sim: &mut Simulator,
+    spec: &BatchSpec,
+    mut apply: impl FnMut(&mut Simulator, &str, f64),
+) -> String {
+    let fail = |e: String| format!("{}{e}", spec.prefix);
+    let ids = match string_list(params, "vehicleIdList") {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let vals = match number_list(params, spec.value_key) {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    if ids.len() != vals.len() || (spec.empty_is_error && ids.is_empty()) {
+        return fail(spec.length_msg.to_string());
+    }
+    let mut failed: Vec<&str> = Vec::new();
+    for (id, value) in ids.iter().zip(vals.iter()) {
+        if !sim.vehicles.contains_key(id.as_str()) {
+            failed.push(id.as_str());
+            continue;
+        }
+        apply(sim, id, *value);
+    }
+    if failed.is_empty() {
+        spec.success.to_string()
+    } else {
+        fail(format!("车辆[{}]不在路网中", failed.join(", ")))
+    }
+}
+
+/// `setSingleVehicleSpeed`（#1）：写「本步受控」的下一步速度。
+///
+/// 源码依据 `ChangeVehicleState.setVehicleSpeed`：只写 `nextSpeed` 并置 `controlled`，
+/// **不做任何范围校验**（负速度/超限都接受），故这里也不夹 `maxSpeed`；`max(0, ·)`
+/// 由仿真内核在应用时施加（`update_vehicles` 的受控分支）。
+fn set_single_vehicle_speed(params: &Value, sim: &mut Simulator) -> String {
+    const PREFIX: &str = "设置车辆速度失败：";
+    let speed = match num_param(params, "speed") {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    let id = id_param(params);
+    let Some(v) = sim.vehicles.get_mut(&id) else {
+        return format!("{PREFIX}车辆{id}不在路网中");
+    };
+    v.inject_next_speed = Some(speed);
+    "设置车辆速度成功".to_string()
+}
+
+/// `setSingleVehicleAcceleration`（#3）：`nextSpeed = max(0, speed + a·dt)`，同样只影响下一步。
+///
+/// 源码依据 `ChangeVehicleState.setVehicleAcceleration`：指令时刻就用**当前速度**算出
+/// 下一步速度并置受控（不是把加速度交给跟驰模型）。
+fn set_single_vehicle_acceleration(params: &Value, sim: &mut Simulator) -> String {
+    const PREFIX: &str = "设置车辆加速度失败：";
+    let accel = match num_param(params, "acceleration") {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    let id = id_param(params);
+    let dt = sim.dt;
+    let Some(v) = sim.vehicles.get_mut(&id) else {
+        return format!("{PREFIX}车辆{id}不在路网中");
+    };
+    v.inject_next_speed = Some((v.speed + accel * dt).max(0.0));
+    "设置车辆加速度成功".to_string()
+}
+
+/// `setSingleVehicleMaxSpeed`（#5）：写**按车型共享**的速度上限，**即时生效**。
+///
+/// 源码依据 `ChangeVehicleState.setVehicleMaxSpeed`：`vehicleDto.getVehicleType().setMaxSpeed(v)`
+/// ——写的是共享的 `VehicleType.maxSpeed`（与 VSL 同一张表），故同型所有车一起变；
+/// 它**不置受控**（不接管该车速度），也不做范围校验。
+fn set_single_vehicle_max_speed(params: &Value, sim: &mut Simulator) -> String {
+    const PREFIX: &str = "设置车辆最大速度失败：";
+    let max_speed = match num_param(params, "maxSpeed") {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    let id = id_param(params);
+    let Some(type_id) = sim.vehicles.get(&id).map(|v| v.params.type_id) else {
+        return format!("{PREFIX}车辆{id}不在路网中");
+    };
+    sim.set_type_max_speed(type_id, max_speed);
+    "设置车辆最大速度成功".to_string()
+}
+
+/// `setMultipleVehiclesSpeed`（#2）：逐车写 `inject_next_speed`，**部分失败不回滚**。
+fn set_multiple_vehicles_speed(params: &Value, sim: &mut Simulator) -> String {
+    run_multi(
+        params,
+        sim,
+        &BatchSpec {
+            value_key: "speedList",
+            empty_is_error: true,
+            length_msg: "车辆ID列表和速度列表长度不一致或为空",
+            prefix: "设置车辆速度失败：",
+            success: "设置车辆速度成功",
+        },
+        |sim, id, value| {
+            if let Some(v) = sim.vehicles.get_mut(id) {
+                v.inject_next_speed = Some(value);
+            }
+        },
+    )
+}
+
+/// `setMultipleVehiclesAcceleration`（#4）：逐车按**各自当前速度**算 `max(0, speed + a·dt)`。
+fn set_multiple_vehicles_acceleration(params: &Value, sim: &mut Simulator) -> String {
+    let dt = sim.dt;
+    run_multi(
+        params,
+        sim,
+        &BatchSpec {
+            value_key: "accelerationList",
+            empty_is_error: true,
+            length_msg: "车辆ID列表和加速度列表长度不一致或为空",
+            prefix: "设置车辆加速度失败：",
+            success: "设置车辆加速度成功",
+        },
+        |sim, id, value| {
+            if let Some(v) = sim.vehicles.get_mut(id) {
+                v.inject_next_speed = Some((v.speed + value * dt).max(0.0));
+            }
+        },
+    )
+}
+
+/// `setMultipleVehiclesMaxSpeed`（#6）：逐车写共享上限，即时生效；**空列表返回成功**（实测）。
+fn set_multiple_vehicles_max_speed(params: &Value, sim: &mut Simulator) -> String {
+    run_multi(
+        params,
+        sim,
+        &BatchSpec {
+            value_key: "maxSpeedList",
+            empty_is_error: false,
+            length_msg: "车辆ID列表和最大速度列表长度不一致",
+            prefix: "设置车辆最大速度失败：",
+            success: "设置车辆最大速度成功",
+        },
+        |sim, id, value| {
+            if let Some(type_id) = sim.vehicles.get(id).map(|v| v.params.type_id) {
+                sim.set_type_max_speed(type_id, value);
+            }
+        },
+    )
+}
+
 /// 车辆实体族命令的**唯一入口**。
 ///
 /// 返回 `None` = 本模块不认这条命令，交回 `server::dispatch` 的既有分支
@@ -291,6 +506,12 @@ fn get_multiple_vehicles_info(params: &Value, sim: &Simulator) -> String {
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
     match func {
         "getMultipleVehiclesInfo" => Some(get_multiple_vehicles_info(params, sim)),
+        "setSingleVehicleSpeed" => Some(set_single_vehicle_speed(params, sim)),
+        "setMultipleVehiclesSpeed" => Some(set_multiple_vehicles_speed(params, sim)),
+        "setSingleVehicleAcceleration" => Some(set_single_vehicle_acceleration(params, sim)),
+        "setMultipleVehiclesAcceleration" => Some(set_multiple_vehicles_acceleration(params, sim)),
+        "setSingleVehicleMaxSpeed" => Some(set_single_vehicle_max_speed(params, sim)),
+        "setMultipleVehiclesMaxSpeed" => Some(set_multiple_vehicles_max_speed(params, sim)),
         _ => None,
     }
 }
@@ -300,7 +521,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::network::{CarInput, Road, VehicleType};
+    use crate::network::{CarInput, Connector, Road, VehicleType};
     use crate::sim::{Conn, LaneChange, VehicleParams};
 
     /// 合成路网：一条沿 +x 的直线路（`lanes` 条 3.5 m 车道）+ 一条投放需求源。
@@ -537,8 +758,9 @@ mod tests {
         )
         .expect("认领");
         assert!(resp.ends_with("vehicleIdList中包含非字符串类型"), "{resp}");
-        // 不认领的命令 → None（保持既有「请求失败：未实现 <func>」）
-        assert!(dispatch("setSingleVehicleSpeed", &serde_json::json!({}), &mut sim).is_none());
+        // 不认领的命令 → None（保持既有「请求失败：未实现 <func>」）。
+        // 用尚未实现的目标车道命令（T-105）做锚，避免与后续票的实现进度耦合。
+        assert!(dispatch("setSingleVehicleTargetLane", &serde_json::json!({}), &mut sim).is_none());
     }
 
     /// 验收 7：既有 8 键子集（旧 14 项去掉 A 半 6 项）在**4 位小数可精确表示**的 fixture 上
@@ -614,4 +836,305 @@ mod tests {
         assert_eq!(m["angle"], Value::from(0.0));
     }
 
+    // ============ T-104 写入 6 条（speed / acceleration / maxSpeed × 单/多）============
+    //
+    // 期望值来源：共识 §1.1 #1–#6 的串文案 + `spike-orig-online.md` §Q4（多车命令实测）
+    // 与 §Q6（maxSpeed 共享/VSL 两段）。
+
+    /// 只建一条路（无需求源），供需要多条路的 fixture 复用。
+    fn road_only(edge: i32, len: f64, lanes: usize) -> Road {
+        Road {
+            edge,
+            length: len,
+            lane_num: lanes,
+            width: 3.5 * lanes as f64,
+            points: vec![(0.0, 0.0), (len, 0.0)],
+            lane_widths: vec![3.5; lanes],
+            lane_numbers: (1..=lanes as i32).collect(),
+            // `lane_change_decisions` 需要 `road.lane(no)` 存在才会评估换道
+            lanes: (1..=lanes as i32)
+                .map(|no| crate::network::LaneInfo {
+                    no,
+                    width: 3.5,
+                    speed: 30.0,
+                    acceleration: false,
+                    solid_left: Vec::new(),
+                    solid_right: Vec::new(),
+                })
+                .collect(),
+            speed_limit: 30.0,
+        }
+    }
+
+    /// 「紧贴前车 + 需要强制换道」的热 fixture：2 车道，只有 lane1 能直达 edge2。
+    /// 于是 lane2 上的车若无受控标记，必然 `mandatory = true` 且被前车压到近 0 速。
+    fn hot_sim(with_leader: bool) -> (Simulator, Vec<String>) {
+        let mut net = Network::default();
+        net.roads.insert(1, road_only(1, 100.0, 2));
+        net.roads.insert(2, road_only(2, 300.0, 1));
+        net.connectors.push(Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 2,
+            to_lane: 1,
+            node_id: 1,
+            speed: 20.0,
+            length: 10.0,
+        });
+        net.edge_order = vec![1, 2];
+        net.car_inputs.push(CarInput {
+            road_no: 1,
+            start_time: 0.0,
+            end_time: 10.0,
+            volume: 0.0,
+            cino: 0,
+            vehicle_types: vec![VehicleType::default()],
+        });
+        let mut sim = Simulator::new(net, 0.1);
+        let mut ids = Vec::new();
+        if with_leader {
+            ids.push(put_vehicle(&mut sim, "lead", 1, 2, 98.0).id);
+        }
+        let mut subject = put_vehicle(&mut sim, "subj", 1, 2, 93.0);
+        subject.route = vec![2];
+        sim.vehicles.insert(subject.id.clone(), subject.clone());
+        ids.push(subject.id);
+        (sim, ids)
+    }
+
+    /// 合流热 fixture：lane1/lane2 都汇入 edge2 lane1（构成 merge point），
+    /// 于是 `zipper_constraints` 会把两车道近末端的车排成一队。
+    fn merge_sim() -> Simulator {
+        let mut net = Network::default();
+        net.roads.insert(1, road_only(1, 100.0, 2));
+        net.roads.insert(2, road_only(2, 300.0, 1));
+        for lane in [1, 2] {
+            net.connectors.push(Connector {
+                from_edge: 1,
+                from_lane: lane,
+                to_edge: 2,
+                to_lane: 1,
+                node_id: 1,
+                speed: 20.0,
+                length: 10.0,
+            });
+        }
+        net.edge_order = vec![1, 2];
+        let mut sim = Simulator::new(net, 0.1);
+        // 另一条进口上的前车（合流队列里排在前面），本车道没有前车
+        put_vehicle(&mut sim, "pred", 1, 2, 96.0);
+        let mut subj = put_vehicle(&mut sim, "subj", 1, 1, 95.0);
+        subj.route = vec![2];
+        sim.vehicles.insert(subj.id.clone(), subj);
+        sim
+    }
+
+    /// 验收 1：单车速度只影响**下一个物理步**；`inject_next_speed` 是唯一的中间态锚。
+    #[test]
+    fn set_single_vehicle_speed_one_step_semantics() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2), 0.1);
+        let v = put_vehicle(&mut sim, "v1", 1, 1, 10.0); // speed = 7.0
+        let resp = dispatch("setSingleVehicleSpeed", &serde_json::json!({"vehicleId": "v1", "speed": 12.0}), &mut sim)
+            .expect("本模块认领");
+        assert_eq!(resp, "设置车辆速度成功");
+        assert_eq!(sim.vehicles["v1"].inject_next_speed, Some(12.0), "只写中间态");
+        assert_eq!(sim.vehicles["v1"].speed, v.speed, "命令本身不改当前速度");
+        sim.step();
+        assert_eq!(sim.vehicles["v1"].speed, 12.0, "下一步 = 注入值");
+        assert_eq!(sim.vehicles["v1"].inject_next_speed, None, "应用后清空");
+        sim.step();
+        assert!(sim.vehicles["v1"].speed > 12.0, "第二步恢复跟驰/自由流（加速）");
+    }
+
+    /// 验收 2：不存在的 id → 失败串；负速度**接受**，`max(0, ·)` 由内核施加。
+    #[test]
+    fn set_single_vehicle_speed_rejects_unknown_id_and_clamps_at_application() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2), 0.1);
+        put_vehicle(&mut sim, "v1", 1, 1, 10.0);
+        let resp = dispatch("setSingleVehicleSpeed", &serde_json::json!({"vehicleId": "NOPE", "speed": 5.0}), &mut sim)
+            .expect("认领");
+        assert_eq!(resp, "设置车辆速度失败：车辆NOPE不在路网中");
+        // 负速度：原版无范围校验 ⇒ 成功；应用时 max(0, ·)
+        let resp = dispatch("setSingleVehicleSpeed", &serde_json::json!({"vehicleId": "v1", "speed": -3.0}), &mut sim)
+            .expect("认领");
+        assert_eq!(resp, "设置车辆速度成功");
+        assert_eq!(sim.vehicles["v1"].inject_next_speed, Some(-3.0), "写的是原值（不夹 maxSpeed）");
+        sim.step();
+        assert_eq!(sim.vehicles["v1"].speed, 0.0, "应用时 max(0, ·)");
+    }
+
+    /// 验收 3 + Falsify ①③：多车 speed 的校验顺序、空列表失败、坏 id **只列失败者**、
+    /// 部分成功**不回滚**。
+    #[test]
+    fn set_multiple_vehicles_speed_validation_and_no_rollback() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2), 0.1);
+        put_vehicle(&mut sim, "a", 1, 1, 10.0);
+        put_vehicle(&mut sim, "b", 1, 2, 20.0);
+        let call = |sim: &mut Simulator, p: serde_json::Value| {
+            dispatch("setMultipleVehiclesSpeed", &p, sim).expect("认领")
+        };
+        // 空列表 / 长度不等 → 「长度不一致或为空」
+        assert_eq!(call(&mut sim, serde_json::json!({"vehicleIdList": [], "speedList": []})),
+                   "设置车辆速度失败：车辆ID列表和速度列表长度不一致或为空");
+        assert_eq!(call(&mut sim, serde_json::json!({"vehicleIdList": ["a", "b"], "speedList": [1.0]})),
+                   "设置车辆速度失败：车辆ID列表和速度列表长度不一致或为空");
+        // 类型错误面
+        assert_eq!(call(&mut sim, serde_json::json!({"vehicleIdList": "a", "speedList": [1.0]})),
+                   "设置车辆速度失败：vehicleIdList不是列表类型");
+        assert_eq!(call(&mut sim, serde_json::json!({"vehicleIdList": [1], "speedList": [1.0]})),
+                   "设置车辆速度失败：vehicleIdList中包含非字符串类型");
+        assert_eq!(call(&mut sim, serde_json::json!({"vehicleIdList": ["a"], "speedList": "1"})),
+                   "设置车辆速度失败：speedList不是列表类型");
+        assert_eq!(call(&mut sim, serde_json::json!({"vehicleIdList": ["a"], "speedList": ["1"]})),
+                   "设置车辆速度失败：speedList中包含非数字类型");
+        // 坏 id：错误串只列失败者；同批存在的车**已生效且不回滚**
+        let resp = call(&mut sim, serde_json::json!({"vehicleIdList": ["a", "NOPE"], "speedList": [3.0, 4.0]}));
+        assert_eq!(resp, "设置车辆速度失败：车辆[NOPE]不在路网中");
+        assert_eq!(sim.vehicles["a"].inject_next_speed, Some(3.0), "不回滚：a 已生效");
+        assert_eq!(sim.vehicles["b"].inject_next_speed, None, "未参与的车不受影响");
+        // 全成功
+        let resp = call(&mut sim, serde_json::json!({"vehicleIdList": ["a", "b"], "speedList": [5.0, 6.0]}));
+        assert_eq!(resp, "设置车辆速度成功");
+        assert_eq!(sim.vehicles["a"].inject_next_speed, Some(5.0));
+        assert_eq!(sim.vehicles["b"].inject_next_speed, Some(6.0));
+    }
+
+    /// 验收 4：单车加速度 `max(0, speed + a·dt)`，同样只影响一步。
+    #[test]
+    fn set_single_vehicle_acceleration_adds_a_dt() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2), 0.1);
+        let mut v = put_vehicle(&mut sim, "v1", 1, 1, 10.0);
+        v.speed = 10.0;
+        sim.vehicles.insert("v1".to_string(), v);
+        let resp = dispatch(
+            "setSingleVehicleAcceleration",
+            &serde_json::json!({"vehicleId": "v1", "acceleration": 1.0}),
+            &mut sim,
+        )
+        .expect("认领");
+        assert_eq!(resp, "设置车辆加速度成功");
+        assert!((sim.vehicles["v1"].inject_next_speed.expect("已注入") - 10.1).abs() < 1e-9);
+        sim.step();
+        assert!((sim.vehicles["v1"].speed - 10.1).abs() < 1e-9, "speed={}", sim.vehicles["v1"].speed);
+        assert_eq!(sim.vehicles["v1"].inject_next_speed, None, "只影响一步");
+        // 不存在的车
+        assert_eq!(
+            dispatch("setSingleVehicleAcceleration", &serde_json::json!({"vehicleId": "NOPE", "acceleration": 1.0}), &mut sim).expect("认领"),
+            "设置车辆加速度失败：车辆NOPE不在路网中");
+    }
+
+    /// 验收 5：`maxSpeed` 写共享表（同型车一起变、即时生效）；多车版**空列表成功**、
+    /// 长度不等串**不带「或为空」**。
+    #[test]
+    fn set_single_vehicle_max_speed_is_shared() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2), 0.1);
+        let a = put_vehicle(&mut sim, "a", 1, 1, 10.0);
+        let b = put_vehicle(&mut sim, "b", 1, 2, 20.0);
+        let resp = dispatch("setSingleVehicleMaxSpeed", &serde_json::json!({"vehicleId": "a", "maxSpeed": 5.0}), &mut sim)
+            .expect("认领");
+        assert_eq!(resp, "设置车辆最大速度成功");
+        assert_eq!(sim.type_max_speed(3), Some(5.0), "锚共享表");
+        // 即时生效：不等下一步，同型另一辆车的属性一起变
+        for v in [&a, &b] {
+            assert_eq!(attrs(&sim, v, &["maxSpeed"])["maxSpeed"], Value::from(5.0));
+        }
+        // 多车版：空列表 → 成功；长度不等 → 不带「或为空」
+        assert_eq!(
+            dispatch("setMultipleVehiclesMaxSpeed", &serde_json::json!({"vehicleIdList": [], "maxSpeedList": []}), &mut sim).expect("认领"),
+            "设置车辆最大速度成功");
+        assert_eq!(
+            dispatch("setMultipleVehiclesMaxSpeed", &serde_json::json!({"vehicleIds": [], "vehicleIdList": ["a"], "maxSpeedList": [1.0, 2.0]}), &mut sim).expect("认领"),
+            "设置车辆最大速度失败：车辆ID列表和最大速度列表长度不一致");
+        // 坏 id：只列失败者，成功的已写入
+        assert_eq!(
+            dispatch("setMultipleVehiclesMaxSpeed", &serde_json::json!({"vehicleIdList": ["a", "NOPE"], "maxSpeedList": [7.0, 8.0]}), &mut sim).expect("认领"),
+            "设置车辆最大速度失败：车辆[NOPE]不在路网中");
+        assert_eq!(sim.type_max_speed(3), Some(7.0));
+        // 不存在的车（单车）
+        assert_eq!(
+            dispatch("setSingleVehicleMaxSpeed", &serde_json::json!({"vehicleId": "NOPE", "maxSpeed": 5.0}), &mut sim).expect("认领"),
+            "设置车辆最大速度失败：车辆NOPE不在路网中");
+    }
+
+    /// Falsify ①：**空列表三条命令语义各不同**（实测 §9.1），逐条锁定。
+    #[test]
+    fn empty_list_semantics_differ_per_command() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2), 0.1);
+        let empty = serde_json::json!({"vehicleIdList": [], "speedList": [],
+                                       "accelerationList": [], "maxSpeedList": []});
+        assert_eq!(
+            dispatch("setMultipleVehiclesSpeed", &empty, &mut sim).expect("认领"),
+            "设置车辆速度失败：车辆ID列表和速度列表长度不一致或为空");
+        assert_eq!(
+            dispatch("setMultipleVehiclesAcceleration", &empty, &mut sim).expect("认领"),
+            "设置车辆加速度失败：车辆ID列表和加速度列表长度不一致或为空");
+        assert_eq!(
+            dispatch("setMultipleVehiclesMaxSpeed", &empty, &mut sim).expect("认领"),
+            "设置车辆最大速度成功");
+    }
+
+    /// 验收 7a：受控车不产生换道决策（原版 `mainLaneChange` 的 `if (isControlled) continue`）。
+    /// 同一 fixture：不控制 → 强制换道分支被评估（`lc_try_mand` 增），控制 → 完全不评估。
+    #[test]
+    fn controlled_vehicle_skips_lane_change_decisions() {
+        let run = |controlled: bool| {
+            let (mut sim, _) = hot_sim(false);
+            if controlled {
+                sim.vehicles.get_mut("subj").expect("车在网").inject_next_speed = Some(30.0);
+            }
+            sim.step();
+            (sim.stats.lc_try_mand, sim.vehicles["subj"].mandatory)
+        };
+        let (mand_uncontrolled, flag_uncontrolled) = run(false);
+        assert!(mand_uncontrolled > 0, "热 fixture 应让非受控车进入强制换道分支");
+        assert!(flag_uncontrolled, "非受控车应被置 mandatory");
+        let (mand_controlled, flag_controlled) = run(true);
+        assert_eq!(mand_controlled, 0, "受控车不进入换道决策");
+        assert!(!flag_controlled, "受控车 mandatory 保持 false");
+    }
+
+    /// 验收 7b：受控车同时跳过跟驰与合流约束（合流队列里前方 1 m 有跨车道前车）。
+    #[test]
+    fn controlled_vehicle_skips_zip_and_following() {
+        let run = |controlled: bool| {
+            let mut sim = merge_sim();
+            if controlled {
+                sim.vehicles.get_mut("subj").expect("车在网").inject_next_speed = Some(30.0);
+            }
+            sim.step();
+            (sim.vehicles["subj"].speed, sim.stats.zip_slow)
+        };
+        let (speed_uncontrolled, zip_uncontrolled) = run(false);
+        // 本 fixture 实测：非受控车被压到 ~6.2 m/s（远低于注入的 30），且计一次 zip_slow
+        assert!(speed_uncontrolled < 10.0, "非受控车应被合流/跟驰压住，实际 {speed_uncontrolled}");
+        assert_eq!(zip_uncontrolled, 1, "非受控车应被计一次 zip_slow");
+        let (speed_controlled, zip_controlled) = run(true);
+        assert_eq!(speed_controlled, 30.0, "受控车速度 = 注入值（跳过跟驰/合流）");
+        assert_eq!(zip_controlled, 0, "受控车不接收合流约束");
+    }
+
+    /// Falsify ④：`NaN`/`±∞` 一律拒绝（`serde_json` 把它们落成 `null`）；负值与极大有限值
+    /// **接受**（原版无范围校验）——两个方向都锁死。
+    #[test]
+    fn write_commands_reject_non_finite_values() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2), 0.1);
+        put_vehicle(&mut sim, "v1", 1, 1, 10.0);
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let resp = dispatch("setSingleVehicleSpeed", &serde_json::json!({"vehicleId": "v1", "speed": bad}), &mut sim)
+                .expect("认领");
+            assert_eq!(resp, "设置车辆速度失败：speed不是数字类型", "bad={bad}");
+        }
+        assert_eq!(sim.vehicles["v1"].inject_next_speed, None, "拒绝时不写中间态");
+        // 极大有限值：接受（会算出 1e307 m/s，车一步飞出网，属调用方责任）
+        let resp = dispatch("setSingleVehicleAcceleration",
+                            &serde_json::json!({"vehicleId": "v1", "acceleration": 1e308}), &mut sim).expect("认领");
+        assert_eq!(resp, "设置车辆加速度成功");
+        let injected = sim.vehicles["v1"].inject_next_speed.expect("已注入");
+        assert!(injected.is_finite() && injected > 1e306, "injected={injected}");
+        // 负的 maxSpeed：接受（原版不校验），写进共享表
+        let resp = dispatch("setSingleVehicleMaxSpeed",
+                            &serde_json::json!({"vehicleId": "v1", "maxSpeed": -5.0}), &mut sim).expect("认领");
+        assert_eq!(resp, "设置车辆最大速度成功");
+        assert_eq!(sim.type_max_speed(3), Some(-5.0));
+    }
 }
