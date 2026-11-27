@@ -59,8 +59,8 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/network.rs` | 646 |
 | `src/server.rs` | 624 |
 | `src/sim.rs` | 4773 |
-| `src/vehicle_api.rs` | 3074 |
-| **合计** | **10127** |
+| `src/vehicle_api.rs` | 3138 |
+| **合计** | **10191** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -636,56 +636,57 @@ cargo test --release                  # 124/124 通过
 | `env_flag_tristate_semantics` | `src/sim.rs:4593` |
 | `env_flag_default_on_tristate_semantics` | `src/sim.rs:4632` |
 | `env_switches_wire_to_correct_polarity` | `src/sim.rs:4691` |
-| `all_22_attributes_present` | `src/vehicle_api.rs:1301` |
-| `is_transfer_is_integer` | `src/vehicle_api.rs:1316` |
-| `transfer_edge_is_upstream` | `src/vehicle_api.rs:1331` |
-| `max_speed_reads_shared_type_value` | `src/vehicle_api.rs:1352` |
-| `route_edge_id_vs_next_edge_id` | `src/vehicle_api.rs:1374` |
-| `unknown_attribute_errors_on_new_command` | `src/vehicle_api.rs:1413` |
-| `get_multiple_vehicles_info_fails_whole_on_missing_id` | `src/vehicle_api.rs:1443` |
-| `legacy_attributes_unchanged_except_a_half` | `src/vehicle_api.rs:1476` |
-| `round4_applies_to_protocol_values_only` | `src/vehicle_api.rs:1500` |
-| `constant_and_derived_attributes` | `src/vehicle_api.rs:1516` |
-| `segment_angle_handles_unknown_edge` | `src/vehicle_api.rs:1536` |
-| `set_single_vehicle_speed_one_step_semantics` | `src/vehicle_api.rs:1645` |
-| `set_single_vehicle_speed_rejects_unknown_id_and_clamps_at_application` | `src/vehicle_api.rs:1662` |
-| `set_multiple_vehicles_speed_validation_and_no_rollback` | `src/vehicle_api.rs:1680` |
-| `set_single_vehicle_acceleration_adds_a_dt` | `src/vehicle_api.rs:1715` |
-| `set_single_vehicle_max_speed_is_shared` | `src/vehicle_api.rs:1740` |
-| `empty_list_semantics_differ_per_command` | `src/vehicle_api.rs:1772` |
-| `controlled_vehicle_skips_lane_change_decisions` | `src/vehicle_api.rs:1790` |
-| `controlled_vehicle_skips_zip_and_following` | `src/vehicle_api.rs:1809` |
-| `write_commands_reject_non_finite_values` | `src/vehicle_api.rs:1830` |
-| `set_single_vehicle_target_lane_writes_field_without_teleport` | `src/vehicle_api.rs:1857` |
-| `set_single_vehicle_target_lane_rejects_bad_lane_and_missing_id` | `src/vehicle_api.rs:1876` |
-| `set_multiple_vehicles_target_lane_implements_intent` | `src/vehicle_api.rs:1909` |
-| `set_single_vehicle_route_writes_plan_and_refreshes_on_hit` | `src/vehicle_api.rs:1993` |
-| `set_single_vehicle_route_refresh_uses_plan_shortcut` | `src/vehicle_api.rs:2018` |
-| `set_single_vehicle_route_no_ops_below_two_tokens` | `src/vehicle_api.rs:2035` |
-| `set_single_vehicle_route_reports_java_parse_message` | `src/vehicle_api.rs:2063` |
-| `set_single_vehicle_route_accepts_unknown_edges_without_effect` | `src/vehicle_api.rs:2092` |
-| `route_plan_fires_only_after_entering_the_planned_edge` | `src/vehicle_api.rs:2107` |
-| `set_multiple_vehicles_route_batch_semantics` | `src/vehicle_api.rs:2142` |
-| `add_vehicle_places_car_in_active_table` | `src/vehicle_api.rs:2219` |
-| `add_vehicle_validation_order_is_type_id_edge_lane` | `src/vehicle_api.rs:2262` |
-| `add_vehicle_does_not_write_edge_entrance_time` | `src/vehicle_api.rs:2311` |
-| `add_vehicle_xy_resolves_geometry` | `src/vehicle_api.rs:2385` |
-| `move_single_vehicle_freezes_at_target` | `src/vehicle_api.rs:2483` |
-| `move_multiple_vehicles_validates_all_lists` | `src/vehicle_api.rs:2538` |
-| `remove_vehicle_keeps_stats_but_not_arrived` | `src/vehicle_api.rs:2588` |
-| `tick_lists_are_step_deltas` | `src/vehicle_api.rs:2613` |
-| `statistics_cover_every_seen_vehicle` | `src/vehicle_api.rs:2658` |
-| `lane_boundary_distances_three_flavors` | `src/vehicle_api.rs:2748` |
-| `forward_path_points_semantics` | `src/vehicle_api.rs:2794` |
-| `text_replies_are_java_lists_not_json` | `src/vehicle_api.rs:2848` |
-| `empty_vehicle_id_is_rejected` | `src/vehicle_api.rs:2893` |
-| `acceleration_is_computed_on_read` | `src/vehicle_api.rs:2922` |
-| `acceleration_of_natural_vehicle_matches_kernel_cache` | `src/vehicle_api.rs:2942` |
-| `integer_params_reject_out_of_range_values` | `src/vehicle_api.rs:2958` |
-| `other_numeric_entries_do_not_truncate` | `src/vehicle_api.rs:3011` |
-| `round4_overflow_keeps_a_number` | `src/vehicle_api.rs:3041` |
+| `all_22_attributes_present` | `src/vehicle_api.rs:1308` |
+| `is_transfer_is_integer` | `src/vehicle_api.rs:1323` |
+| `transfer_edge_is_upstream` | `src/vehicle_api.rs:1338` |
+| `max_speed_reads_shared_type_value` | `src/vehicle_api.rs:1359` |
+| `route_edge_id_vs_next_edge_id` | `src/vehicle_api.rs:1381` |
+| `unknown_attribute_errors_on_new_command` | `src/vehicle_api.rs:1420` |
+| `get_multiple_vehicles_info_fails_whole_on_missing_id` | `src/vehicle_api.rs:1450` |
+| `legacy_attributes_unchanged_except_a_half` | `src/vehicle_api.rs:1483` |
+| `round4_applies_to_protocol_values_only` | `src/vehicle_api.rs:1507` |
+| `constant_and_derived_attributes` | `src/vehicle_api.rs:1523` |
+| `segment_angle_handles_unknown_edge` | `src/vehicle_api.rs:1543` |
+| `set_single_vehicle_speed_one_step_semantics` | `src/vehicle_api.rs:1652` |
+| `set_single_vehicle_speed_rejects_unknown_id_and_clamps_at_application` | `src/vehicle_api.rs:1669` |
+| `set_multiple_vehicles_speed_validation_and_no_rollback` | `src/vehicle_api.rs:1687` |
+| `set_single_vehicle_acceleration_adds_a_dt` | `src/vehicle_api.rs:1722` |
+| `set_single_vehicle_max_speed_is_shared` | `src/vehicle_api.rs:1747` |
+| `empty_list_semantics_differ_per_command` | `src/vehicle_api.rs:1779` |
+| `controlled_vehicle_skips_lane_change_decisions` | `src/vehicle_api.rs:1797` |
+| `controlled_vehicle_skips_zip_and_following` | `src/vehicle_api.rs:1816` |
+| `write_commands_reject_non_finite_values` | `src/vehicle_api.rs:1837` |
+| `set_single_vehicle_target_lane_writes_field_without_teleport` | `src/vehicle_api.rs:1864` |
+| `set_single_vehicle_target_lane_rejects_bad_lane_and_missing_id` | `src/vehicle_api.rs:1883` |
+| `set_multiple_vehicles_target_lane_implements_intent` | `src/vehicle_api.rs:1916` |
+| `set_single_vehicle_route_writes_plan_and_refreshes_on_hit` | `src/vehicle_api.rs:2000` |
+| `set_single_vehicle_route_refresh_uses_plan_shortcut` | `src/vehicle_api.rs:2025` |
+| `set_single_vehicle_route_no_ops_below_two_tokens` | `src/vehicle_api.rs:2042` |
+| `set_single_vehicle_route_checks_vehicle_before_parsing` | `src/vehicle_api.rs:2077` |
+| `set_single_vehicle_route_reports_java_parse_message` | `src/vehicle_api.rs:2127` |
+| `set_single_vehicle_route_accepts_unknown_edges_without_effect` | `src/vehicle_api.rs:2156` |
+| `route_plan_fires_only_after_entering_the_planned_edge` | `src/vehicle_api.rs:2171` |
+| `set_multiple_vehicles_route_batch_semantics` | `src/vehicle_api.rs:2206` |
+| `add_vehicle_places_car_in_active_table` | `src/vehicle_api.rs:2283` |
+| `add_vehicle_validation_order_is_type_id_edge_lane` | `src/vehicle_api.rs:2326` |
+| `add_vehicle_does_not_write_edge_entrance_time` | `src/vehicle_api.rs:2375` |
+| `add_vehicle_xy_resolves_geometry` | `src/vehicle_api.rs:2449` |
+| `move_single_vehicle_freezes_at_target` | `src/vehicle_api.rs:2547` |
+| `move_multiple_vehicles_validates_all_lists` | `src/vehicle_api.rs:2602` |
+| `remove_vehicle_keeps_stats_but_not_arrived` | `src/vehicle_api.rs:2652` |
+| `tick_lists_are_step_deltas` | `src/vehicle_api.rs:2677` |
+| `statistics_cover_every_seen_vehicle` | `src/vehicle_api.rs:2722` |
+| `lane_boundary_distances_three_flavors` | `src/vehicle_api.rs:2812` |
+| `forward_path_points_semantics` | `src/vehicle_api.rs:2858` |
+| `text_replies_are_java_lists_not_json` | `src/vehicle_api.rs:2912` |
+| `empty_vehicle_id_is_rejected` | `src/vehicle_api.rs:2957` |
+| `acceleration_is_computed_on_read` | `src/vehicle_api.rs:2986` |
+| `acceleration_of_natural_vehicle_matches_kernel_cache` | `src/vehicle_api.rs:3006` |
+| `integer_params_reject_out_of_range_values` | `src/vehicle_api.rs:3022` |
+| `other_numeric_entries_do_not_truncate` | `src/vehicle_api.rs:3075` |
+| `round4_overflow_keeps_a_number` | `src/vehicle_api.rs:3105` |
 
-共 **128** 个测试，分布在 `src/geom.rs`, `src/network.rs`, `src/server.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **129** 个测试，分布在 `src/geom.rs`, `src/network.rs`, `src/server.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——

@@ -664,10 +664,12 @@ fn set_multiple_vehicles_target_lane(params: &Value, sim: &mut Simulator) -> Str
 //
 // 源码依据：`ChangeVehicleState.setSingleVehicleRoute` / `setMultipleVehiclesRoute` 只写
 // `routeMap: {边 → 该边上的目标边}`；真正生效在原版 `VehicleManagement.planVehicleNextRouteWhenRunning`
-// （每次驶入新边时重算）。本实现的命令面只负责「解析 → 写 `route_map` → 立即重算一次」
+// （每次驶入新边时重算）。本实现的命令面只负责「查车 → 解析 → 写 `route_map` → 立即重算一次」
 // （`Simulator::refresh_route`），跨边重算点在 `sim.rs::update_vehicles`。
-// 实测细节（`spike-orig-online.md` §Q7，权威优先于反编译）：`n<2` token 完全 no-op、不校验边存在性、
-// 跨到 map 无 key 的边 ⇒ `routeEdgeId = −1`。
+// 实测细节（`spike-orig-online.md` §Q7 权威优先于反编译；幽灵 id 的顺序由 TD-20 在线探针补测，
+// 见 `.scratch/td-burndown/evidence/probe-orig.md`）：**车存在时** `n<2` token 完全 no-op、
+// 不校验边存在性、跨到 map 无 key 的边 ⇒ `routeEdgeId = −1`；而**车不存在**时一律先报
+// 「车辆{id}不在路网中」，与 token 数无关（两条命令同构）。
 
 /// 单个边号 token → `i32`；失败串照抄 Java `Integer.parseInt` 的 `NumberFormatException`
 /// （`For input string: "2.0"`，实测原文）。
@@ -702,26 +704,31 @@ fn route_plan(text: &str) -> Result<Option<BTreeMap<i32, i32>>, String> {
 
 /// `setSingleVehicleRoute`（#7）：写 `route_map` 并**立即重算一次**（未命中当前边则不改路径）。
 ///
-/// 校验顺序：分词/解析 → 车辆存在性 → 写入 + 重算。解析先于查车与原版结构一致（先建 `routeMap`
-/// 再取车辆），于是「未知车 + 非法路线」报解析错；而 `n<2` token 在解析阶段即返回成功，
-/// **连车都不查**（`spike` 未覆盖该组合，按「完全 no-op」口径取最简，登记为假设）。
+/// 校验顺序：**车辆存在性 → 分词/解析 → 写入 + 重算**，与原版
+/// `ChangeVehicleState.setVehicleRoute` 同构（先查车，`vehicleDto == null` 即抛异常，与 `route`
+/// 的内容无关）。于是幽灵 id 无论配几 token（含 0 token、非法 2 token、缺 `route` 键）一律报
+/// 「车辆{id}不在路网中」；只有**车存在**时 `n<2` token 才是成功 no-op。
+///
+/// 依据：原版在线探针实测 `.scratch/td-burndown/evidence/probe-orig.md` §TD-20（幽灵 id +
+/// `["abc"]` 与 `[]` 都报同一句失败，真实 id + 同组输入都成功）。旧实现把解析放到查车之前，
+/// 是「spike 未覆盖该组合、按完全 no-op 口径取最简」的假设；该假设已被实测**证伪**（TD-20）。
 fn set_single_vehicle_route(params: &Value, sim: &mut Simulator) -> String {
     const PREFIX: &str = "设置车辆路径失败：";
     let fail = |e: String| format!("{PREFIX}{e}");
+    let id = id_param(params);
+    if !sim.vehicles.contains_key(&id) {
+        return fail(format!("车辆{id}不在路网中"));
+    }
     let text = params.get("route").and_then(|v| v.as_str()).unwrap_or("");
     let plan = match route_plan(text) {
         Ok(p) => p,
         Err(e) => return fail(e),
     };
     let Some(plan) = plan else {
-        // `n < 2` token ⇒ 成功且完全 no-op（缺 `route` 键也落此支：不复刻原版的缺键 NPE，
-        // 与 `id_param` 同口径）
+        // 车已确认存在 + `n < 2` token ⇒ 成功且完全 no-op（缺 `route` 键也落此支：不复刻原版的
+        // 缺键 NPE，与 `id_param` 同口径）
         return "设置车辆路径成功".to_string();
     };
-    let id = id_param(params);
-    if !sim.vehicles.contains_key(&id) {
-        return fail(format!("车辆{id}不在路网中"));
-    }
     if let Some(v) = sim.vehicles.get_mut(&id) {
         v.route_map = plan;
     }
@@ -2056,6 +2063,63 @@ mod tests {
         assert_eq!(
             dispatch("setSingleVehicleRoute", &serde_json::json!({"vehicleId": "v"}), &mut sim).expect("认领"),
             "设置车辆路径成功");
+    }
+
+    /// 探针实测（TD-20）：幽灵 id 时原版**先报车辆不存在**，与 token 数无关。
+    ///
+    /// 依据 `.scratch/td-burndown/evidence/probe-orig.md` §TD-20（4 组主例 + 2 条字符串形旁证）：
+    /// 幽灵 id + `["abc"]` / `[]` **都**报 `设置车辆路径失败：车辆不存在的车XYZ不在路网中`，
+    /// 真实 id + 同一组输入都报 `设置车辆路径成功`。原版顺序是
+    /// `ChangeVehicleState.setVehicleRoute`：**先查车**（`vehicleDto == null ⇒ throw`）**后解析 route**。
+    ///
+    /// 本条锁定「查车先于分词」：0 / 1 token 走不到 `route_plan` 的 `Ok(None)` 成功支，
+    /// 2 token 与非法 2 token 也不得先冒出解析错。
+    #[test]
+    fn set_single_vehicle_route_checks_vehicle_before_parsing() {
+        // 用探针同一幽灵 id，便于与 evidence 逐字对照
+        const GHOST: &str = "不存在的车XYZ";
+        let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
+        put_vehicle(&mut sim, "v", 1, 1, 10.0);
+
+        // —— 幽灵 id：0 token / 1 token / 2 token / 非法 2 token ⇒ 一律「不在路网中」——
+        for text in ["", "abc", "1 2", "2.0 3"] {
+            assert_eq!(
+                dispatch("setSingleVehicleRoute",
+                         &serde_json::json!({"vehicleId": GHOST, "route": text}), &mut sim).expect("认领"),
+                format!("设置车辆路径失败：车辆{GHOST}不在路网中"),
+                "幽灵 id + {text:?} 必须先报车辆不存在（原版：先查车、后解析，与 token 数无关）");
+        }
+        // 缺 `route` 键同属「0 token」：仍先报车辆不存在（旧实现在此支返回成功，是本票证伪的假设）
+        assert_eq!(
+            dispatch("setSingleVehicleRoute", &serde_json::json!({"vehicleId": GHOST}), &mut sim)
+                .expect("认领"),
+            format!("设置车辆路径失败：车辆{GHOST}不在路网中"),
+            "幽灵 id + 缺 route 键 ⇒ 仍是车辆不存在");
+        // 缺 `vehicleId` 键 / 空 id ⇒ `id_param` 给空串 ⇒ 同样落「不在路网中」
+        // （原版此处 NPE，两侧不可比；本实现不复刻异常，见 `id_param` 文档与 T-104 口径）
+        for params in [serde_json::json!({"route": ""}), serde_json::json!({"vehicleId": "", "route": ""})] {
+            assert_eq!(
+                dispatch("setSingleVehicleRoute", &params, &mut sim).expect("认领"),
+                "设置车辆路径失败：车辆不在路网中",
+                "空 id + 0 token ⇒ 先查车（{params}）");
+        }
+        assert!(sim.vehicles["v"].route_map.is_empty(), "被拒的调用不得留下脏计划");
+
+        // —— 真实 id 对照组：顺序改动不得影响「车存在」后的语义 ——
+        for text in ["", "abc"] {
+            assert_eq!(
+                dispatch("setSingleVehicleRoute",
+                         &serde_json::json!({"vehicleId": "v", "route": text}), &mut sim).expect("认领"),
+                "设置车辆路径成功",
+                "真实 id + {text:?} ⇒ 仍是成功 no-op");
+            assert!(sim.vehicles["v"].route_map.is_empty(), "n<2 token 不得写计划（{text:?}）");
+        }
+        assert_eq!(
+            dispatch("setSingleVehicleRoute",
+                     &serde_json::json!({"vehicleId": "v", "route": "2.0 3"}), &mut sim).expect("认领"),
+            "设置车辆路径失败：For input string: \"2.0\"",
+            "真实 id + 非法 2 token ⇒ 仍报解析错（顺序改动不影响该支）");
+        assert!(sim.vehicles["v"].route_map.is_empty(), "解析失败不得留下脏计划");
     }
 
     /// Falsify ②：`≥2 token` 且含非整数 ⇒ `设置车辆路径失败：For input string: "2.0"`

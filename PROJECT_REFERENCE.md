@@ -273,6 +273,14 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
     （完整数字见 `CODE_WIKI.md` §6.3 的 `LS_LC_LINE_BOUND` 条目与 `DEV_LOG.md` T-001e 节）。
     该行为**已否证**，不要为了"更贴近源码"把它改成默认做位置检查——那会改机理并打破基线轨迹。
 
+> **已对齐（不再列入本清单）**：TD-20「`setSingleVehicleRoute` 对幽灵 id 报成功」曾按假设登记为
+> 「可能偏离」（原 `TECH_DEBT.md` 候选，本清单从未收录）。2026-11-28 原版在线探针实测**证伪该假设**：
+> 幽灵 id + `["abc"]` 与幽灵 id + `[]` **都**报 `设置车辆路径失败：车辆不存在的车XYZ不在路网中`，
+> 真实 id + 同组输入都成功 ⇒ 原版是**先查车、后解析**。本实现已把车辆存在性校验移到 `route_plan`
+> 之前（`src/vehicle_api.rs::set_single_vehicle_route`），与 `ChangeVehicleState.setVehicleRoute`
+> 同构。证据：`.scratch/td-burndown/evidence/probe-orig.md` §TD-20
+> （4 组主例 + 2 条字符串形旁证）；本地复现与门禁记录见 `.scratch/td-burndown/evidence/T-718.md`。
+
 ## 5. 基准数据
 
 ### 5.1 原版奖励分布（**后续一切端到端对照以本表为准**）
