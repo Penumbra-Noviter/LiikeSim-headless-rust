@@ -95,23 +95,20 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 | `lc_try_gain` | 78,997 | 增益分支进入目标选择 |
 | `lc_nt_mand` | **0** | 强制分支返回「无目标」（= 两侧方向都不可用） |
 | `lc_nt_gain` | 59,344 | 增益分支返回「无目标」 |
-| `lc_nt_mand_unsafe` | **0** | 强制分支「候选不安全」而无目标——**T-001c 起该路径不存在，恒为 0** |
 | `lc_nt_both_blocked` | 238 | 增益分支「两侧方向都不可用」 |
 | `lc_nt_dir_not_allowed` | 59,106 | 增益分支「意愿侧方向不可用」 |
 
 恒等式（收尾校验口径）：`lc_nt_mand + lc_nt_gain == lc_no_target`；
 `lc_nt_both_blocked + lc_nt_dir_not_allowed == lc_nt_gain`。
 
-> **`lc_nt_mand_unsafe == 0` 不是恒等式、也不是可证伪的验收项。** 该字段自 T-001c 起
-> **没有任何写入点**（只剩声明 / 聚合 / 注释），按**构造**不可能取非零值，所以「恒 0」
-> 是代码结构的直接后果，**验不出回归**。它保留下来只为接口兼容与历史 `[stats]` 行可比性。
-> 恢复强制分支在 pick 内的安全过滤时它**也不会自动变非零**——旧计数点已随 T-001c 删除，
-> 复活该行为必须同时把计数点写回去（否则拿它当探针会得到「没变化」的假阴性）。
-> **别把它当探针**：真正能反映安全拒绝的字段是 `lc_left_unsafe` / `lc_right_unsafe`
+> **`lc_nt_mand_unsafe` 已于 td-burndown 批次（2026-11-28）删除**：该字段自 T-001c 起
+> 无写入点、按构造恒 0、不可证伪。要观察安全拒绝请用 `lc_left_unsafe` / `lc_right_unsafe`
 > （T-001c 起含强制分支）。
 
-> 另 4 个计数器（`lc_line_bound_hit` / `lc_esc_will` / `lc_esc_start` / `lc_esc_unsafe`）
-> 绑定**默认关闭**的开关，默认构建恒为 0（上表未列）；口径见 `CODE_WIKI.md` §10。
+> 另 5 个计数器（`lc_line_bound_hit` / `lc_esc_will` / `lc_esc_start` / `lc_esc_unsafe` /
+> `lc_esc_prob_drop`）绑定**默认关闭**的开关，默认构建恒为 0（上表未列）；口径见 `CODE_WIKI.md` §10.1。
+> 其中 `lc_esc_prob_drop` 补全空转比的分母：逃逸尝试通过安全闸门后被概率闸门丢弃的次数，
+> 使 `lc_esc_unsafe + lc_esc_prob_drop` 覆盖「过了安全闸门却没发起」的全部原因。
 
 ## 3. 标定参数（偏离源码，都是"标定项"不是"源码事实"）
 
