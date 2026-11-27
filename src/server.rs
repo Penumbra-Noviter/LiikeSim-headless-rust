@@ -13,6 +13,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use crate::network::load_network;
+use crate::vehicle_api;
 use crate::sim::Simulator;
 
 type SharedSim = Arc<Mutex<Simulator>>;
@@ -142,7 +143,16 @@ fn dispatch(req: &str, sim: &SharedSim) -> String {
         }
         "getSingleEdgeInfo" => handle_get_single_edge(&params, sim),
         "getSingleVehicleInfo" => handle_get_single_vehicle(&params, sim),
-        _ => format!("请求失败：未实现 {func}"),
+        _ => {
+            // 车辆实体族命令的唯一钩子（spec「协议口只开一个钩子」）：认领则返回，
+            // 否则保持既有「未实现 <func>」行为。后续票的 22 条命令都在
+            // `vehicle_api::dispatch` 内部登记，这张分派表不再被逐条命令触碰。
+            let handled = {
+                let mut guard = sim.lock().unwrap();
+                crate::vehicle_api::dispatch(func, &params, &mut guard)
+            };
+            handled.unwrap_or_else(|| format!("请求失败：未实现 {func}"))
+        }
     }
 }
 
@@ -209,32 +219,20 @@ fn handle_get_bsms(params: &serde_json::Value, sim: &SharedSim) -> String {
 }
 
 /// getAllVehiclesInfo：返回 {vehicleId: {attributes...}} dict
+///
+/// 属性装配走 `vehicle_api::vehicle_attrs`（22 属性唯一实现）；`attributes` 为空 = 全量、
+/// 未知键静默忽略（既有命令口径，属 Q-A 的 B 半，本批不改）。
 fn handle_get_all_vehicles(params: &serde_json::Value, sim: &SharedSim) -> String {
     let attributes: Vec<String> = params.get("attributes")
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
-    let wants = |field: &str| attributes.is_empty() || attributes.iter().any(|a| a == field);
 
     let sim = sim.lock().unwrap();
     let mut out = serde_json::Map::new();
     for (id, v) in &sim.vehicles {
-        let (x, y) = v_xy(v, &sim.net);
-        let mut m = serde_json::Map::new();
-        if wants("speed") { m.insert("speed".into(), v.speed.into()); }
-        if wants("lastSpeed") { m.insert("lastSpeed".into(), v.last_speed.into()); }
-        if wants("acceleration") { m.insert("acceleration".into(), v.accel.into()); }
-        if wants("isTransfer") { m.insert("isTransfer".into(), false.into()); }
-        if wants("edgeId") { m.insert("edgeId".into(), v.edge.into()); }
-        if wants("laneId") { m.insert("laneId".into(), v.lane.into()); }
-        if wants("position") { m.insert("position".into(), v.pos.into()); }
-        if wants("xCoordinate") { m.insert("xCoordinate".into(), x.into()); }
-        if wants("yCoordinate") { m.insert("yCoordinate".into(), y.into()); }
-        if wants("length") { m.insert("length".into(), v.params.length.into()); }
-        if wants("width") { m.insert("width".into(), v.params.width.into()); }
-        if wants("maxSpeed") { m.insert("maxSpeed".into(), v.params.max_speed.into()); }
-        if wants("routeEdgeId") { m.insert("routeEdgeId".into(), v.route.get(0).copied().unwrap_or(-1).into()); }
-        if wants("distance") { m.insert("distance".into(), v.distance.into()); }
+        let m = vehicle_api::vehicle_attrs(&sim, v, &attributes, vehicle_api::AttrMode::Legacy)
+            .unwrap_or_default();
         out.insert(id.clone(), serde_json::Value::Object(m));
     }
     serde_json::to_string(&serde_json::Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
@@ -278,36 +276,24 @@ fn handle_get_single_edge(params: &serde_json::Value, sim: &SharedSim) -> String
 }
 
 /// getSingleVehicleInfo：返回单辆车 dict
+///
+/// 属性装配走 `vehicle_api::vehicle_attrs`（22 属性唯一实现，与
+/// `getAllVehiclesInfo` / `getMultipleVehiclesInfo` 同一份）；未知键静默忽略、
+/// `attributes` 为空 = 全量（既有命令口径）。「车不存在」的旧串保持原样（B 半不改）。
 fn handle_get_single_vehicle(params: &serde_json::Value, sim: &SharedSim) -> String {
     let vid = params.get("vehicleId").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let attributes: Vec<String> = params.get("attributes")
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
-    let wants = |field: &str| attributes.is_empty() || attributes.iter().any(|a| a == field);
 
     let sim = sim.lock().unwrap();
     let Some(v) = sim.vehicles.get(&vid) else {
         return "请求失败：车辆不存在".to_string();
     };
-    let (x, y) = v_xy(v, &sim.net);
-    let mut m = serde_json::Map::new();
-    if wants("speed") { m.insert("speed".into(), v.speed.into()); }
-    if wants("lastSpeed") { m.insert("lastSpeed".into(), v.last_speed.into()); }
-    if wants("acceleration") { m.insert("acceleration".into(), v.accel.into()); }
-    if wants("isTransfer") { m.insert("isTransfer".into(), false.into()); }
-    if wants("edgeId") { m.insert("edgeId".into(), v.edge.into()); }
-    if wants("laneId") { m.insert("laneId".into(), v.lane.into()); }
-    if wants("position") { m.insert("position".into(), v.pos.into()); }
-    if wants("xCoordinate") { m.insert("xCoordinate".into(), x.into()); }
-    if wants("yCoordinate") { m.insert("yCoordinate".into(), y.into()); }
-    if wants("length") { m.insert("length".into(), v.params.length.into()); }
-    if wants("width") { m.insert("width".into(), v.params.width.into()); }
+    let m = vehicle_api::vehicle_attrs(&sim, v, &attributes, vehicle_api::AttrMode::Legacy)
+        .unwrap_or_default();
     serde_json::to_string(&serde_json::Value::Object(m)).unwrap_or_else(|_| "{}".to_string())
-}
-
-fn v_xy(v: &crate::sim::Vehicle, net: &crate::network::Network) -> (f64, f64) {
-    v.x_y(net)
 }
 
 /// 供 main 调用的端口参数解析辅助

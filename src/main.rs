@@ -9,9 +9,11 @@
 
 use std::path::Path;
 
+mod geom;
 mod network;
 mod server;
 mod sim;
+mod vehicle_api;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();

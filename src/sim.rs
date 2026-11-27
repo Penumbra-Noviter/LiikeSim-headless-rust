@@ -10,9 +10,10 @@
 //!   横向 5 次多项式轨迹（换道期同时占用两条车道）
 //! - 节点合流 = 「按到达顺序排序 + 额外间距 5 m」的 zipper 规则（`VehicleFollower.zipperMergeVehicles`）
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::network::{pos_within_road, LaneInfo, Network, Road, VehicleType};
+use crate::geom::lane_center_offset;
+use crate::network::{pos_within_road, Connector, LaneInfo, Network, Road, VehicleType};
 
 /// 车辆动力学参数（来自路网 XML <vehicleProperty>，默认取家用小轿车真实值）
 #[derive(Debug, Clone, Copy)]
@@ -205,6 +206,44 @@ pub struct Conn {
     pub len: f64,
 }
 
+/// 车辆落位（外部投放 / 移动共用的**唯一**落位口径）。
+///
+/// 两种相位的表达方式与 [`Vehicle`] 的既有约定一致（见 `Vehicle::pos` 文档）：
+/// * 路段上：`conn: None`，`pos` = 沿车道里程；
+/// * 连接器上：`conn: Some`，`pos = progress - conn.len`（**负数**），与 `update_vehicles`
+///   的 transfer 相位同口径 ⇒ 车辆下一步从连接器进度继续推进。
+#[derive(Debug, Clone, Copy)]
+pub struct Landing {
+    pub edge: i32,
+    pub lane: i32,
+    pub pos: f64,
+    pub conn: Option<Conn>,
+}
+
+impl Landing {
+    /// 路段上的落位。`pos` **不夹**到 `[0, 路段长]`：原版 `addVehicle`/`moveVehicleToXY`
+    /// 都不校验范围（越界车由下一步自行「驶出」，实测量到过 `position=290` 的车）。
+    pub fn on_road(edge: i32, lane: i32, pos: f64) -> Self {
+        Self { edge, lane, pos, conn: None }
+    }
+
+    /// 连接器上的落位（`progress` 是沿走廊的里程，夹在 `[0, conn.length]`）。
+    pub fn on_connector(conn: &Connector, progress: f64) -> Self {
+        Self {
+            edge: conn.to_edge,
+            lane: conn.to_lane,
+            pos: progress.min(conn.length) - conn.length,
+            conn: Some(Conn {
+                from_edge: conn.from_edge,
+                from_lane: conn.from_lane,
+                to_edge: conn.to_edge,
+                to_lane: conn.to_lane,
+                len: conn.length,
+            }),
+        }
+    }
+}
+
 /// 车辆运行时状态
 #[derive(Debug, Clone)]
 pub struct Vehicle {
@@ -234,6 +273,35 @@ pub struct Vehicle {
     pub right_space_gain: f64,
     pub willing: bool,
     pub mandatory: bool,
+    // ---- M1 车辆实体族状态（全部默认惰性 ⇒ 默认轨迹零影响，共识 §4.1）----
+    /// 本步受控注入的下一步速度（`setSingleVehicleSpeed` / `setSingleVehicleAcceleration`）。
+    ///
+    /// 语义对齐原版 `controlled` + `nextSpeed`：**只影响下一个物理步**，应用后立即清空。
+    /// 生效点见 `update_vehicles` 的速度循环开头（受控车跳过跟驰/自由流/礼让/合流/前视全部分支）。
+    pub inject_next_speed: Option<f64>,
+    /// 目标车道（`setSingleVehicleTargetLane` / `setMultipleVehiclesTargetLane`）。
+    ///
+    /// 对齐原版 `finalTargetLaneId`：**永不清空**（原版全仓只有一处写、无任何 reset 点），
+    /// 跨路段后仍生效。本票只落字段与生命周期，换道钩子由目标车道票接入。
+    pub final_target_lane: Option<i32>,
+    /// 路径覆盖计划 `{边 → 该边上的目标边}`（`setSingleVehicleRoute` 的 `routeMap`）。
+    /// 默认空 = 不覆盖，随车辆移除/`reset()` 消失。
+    pub route_map: BTreeMap<i32, i32>,
+    /// `routeEdgeId` 的**字段化状态**（原版 `VehicleDto.routeEdgeId` 是这个可变字段，不是纯函数）。
+    ///
+    /// 原版只有两处改写它：路径命令命中**当前边**时（`routeMap.get(currentEdgeId)`），以及每次
+    /// 驶入新边时（`VehicleManagement.planVehicleNextRouteWhenRunning`：命中 → `routeMap[新边]`，
+    /// **未命中 → −1**，见 `spike-orig-online.md` §Q7(a) 实测 edge3/edge4 均为 −1）。
+    ///
+    /// 因此它**不能**由 `route_map` + `route` 纯函数推出来：跨到无 key 的边时 `route` 里仍带着
+    /// 自然续行（原版车辆照常继续行驶，实测 edge3 `nextEdgeId=4` 而 `routeEdgeId=−1`）。
+    /// `None` = 从未被路径计划改写 ⇒ 属性口径沿用既有实现（`route.last()`，自然车 = 行程终点边）。
+    pub route_edge: Option<i32>,
+    /// 冻结为原地静止障碍（`moveSingleVehicle` / `moveMultipleVehicles` 的 `moved`）。
+    ///
+    /// **永不复位**（原版 `setMoved(true)` 只在 `moveVehicleToXY` 出现，无任何清除点）：
+    /// 冻结车不参与速度计算与位移，但仍留在车道车表里作为后车的前车（静止障碍）。
+    pub frozen: bool,
 }
 
 impl Vehicle {
@@ -257,18 +325,6 @@ impl Vehicle {
             None => (0.0, 0.0),
         }
     }
-}
-
-/// 车道中心相对路段中心线的横向偏移（与 `interpolate` 同一口径）。
-fn lane_center_offset(road: &Road, lane: i32) -> f64 {
-    if road.lane_widths.is_empty() {
-        return 0.0;
-    }
-    let lane_idx = road.lane_numbers.iter().position(|&l| l == lane).unwrap_or(0);
-    let total: f64 = road.lane_widths.iter().sum();
-    -total / 2.0
-        + road.lane_widths[..lane_idx.min(road.lane_widths.len())].iter().sum::<f64>()
-        + road.lane_widths[lane_idx.min(road.lane_widths.len() - 1)] / 2.0
 }
 
 /// 从路段起点沿首段方向**向后**外推 `back` 米（用于连接器内的车）。
@@ -483,10 +539,53 @@ pub struct SpawnStats {
     pub deferred_peak: u32,
 }
 
+/// 单条边上的统计累加器（原版 `VehicleCountDto` 的逐路段累加器，共识 §4.1/§4.6）。
+///
+/// **为什么用 sum/count 而不是采样列表**：原版 `edgeAverageSpeed` /
+/// `edgeAverageAcceleration` 是对 `List<Float>` 求算术平均（每物理步 `add` 一次）。
+/// `sum / count` 与之**数学等价**，但内存 O(1)——照抄列表在 3700 s 会长到 GB 级。
+#[derive(Debug, Default, Clone)]
+pub struct EdgeStat {
+    /// `edgeEntranceTime`：进入该边的仿真时刻。
+    /// 外部添加车辆的首条边**不写**（原版同，为 `addVehicle` 语义预留）。
+    pub entrance_t: Option<f64>,
+    /// `edgeTravelTime`：离开该边时的通行时间 = 离开时刻 − `entrance_t`。
+    pub travel_t: Option<f64>,
+    /// `edgeAverageSpeed` 的分子（速度采样和）
+    pub speed_sum: f64,
+    /// `edgeAverageSpeed` 的分母（采样次数）
+    pub speed_n: u64,
+    /// `edgeAverageAcceleration` 的分子
+    pub accel_sum: f64,
+    /// `edgeAverageAcceleration` 的分母
+    pub accel_n: u64,
+}
+
+impl EdgeStat {
+    /// 该边的平均速度（无采样时 `None`，对应原版「该边没有样本」）。
+    pub fn average_speed(&self) -> Option<f64> {
+        (self.speed_n > 0).then(|| self.speed_sum / self.speed_n as f64)
+    }
+
+    /// 该边的平均加速度（无采样时 `None`）。
+    pub fn average_acceleration(&self) -> Option<f64> {
+        (self.accel_n > 0).then(|| self.accel_sum / self.accel_n as f64)
+    }
+}
+
+/// 一辆车「曾出现」过的全部逐边统计（`getAllVehiclesStatistics` 的按车记录）。
+#[derive(Debug, Default, Clone)]
+pub struct VehStats {
+    /// 边号 → 该边的累加器（`BTreeMap` ⇒ 输出顺序稳定，与 HashMap 迭代序无关）
+    pub edges: BTreeMap<i32, EdgeStat>,
+}
+
+
 pub struct Simulator {
     pub net: Network,
     /// 当前整秒
     pub time: f64,
+
     /// 步内偏移 timeStep，累积到 >= 1.0 时归零并推进整秒
     pub time_step: f64,
     pub dt: f64,
@@ -610,6 +709,23 @@ pub struct Simulator {
     /// 规则本身**不做安全判定**（只看「那边是加速车道且非空」），安全性交给执行闸门一票否决；
     /// 是否入默认由 `DEV_LOG.md` T-001f 节的前置判据 + 7 项验收决定。
     pub lc_accel_escape: bool,
+    // ---- M1 车辆实体族的三张新表（全部默认空 ⇒ 默认轨迹零影响，共识 §4.1）----
+    /// 本步**出发**的车辆 id 增量（`getDepartedVehicleIdList`）。
+    ///
+    /// 对齐原版 `VehicleContainer.departedVehicleId`：`step()` 开头清空 ⇒ 只有本步内容；
+    /// 追加点 = 正常投放（`try_spawn`）与外部 `addVehicle`/`addVehicleXY`（由命令层追加）。
+    pub departed_tick: Vec<String>,
+    /// 本步**驶出路网**的车辆 id 增量（`getArrivedVehicleIdList`）。
+    ///
+    /// 对齐原版 `UpdateVehicleLocation` 的 `nextConnection == null → arrived` 分支：
+    /// 只有「走到终点边且无下一连接」才追加；`remove_vehicle` 移除的车**不**进本表。
+    pub arrived_tick: Vec<String>,
+    /// 「曾出现过」全部车辆的逐边统计（`getAllVehiclesStatistics` 的数据源）。
+    ///
+    /// 出生即建（`try_spawn`）、移除与驶出都**不删**（原版读 `allVehicleMap`）。
+    pub veh_stats: BTreeMap<String, VehStats>,
+    /// 车型 id → 车型中文名（`vehicleType` 属性）。静态路网数据，构造时建一次。
+    pub type_class_name: HashMap<i32, String>,
 }
 
 /// 一个合流点（多条进口车道汇入同一目标车道）
@@ -860,6 +976,55 @@ fn accel_escape_side(left_accel_occupied: bool, right_accel_occupied: bool) -> O
     None
 }
 
+/// 目标车道钩子的本步结论（`setSingleVehicleTargetLane` 写入的 `final_target_lane`）。
+///
+/// 源码依据 `LC2013ModelImpl`：
+///
+/// ```text
+/// // isWillingToChangeLane:156-164
+/// if (finalTargetLaneId != null) {
+///     if (!finalTargetLaneId.equals(laneId)) { setWillingToChangeLane(true); setMandatoryLaneChange(true); }
+///     else setWillingToChangeLane(false);
+///     return;                       // 提前 return：绕过全部战略换道逻辑
+/// }
+/// // getTargetLane:343-351
+/// finalTargetLaneId < laneId ? leftLane : rightLane      // 车道号小 = 左侧
+/// ```
+///
+/// 于是「目标车道」只改变**意愿/强制标记**与**本步目标**，安全性仍由执行闸门
+/// （`is_safe_to_change`）一票否决，且一次只走一条邻车道（lane1→lane3 需两步）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForcedLc {
+    /// 朝目标方向换**一条**邻车道
+    Target(i32),
+    /// 已到目标车道：本步不换道（原版 `setWillingToChangeLane(false)`，该车失去自然换道意愿）
+    Arrived,
+    /// 目标方向不可用（实线禁换 / 位置越界 / 该侧无邻车道）：保持强制意愿但不选目标，
+    /// **不得**回落到通用强制选道（那会朝反方向换道）
+    Blocked,
+}
+
+/// 由「目标车道 + 当前车道 + 两侧方向许可」判定本步结论——**纯函数，唯一实现点**。
+///
+/// `left_ok` / `right_ok` 由 `lane_change_allowance`（实线区间 + 可选 `[0,length]` 边界 +
+/// 车道号边界）给出，本函数**不新造方向判定**。
+fn classify_forced_lc(
+    final_target: Option<i32>,
+    lane: i32,
+    left_ok: bool,
+    right_ok: bool,
+) -> Option<ForcedLc> {
+    let t = final_target?;
+    if t == lane {
+        return Some(ForcedLc::Arrived);
+    }
+    if t < lane {
+        Some(if left_ok { ForcedLc::Target(lane - 1) } else { ForcedLc::Blocked })
+    } else {
+        Some(if right_ok { ForcedLc::Target(lane + 1) } else { ForcedLc::Blocked })
+    }
+}
+
 impl Simulator {
     pub fn new(net: Network, dt: f64) -> Self {
         let merges = build_merge_points(&net);
@@ -927,10 +1092,31 @@ impl Simulator {
             lc_reset_gain: std::env::var("LS_LC_RESET_GAIN").is_ok(),
             lc_line_bound: std::env::var("LS_LC_LINE_BOUND").is_ok(),
             lc_accel_escape: std::env::var("LS_LC_ACCEL_ESCAPE").is_ok(),
+            departed_tick: Vec::new(),
+            arrived_tick: Vec::new(),
+            veh_stats: BTreeMap::new(),
+            type_class_name: HashMap::new(),
         };
         sim.rebuild_demands();
         sim.build_vsl_zone();
+        sim.build_type_class_names();
         sim
+    }
+
+    /// 车型 id → 车型中文名（`vehicleType` 属性的唯一来源）。
+    ///
+    /// 源码依据 `VehicleType.className` / `VehicleValueRetrieval.getVehicleType`：原版从
+    /// `getVehicleType().getClassName()` 取名。本表只做 id→名字映射，避免给 `Copy` 的
+    /// `VehicleParams` 加 `String`。数据全来自静态路网，故构造时建一次，`reset()` 不需重建。
+    fn build_type_class_names(&mut self) {
+        self.type_class_name.clear();
+        for inp in &self.net.car_inputs {
+            for t in &inp.vehicle_types {
+                // 同 id 多份声明时取第一份（与 `build_vsl_zone` 的「后者覆盖前者」不同：
+                // 名字是静态属性，不存在「运行期改写」语义，取首份更稳定）
+                self.type_class_name.entry(t.id).or_insert_with(|| t.class_name.clone());
+            }
+        }
     }
 
     /// 推导 VSL 控制区（原版：加速车道所在路段整幅 + 上游 100 m 延伸）。
@@ -993,6 +1179,13 @@ impl Simulator {
         }
     }
 
+    /// 回到初始状态（`simulationRestart`）。
+    ///
+    /// **M1 补全（共识 §4.8）**：此前漏清 `type_max_speed` / `type_base_max_speed` /
+    /// `vsl_latched` / `stats` / `merge_area_occupied`，于是第 1 回合的 RSU 限速会污染
+    /// 第 2 回合起的自由流上限（**既有 bug 的修复**，不是 M1 引入）。现在统一走
+    /// `build_vsl_zone()` 重建车型上限表，并清空 M1 的三张新表。
+    /// `traj_diag` 不调用 `reset()`，故默认轨迹 hash 不受影响。
     pub fn reset(&mut self) {
         self.time = 0.0;
         self.time_step = 0.0;
@@ -1006,7 +1199,16 @@ impl Simulator {
         self.last_broadcast_time = 0.0;
         self.rng = 0x5DEE_CE66_D0F1_1234;
         self.spawn = SpawnStats::default();
+        // M1 新增状态（全部清空）
+        self.departed_tick.clear();
+        self.arrived_tick.clear();
+        self.veh_stats.clear();
+        self.vsl_latched.clear();
+        self.stats = SimStats::default();
+        self.merge_area_occupied = false;
         self.rebuild_demands();
+        // 重建 VSL 区与按车型共享的速度上限（`type_max_speed` / `type_base_max_speed`）
+        self.build_vsl_zone();
     }
 
     /// 当前仿真时刻（对外 getSimulationTime）。
@@ -1022,6 +1224,10 @@ impl Simulator {
 
     /// 推进一个物理步（docs/03 §1）。
     pub fn step(&mut self) {
+        // 两张「本步增量」表每步开头清空（原版 `SimulationScene.simulationStep` 每次清表，
+        // 共识 §4.6）：`getDepartedVehicleIdList` / `getArrivedVehicleIdList` 只看本步。
+        self.departed_tick.clear();
+        self.arrived_tick.clear();
         self.time_step += self.dt;
         let mut whole_second = false;
         if self.time_step >= 1.0 - 1e-9 {
@@ -1102,7 +1308,7 @@ impl Simulator {
         self.next_id += 1;
         let route = self.route_for(road_no);
         self.vehicles.insert(id.clone(), Vehicle {
-            id,
+            id: id.clone(),
             edge: road_no,
             lane,
             pos: 0.0,
@@ -1122,7 +1328,121 @@ impl Simulator {
             right_space_gain: 0.0,
             willing: false,
             mandatory: false,
+            inject_next_speed: None,
+            final_target_lane: None,
+            route_map: BTreeMap::new(),
+            route_edge: None,
+            frozen: false,
         });
+        // 本步出发增量 + 「曾出现」统计出生即建（原版 `departVehicle` / `allVehicleMap` 同点）
+        self.departed_tick.push(id.clone());
+        let t = self.current_time();
+        self.veh_stats
+            .entry(id)
+            .or_default()
+            .edges
+            .entry(road_no)
+            .or_default()
+            .entrance_t = Some(t);
+        true
+    }
+
+    /// 从路网移除一辆车（原版 `ChangeVehicleState.removeVehicle` 的内核部分）。
+    ///
+    /// 语义（共识 §4.6 / research §2.12）：只把它从在网车辆表摘掉，
+    /// **不写 `arrived_tick`**（`arrived` 只表示「驶出路网」）、**不删 `veh_stats`**
+    /// （原版读 `allVehicleMap`，「曾出现」全量保留）、不动按车型共享的限速表。
+    /// 返回 `false` 表示该 id 本来就不在路网中（调用方据此报 `车辆{id}不在路网中`）。
+    pub fn remove_vehicle(&mut self, id: &str) -> bool {
+        self.vehicles.remove(id).is_some()
+    }
+
+    // ------------------------------------ 外部投放与摆位（T-107 / 共识 §1.3 #19–#23）
+
+    /// 按车型 id 查车型（外部投放的 `vehicleTypeId` 校验）。
+    ///
+    /// 车型表来自路网 XML 各 `carInput` 的 `<vehicleType>`（`build_vsl_zone` /
+    /// `build_type_class_names` 读的是同一处）；同 id 多份声明取**第一份**（与
+    /// `build_type_class_names` 同口径，避免 `HashMap` 迭代序污染结果）。
+    pub fn vehicle_type(&self, type_id: i32) -> Option<VehicleType> {
+        self.net
+            .car_inputs
+            .iter()
+            .flat_map(|inp| inp.vehicle_types.iter())
+            .find(|t| t.id == type_id)
+            .cloned()
+    }
+
+    /// 外部投放一辆车（原版 `ChangeVehicleState.addVehicle` / `addVehicleXY` 的**共同内核**）。
+    ///
+    /// 与自然投放（`try_spawn`）的三处差别（`spike-orig-online.md` §Q1 实测背书）：
+    /// 1. 初速 = 车型 `normSpeed`（**不走** `safe_init_speed`，也不看入口前车）；
+    /// 2. `lastSpeed = 0`（外部车没有「上一步」）；
+    /// 3. **不写 `edgeEntranceTime`** —— 统计条目出生即建但 `entrance_t` 保持 `None`
+    ///    （实测该车 `edgeEntranceTime: {}`，其首条边的 `edgeTravelTime` 因此也缺键）。
+    ///
+    /// 车辆进的是**与自然车同一张活动表**（`vehicles`），因此立刻参与动力学、换道与合流；
+    /// 本函数不消耗任何 RNG（G1 护栏），也不改动其它车辆的任何字段。
+    ///
+    /// 调用方负责先做校验（车型/重复 id/边/车道定序看命令层）；本函数不返回错误。
+    pub fn insert_external_vehicle(&mut self, id: &str, params: &VehicleParams, landing: Landing) {
+        let route = self.route_for(landing.edge);
+        let vehicle = Vehicle {
+            id: id.to_string(),
+            edge: landing.edge,
+            lane: landing.lane,
+            pos: landing.pos,
+            conn: landing.conn,
+            conn_t0: self.time,
+            // 原版外部车的初速取车型 normSpeed，`lastSpeed` 为 0
+            speed: params.norm_speed,
+            accel: 0.0,
+            last_speed: 0.0,
+            distance: 0.0,
+            edge_enter_time: self.time,
+            route,
+            params: *params,
+            change: None,
+            left_speed_gain: 0.0,
+            left_space_gain: 0.0,
+            right_speed_gain: 0.0,
+            right_space_gain: 0.0,
+            willing: false,
+            mandatory: false,
+            inject_next_speed: None,
+            final_target_lane: None,
+            route_map: BTreeMap::new(),
+            route_edge: None,
+            frozen: false,
+        };
+        self.vehicles.insert(id.to_string(), vehicle);
+        // 「本步出发」增量（`ChangeVehicleState.addVehicle` 同 `departVehicle` 的记录点）
+        self.departed_tick.push(id.to_string());
+        // 「曾出现」统计出生即建；**不写 entrance_t**（见上）
+        self.veh_stats.entry(id.to_string()).or_default();
+    }
+
+    /// 把在网车辆搬到新落位并**冻结**（原版 `ChangeVehicleState.moveVehicleToXY`）。
+    ///
+    /// 源码依据与实测（`spike-orig-online.md` §Q3）：原版 `setMoved(true)` 全仓唯一写入点就是这里，
+    /// 且**没有任何清除点** ⇒ 此后该车不参与速度计算、不再位移（`update_vehicles` 的 `frozen`
+    /// 分支跳过它），但仍留在车道车表里当**静止障碍**（后车会为它减速，且能被穿过）。
+    ///
+    /// 只改落位与冻结标记：`speed` / `last_speed` / `distance` / `route*` 全部保持原值
+    /// （实测 `speed` 不归零、`distance` 停在移动前的累积值）。换道中间态清空——冻结车的
+    /// 横向偏移没有再推进的机会，留着会让属性 `lateralOffset` 停在半途。
+    ///
+    /// 返回 `false` 表示该 id 不在路网中。
+    pub fn move_vehicle_to(&mut self, id: &str, landing: Landing) -> bool {
+        let conn_t0 = self.time;
+        let Some(v) = self.vehicles.get_mut(id) else { return false };
+        v.edge = landing.edge;
+        v.lane = landing.lane;
+        v.pos = landing.pos;
+        v.conn = landing.conn;
+        v.conn_t0 = conn_t0;
+        v.change = None;
+        v.frozen = true;
         true
     }
 
@@ -1221,6 +1541,118 @@ impl Simulator {
         route
     }
 
+    // ------------------------------------------------- 路径计划（T-106 / 共识 §4.4）
+    //
+    // 源码依据：原版 `VehicleManagement.planVehicleNextRouteWhenRunning` 在**每次驶入新边**时用
+    // `routeMap: HashMap<边, 目标边>` 重算下一跳，并把结果写进 `VehicleDto.routeEdgeId` 字段；
+    // `ChangeVehicleState.setSingleVehicleRoute` 只写 `routeMap`，不直接改路径。
+    // 实测细节（`spike-orig-online.md` §Q7，权威）：`n<2` token 完全 no-op、不校验边存在性、
+    // 跨到 map 无 key 的边 ⇒ `routeEdgeId = −1` 而车辆**照常继续行驶**。
+
+    /// 连接器表上 `from → to` 的**最少跳**路径（不含 `from`、含 `to`；`from == to` ⇒ 空）。
+    /// 不可达 → `None`（不 panic）。
+    ///
+    /// 确定性：分层 BFS，层内与后继都按**边号升序**展开，首个到达者胜出 ⇒ 与 `HashMap`/插入序无关、
+    /// **零 RNG**。原版 `searchRoute` 每层 `Collections.shuffle`（原版此处本身不确定），本实现取
+    /// 「最少跳 + 同层边号最小」是项目 sd=0 方向的既有取舍（工单 §4 #1 已登记为偏差）。
+    ///
+    /// 边号**存在性不校验**：连接器表写什么就走什么（原版同，`"9 4"` 也成功）。
+    pub fn route_between(&self, from: i32, to: i32) -> Option<Vec<i32>> {
+        if from == to {
+            return Some(Vec::new());
+        }
+        // 邻接表：一边一行、后继升序（`BTreeSet`）⇒ 同层展开天然有序
+        let mut succ: BTreeMap<i32, BTreeSet<i32>> = BTreeMap::new();
+        for c in &self.net.connectors {
+            succ.entry(c.from_edge).or_default().insert(c.to_edge);
+        }
+        let mut prev: BTreeMap<i32, i32> = BTreeMap::new();
+        let mut seen: BTreeSet<i32> = BTreeSet::from([from]);
+        let mut layer: Vec<i32> = vec![from];
+        while !layer.is_empty() {
+            let mut next: Vec<i32> = Vec::new();
+            for e in &layer {
+                let Some(list) = succ.get(e) else { continue };
+                for &n in list {
+                    if n == to {
+                        // 回溯：`to ← 上一层 ← … ← from`，去掉 `from` 后返回
+                        let mut path = vec![to];
+                        let mut cur = *e;
+                        loop {
+                            path.push(cur);
+                            if cur == from {
+                                break;
+                            }
+                            match prev.get(&cur) {
+                                Some(&p) => cur = p,
+                                None => return None,
+                            }
+                        }
+                        path.reverse();
+                        path.remove(0);
+                        return Some(path);
+                    }
+                    if seen.insert(n) {
+                        prev.insert(n, *e);
+                        next.push(n);
+                    }
+                }
+            }
+            next.sort_unstable();
+            layer = next;
+        }
+        None
+    }
+
+    /// 把路径计划从 `from` 边**展开**成剩余路段序列（原版 `planVehicleNextRouteWhenRunning` 的重算）：
+    /// 逐段 `route_between(cur, routeMap[cur])` 拼接，计划用尽后用**既有自然链** `route_for` 续行。
+    ///
+    /// 用 `route_for` 续行是实测要求而不是便利：spike §Q7(a) 的 step141 记录里，车跨到计划没有 key
+    /// 的 edge3 后 `routeEdgeId` 已是 −1，**但仍驶入 edge4**（原版靠连接器/routeRate 自行续行）。
+    /// 若在这里把 `route` 清空，车会在 edge3 末端提前消失，与该记录矛盾。
+    ///
+    /// `routeMap` 无 `from` 键、或任一段不可达 ⇒ `None`（调用方回落既有链，不静默清空 —— 工单 §4 #2）。
+    /// 自环（`{2:2}`）与环状计划由 `map.len()` 轮数上限 + `next != cur` 判定兜住，不会死循环。
+    fn plan_route(&self, from: i32, map: &BTreeMap<i32, i32>) -> Option<Vec<i32>> {
+        let mut target = *map.get(&from)?;
+        let mut route: Vec<i32> = Vec::new();
+        let mut cur = from;
+        for _ in 0..map.len() {
+            let seg = self.route_between(cur, target)?;
+            route.extend_from_slice(&seg);
+            cur = target;
+            match map.get(&cur) {
+                Some(&next) if next != cur => target = next,
+                _ => break,
+            }
+        }
+        route.extend_from_slice(&self.route_for(cur));
+        Some(route)    }
+
+    /// 路径命令的**即时重算**（`setSingleVehicleRoute` 写完 `route_map` 后调用）。
+    ///
+    /// 三条语义（共识 §4.4 + spike §Q7(b)）：
+    /// 1. `route_map` **未命中当前边** ⇒ 完全不动（计划只登记未来转向：实测在 edge1 设 `"2 3"` 后
+    ///    当场 `routeEdgeId` 仍是 4）；
+    /// 2. 命中 ⇒ `route_edge = routeMap[当前边]`，`route` = 计划展开（命中即写字段，即使目标边不可达
+    ///    —— 那时 `route` 保持现状，见 `plan_route`）；
+    /// 3. 不存在的车 ⇒ 静默返回（命令层已先判存在性并报错）。
+    pub fn refresh_route(&mut self, id: &str) {
+        let Some(v) = self.vehicles.get(id) else { return };
+        if v.route_map.is_empty() {
+            return;
+        }
+        let edge = v.edge;
+        let Some(target) = v.route_map.get(&edge).copied() else { return };
+        let planned = self.plan_route(edge, &v.route_map);
+        if let Some(v) = self.vehicles.get_mut(id) {
+            v.route_edge = Some(target);
+            if let Some(route) = planned {
+                v.route = route;
+            }
+        }
+    }
+
     // ------------------------------------------------------------ 车道与合流
 
     /// 原版 `LC2013ModelImpl.slowDown()` 的速度上限：
@@ -1292,13 +1724,19 @@ impl Simulator {
     /// `freeSpeed` 的 `min(车道限速, maxSpeed)` 用到它；跟驰分支的上限走
     /// `maxSpeedCopy`（构造时定值，VSL 不改）。且写入是「进区 apply / 出区 clear」的
     /// 共享开关，多车来回切 → 原版实测 40 km/h 限速下区内仍有 80% 样本超过 11.1 m/s。
+    ///
+    /// **M1：删掉末尾的 `.min(params.max_speed)`**（共识 §4.2）。原版
+    /// `setSingleVehicleMaxSpeed` 写的就是这个共享值且**允许调高**，多一道
+    /// `min(XML 常量)` 会让「调高限速」失效。默认构建下 `type_cap` 与
+    /// `params.max_speed` 同源（都来自 XML 的 `maxSpeed`）⇒ 该 `.min` 是恒等，
+    /// 删除由轨迹 hash（G1）+ 单测 `lane_speed_cap_follows_shared_type_cap` 双背书。
     fn lane_speed_cap(&self, edge: i32, lane: i32, params: &VehicleParams) -> f64 {
         let lane_speed = self.net.roads.get(&edge)
             .and_then(|r| r.lane(lane))
             .map(|l| l.speed)
             .unwrap_or(30.0);
         let type_cap = self.type_max_speed.get(&params.type_id).copied().unwrap_or(params.max_speed);
-        lane_speed.min(type_cap).min(params.max_speed)
+        lane_speed.min(type_cap)
     }
 
     /// VSL 控制区：加速车道所在路段整幅 + 上游 100 m 延伸
@@ -1558,6 +1996,21 @@ impl Simulator {
             if v.change.is_some() {
                 stats_delta.dual_occupy += 1;
             }
+            // 冻结车（原版 `moved`）：不参与速度计算、不再位移，但仍在车道表里当静止障碍。
+            // 无 `next_speed` 条目 ⇒ 下面的位移循环直接跳过它（位置/速度都保持不变）。
+            if v.frozen {
+                continue;
+            }
+            // 受控一步（`setSingleVehicleSpeed` / `setSingleVehicleAcceleration`）：
+            // 原版 `controlled` 车的速度直接取注入值并跳过跟驰、自由流、换道礼让、合流、
+            // 跨连接器前视全部分支；本步末清标记（原版 `if(!isMoved) setControlled(false)`）。
+            if let Some(inject) = v.inject_next_speed {
+                next_speed.insert(id.clone(), inject.max(0.0));
+                if let Some(veh) = self.vehicles.get_mut(id) {
+                    veh.inject_next_speed = None;
+                }
+                continue;
+            }
             let cap = self.lane_speed_cap(v.edge, v.lane, &params);
             // 前车：连接器相位与路段相位口径不同
             // * **连接器上**（`conn == Some`）：只跟**同一连接器**的前车（原版 transfer 分支），
@@ -1748,19 +2201,29 @@ impl Simulator {
             if let Some(conn) = v.conn {
                 // ---- 连接器相位 ----
                 let new_progress = Self::conn_progress(v.pos, conn.len) + d;
-                let Some(veh) = self.vehicles.get_mut(id) else { continue };
-                veh.last_speed = veh.speed;
-                veh.speed = speed;
-                veh.accel = (speed - veh.last_speed) / self.dt;
-                veh.distance += d;
-                if new_progress < conn.len {
-                    veh.pos = new_progress - conn.len;
-                } else {
-                    // 驶出连接器，落到下游车道
-                    let overflow = new_progress - conn.len;
-                    veh.pos = overflow;
-                    veh.conn = None;
-                    veh.edge_enter_time = self.time;
+                // 分支条件与旧代码逐字同形（`!(x < len)` 等价于原来的 `else` 支），
+                // 避免 NaN 时的分支选择与原实现不同。
+                let landed = !(new_progress < conn.len);
+                {
+                    let Some(veh) = self.vehicles.get_mut(id) else { continue };
+                    veh.last_speed = veh.speed;
+                    veh.speed = speed;
+                    veh.accel = (speed - veh.last_speed) / self.dt;
+                    veh.distance += d;
+                    if !landed {
+                        veh.pos = new_progress - conn.len;
+                    } else {
+                        // 驶出连接器，落到下游车道
+                        veh.pos = new_progress - conn.len;
+                        veh.conn = None;
+                        veh.edge_enter_time = self.time;
+                    }
+                }
+                if landed {
+                    // 真正「进入新边」是落地下游车道这一刻（不是进连接器那一刻），
+                    // 与 `veh.edge_enter_time` 同一时点。
+                    let now = self.current_time();
+                    self.stat_enter_edge(id, conn.to_edge, now);
                 }
                 continue;
             }
@@ -1779,50 +2242,126 @@ impl Simulator {
             }
             // 跨节点：进入连接器相位
             let Some((to_edge, to_lane, conn_len)) = self.next_hop(v.edge, v.lane, &v.route) else {
+                // 驶出路网（终点边走到头且无下一连接）：入「本步驶离」表后移除。
+                // `remove_vehicle` 移除的车**不**走这支（共识 §4.6 / research §2.12）。
+                let now = self.current_time();
+                self.stat_leave_edge(id, v.edge, now);
+                self.arrived_tick.push(id.clone());
                 exited.push(id.clone());
                 continue;
             };
+            // 离开当前边：写 `edgeTravelTime`（进连接器那一刻，原版同点）
+            let now = self.current_time();
+            self.stat_leave_edge(id, v.edge, now);
             let mut route = v.route.clone();
             if !route.is_empty() {
                 route.remove(0);
             }
-            let progress = d - remaining;
-            let Some(veh) = self.vehicles.get_mut(id) else { continue };
-            veh.last_speed = veh.speed;
-            veh.speed = speed;
-            veh.accel = (speed - veh.last_speed) / self.dt;
-            veh.distance += d;
-            veh.conn = Some(Conn {
-                from_edge: v.edge,
-                from_lane: v.lane,
-                to_edge,
-                to_lane,
-                len: conn_len,
-            });
-            veh.conn_t0 = self.time;
-            if progress < conn_len {
-                veh.edge = to_edge;
-                veh.lane = to_lane;
-                veh.pos = progress - conn_len;
-                veh.route = route;
-            } else {
-                // 一步走完整个连接器
-                veh.edge = to_edge;
-                veh.lane = to_lane;
-                veh.pos = progress - conn_len;
-                veh.conn = None;
-                veh.route = route;
-                veh.edge_enter_time = self.time;
+            // 跨进新边 ⇒ 路径计划此时生效（原版 `planVehicleNextRouteWhenRunning` 的唯一触发点）：
+            // 命中 `routeMap[新边]` ⇒ `route_edge` = 该目标边且 `route` 换成计划展开；未命中 ⇒
+            // `route_edge = −1`（spike §Q7(a) 的 edge3/edge4），`route` 保持现状（自然续行照旧，
+            // 车不得因计划用尽而提前消失）。
+            // **闸门**：`route_map` 为空 ⇒ 整段不进入（默认构建零行为，G1 逐字节护栏）。
+            let mut route_edge = v.route_edge;
+            if !v.route_map.is_empty() {
+                route_edge = Some(v.route_map.get(&to_edge).copied().unwrap_or(-1));
+                if let Some(planned) = self.plan_route(to_edge, &v.route_map) {
+                    route = planned;
+                }
             }
-            // 跨路段后旧换道状态失效
-            veh.change = None;
+            let progress = d - remaining;
+            let mut landed = false;
+            {
+                let Some(veh) = self.vehicles.get_mut(id) else { continue };
+                veh.last_speed = veh.speed;
+                veh.speed = speed;
+                veh.accel = (speed - veh.last_speed) / self.dt;
+                veh.distance += d;
+                veh.conn = Some(Conn {
+                    from_edge: v.edge,
+                    from_lane: v.lane,
+                    to_edge,
+                    to_lane,
+                    len: conn_len,
+                });
+                veh.conn_t0 = self.time;
+                if progress < conn_len {
+                    veh.edge = to_edge;
+                    veh.lane = to_lane;
+                    veh.pos = progress - conn_len;
+                    veh.route = route;
+                    veh.route_edge = route_edge;
+                } else {
+                    // 一步走完整个连接器
+                    veh.edge = to_edge;
+                    veh.lane = to_lane;
+                    veh.pos = progress - conn_len;
+                    veh.conn = None;
+                    veh.route = route;
+                    veh.route_edge = route_edge;
+                    veh.edge_enter_time = self.time;
+                    landed = true;
+                }
+                // 跨路段后旧换道状态失效
+                veh.change = None;
+            }
+            // 一步走完连接器 ⇒ 本步就落到新边（进入时刻 = 当前时刻，与 `edge_enter_time` 同点）
+            if landed {
+                self.stat_enter_edge(id, to_edge, now);
+            }
         }
         for id in exited {
             self.vehicles.remove(&id);
         }
 
+        // 4b) 每车每步一次的速度/加速度采样，记到**步后**所在边（原版 `UpdateVehicleLocation`，
+        //     共识 §4.6 的 A4 口径）。
+        //
+        // **口径偏差留痕（A4，中置信）**：原版在「静止分支」与「每段跨过」各自追加一次样本，
+        // 边界步可能**双计**；本实现严格「每车每步一次」。两者只影响 `edgeAverageSpeed` /
+        // `edgeAverageAcceleration` 的均值（样本数差 ≤ 跨界次数），由 T-110 的
+        // `getAllVehiclesStatistics` 对拍（容差 5%）裁定；不影响任何仿真位移。
+        //
+        // 三条实现口径：
+        // - 每车每步**只记一次**（单一遍历，不存在「静止分支 + 跨段分支」双记的可能）；
+        // - 本步驶出路网的车已从 `vehicles` 移除 ⇒ 不给它本步样本（它已不在路网上）；
+        // - 遍历 `ids`（`ids.sort()` 的固定顺序）⇒ 与 `HashMap` 迭代序无关（共识 §7 R1）。
+        for id in &ids {
+            let Some(v) = self.vehicles.get(id) else { continue };
+            let e = self.veh_stats
+                .entry(id.clone())
+                .or_default()
+                .edges
+                .entry(v.edge)
+                .or_default();
+            e.speed_sum += v.speed;
+            e.speed_n += 1;
+            e.accel_sum += v.accel;
+            e.accel_n += 1;
+        }
+
         // 5) 完成横向换道
         self.advance_lane_changes();
+    }
+
+    /// 记一次「进入某条边」：写该车该边的 `edgeEntranceTime`（原版 `setEdgeEntranceTime`）。
+    fn stat_enter_edge(&mut self, id: &str, edge: i32, t: f64) {
+        self.veh_stats
+            .entry(id.to_string())
+            .or_default()
+            .edges
+            .entry(edge)
+            .or_default()
+            .entrance_t = Some(t);
+    }
+
+    /// 记一次「离开某条边」：`edgeTravelTime = 离开时刻 − 进入时刻`。
+    /// 没有进入时刻（外部添加车辆的首条边）时不写，与原版一致。
+    fn stat_leave_edge(&mut self, id: &str, edge: i32, t: f64) {
+        let Some(stat) = self.veh_stats.get_mut(id).and_then(|s| s.edges.get_mut(&edge)) else { return };
+        if let Some(t0) = stat.entrance_t {
+            stat.travel_t = Some(t - t0);
+        }
     }
 
     /// 连接器相位下车辆的已推进里程（0 = 刚进连接器，`len` = 已驶出）。
@@ -2045,6 +2584,12 @@ impl Simulator {
                 }
                 let Some(cur) = self.vehicles.get(id_cur) else { continue };
                 let Some(pred) = self.vehicles.get(id_pred) else { continue };
+                // 受控车与冻结车不接收合流约束（原版 `zipperMergeVehicles` 的
+                // `if (isControlled) continue`）。它们**仍留在队列里当前车**，否则后车
+                // 会凭空失去前车 → 改变默认轨迹（违反 R1）。默认两者都不存在 ⇒ 零影响。
+                if cur.inject_next_speed.is_some() || cur.frozen {
+                    continue;
+                }
                 let spacing = s_cur - s_pred;
                 let gap = spacing - 0.5 * (cur.params.length + pred.params.length) - self.zip_extra_gap;
                 out.insert(id_cur.clone(), (gap, pred.speed, pred.params.max_decel));
@@ -2062,6 +2607,11 @@ impl Simulator {
             let Some(v) = self.vehicles.get(id).cloned() else { continue };
             if v.change.is_some() {
                 continue; // 已在换道执行中
+            }
+            // 受控车与冻结车不参与换道决策（原版 `mainLaneChange` 的 `if (isControlled) continue`；
+            // 冻结车是被外部接管的静止障碍，换道无意义）。默认两者都不存在 ⇒ 零影响。
+            if v.inject_next_speed.is_some() || v.frozen {
+                continue;
             }
             let Some(road) = self.net.roads.get(&v.edge).cloned() else { continue };
             let lane_num = road.lane_num as i32;
@@ -2100,6 +2650,28 @@ impl Simulator {
             };
             let left_ok = allow.left_ok;
             let right_ok = allow.right_ok;
+
+            // --- 目标车道钩子（`setSingleVehicleTargetLane` 写的 `final_target_lane`）---
+            //
+            // 源码依据 `LC2013ModelImpl.isWillingToChangeLane:156-164`（本步结论的唯一实现点是
+            // 纯函数 `classify_forced_lc`）：有目标且未到位 ⇒ 点亮强制意愿；已到位 ⇒ 本步
+            // `willing = false` 并**提前 return**（绕过全部战略换道），即该车此后失去自然换道意愿。
+            //
+            // **R5 守卫（`lane_changes` 验收余量 0.013%）**：只有 `is_some()` 才进入任何新分支，
+            // 无目标的车一个字段都不多写、一条判定都不多走 ⇒ 默认路径与钩子加入前逐位一致
+            // （由 G1 轨迹 hash 仲裁 + `no_final_target_leaves_mandatory_decision_untouched` 单测背书）。
+            let forced = classify_forced_lc(v.final_target_lane, v.lane, left_ok, right_ok);
+            match forced {
+                Some(ForcedLc::Arrived) => {
+                    // 原版该分支只 `setWillingToChangeLane(false)` 后 return：本步不做任何换道决策
+                    if let Some(veh) = self.vehicles.get_mut(id) {
+                        veh.willing = false;
+                    }
+                    continue;
+                }
+                Some(_) => mandatory = true,
+                None => {}
+            }
 
             // --- 逃离被占用加速车道（源码 `getTargetLane:564-574` / `isWillingToChangeLane:187-191`）---
             // 相邻车道是加速车道且有车 → 无条件想换到该加速车道的另一侧，**不做安全判定**。
@@ -2198,7 +2770,14 @@ impl Simulator {
             let mut from_escape = false;
             let target: Option<i32> = if mandatory {
                 stats_delta.lc_try_mand += 1;
-                let picked = self.pick_mandatory_target(&v, left_ok, right_ok, index);
+                let picked = match forced {
+                    // 钩子接管目标选择：`Target` 就是本步唯一候选（逐条邻车道）；
+                    // `Blocked` = 目标方向不可用 ⇒ 本步无目标（**不得**回落到通用强制选道，
+                    // 否则会朝反方向换道）。`None` = 该车没有目标车道字段 ⇒ 走既有逻辑。
+                    Some(ForcedLc::Target(t)) => Some(t),
+                    Some(ForcedLc::Blocked) => None,
+                    _ => self.pick_mandatory_target(&v, left_ok, right_ok, index),
+                };
                 if picked.is_none() {
                     // 选目标层已无安全过滤，故 None 只剩「两侧方向都不可用」一种原因；
                     // `lc_nt_mand_unsafe`（候选不安全导致的无目标）因此恒为 0。
@@ -2663,6 +3242,24 @@ impl Simulator {
         self.vehicles.len()
     }
 
+    /// 按车型共享的速度上限（**`maxSpeed` 属性的唯一读取口**）。
+    ///
+    /// 源码依据 `VehicleType.getMaxSpeed`：原版 `VehicleValueRetrieval` 的 `maxSpeed` 分支读的是
+    /// **共享可变**的 `VehicleType.maxSpeed`（VSL 与 `setSingleVehicleMaxSpeed` 写同一张表），
+    /// 不是逐车副本。表里没有该车型时返回 `None`，调用方回落到车型 XML 常量。
+    pub fn type_max_speed(&self, type_id: i32) -> Option<f64> {
+        self.type_max_speed.get(&type_id).copied()
+    }
+
+    /// 写按车型共享的速度上限（`setSingleVehicleMaxSpeed` / `setMultipleVehiclesMaxSpeed`
+    /// 的**唯一写入口**，对应原版 `VehicleType.setMaxSpeed`）。返回旧值。
+    ///
+    /// 副作用与原版一致：该车型**所有**车一起变；下一次 VSL「出区 clear」会用
+    /// `type_base_max_speed` 覆盖回 XML 原值。只做表读写，不改动力学路径。
+    pub fn set_type_max_speed(&mut self, type_id: i32, v: f64) -> Option<f64> {
+        self.type_max_speed.insert(type_id, v)
+    }
+
     /// 调试：待补发队列长度（入口受阻积压量）
     pub fn debug_backlog(&self) -> u32 {
         self.demands.iter().map(|d| d.deferred).sum()
@@ -2708,6 +3305,7 @@ fn build_merge_points(net: &Network) -> Vec<MergePoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::{CarInput, Connector};
 
     /// 边 4 的等价几何：起点 (3110.63, 1980.58)，向 +x，两条 3.5 m 车道。
     fn road4() -> Road {
@@ -3118,5 +3716,736 @@ mod tests {
     #[test]
     fn accel_escape_does_not_trigger_without_occupied_acceleration_lane() {
         assert_eq!(accel_escape_side(false, false), None);
+    }
+
+    // ============ M1 状态层（T-102）：4 个车辆字段 + 3 张表 + reset 补全 + 零 RNG ============
+    //
+    // 全部用合成路网（不碰真实路网）。期望值来自共识 §4.1 / §4.6 / §4.8 的语义契约与
+    // 工单 §6 的验收条，不复用实现表达式。
+    //
+    // 注意：投放发生在**整秒边界**（`activate_vehicles`），故「跑 3 步」在 0.1 s 步长下
+    // 不可能有车——下面就绪步数取 1 整秒（10 步）以上。
+
+    /// 合成路：沿 +x 的直线，`lanes` 条 3.5 m 车道；`lanes_info` 为空 ⇒ `lane_speed_cap`
+    /// 走「车道限速缺省 30」的分支（与真实路网 30 m/s 同口径）。
+    fn straight_road_t102(edge: i32, len: f64, lanes: usize) -> Road {
+        Road {
+            edge,
+            length: len,
+            lane_num: lanes,
+            width: 3.5 * lanes as f64,
+            points: vec![(0.0, 0.0), (len, 0.0)],
+            lane_widths: vec![3.5; lanes],
+            lane_numbers: (1..=lanes as i32).collect(),
+            lanes: Vec::new(),
+            speed_limit: 30.0,
+        }
+    }
+
+    /// 合成路网：一条直线路 + 一条投放需求源（`volume` 辆 / 时段 ⇒ λ = volume/11 辆每秒）。
+    fn straight_net(edge: i32, len: f64, lanes: usize, volume: f64) -> Network {
+        let mut net = Network::default();
+        net.roads.insert(edge, straight_road_t102(edge, len, lanes));
+        net.car_inputs.push(CarInput {
+            road_no: edge,
+            start_time: 0.0,
+            end_time: 10.0,
+            volume,
+            cino: 0,
+            vehicle_types: vec![VehicleType::default()],
+        });
+        net.end_time = 10.0;
+        net.edge_order = vec![edge];
+        net
+    }
+
+    /// 跑到路网里出现第一辆车，返回它的 id（赶不上就 panic：说明 fixture 造错了）。
+    fn run_until_vehicle(sim: &mut Simulator, max_steps: usize) -> String {
+        for _ in 0..max_steps {
+            sim.step();
+            let mut ids: Vec<String> = sim.vehicles.keys().cloned().collect();
+            ids.sort();
+            if let Some(id) = ids.first() {
+                return id.clone();
+            }
+        }
+        panic!("{max_steps} 步内没有车被投放");
+    }
+
+    /// 验收 1：新 `Simulator` 的三张表全空；车辆的 4 个新字段取惰性默认值。
+    #[test]
+    fn new_simulator_has_inert_extensions() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        // 0 步：三张表都空
+        assert!(sim.departed_tick.is_empty());
+        assert!(sim.arrived_tick.is_empty());
+        assert!(sim.veh_stats.is_empty());
+        assert!(sim.type_class_name.contains_key(&3), "车型中文名应已就绪");
+        let id = run_until_vehicle(&mut sim, 30);
+        let v = &sim.vehicles[&id];
+        assert_eq!(v.inject_next_speed, None, "未受控");
+        assert_eq!(v.final_target_lane, None, "无目标车道");
+        assert!(v.route_map.is_empty(), "无路径覆盖计划");
+        assert!(!v.frozen, "未冻结");
+    }
+
+    /// 验收 2（含 Falsify ②）：`reset()` 之后所有 M1 状态与两处既有泄漏都回到初始值；
+    /// 连续 `reset()` 两次不 panic 且状态同样干净（`build_vsl_zone()` 可重复调用）。
+    #[test]
+    fn reset_clears_extensions() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        // 手工污染：共享限速、注入速度、两张 tick 表、统计表、VSL latch、诊断计数
+        sim.type_max_speed.insert(3, 5.0);
+        sim.vehicles.get_mut(&id).unwrap().inject_next_speed = Some(7.0);
+        sim.departed_tick.push("x".to_string());
+        sim.arrived_tick.push("y".to_string());
+        sim.vsl_latched.insert(id.clone(), true);
+        sim.stats.veh_steps = 12;
+        sim.merge_area_occupied = true;
+        assert!(!sim.veh_stats.is_empty(), "前置：统计表里有车");
+
+        for round in 0..2 {
+            sim.reset();
+            // 按车型共享的上限回到 XML 原值（`VehicleType::default().max_speed`）
+            assert_eq!(sim.type_max_speed[&3], VehicleType::default().max_speed, "round {round}");
+            assert!(sim.vsl_latched.is_empty(), "round {round}");
+            assert!(sim.veh_stats.is_empty(), "round {round}");
+            assert!(sim.departed_tick.is_empty(), "round {round}");
+            assert!(sim.arrived_tick.is_empty(), "round {round}");
+            assert!(sim.vehicles.is_empty(), "round {round}");
+            assert_eq!(sim.stats.veh_steps, 0, "round {round}");
+            assert!(!sim.merge_area_occupied, "round {round}");
+            // 再污染一次，验证第二轮 reset 依然清得干净（重复调用不得累加/错序）
+            sim.type_max_speed.insert(3, 5.0);
+            sim.vsl_latched.insert("z".to_string(), true);
+            sim.veh_stats.entry("z".to_string()).or_default();
+            sim.departed_tick.push("x".to_string());
+            sim.arrived_tick.push("y".to_string());
+            sim.stats.veh_steps = 3;
+            sim.merge_area_occupied = true;
+        }
+    }
+
+    /// 验收 3：两张 tick 表都是**本步增量**——`step()` 开头清空。
+    #[test]
+    fn step_clears_departed_tick() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 0.0), 0.1);
+        sim.departed_tick.push("x".to_string());
+        sim.arrived_tick.push("y".to_string());
+        sim.step();
+        assert!(sim.departed_tick.is_empty(), "departed 是本步增量");
+        assert!(sim.arrived_tick.is_empty(), "arrived 是本步增量");
+    }
+
+    /// 验收 4：每车每步一次采样，记到**步后**所在边；移除车辆后统计仍保留（「曾出现」）。
+    #[test]
+    fn veh_stats_records_entrance_and_sample() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        for _ in 0..3 {
+            sim.step();
+        }
+        let edge = sim.vehicles[&id].edge;
+        let stat = sim.veh_stats[&id].edges.get(&edge).expect("当前边应有统计");
+        assert!(stat.entrance_t.is_some(), "投放时写 entry 时刻");
+        assert!(stat.speed_n > 0, "应已有速度采样");
+        assert!(stat.average_speed().is_some());
+        // 移除后：车辆表里没有它，统计表里仍保留（原版读 allVehicleMap）
+        assert!(sim.remove_vehicle(&id));
+        assert!(!sim.vehicles.contains_key(&id));
+        assert!(sim.veh_stats.contains_key(&id), "移除不删统计");
+    }
+
+    /// 验收 5：只有「驶出路网」入 `arrived_tick`；`remove_vehicle` 不写该表。
+    #[test]
+    fn arrived_tick_only_on_exit() {
+        // 单路段、无连接器 ⇒ 走到末端即驶出
+        let mut sim = Simulator::new(straight_net(1, 20.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        let mut arrived = false;
+        for _ in 0..200 {
+            sim.step();
+            if sim.arrived_tick.contains(&id) {
+                arrived = true;
+                break;
+            }
+        }
+        assert!(arrived, "走到末端应进 arrived_tick");
+        assert!(!sim.vehicles.contains_key(&id), "驶出后不在车辆表");
+        assert!(sim.veh_stats.contains_key(&id), "驶出后统计仍在");
+        // 反例：内部移除路径不写 arrived_tick（清空后移除，表应保持空）
+        let id2 = run_until_vehicle(&mut sim, 30);
+        sim.arrived_tick.clear();
+        assert!(sim.remove_vehicle(&id2));
+        assert!(sim.arrived_tick.is_empty(), "remove_vehicle 不得写 arrived_tick");
+        assert!(!sim.remove_vehicle("不存在的车"), "不存在的 id 返回 false");
+    }
+
+    /// 验收 6：`sim.rs` 不再有私有的 `lane_center_offset`——`interpolate` 的横向偏移
+    /// 与 `crate::geom::lane_center_offset` 逐位一致（唯一实现点在 geom）。
+    #[test]
+    fn interpolate_uses_geom_lane_center_offset() {
+        let r = road4();
+        for lane in [1, 2] {
+            let (_, y) = interpolate(&r, 10.0, lane);
+            let off = crate::geom::lane_center_offset(&r, lane);
+            // 路段沿 +x ⇒ 法向 = (0, 1)，故 y = 起点 y + 偏移
+            assert!((y - (1980.58 + off)).abs() < 1e-9, "lane={lane} y={y} off={off}");
+        }
+    }
+
+    /// Falsify ①：受控车与目标车道字段**同时置位**时行为必须确定——
+    /// 本步速度 = 注入值（跳过跟驰），不参与换道决策（车道不变），目标车道不清。
+    #[test]
+    fn controlled_vehicle_ignores_target_lane_for_one_step() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        let lane0 = sim.vehicles[&id].lane;
+        {
+            let v = sim.vehicles.get_mut(&id).expect("车在路网");
+            v.inject_next_speed = Some(3.0);
+            v.final_target_lane = Some(if lane0 == 1 { 2 } else { 1 });
+        }
+        sim.step();
+        let v = &sim.vehicles[&id];
+        assert_eq!(v.speed, 3.0, "受控车速度 = 注入值");
+        assert_eq!(v.inject_next_speed, None, "受控只维持一步");
+        assert_eq!(v.lane, lane0, "受控车本步不换道");
+        assert!(v.final_target_lane.is_some(), "目标车道永不清");
+        // 第二步恢复跟驰：速度不再被钉在 3.0（自由流加速）
+        sim.step();
+        assert!(sim.vehicles[&id].speed > 3.0, "第二步入跟驰/自由流");
+    }
+
+    /// 冻结车（`frozen`）不参与速度计算也不再位移，但仍在车辆表里（静止障碍），且永不复位。
+    #[test]
+    fn frozen_vehicle_keeps_position_and_speed() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        let (pos0, speed0) = {
+            let v = &sim.vehicles[&id];
+            (v.pos, v.speed)
+        };
+        sim.vehicles.get_mut(&id).expect("车在路网").frozen = true;
+        for _ in 0..10 {
+            sim.step();
+        }
+        let v = &sim.vehicles[&id];
+        assert_eq!(v.pos, pos0, "冻结车不得位移");
+        assert_eq!(v.speed, speed0, "冻结车不参与速度计算");
+        assert!(v.frozen, "frozen 永不复位");
+    }
+
+    /// Falsify ③：**每车每步只记一次**——路网无出口时，所有边的 `speed_n` 之和必须
+    /// 恰等于诊断计数器 `stats.veh_steps`（双记会让它翻倍）。同时锁住「采样跟着边切换走」：
+    /// 跨边之后新边开始累计、旧边停止。
+    #[test]
+    fn veh_stats_samples_once_per_step() {
+        // (a) 无出口：Σ speed_n == veh_steps
+        let mut sim = Simulator::new(straight_net(1, 1000.0, 2, 20.0), 0.1);
+        for _ in 0..40 {
+            sim.step();
+        }
+        let total: u64 = sim.veh_stats.values()
+            .flat_map(|s| s.edges.values())
+            .map(|e| e.speed_n)
+            .sum();
+        assert!(total > 0, "应有采样");
+        assert_eq!(total, sim.stats.veh_steps, "每车每步恰一次（双记会让它翻倍）");
+        assert!(sim.arrived_tick.is_empty(), "无出口 ⇒ 不应有驶离");
+
+        // (b) 跨边那一步：旧边计数不变、新边恰好 +1
+        let mut net = straight_net(1, 20.0, 2, 20.0);
+        net.roads.insert(2, straight_road_t102(2, 300.0, 2));
+        net.connectors.push(Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 2,
+            to_lane: 1,
+            node_id: 1,
+            speed: 20.0,
+            length: 10.0,
+        });
+        net.edge_order = vec![1, 2];
+        net.car_inputs[0].end_time = 1.0;
+        net.car_inputs[0].volume = 5.0;
+        let mut sim = Simulator::new(net, 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        let before = sim.veh_stats[&id].edges.get(&1).map(|e| e.speed_n).unwrap_or(0);
+        let mut crossed = false;
+        for _ in 0..100 {
+            let old_edge = sim.vehicles.get(&id).map(|v| v.edge);
+            let old_n = old_edge.and_then(|e| sim.veh_stats[&id].edges.get(&e)).map(|e| e.speed_n);
+            sim.step();
+            let Some(v) = sim.vehicles.get(&id) else { continue };
+            if Some(v.edge) != old_edge {
+                let new_n = sim.veh_stats[&id].edges.get(&v.edge).map(|e| e.speed_n).unwrap_or(0);
+                assert_eq!(new_n, 1, "新边在本步只应记 1 次样本");
+                if let (Some(e0), Some(n0)) = (old_edge, old_n) {
+                    let after_n = sim.veh_stats[&id].edges.get(&e0).map(|e| e.speed_n).unwrap_or(0);
+                    assert_eq!(after_n, n0, "跨边那一步旧边不再增加样本");
+                }
+                crossed = true;
+                break;
+            }
+        }
+        assert!(crossed, "20 m 路段应在一个盖内跨到 edge2");
+        assert!(before > 0, "跨边前 edge1 已有样本");
+    }
+
+    /// `lane_speed_cap` 删掉末尾 `.min(params.max_speed)` 的验收点（T-104 验收 6）：
+    ///
+    /// 1. **默认构建**下与旧「三路 min」逐位相同（`type_max_speed == XML == params.max_speed`
+    ///    ⇒ 第三个 `.min` 是恒等，删除无影响 —— 这是 G1 之外的单测背书）；
+    /// 2. 共享上限**可以调高**：调到车道限速时上限真的抬到车道限速（旧实现会被 XML 常量夹住）。
+    #[test]
+    fn lane_speed_cap_matches_type_cap_at_default() {
+        let mut net = straight_net(1, 300.0, 2, 0.0);
+        // 车道限速抬到 100，让「按车型共享的上限」成为约束项
+        for road in net.roads.values_mut() {
+            road.lanes = vec![
+                LaneInfo { no: 1, width: 3.5, speed: 100.0, acceleration: false,
+                           solid_left: Vec::new(), solid_right: Vec::new() },
+                LaneInfo { no: 2, width: 3.5, speed: 100.0, acceleration: false,
+                           solid_left: Vec::new(), solid_right: Vec::new() },
+            ];
+        }
+        let mut sim = Simulator::new(net, 0.1);
+        let params = VehicleParams::default(); // type_id 3, max_speed 33.33（XML 原值）
+        // (1) 与旧三路 min 逐位相同
+        let old_formula = 100.0_f64.min(params.max_speed).min(params.max_speed);
+        assert_eq!(sim.lane_speed_cap(1, 1, &params), old_formula, "默认下第三个 .min 是恒等");
+        assert!((sim.lane_speed_cap(1, 1, &params) - 33.33).abs() < 1e-9, "默认 = XML 上限");
+        // (2) 调高：共享上限真的生效（旧 `.min(params.max_speed)` 会把它夹回 33.33）
+        sim.type_max_speed.insert(3, 40.0);
+        assert!((sim.lane_speed_cap(1, 1, &params) - 40.0).abs() < 1e-9, "调高必须生效");
+        // 调到车道限速：上限 = 车道限速（共享上限不再是天花板）
+        sim.type_max_speed.insert(3, 100.0);
+        assert_eq!(sim.lane_speed_cap(1, 1, &params), 100.0, "抬到车道限速");
+    }
+
+    // ============ T-105 目标车道钩子（LC2013 强制换道）============
+    //
+    // 期望值来源：`LC2013ModelImpl.isWillingToChangeLane:156-164` / `getTargetLane:343-351`
+    // （共识 §4.3 伪码）+ 线上实测 `spike-orig-online.md` §Q4(f)。
+
+    /// 带 `LaneInfo` 的合成路（`lane_change_decisions` 要求 `road.lane(no)` 存在）。
+    fn lc_road(edge: i32, len: f64, lanes: usize) -> Road {
+        let mut r = straight_road_t102(edge, len, lanes);
+        r.lanes = (1..=lanes as i32)
+            .map(|no| LaneInfo {
+                no,
+                width: 3.5,
+                speed: 30.0,
+                acceleration: false,
+                solid_left: Vec::new(),
+                solid_right: Vec::new(),
+            })
+            .collect();
+        r
+    }
+
+    /// 直接放一辆取值可控的车（不跑投放）。
+    fn put_car(sim: &mut Simulator, id: &str, edge: i32, lane: i32, pos: f64) {
+        let v = Vehicle {
+            id: id.to_string(),
+            edge,
+            lane,
+            pos,
+            conn: None,
+            conn_t0: 0.0,
+            speed: 20.0,
+            accel: 0.0,
+            last_speed: 20.0,
+            distance: 0.0,
+            edge_enter_time: 0.0,
+            route: Vec::new(),
+            params: VehicleParams::default(),
+            change: None,
+            left_speed_gain: 0.0,
+            left_space_gain: 0.0,
+            right_speed_gain: 0.0,
+            right_space_gain: 0.0,
+            willing: false,
+            mandatory: false,
+            inject_next_speed: None,
+            final_target_lane: None,
+            route_map: BTreeMap::new(),
+            route_edge: None,
+            frozen: false,
+        };
+        sim.vehicles.insert(id.to_string(), v);
+    }
+
+    /// 三车道直路网（无连接器、无需求源）：车的 `route` 为空 ⇒ 没有「强制换出」背景，
+    /// 换道只可能来自目标车道钩子。
+    fn three_lane_net() -> Network {
+        let mut net = Network::default();
+        net.roads.insert(1, lc_road(1, 1000.0, 3));
+        net.edge_order = vec![1];
+        net
+    }
+
+    /// 两车道 + 只有 lane1 能直达下一路段 ⇒ lane2 上的车天然 `mandatory`。
+    fn mandatory_net() -> Network {
+        let mut net = Network::default();
+        net.roads.insert(1, lc_road(1, 1000.0, 2));
+        net.roads.insert(2, lc_road(2, 1000.0, 2));
+        net.connectors.push(Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 2,
+            to_lane: 1,
+            node_id: 1,
+            speed: 20.0,
+            length: 10.0,
+        });
+        net.edge_order = vec![1, 2];
+        let mut sim_net = net.clone();
+        sim_net.car_inputs.push(CarInput {
+            road_no: 1,
+            start_time: 0.0,
+            end_time: 10.0,
+            volume: 0.0,
+            cino: 0,
+            vehicle_types: vec![VehicleType::default()],
+        });
+        sim_net
+    }
+
+    /// 纯函数 `classify_forced_lc`：四种结论 + 「方向不可用不得改走反侧」。
+    #[test]
+    fn classify_forced_lc_matches_source_semantics() {
+        // 没有目标车道字段 → 不进入钩子（R5 守卫的结构性前提）
+        assert_eq!(classify_forced_lc(None, 2, true, true), None);
+        // 已到位：只想「不想换」
+        assert_eq!(classify_forced_lc(Some(2), 2, true, true), Some(ForcedLc::Arrived));
+        // 目标在左 / 在右：只取**一条**邻车道
+        assert_eq!(classify_forced_lc(Some(1), 3, true, true), Some(ForcedLc::Target(2)));
+        assert_eq!(classify_forced_lc(Some(3), 1, true, true), Some(ForcedLc::Target(2)));
+        // 方向不可用（实线禁换 / 该侧无邻车道）：保持强制但不选目标，**不改走反侧**
+        assert_eq!(classify_forced_lc(Some(1), 2, false, true), Some(ForcedLc::Blocked));
+        assert_eq!(classify_forced_lc(Some(3), 2, true, false), Some(ForcedLc::Blocked));
+        // 越界/无许可的目标：不 panic，逐条邻车道推进直到边界
+        assert_eq!(classify_forced_lc(Some(9), 3, false, false), Some(ForcedLc::Blocked));
+        assert_eq!(classify_forced_lc(Some(0), 1, false, true), Some(ForcedLc::Blocked));
+        assert_eq!(classify_forced_lc(Some(9), 2, true, true), Some(ForcedLc::Target(3)));
+    }
+
+    /// **R5 守卫**：没有 `final_target_lane` 的车，强制换道决策与钩子无关——
+    /// lane2 因「无法直达下一路段」天然 mandatory，仍然按既有逻辑换到唯一可用方向 lane1。
+    #[test]
+    fn no_final_target_leaves_mandatory_decision_untouched() {
+        let mut sim = Simulator::new(mandatory_net(), 0.1);
+        put_car(&mut sim, "v1", 1, 2, 100.0);
+        sim.vehicles.get_mut("v1").expect("车在网").route = vec![2];
+        for _ in 0..60 {
+            sim.step();
+            if sim.vehicles["v1"].lane == 1 {
+                break;
+            }
+        }
+        let v = &sim.vehicles["v1"];
+        assert_eq!(v.final_target_lane, None, "钩子字段保持未设置");
+        assert_eq!(v.lane, 1, "既有强制换道逻辑照旧（lane2 无法直达 → 换到 lane1）");
+        assert!(sim.stats.lc_try_mand > 0, "仍走既有强制分支");
+    }
+
+    /// 验收 3：逐条邻车道——lane1 → lane3 需要两次换道，每次只走一格，目标字段永不清。
+    #[test]
+    fn final_target_lane_hook_moves_one_neighbour_per_step() {
+        let mut sim = Simulator::new(three_lane_net(), 0.1);
+        put_car(&mut sim, "v1", 1, 1, 100.0);
+        sim.vehicles.get_mut("v1").expect("车在网").final_target_lane = Some(3);
+        sim.step();
+        // 第一步只发起「到 lane2」的换道（不是瞬移、不是直接跳 lane3）
+        assert_eq!(sim.vehicles["v1"].lane, 1, "命令后第一步还没落地");
+        assert_eq!(sim.vehicles["v1"].change.map(|c| c.target), Some(2), "目标只能是邻车道 2");
+        let mut steps = 1;
+        while sim.vehicles["v1"].lane == 1 && steps < 100 {
+            sim.step();
+            steps += 1;
+        }
+        assert_eq!(sim.vehicles["v1"].lane, 2, "第一次换道落到 lane2");
+        assert_eq!(sim.vehicles["v1"].final_target_lane, Some(3), "目标字段永不清");
+        while sim.vehicles["v1"].lane == 2 && steps < 200 {
+            sim.step();
+            steps += 1;
+        }
+        assert_eq!(sim.vehicles["v1"].lane, 3, "第二次换道落到 lane3");
+        // 到位后：不再发起换道（Arrived 分支），车道稳定
+        for _ in 0..30 {
+            sim.step();
+        }
+        assert_eq!(sim.vehicles["v1"].lane, 3);
+        assert!(sim.vehicles["v1"].change.is_none());
+    }
+
+    /// 验收 6：跨路段后 `final_target_lane` 仍在（不清空），且新路段上仍会驱动换道。
+    #[test]
+    fn final_target_lane_survives_edge_change() {
+        let mut sim = Simulator::new(mandatory_net(), 0.1);
+        // lane1 能直达 lane1（同号车道存在），目标设成同号 ⇒ Arrived，不换道，直接跨边
+        put_car(&mut sim, "v1", 1, 1, 990.0);
+        {
+            let v = sim.vehicles.get_mut("v1").expect("车在网");
+            v.route = vec![2];
+            v.final_target_lane = Some(1);
+        }
+        let mut steps = 0;
+        while sim.vehicles["v1"].edge == 1 && steps < 100 {
+            sim.step();
+            steps += 1;
+        }
+        assert_eq!(sim.vehicles["v1"].edge, 2, "应已跨到 edge2");
+        assert_eq!(sim.vehicles["v1"].final_target_lane, Some(1), "跨边不清空");
+        assert_eq!(sim.vehicles["v1"].lane, 1, "同号车道存在 ⇒ 无需换道");
+        // 改目标到 lane2：新路段上钩子继续生效
+        sim.vehicles.get_mut("v1").expect("车在网").final_target_lane = Some(2);
+        let mut steps2 = 0;
+        while sim.vehicles["v1"].lane == 1 && steps2 < 100 {
+            sim.step();
+            steps2 += 1;
+        }
+        assert_eq!(sim.vehicles["v1"].lane, 2, "跨边后仍会朝目标换道");
+    }
+
+    /// Falsify ②：`final_target_lane == 当前 lane` ⇒ 本步「不想换」（原版 `willing = false`），
+    /// 即使该车本来有强制换道背景也不动。
+    #[test]
+    fn arrived_target_suppresses_lane_change() {
+        let mut sim = Simulator::new(mandatory_net(), 0.1);
+        put_car(&mut sim, "v1", 1, 2, 100.0);
+        {
+            let v = sim.vehicles.get_mut("v1").expect("车在网");
+            v.route = vec![2];
+            v.final_target_lane = Some(2); // 就在 lane2
+            // 前置：把它标成「本来就想换道」，这样下面才能观察到「被钩子强制熄灭」的效果
+            v.willing = true;
+        }
+        for _ in 0..40 {
+            sim.step();
+        }
+        let v = &sim.vehicles["v1"];
+        assert_eq!(v.lane, 2, "已到位 ⇒ 不换道（即使 lane2 无法直达下一路段）");
+        assert!(v.change.is_none());
+        assert!(!v.willing, "原版该分支置 willing=false（覆盖掉进入本步前的意愿）");
+    }
+
+    // ============ T-106 路径 2 条 + `route_map` + 确定性 BFS `refresh_route` ============
+    //
+    // 期望值来源：`spike-orig-online.md` §Q7（权威实测：`4 → 3 → −1` 序列、`n<2` token 为 no-op、
+    // 不校验边存在性）+ 工单 §6 验收条。断言只落在公共接口（`route_between` / `refresh_route` /
+    // `step()` 后的车辆状态），不碰私有实现表达式。
+
+    /// 加一条连接器（边 → 边，单车道直达）。
+    fn link(net: &mut Network, from: i32, to: i32, len: f64) {
+        net.connectors.push(Connector {
+            from_edge: from,
+            from_lane: 1,
+            to_edge: to,
+            to_lane: 1,
+            node_id: from,
+            speed: 20.0,
+            length: len,
+        });
+    }
+
+    /// 验收 5：`route_between` 取**最少跳**；同跳数取边号最小的中间边；两次调用结果相同。
+    #[test]
+    fn route_between_prefers_fewest_hops_and_is_deterministic() {
+        // (a) 一条直达 + 一条两跳 ⇒ 取直达
+        let mut net = Network::default();
+        for e in [1, 2, 9] {
+            net.roads.insert(e, straight_road_t102(e, 50.0, 1));
+        }
+        link(&mut net, 1, 9, 1.0);
+        link(&mut net, 1, 2, 1.0);
+        link(&mut net, 2, 9, 1.0);
+        let sim = Simulator::new(net, 0.1);
+        assert_eq!(sim.route_between(1, 9), Some(vec![9]), "直达（1 跳）优先于两跳");
+
+        // (b) 两条同等跳数的路径（经 2 / 经 3）⇒ 取边号最小的中间边
+        let mut net = Network::default();
+        for e in [1, 2, 3, 9] {
+            net.roads.insert(e, straight_road_t102(e, 50.0, 1));
+        }
+        link(&mut net, 1, 3, 1.0);
+        link(&mut net, 3, 9, 1.0);
+        link(&mut net, 1, 2, 1.0);
+        link(&mut net, 2, 9, 1.0);
+        let sim = Simulator::new(net, 0.1);
+        assert_eq!(sim.route_between(1, 9), Some(vec![2, 9]), "同跳数取边号最小的中间边（2 < 3）");
+        assert_eq!(
+            sim.route_between(1, 9),
+            sim.route_between(1, 9),
+            "同一 (from, to) 两次调用必须逐位相同（零 RNG）"
+        );
+        // 逆向不可达
+        assert_eq!(sim.route_between(9, 1), None);
+        // from == to ⇒ 空路径（不含 from、含 to）
+        assert_eq!(sim.route_between(2, 2), Some(Vec::new()));
+    }
+
+    /// 验收 5（Falsify）：空连接器表 / 目标边不在表上 / 自环 ⇒ 一律不 panic。
+    #[test]
+    fn route_between_handles_degenerate_nets_without_panic() {
+        // 连接器表全空
+        let mut net = Network::default();
+        net.roads.insert(1, straight_road_t102(1, 50.0, 1));
+        net.roads.insert(2, straight_road_t102(2, 50.0, 1));
+        let sim = Simulator::new(net, 0.1);
+        assert_eq!(sim.route_between(1, 2), None, "空连接器表 ⇒ 不可达");
+        assert_eq!(sim.route_between(1, 99), None);
+
+        // 自环 + 目标边号不存在（不校验存在性：连接器上写什么就走什么）
+        let mut net = Network::default();
+        net.roads.insert(1, straight_road_t102(1, 50.0, 1));
+        net.roads.insert(2, straight_road_t102(2, 50.0, 1));
+        link(&mut net, 1, 1, 1.0);
+        link(&mut net, 1, 2, 1.0);
+        link(&mut net, 2, 99, 1.0);
+        let sim = Simulator::new(net, 0.1);
+        assert_eq!(sim.route_between(1, 2), Some(vec![2]), "自环不得让 BFS 死循环");
+        assert_eq!(sim.route_between(1, 99), Some(vec![2, 99]), "边号不存在也照连接器表走");
+        assert_eq!(sim.route_between(1, 7), None, "表上不存在的目标 ⇒ 不可达");
+    }
+
+    /// 验收 1/2 + Falsify ④ 的前半：`refresh_route` 只在**命中当前边**时重算。
+    #[test]
+    fn refresh_route_applies_only_when_plan_hits_current_edge() {
+        let mut net = Network::default();
+        for e in [1, 2, 3, 4] {
+            net.roads.insert(e, straight_road_t102(e, 50.0, 1));
+        }
+        for e in 1..=3 {
+            link(&mut net, e, e + 1, 1.0);
+        }
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "v", 1, 1, 10.0);
+        sim.vehicles.get_mut("v").expect("车在网").route = vec![2, 3, 4];
+
+        // (a) 计划 {3:4}：当前边 1 未命中 ⇒ route 完全不动、`route_edge` 保持未改写
+        sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(3, 4)]);
+        sim.refresh_route("v");
+        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "未命中当前边 ⇒ 保持现状");
+        assert_eq!(sim.vehicles["v"].route_edge, None, "未命中 ⇒ 字段未被改写");
+
+        // (b) 计划 {1:2}：命中 ⇒ route = BFS(1,2) + 目标边的自然续行（{2,3,4} 里 2 之后是 3、4）
+        sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(1, 2)]);
+        sim.refresh_route("v");
+        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "命中 ⇒ 取计划目标并接自然续行");
+        assert_eq!(sim.vehicles["v"].route_edge, Some(2), "命中 ⇒ 字段 = 计划目标边");
+
+        // (c) 计划 {1:2, 2:3, 3:4}："1 2 3 4" ⇒ 展开整条计划链（工单验收 1 的锚）
+        sim.vehicles.get_mut("v").expect("车在网").route_map =
+            BTreeMap::from([(1, 2), (2, 3), (3, 4)]);
+        sim.refresh_route("v");
+        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4]);
+        assert_eq!(sim.vehicles["v"].route_edge, Some(2));
+
+        // (d) 目标不可达（边号 9 无连接器）：不静默清空 —— route 回落既有自然链
+        sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(1, 9)]);
+        sim.refresh_route("v");
+        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "不可达 ⇒ 回落 natural chain，不清空");
+        assert_eq!(sim.vehicles["v"].route_edge, Some(9), "命中即写字段（可诊断）");
+
+        // 不存在的车 ⇒ 静默返回（不 panic）
+        sim.refresh_route("NOPE");
+    }
+
+    /// 验收 2 + Falsify ④：跨边处的三态 `4 → 3 → −1`，且计划用尽后车**照常继续行驶**
+    /// （spike §Q7(a) 的 step141 记录：edge4 上 `routeEdgeId=-1` 而 `nextEdgeId=-1`）。
+    #[test]
+    fn route_plan_takes_effect_on_edge_entry_and_survives_plan_exhaustion() {
+        let mut net = Network::default();
+        // 边短、连接器短 ⇒ 几十步内跨完 3 条边
+        for e in [1, 2, 3, 4] {
+            net.roads.insert(e, straight_road_t102(e, 12.0, 1));
+        }
+        for e in 1..=3 {
+            link(&mut net, e, e + 1, 1.0);
+        }
+        net.edge_order = vec![1, 2, 3, 4];
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "v", 1, 1, 0.0);
+        {
+            let v = sim.vehicles.get_mut("v").expect("车在网");
+            v.route = vec![2, 3, 4];
+            v.speed = 20.0;
+            v.last_speed = 20.0;
+        }
+        // 命令前：自然车三态 = (edge 1, routeEdgeId 4, nextEdgeId 2)
+        sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(2, 3)]);
+        sim.refresh_route("v");
+        assert_eq!(sim.vehicles["v"].route_edge, None, "计划未命中 edge1 ⇒ 字段仍未被改写");
+
+        let mut seen: Vec<(i32, Option<i32>, i32)> = Vec::new();
+        for _ in 0..400 {
+            sim.step();
+            let Some(v) = sim.vehicles.get("v") else { break };
+            let next = v.route.first().copied().unwrap_or(-1);
+            seen.push((v.edge, v.route_edge, next));
+        }
+        // 每个边上的第一帧
+        let first_on = |e: i32| seen.iter().find(|(edge, _, _)| *edge == e).copied();
+        assert_eq!(first_on(2), Some((2, Some(3), 3)), "跨到 edge2：计划生效 ⇒ 3");
+        assert_eq!(first_on(3), Some((3, Some(-1), 4)), "edge3 无 key ⇒ −1，但仍朝 4 继续");
+        assert_eq!(first_on(4), Some((4, Some(-1), -1)), "edge4：−1，无下一跳");
+        assert!(
+            !sim.vehicles.contains_key("v"),
+            "计划用尽后车走完自然链才驶出路网（不得在 edge3 提前消失）"
+        );
+        assert_eq!(sim.arrived_tick, vec!["v".to_string()], "驶离记录走既有通道");
+    }
+
+    /// Falsify ③：目标边号不存在（`"9 4"`）⇒ 计划永不命中，路线与字段都不变。
+    #[test]
+    fn plan_with_unknown_edges_never_fires() {
+        let mut net = Network::default();
+        for e in [1, 2] {
+            net.roads.insert(e, straight_road_t102(e, 12.0, 1));
+        }
+        link(&mut net, 1, 2, 1.0);
+        net.edge_order = vec![1, 2];
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "v", 1, 1, 0.0);
+        sim.vehicles.get_mut("v").expect("车在网").route = vec![2];
+        sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(9, 4)]);
+        sim.refresh_route("v");
+        assert_eq!(sim.vehicles["v"].route, vec![2], "命中不了当前边 ⇒ 不动");
+        for _ in 0..200 {
+            if !sim.vehicles.contains_key("v") {
+                break;
+            }
+            sim.step();
+        }
+        assert_eq!(sim.arrived_tick, vec!["v".to_string()], "边号不存在不影响自然行驶");
+    }
+
+    /// Falsify ③：目标在左侧但左向实线禁换 ⇒ 保持强制意愿但**不换**，
+    /// 且不得改走反侧（右侧）。
+    #[test]
+    fn blocked_target_keeps_mandatory_without_changing_side() {
+        let mut net = three_lane_net();
+        for road in net.roads.values_mut() {
+            for lane in road.lanes.iter_mut() {
+                if lane.no == 2 {
+                    // lane2 的左侧实线覆盖整条路 ⇒ left_ok = false
+                    lane.solid_left = vec![(0.0, 1000.0)];
+                }
+            }
+        }
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "v1", 1, 2, 100.0);
+        sim.vehicles.get_mut("v1").expect("车在网").final_target_lane = Some(1);
+        for _ in 0..30 {
+            sim.step();
+        }
+        let v = &sim.vehicles["v1"];
+        assert_eq!(v.lane, 2, "左向禁换 ⇒ 不换道");
+        assert!(v.change.is_none(), "也不得改走右侧");
+        assert!(v.mandatory, "强制意愿仍然点亮（等许可恢复）");
     }
 }
