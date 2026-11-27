@@ -2163,13 +2163,22 @@ mod tests {
         assert_eq!(a["speed"], Value::from(16.67), "与 addVehicle 同一内核");
         assert_eq!(a["lastSpeed"], Value::from(0.0));
 
-        // 分界点（y=0，两车道带边界）归**低号**车道
+        // 横向判据是**开区间**（严格小于半宽）：本 fixture 的两车道中心在 y=∓1.75（lane1 −1.75、
+        // lane2 +1.75），因此 y=0 恰是两车道公共边界 ⇒ 不归属任何车道（原版实测同：
+        // `spike §Q2(a)` 在横向距离恰为 1.75 m 处返回「不在路网上」）；偏离边界 0.1 m 即落到
+        // 对应车道（低号 = 负 y 侧）。
         assert_eq!(
             dispatch("addVehicleXY",
-                     &serde_json::json!({"vehicleId": "B", "vehicleTypeId": 3, "x": 20.0, "y": 0.0, "z": 0.0}),
+                     &serde_json::json!({"vehicleId": "B0", "vehicleTypeId": 3, "x": 20.0, "y": 0.0, "z": 0.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：坐标[20.0,0.0,0.0]不在路网上",
+            "公共边界点不归属任何车道");
+        assert_eq!(
+            dispatch("addVehicleXY",
+                     &serde_json::json!({"vehicleId": "B", "vehicleTypeId": 3, "x": 20.0, "y": -0.1, "z": 0.0}),
                      &mut sim).expect("认领"),
             "添加车辆成功");
-        assert_eq!(car_attrs(&sim, "B", &["laneId"])["laneId"], Value::from(1));
+        assert_eq!(car_attrs(&sim, "B", &["laneId"])["laneId"], Value::from(1), "负 y 侧 = 低号车道");
 
         // 车道带外（y=5.0 距 lane2 中心 3.25 m > 半宽 1.75）⇒ 坐标错误
         let outside = dispatch("addVehicleXY",

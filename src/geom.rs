@@ -114,13 +114,16 @@ fn project_on_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64), len: f64) -> 
 /// 点 → `(边, 车道, 里程)` 反解：返回横向最近的车道落位。
 ///
 /// 源码依据 `Road.isPointOnLane` + `Road.findClosestPointOnLine`：判据是「点到车道中心
-/// 折线的距离 ≤ 车道宽/2」，里程取投影长度（共识 §4.5 的等价实现——本路网全是单段直线，
-/// JavaFX 描边 `contains` 与「点到线距离」等价）。
+/// 折线的距离 **<** 车道宽/2」（**严格小于**：`spike-orig-online.md` §Q2(a) 实测恰在
+/// 半宽处被拒 —— 基准车 y+1.75 的横向距离正是 1.75 m，原版返回「不在路网上」），
+/// 里程取投影长度（共识 §4.5 的等价实现——本路网全是单段直线，JavaFX 描边 `contains`
+/// 与「点到线距离」等价）。
 ///
-/// 三条确定性/退化口径：
+/// 四条确定性/退化口径：
 /// - 候选按 `(横向距离, edge, lane)` 取最小 ⇒ 结果与遍历顺序无关（不依赖 `HashMap`
-///   迭代序；原版在重叠区是「HashMap 首命中」，不可复现，这里不复制该不确定性）；
-///   边界线上的点同属两车道时判给车道号更小者。
+///   迭代序；原版在重叠区是「HashMap 首命中」，不可复现，这里不复制该不确定性）。
+/// - **恰好落在两车道公共边界线上的点不属于任何车道**（严格小于的必然结果，原版同）：
+///   这类点要么落到同边其它车道（若有带覆盖），要么整体 `None`。
 /// - `pos` **不夹**到 `[0, length]`：路网声明长度与几何长度不必相等，里程一律取几何投影。
 /// - 纵向超出几何两端的点不会命中（投影 `t` 夹在段内 ⇒ 横向距离随越界量增大）。
 ///
@@ -161,7 +164,7 @@ pub fn project_to_lane(net: &Network, x: f64, y: f64) -> Option<(i32, i32, f64)>
                 let a = (pair[0].0 + nx * off, pair[0].1 + ny * off);
                 let b = (pair[1].0 + nx * off, pair[1].1 + ny * off);
                 let (t, lat) = project_on_segment((x, y), a, b, len);
-                if lat.is_finite() && lat <= half {
+                if lat.is_finite() && lat < half {
                     let key = (lat, edge, lane);
                     if best.as_ref().is_none_or(|(k, _)| key < *k) {
                         best = Some((key, cum + t * len));
@@ -663,17 +666,52 @@ mod tests {
         assert_eq!(project_to_lane(&net, 20.0, 1.75), Some((7, 2, 20.0)));
     }
 
-    /// 重叠区归属确定性：落在两车道公共边界线上时判给车道号更小者，且同输入两次同结果。
-    /// 工单 §6.2：三车道路（中心 −3.5 / 0.0 / +3.5）的 lane2/lane3 公共边界在 y = +1.75。
+    /// 恰好落在两车道公共边界线上的点**不属于任何车道**（判据严格小于半宽）。
+    ///
+    /// 实测依据 `spike-orig-online.md` §Q2(a)：基准车（lane2 中心 y=+1.75）取 `y+1.75`
+    /// ⇒ 横向距离恰为 1.75 m = 半宽 ⇒ 原版返回「不在路网上」。三车道路（中心 −3.5/0.0/+3.5）
+    /// 的两条公共边界在 y=±1.75，两处都应 `None`。
     #[test]
-    fn project_to_lane_breaks_boundary_ties_by_lane_number() {
+    fn project_to_lane_boundary_between_lanes_belongs_to_no_lane() {
         let net = network(vec![straight_road(2, 0.0, 100.0, 100.0, 3, 3.5)]);
-        // lane2(0.0) 与 lane3(+3.5) 的公共边界 → 车道号更小者 lane2
-        assert_eq!(project_to_lane(&net, 40.0, 1.75), Some((2, 2, 40.0)));
-        // lane1(−3.5) 与 lane2(0.0) 的公共边界 → lane1
+        // 公共边界（横向距离 == 半宽）⇒ 不命中
+        assert_eq!(project_to_lane(&net, 40.0, 1.75), None);
+        assert_eq!(project_to_lane(&net, 40.0, -1.75), None);
+        // 稍微离开边界就落到对应车道（判据是开区间，不是闭区间）。
+        // 车道中心：lane1 −3.5 / lane2 0.0 / lane3 +3.5 ⇒ y=+1.74 属 lane2、y=−1.76 属 lane1。
+        assert_eq!(project_to_lane(&net, 40.0, 1.74), Some((2, 2, 40.0)));
+        assert_eq!(project_to_lane(&net, 40.0, -1.76), Some((2, 1, 40.0)));
+        // 车道中心仍然命中，且同输入两次同结果（不依赖 HashMap 迭代序）
+        assert_eq!(project_to_lane(&net, 40.0, 0.0), Some((2, 2, 40.0)));
+        assert_eq!(
+            project_to_lane(&net, 40.0, 0.0),
+            project_to_lane(&net, 40.0, 0.0)
+        );
+    }
+
+    /// 字典序 tie-break 仍对「不同 edge 的车道带在空间上重叠」生效：先比横向距离，再比
+    /// `(edge, lane)`。两条几何完全重合的路（edge 2 与 edge 9）上，同一点横向距离相同 ⇒ 取
+    /// 边号小的；把 edge 9 整体抬高 1 m 后，点离它更近 ⇒ **即使边号更大**也取 edge 9。
+    #[test]
+    fn project_to_lane_breaks_cross_edge_overlaps_by_distance_then_ids() {
+        // (a) 完全重合的两条路：横向距离并列 ⇒ 取 edge 号小者
+        let overlapping = network(vec![
+            straight_road(2, 0.0, 100.0, 100.0, 2, 3.5),
+            straight_road(9, 0.0, 100.0, 100.0, 2, 3.5),
+        ]);
+        assert_eq!(project_to_lane(&overlapping, 40.0, 1.75), Some((2, 2, 40.0)));
+
+        // (b) edge 9 抬高 1.0 m：点 (40, 2.5) 距 edge2 车道中心 0.75、距 edge9 车道中心 0.25
+        //     ⇒ 横向距离优先，取 edge 9（尽管 9 > 2）
+        let mut raised = straight_road(9, 0.0, 100.0, 100.0, 2, 3.5);
+        raised.points = vec![(0.0, 1.0), (100.0, 1.0)];
+        let net = network(vec![straight_road(2, 0.0, 100.0, 100.0, 2, 3.5), raised]);
+        assert_eq!(project_to_lane(&net, 40.0, 2.5), Some((9, 2, 40.0)));
+        // 反向：点 (40, 0.0) 恰是 edge2 两条车道的公共边界（两侧都 == 半宽 ⇒ 都不命中），
+        // 而 edge9 抬高后其 lane1 中心在 −0.75、横向距离 0.75 ⇒ 取 edge 9 lane1
+        assert_eq!(project_to_lane(&net, 40.0, 0.0), Some((9, 1, 40.0)));
+        // 点 (40, −1.75) 只落在 edge2 lane1 的带内（edge9 抬高后不覆盖该 y）
         assert_eq!(project_to_lane(&net, 40.0, -1.75), Some((2, 1, 40.0)));
-        // 同输入两次调用必须给出相同结果（不得依赖 HashMap 迭代序）
-        assert_eq!(project_to_lane(&net, 40.0, 1.75), project_to_lane(&net, 40.0, 1.75));
     }
 
     /// 路网外 / 非有限坐标 → `None`（工单 §6.3、§6.5 的 NaN 保守口径）。
