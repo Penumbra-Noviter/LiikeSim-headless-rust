@@ -372,6 +372,82 @@ impl Vehicle {
             None => (0.0, 0.0),
         }
     }
+
+    // ---- M1 命令层写入口（TD-29）----
+    //
+    // 这 5 个字段此前被 `src/vehicle_api.rs` 的命令层**裸赋值**直接写，`reset()` 的清理项
+    // 靠人工登记，历史上因此造成过真实的**跨回合污染**（第 1 回合 `setRsuSpeedLimit` 设的
+    // 状态污染第 2 回合）。这里把命令层的写入点收成方法，语义与原裸赋值**逐字节等价**：
+    // 只写字段，不改任何字段的读取方式与生命周期。
+    //
+    // **只封装命令层**：`sim.rs` 内核动力学段的字段直读/直写（跨边 `route_edge`、
+    // `update_vehicles` 里清 `inject_next_speed` 等）保持原样 —— 那是内核实现细节，
+    // 把 4700 行文件全面 setter 化会让 diff 与 G1 复核面失控。
+
+    /// 设置「下一帧生效的速度」（`setSingleVehicleSpeed` / `setMultipleVehiclesSpeed`
+    /// 及两条加速度命令的写入点）。
+    ///
+    /// 源码依据 `ChangeVehicleState.setVehicleSpeed` / `setVehicleAcceleration`：
+    /// 置 `controlled` + `nextSpeed`，由内核在下一步施加并立即清空（见
+    /// `update_vehicles` 的受控分支）。`0.0` 是合法的目标速度，不等于「取消控制」。
+    pub fn set_inject_speed(&mut self, v: f64) {
+        self.inject_next_speed = Some(v);
+    }
+
+    /// 设置目标车道（`setSingleVehicleTargetLane` / `setMultipleVehiclesTargetLane` 的写入点）。
+    ///
+    /// 源码依据 `ChangeVehicleState.setTargetLane`：写 `finalTargetLaneId`，
+    /// **永不清空**（原版全仓只有一处写、无任何 reset 点），跨路段后仍生效。
+    /// `None` 表示「无目标车道」，与「第 0 车道」不同——车道号从 1 起。
+    pub fn set_final_target_lane(&mut self, lane: Option<i32>) {
+        self.final_target_lane = lane;
+    }
+
+    /// 设置路径计划 `{边 → 该边上的目标边}`（`setSingleVehicleRoute` /
+    /// `setMultipleVehiclesRoute` 的写入点，原版 `routeMap`）。
+    ///
+    /// 源码依据 `ChangeVehicleState.setSingleVehicleRoute`：只写 `routeMap`，真正生效在
+    /// `planVehicleNextRouteWhenRunning`（每次驶入新边时重算）。命令层写完本方法后紧接
+    /// 调 `Simulator::refresh_route` 做一次即时重算。
+    ///
+    /// **不触碰 `route_edge`**：实测（`spike-orig-online.md` §Q7(b)）先 `setRoute('1 2')`
+    /// 使 `routeEdgeId` 4→2，再 `setRoute('3 4')`（map 无当前边 key）后 `routeEdgeId`
+    /// **仍为 2**——写 plan 不重置该字段。空 map 合法（= 无覆盖计划）。
+    pub fn set_route_plan(&mut self, map: BTreeMap<i32, i32>) {
+        self.route_map = map;
+    }
+
+    /// 设置 `route_edge` 三态标记（内核 `refresh_route` / 跨边重算的写入点）。
+    ///
+    /// 源码依据 `VehicleDto.routeEdgeId` 是**可变字段**而非纯函数：原版只有两处改写它——
+    /// 路径命令命中当前边时（`routeMap.get(currentEdgeId)`），以及每次驶入新边时
+    /// （命中 → `routeMap[新边]`，**未命中 → −1**，见 `spike-orig-online.md` §Q7(a)）。
+    ///
+    /// 三态（`RouteEdge` 枚举，TD-27 起取代旧的 `Option<i32>`）：
+    /// [`RouteEdge::Planned`] = 命中计划、值为目标边；[`RouteEdge::Exhausted`] = 跨到
+    /// 计划无 key 的边（协议出口 `-1`）；[`RouteEdge::Unset`] = 从未被路径计划改写
+    /// （属性口径回落到计划命中/自然终点边）。
+    ///
+    /// 注意 `Planned(-1)` 与 `Exhausted` 的**协议出口同为 `-1`**：枚举的区分只服务
+    /// 状态层可读性，不改协议数值。
+    pub fn set_route_edge(&mut self, e: RouteEdge) {
+        self.route_edge = e;
+    }
+
+    /// 冻结为原地静止障碍（`moveSingleVehicle` / `moveMultipleVehicles` 落位后的写入点）。
+    ///
+    /// 源码依据 `ChangeVehicleState.moveVehicleToXY`：`setMoved(true)` 全仓唯一写入点就是
+    /// 这里，且**没有任何清除点** ⇒ 此后该车**不再位移**，但仍留在车道车表里当**静止障碍**
+    /// （后车会为它减速，且能被穿过）。
+    ///
+    /// **速度语义按 T-719 实测**：冻结车仍**接受**速度写入（`inject_next_speed` 会在下一步被
+    /// 消费、`speed`/`last_speed`/`accel` 随之刷新），只是**位置永不动**——不是「跳过一切计算」。
+    /// 本方法只负责置位，不消费注入、不清 `speed`（实测落位后 `speed` 保持原值）。
+    ///
+    /// 语义是**幂等置位**（不是计数）：重复调用不改变任何不变式。
+    pub fn freeze(&mut self) {
+        self.frozen = true;
+    }
 }
 
 /// 从路段起点沿首段方向**向后**外推 `back` 米（用于连接器内的车）。
@@ -1662,7 +1738,7 @@ impl Simulator {
         v.conn = landing.conn;
         v.conn_t0 = conn_t0;
         v.change = None;
-        v.frozen = true;
+        v.freeze();
         true
     }
 
@@ -1866,7 +1942,7 @@ impl Simulator {
         let Some(target) = v.route_map.get(&edge).copied() else { return };
         let planned = self.plan_route(edge, &v.route_map);
         if let Some(v) = self.vehicles.get_mut(id) {
-            v.route_edge = RouteEdge::Planned(target);
+            v.set_route_edge(RouteEdge::Planned(target));
             if let Some(route) = planned {
                 v.route = route;
             }
@@ -4323,6 +4399,194 @@ mod tests {
         assert!(!v.frozen, "未冻结");
     }
 
+    /// TD-29：`set_inject_speed` 是命令层写「下一帧速度」的唯一入口（`setSingleVehicleSpeed`
+    /// / `setMultipleVehiclesSpeed` / 两条加速度命令的写入点）。
+    #[test]
+    fn set_inject_speed_writes_next_frame_speed() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 0.0), 0.1);
+        put_car(&mut sim, "v", 1, 1, 10.0);
+        {
+            let v = sim.vehicles.get_mut("v").expect("车在网");
+            v.set_inject_speed(12.5);
+            assert_eq!(v.inject_next_speed, Some(12.5), "写入下一帧速度");
+        }
+        {
+            // 边界：0 是合法的「下一帧速度」，不是清空
+            let v = sim.vehicles.get_mut("v").expect("车在网");
+            v.set_inject_speed(0.0);
+            assert_eq!(v.inject_next_speed, Some(0.0), "0.0 合法，不等于清空");
+        }
+    }
+
+    /// TD-29：`set_final_target_lane` 是命令层写目标车道的唯一入口
+    /// （`setSingleVehicleTargetLane` / `setMultipleVehiclesTargetLane`）。
+    #[test]
+    fn set_final_target_lane_writes_and_accepts_none() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 3, 0.0), 0.1);
+        put_car(&mut sim, "v", 1, 1, 10.0);
+        let v = sim.vehicles.get_mut("v").expect("车在网");
+        v.set_final_target_lane(Some(2));
+        assert_eq!(v.final_target_lane, Some(2), "写入目标车道");
+        // 边界（Falsify）：None = 无目标车道，不是「第 0 车道」
+        v.set_final_target_lane(None);
+        assert_eq!(v.final_target_lane, None, "None 清回无目标车道");
+    }
+
+    /// TD-29：`set_route_plan` 是命令层写路径计划的唯一入口
+    /// （`setSingleVehicleRoute` / `setMultipleVehiclesRoute`）。
+    ///
+    /// **`route_edge` 刻意不被清空**（工单原文要求「同时清空」，实测证据反对）：
+    /// `spike-orig-online.md` §Q7(b) 逐条覆盖实测 —— 在 edge1 的车上先 `setRoute('1 2')`
+    /// （命中当前边 ⇒ `routeEdgeId` 4→2），再 `setRoute('3 4')`（map 无 key=1）⇒
+    /// **`routeEdgeId` 仍为 2**。若写 plan 时清空 `route_edge`，`route_edge_id()` 会从
+    /// 字段回落到 `route.last()` = 4，该实测与 parity 的
+    /// `setSingleVehicleRoute.future_edge_no_immediate` 检查会一起被打破。
+    #[test]
+    fn set_route_plan_writes_plan_and_preserves_route_edge() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 0.0), 0.1);
+        put_car(&mut sim, "v", 1, 1, 10.0);
+        let v = sim.vehicles.get_mut("v").expect("车在网");
+        v.set_route_plan(BTreeMap::from([(1, 2)]));
+        assert_eq!(v.route_map, BTreeMap::from([(1, 2)]), "计划写入");
+
+        // 先让 `refresh_route` 把 route_edge 写成 2（等价于实测的第一次 setRoute('1 2')）
+        v.route_edge = RouteEdge::Planned(2);
+        // 再把计划换成「不含当前边」的 {3:4} —— 实测下 routeEdgeId 仍是 2
+        v.set_route_plan(BTreeMap::from([(3, 4)]));
+        assert_eq!(v.route_map, BTreeMap::from([(3, 4)]), "计划被整体替换");
+        assert_eq!(
+            v.route_edge,
+            RouteEdge::Planned(2),
+            "写 plan 不得清 route_edge（spike §Q7(b)：routeEdgeId 仍 2，不是回落到终点边 4）"
+        );
+
+        // 边界（Falsify）：空 map 合法，表示「无覆盖计划」
+        v.set_route_plan(BTreeMap::new());
+        assert!(v.route_map.is_empty(), "空 map = 无覆盖计划");
+    }
+
+    /// TD-29：`set_route_edge` 写三态 `route_edge`（`Unset` / `Planned(e)` / `Exhausted`）。
+    #[test]
+    fn set_route_edge_writes_three_states() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 0.0), 0.1);
+        put_car(&mut sim, "v", 1, 1, 10.0);
+        let v = sim.vehicles.get_mut("v").expect("车在网");
+        // 三态：未改写 / 计划命中 / 计划未命中（实测 −1）
+        v.set_route_edge(RouteEdge::Planned(3));
+        assert_eq!(v.route_edge, RouteEdge::Planned(3), "命中 = 目标边");
+        v.set_route_edge(RouteEdge::Exhausted);
+        assert_eq!(v.route_edge, RouteEdge::Exhausted, "未命中 = Exhausted（不是 Unset）");
+        v.set_route_edge(RouteEdge::Unset);
+        assert_eq!(v.route_edge, RouteEdge::Unset, "Unset = 从未被计划改写");
+    }
+
+    /// TD-29：`freeze()` 是命令层冻结车辆的写法入口（`moveSingleVehicle` /
+    /// `moveMultipleVehicles` 落位后）。
+    ///
+    /// Falsify 重点：**重复调用幂等**（原版 `setMoved(true)` 是幂等置位，不是计数）；
+    /// 且冻结**不清 speed**（实测 `speed` 保持原值）。
+    #[test]
+    fn freeze_is_idempotent_and_keeps_speed() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 0.0), 0.1);
+        put_car(&mut sim, "v", 1, 1, 10.0);
+        let v = sim.vehicles.get_mut("v").expect("车在网");
+        let speed_before = v.speed;
+        assert!(!v.frozen, "前置：未冻结");
+
+        v.freeze();
+        assert!(v.frozen, "冻结置位");
+        assert_eq!(v.speed, speed_before, "冻结不清 speed");
+
+        // 重复冻结：幂等，不变式不变
+        v.freeze();
+        v.freeze();
+        assert!(v.frozen, "重复 freeze 仍为冻结");
+        assert_eq!(v.speed, speed_before, "重复 freeze 仍不清 speed");
+    }
+
+    /// TD-29 Falsify ①（**本债的真实前科**）：回合 1 设了全部 5 个字段 → `reset()` →
+    /// 回合 2 的**整条轨迹**必须与「全新 sim 直接跑回合 2」逐帧完全一致。
+    ///
+    /// 与上一个测试的区别：那个断言回合 2 车的**初始字段**干净；这个断言**整回合的行为**
+    /// （步数、时刻、位置、速度、车道、route）逐帧一致 —— 前科是「第 1 回合
+    /// `setRsuSpeedLimit` 的状态污染第 2 回合的行为」，只查初始字段抓不到那类污染。
+    #[test]
+    fn reset_gives_round_two_the_same_trajectory_as_a_fresh_sim() {
+        // 回合 2 的轨迹采样：跑固定步数，每步记全车队的状态签名
+        fn rollout(sim: &mut Simulator, steps: usize) -> Vec<String> {
+            let mut frames = Vec::new();
+            for _ in 0..steps {
+                sim.step();
+                let mut ids: Vec<&String> = sim.vehicles.keys().collect();
+                ids.sort();
+                let mut sig = String::new();
+                for id in ids {
+                    let v = &sim.vehicles[id];
+                    sig.push_str(&format!(
+                        "{}:e{}L{}p{:.4}s{:.4}r{:?};",
+                        id, v.edge, v.lane, v.pos, v.speed, v.route
+                    ));
+                }
+                frames.push(sig);
+            }
+            frames
+        }
+
+        // 污染侧：回合 1 设置全部 5 个写入型字段，然后 reset
+        let mut polluted = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut polluted, 30);
+        {
+            let v = polluted.vehicles.get_mut(&id).expect("车在网");
+            v.set_inject_speed(7.0);
+            v.set_final_target_lane(Some(2));
+            v.set_route_plan(BTreeMap::from([(1, 2)]));
+            v.set_route_edge(RouteEdge::Exhausted);
+            v.freeze();
+        }
+        polluted.reset();
+        let after_reset = rollout(&mut polluted, 120);
+
+        // 对照侧：全新 sim，不经过任何污染与 reset
+        let mut fresh = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let fresh_frames = rollout(&mut fresh, 120);
+
+        assert_eq!(
+            after_reset, fresh_frames,
+            "回合 2 轨迹必须与全新 sim 逐帧一致（跨回合污染 = 本债的真实前科）"
+        );
+        assert!(
+            after_reset.iter().any(|f| !f.is_empty()),
+            "前置：120 步内确有车在跑（否则全空帧的相等是伪断言）"
+        );
+    }
+
+    /// TD-29 Falsify ③：方法调用顺序无关 —— 先设 speed 再设 lane，与反过来结果一致。
+    #[test]
+    fn write_methods_are_order_independent() {
+        fn build(order: bool) -> Vehicle {
+            let mut sim = Simulator::new(straight_net(1, 300.0, 2, 0.0), 0.1);
+            put_car(&mut sim, "v", 1, 1, 10.0);
+            let v = sim.vehicles.get_mut("v").expect("车在网");
+            if order {
+                v.set_inject_speed(12.5);
+                v.set_final_target_lane(Some(2));
+                v.set_route_plan(BTreeMap::from([(1, 2)]));
+            } else {
+                v.set_route_plan(BTreeMap::from([(1, 2)]));
+                v.set_final_target_lane(Some(2));
+                v.set_inject_speed(12.5);
+            }
+            v.clone()
+        }
+        let a = build(true);
+        let b = build(false);
+        assert_eq!(a.inject_next_speed, b.inject_next_speed);
+        assert_eq!(a.final_target_lane, b.final_target_lane);
+        assert_eq!(a.route_map, b.route_map);
+        assert_eq!(a.route_edge, b.route_edge);
+        assert_eq!(a.frozen, b.frozen);
+    }
+
     /// 验收 2（含 Falsify ②）：`reset()` 之后所有 M1 状态与两处既有泄漏都回到初始值；
     /// 连续 `reset()` 两次不 panic 且状态同样干净（`build_vsl_zone()` 可重复调用）。
     #[test]
@@ -4331,7 +4595,15 @@ mod tests {
         let id = run_until_vehicle(&mut sim, 30);
         // 手工污染：共享限速、注入速度、两张 tick 表、统计表、VSL latch、诊断计数
         sim.type_max_speed.insert(3, 5.0);
-        sim.vehicles.get_mut(&id).unwrap().inject_next_speed = Some(7.0);
+        // TD-29：5 个命令写入型字段**全部**置为非默认值（走新方法，与命令层同一入口）
+        {
+            let v = sim.vehicles.get_mut(&id).unwrap();
+            v.set_inject_speed(7.0);
+            v.set_final_target_lane(Some(2));
+            v.set_route_plan(BTreeMap::from([(1, 2)]));
+            v.set_route_edge(RouteEdge::Exhausted);
+            v.freeze();
+        }
         sim.departed_tick.push("x".to_string());
         sim.arrived_tick.push("y".to_string());
         sim.vsl_latched.insert(id.clone(), true);
@@ -4359,6 +4631,46 @@ mod tests {
             sim.stats.veh_steps = 3;
             sim.merge_area_occupied = true;
         }
+    }
+
+    /// TD-29 结构性断言：这 5 个命令写入型字段**全部非默认值**的 sim，`reset()` 后
+    /// 回合 2 新投放的车与「全新 sim 直接投放的车」逐字段一致。
+    ///
+    /// 为什么这样写：这 5 个字段都是**车辆级**的，`reset()` 靠 `vehicles.clear()` 一并清掉
+    /// ——所以「漏登记清理项」在这 5 个字段上**由结构消除**，不再需要人工登记。本测试锁的是
+    /// 这条结构保证本身：只要 `reset()` 改成保留车辆、或某个字段被挪到 sim 级，它立刻失败。
+    #[test]
+    fn reset_leaves_no_command_written_state_for_next_round() {
+        let mut polluted = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut polluted, 30);
+        {
+            let v = polluted.vehicles.get_mut(&id).expect("车在网");
+            v.set_inject_speed(7.0);
+            v.set_final_target_lane(Some(2));
+            v.set_route_plan(BTreeMap::from([(1, 2)]));
+            v.set_route_edge(RouteEdge::Exhausted);
+            v.freeze();
+        }
+        polluted.reset();
+
+        // 回合 2：清洗过的 sim 重新投放
+        let got = run_until_vehicle(&mut polluted, 30);
+        let v = &polluted.vehicles[&got];
+        assert_eq!(v.inject_next_speed, None, "回合 2 无继承的下一帧速度");
+        assert_eq!(v.final_target_lane, None, "回合 2 无继承的目标车道");
+        assert!(v.route_map.is_empty(), "回合 2 无继承的路径计划");
+        assert_eq!(v.route_edge, RouteEdge::Unset, "回合 2 无继承的三态标记");
+        assert!(!v.frozen, "回合 2 的车不得继承冻结");
+
+        // 对照：全新 sim 直接跑到第 1 辆车（不经过 reset）
+        let mut fresh = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let fresh_id = run_until_vehicle(&mut fresh, 30);
+        let f = &fresh.vehicles[&fresh_id];
+        assert_eq!(v.inject_next_speed, f.inject_next_speed, "与全新 sim 一致");
+        assert_eq!(v.final_target_lane, f.final_target_lane, "与全新 sim 一致");
+        assert_eq!(v.route_map, f.route_map, "与全新 sim 一致");
+        assert_eq!(v.route_edge, f.route_edge, "与全新 sim 一致");
+        assert_eq!(v.frozen, f.frozen, "与全新 sim 一致");
     }
 
     /// 验收 3：两张 tick 表都是**本步增量**——`step()` 开头清空。
