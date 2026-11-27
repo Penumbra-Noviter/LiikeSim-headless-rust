@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::geom::lane_center_offset;
-use crate::network::{pos_within_road, LaneInfo, Network, Road, VehicleType};
+use crate::network::{pos_within_road, Connector, LaneInfo, Network, Road, VehicleType};
 
 /// 车辆动力学参数（来自路网 XML <vehicleProperty>，默认取家用小轿车真实值）
 #[derive(Debug, Clone, Copy)]
@@ -204,6 +204,44 @@ pub struct Conn {
     pub to_lane: i32,
     /// 连接器长度（米）
     pub len: f64,
+}
+
+/// 车辆落位（外部投放 / 移动共用的**唯一**落位口径）。
+///
+/// 两种相位的表达方式与 [`Vehicle`] 的既有约定一致（见 `Vehicle::pos` 文档）：
+/// * 路段上：`conn: None`，`pos` = 沿车道里程；
+/// * 连接器上：`conn: Some`，`pos = progress - conn.len`（**负数**），与 `update_vehicles`
+///   的 transfer 相位同口径 ⇒ 车辆下一步从连接器进度继续推进。
+#[derive(Debug, Clone, Copy)]
+pub struct Landing {
+    pub edge: i32,
+    pub lane: i32,
+    pub pos: f64,
+    pub conn: Option<Conn>,
+}
+
+impl Landing {
+    /// 路段上的落位。`pos` **不夹**到 `[0, 路段长]`：原版 `addVehicle`/`moveVehicleToXY`
+    /// 都不校验范围（越界车由下一步自行「驶出」，实测量到过 `position=290` 的车）。
+    pub fn on_road(edge: i32, lane: i32, pos: f64) -> Self {
+        Self { edge, lane, pos, conn: None }
+    }
+
+    /// 连接器上的落位（`progress` 是沿走廊的里程，夹在 `[0, conn.length]`）。
+    pub fn on_connector(conn: &Connector, progress: f64) -> Self {
+        Self {
+            edge: conn.to_edge,
+            lane: conn.to_lane,
+            pos: progress.min(conn.length) - conn.length,
+            conn: Some(Conn {
+                from_edge: conn.from_edge,
+                from_lane: conn.from_lane,
+                to_edge: conn.to_edge,
+                to_lane: conn.to_lane,
+                len: conn.length,
+            }),
+        }
+    }
 }
 
 /// 车辆运行时状态
@@ -1317,6 +1355,95 @@ impl Simulator {
     /// 返回 `false` 表示该 id 本来就不在路网中（调用方据此报 `车辆{id}不在路网中`）。
     pub fn remove_vehicle(&mut self, id: &str) -> bool {
         self.vehicles.remove(id).is_some()
+    }
+
+    // ------------------------------------ 外部投放与摆位（T-107 / 共识 §1.3 #19–#23）
+
+    /// 按车型 id 查车型（外部投放的 `vehicleTypeId` 校验）。
+    ///
+    /// 车型表来自路网 XML 各 `carInput` 的 `<vehicleType>`（`build_vsl_zone` /
+    /// `build_type_class_names` 读的是同一处）；同 id 多份声明取**第一份**（与
+    /// `build_type_class_names` 同口径，避免 `HashMap` 迭代序污染结果）。
+    pub fn vehicle_type(&self, type_id: i32) -> Option<VehicleType> {
+        self.net
+            .car_inputs
+            .iter()
+            .flat_map(|inp| inp.vehicle_types.iter())
+            .find(|t| t.id == type_id)
+            .cloned()
+    }
+
+    /// 外部投放一辆车（原版 `ChangeVehicleState.addVehicle` / `addVehicleXY` 的**共同内核**）。
+    ///
+    /// 与自然投放（`try_spawn`）的三处差别（`spike-orig-online.md` §Q1 实测背书）：
+    /// 1. 初速 = 车型 `normSpeed`（**不走** `safe_init_speed`，也不看入口前车）；
+    /// 2. `lastSpeed = 0`（外部车没有「上一步」）；
+    /// 3. **不写 `edgeEntranceTime`** —— 统计条目出生即建但 `entrance_t` 保持 `None`
+    ///    （实测该车 `edgeEntranceTime: {}`，其首条边的 `edgeTravelTime` 因此也缺键）。
+    ///
+    /// 车辆进的是**与自然车同一张活动表**（`vehicles`），因此立刻参与动力学、换道与合流；
+    /// 本函数不消耗任何 RNG（G1 护栏），也不改动其它车辆的任何字段。
+    ///
+    /// 调用方负责先做校验（车型/重复 id/边/车道定序看命令层）；本函数不返回错误。
+    pub fn insert_external_vehicle(&mut self, id: &str, params: &VehicleParams, landing: Landing) {
+        let route = self.route_for(landing.edge);
+        let vehicle = Vehicle {
+            id: id.to_string(),
+            edge: landing.edge,
+            lane: landing.lane,
+            pos: landing.pos,
+            conn: landing.conn,
+            conn_t0: self.time,
+            // 原版外部车的初速取车型 normSpeed，`lastSpeed` 为 0
+            speed: params.norm_speed,
+            accel: 0.0,
+            last_speed: 0.0,
+            distance: 0.0,
+            edge_enter_time: self.time,
+            route,
+            params: *params,
+            change: None,
+            left_speed_gain: 0.0,
+            left_space_gain: 0.0,
+            right_speed_gain: 0.0,
+            right_space_gain: 0.0,
+            willing: false,
+            mandatory: false,
+            inject_next_speed: None,
+            final_target_lane: None,
+            route_map: BTreeMap::new(),
+            route_edge: None,
+            frozen: false,
+        };
+        self.vehicles.insert(id.to_string(), vehicle);
+        // 「本步出发」增量（`ChangeVehicleState.addVehicle` 同 `departVehicle` 的记录点）
+        self.departed_tick.push(id.to_string());
+        // 「曾出现」统计出生即建；**不写 entrance_t**（见上）
+        self.veh_stats.entry(id.to_string()).or_default();
+    }
+
+    /// 把在网车辆搬到新落位并**冻结**（原版 `ChangeVehicleState.moveVehicleToXY`）。
+    ///
+    /// 源码依据与实测（`spike-orig-online.md` §Q3）：原版 `setMoved(true)` 全仓唯一写入点就是这里，
+    /// 且**没有任何清除点** ⇒ 此后该车不参与速度计算、不再位移（`update_vehicles` 的 `frozen`
+    /// 分支跳过它），但仍留在车道车表里当**静止障碍**（后车会为它减速，且能被穿过）。
+    ///
+    /// 只改落位与冻结标记：`speed` / `last_speed` / `distance` / `route*` 全部保持原值
+    /// （实测 `speed` 不归零、`distance` 停在移动前的累积值）。换道中间态清空——冻结车的
+    /// 横向偏移没有再推进的机会，留着会让属性 `lateralOffset` 停在半途。
+    ///
+    /// 返回 `false` 表示该 id 不在路网中。
+    pub fn move_vehicle_to(&mut self, id: &str, landing: Landing) -> bool {
+        let conn_t0 = self.time;
+        let Some(v) = self.vehicles.get_mut(id) else { return false };
+        v.edge = landing.edge;
+        v.lane = landing.lane;
+        v.pos = landing.pos;
+        v.conn = landing.conn;
+        v.conn_t0 = conn_t0;
+        v.change = None;
+        v.frozen = true;
+        true
     }
 
     /// 入口是否可投放：车道上没有「车中心 - (新车长+旧车长)/2 < seenDistance」的车。

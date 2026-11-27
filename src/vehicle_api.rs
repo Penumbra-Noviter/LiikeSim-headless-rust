@@ -20,8 +20,9 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
+use crate::geom::{project_to_connector, project_to_lane};
 use crate::network::Network;
-use crate::sim::{Simulator, Vehicle};
+use crate::sim::{Landing, Simulator, Vehicle, VehicleParams};
 
 /// 22 个车辆属性的键名，**名称照抄**原版（共识 §1.4 / research §2.11 的 switch case 全集）。
 ///
@@ -740,11 +741,236 @@ fn set_multiple_vehicles_route(params: &Value, sim: &mut Simulator) -> String {
     }
 }
 
+// ---------------------------------------------------------------- 增删摆位 5 条
+//
+// 源码依据：`ChangeVehicleState.addVehicle` / `addVehicleXY` / `moveVehicleToXY` /
+// `moveMultipleVehicles` / `removeVehicle`。实测口径见 `spike-orig-online.md` §Q1（存活与字段）、
+// §Q2（XY 判据：横向距离 < 车道宽/2、分界点归低号车道、`z`/`angle` 不入状态）、
+// §Q3（冻结：`moved` 永不复位、`speed` 不清零、仍在活动表）。
+
+/// 坐标的 Java `double` 文本（`Double.toString` 口径：整数值带 `.0`，其余最短往返表示）。
+///
+/// 只用于错误串 `坐标[x,y,z]不在路网上`——实测原文的分隔符是**无空格**逗号
+/// （`spike-orig-online.md` §Q2(b)：`坐标[0.0,0.0,0.0]不在路网上`）。
+fn java_double(x: f64) -> String {
+    format!("{x:?}")
+}
+
+/// XY → 落位（原版 `Road.isPointOnLane` 全线未命中 → 试路口多边形）。
+///
+/// 调用顺序与源码一致：先 [`project_to_lane`]（车道带），未命中再 [`project_to_connector`]
+/// （连接器走廊）；本路网无节点多边形，落在路口的输入由走廊分支覆盖（共识 §4.5）。
+/// 两处反解都在 `geom.rs`（T-101 已交付），本函数只做「选哪个分支 + 换算成落位」。
+fn landing_at_xy(net: &Network, x: f64, y: f64) -> Option<Landing> {
+    if let Some((edge, lane, pos)) = project_to_lane(net, x, y) {
+        return Some(Landing::on_road(edge, lane, pos));
+    }
+    project_to_connector(net, x, y).map(|(conn, progress)| Landing::on_connector(conn, progress))
+}
+
+/// 坐标错误串（`坐标[x,y,z]不在路网上`）：`z` 只参与文案，不参与判定。
+fn coord_error(x: f64, y: f64, z: f64) -> String {
+    format!("坐标[{},{},{}]不在路网上", java_double(x), java_double(y), java_double(z))
+}
+
+/// 取参数里的一个浮点数（**不校验有限性**：坐标是原样进错误串的，`NaN`/`±∞` 由
+/// `landing_at_xy` 判为「不在路网上」，不是类型错误）。
+fn coord_param(params: &Value, key: &str) -> Result<f64, String> {
+    params
+        .get(key)
+        .and_then(|v| v.as_f64())
+        .ok_or_else(|| format!("{key}不是数字类型"))
+}
+
+/// 取 `(x, y, z)`：`x`/`y` 必须是数字（否则 `…不是数字类型`），`z` 缺省 `0.0`。
+///
+/// `z` **不参与判定、也不入状态**，只用于错误串文案（实测 `z=-1`/`z=5` 与合法 xy 组合都成功）。
+fn xy_param(params: &Value) -> Result<(f64, f64, f64), String> {
+    let x = coord_param(params, "x")?;
+    let y = coord_param(params, "y")?;
+    let z = params.get("z").and_then(|v| v.as_f64()).unwrap_or(0.0);
+    Ok((x, y, z))
+}
+
+/// 外部投放的**前置校验**（定序的第一、二级）：车型必须识别 → id 必须未占用。
+///
+/// 返回 `Some(失败串)` 表示被拦下；两级顺序即共识 §1.3 #19 的定序前两位
+/// （实测反例：坏车型 + 重复 id 同时成立时报车型，见工单验收 2）。
+fn add_precheck(sim: &Simulator, id: &str, type_id: i32) -> Option<String> {
+    const PREFIX: &str = "添加车辆失败：";
+    if sim.vehicle_type(type_id).is_none() {
+        return Some(format!("{PREFIX}未识别车辆类型：{type_id}"));
+    }
+    if sim.vehicles.contains_key(id) {
+        return Some(format!("{PREFIX}车辆{id}已存在于路网中"));
+    }
+    None
+}
+
+/// `addVehicle` / `addVehicleXY` 共用的**落位后内核**：车型校验 → 写入活动表。
+///
+/// 定序由调用方逐级把关（两条命令都是 **车型 → 重复 id → 边/车道（或坐标反解）**，
+/// 见共识 §1.3 #19 与工单验收 2，前两级由 [`add_precheck`] 统一实现）；本函数只复算
+/// 车型参数并写入，避免两个入口各写一份构造逻辑。
+fn add_vehicle_core(sim: &mut Simulator, id: &str, type_id: i32, landing: Landing) -> String {
+    const PREFIX: &str = "添加车辆失败：";
+    let Some(vt) = sim.vehicle_type(type_id) else {
+        return format!("{PREFIX}未识别车辆类型：{type_id}");
+    };
+    let params = VehicleParams::from_type(&vt);
+    sim.insert_external_vehicle(id, &params, landing);
+    "添加车辆成功".to_string()
+}
+
+/// `addVehicle`（#19）：按 `(车型, 边, 车道, 里程)` 外部投放。
+///
+/// 校验定序：车型 → 重复 id → 边 → 车道（每一级独立报错，前一级不通过不查后一级）。
+/// `position` **不校验范围**：原版同（实测可加在 `position=290` 的越界处，车下一步自行驶出）。
+fn add_vehicle(params: &Value, sim: &mut Simulator) -> String {
+    const PREFIX: &str = "添加车辆失败：";
+    let id = id_param(params);
+    let type_id = match int_param(params, "vehicleTypeId") {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    if let Some(err) = add_precheck(sim, &id, type_id) {
+        return err;
+    }
+    let edge = match int_param(params, "edgeId") {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    let Some(road) = sim.net.roads.get(&edge) else {
+        return format!("{PREFIX}路段{edge}不存在");
+    };
+    let lane = match int_param(params, "laneId") {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    if !road.lane_numbers.contains(&lane) {
+        return format!("{PREFIX}路段{edge}的车道{lane}不存在");
+    }
+    let pos = match coord_param(params, "position") {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    add_vehicle_core(sim, &id, type_id, Landing::on_road(edge, lane, pos))
+}
+
+/// `addVehicleXY`（#20）：按 `(x, y)` 反解落位后外部投放。
+///
+/// `z` / `angle` **不参与判定、也不入状态**（实测：`z=-1`/`z=5`/`angle=±90` 全成功，
+/// 且 `zCoordinate` 恒 `0.0`、`angle` 取所在段方位角）。
+///
+/// **有意偏差**：同 id 时本实现报 `车辆{id}已存在于路网中`，原版实测是**静默覆盖并返回成功**
+/// （`spike-orig-online.md` §Q2(b)）——按 spec「id 冲突是硬错误」执行，已登记已知差异。
+fn add_vehicle_xy(params: &Value, sim: &mut Simulator) -> String {
+    const PREFIX: &str = "添加车辆失败：";
+    let id = id_param(params);
+    let type_id = match int_param(params, "vehicleTypeId") {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    if let Some(err) = add_precheck(sim, &id, type_id) {
+        return err;
+    }
+    let (x, y, z) = match xy_param(params) {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    let Some(landing) = landing_at_xy(&sim.net, x, y) else {
+        return format!("{PREFIX}{}", coord_error(x, y, z));
+    };
+    add_vehicle_core(sim, &id, type_id, landing)
+}
+
+/// `moveSingleVehicle`（#21）：把车搬到 XY 反解出的落位并**冻结**（Q-B：`moved` 永不复位）。
+///
+/// 冻结不是「瞬移到某处继续开」：实测该车此后 `position/x/y/distance` 全不变、`speed` 保持原值
+/// （不清零）、仍在 `getVehicleIdList`；后车会为它减速但**能被穿过**（软障碍，详见
+/// `spike-orig-online.md` §Q3）。
+fn move_single_vehicle(params: &Value, sim: &mut Simulator) -> String {
+    const PREFIX: &str = "移动车辆失败：";
+    let id = id_param(params);
+    if !sim.vehicles.contains_key(&id) {
+        return format!("{PREFIX}车辆{id}不在路网中");
+    }
+    let (x, y, z) = match xy_param(params) {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    let Some(landing) = landing_at_xy(&sim.net, x, y) else {
+        return format!("{PREFIX}{}", coord_error(x, y, z));
+    };
+    sim.move_vehicle_to(&id, landing);
+    "移动车辆成功".to_string()
+}
+
+/// `moveMultipleVehicles`（#22）：逐车同 `moveSingleVehicle`；**校验全部 5 个列表**。
+///
+/// 原版长度校验漏检 `zList`（会 `IndexOutOfBoundsException`），本实现按意图校验全部 5 个列表
+/// —— 工单 §4 #3 已登记的偏差，不复刻缺陷。
+///
+/// 逐车失败（车不在网 / 坐标不可落位）**不中断**：收集失败 id，最后统一报
+/// `车辆[a, b]移动失败，可能车辆不在路网中或坐标不在路网上`（部分成功保留）。
+fn move_multiple_vehicles(params: &Value, sim: &mut Simulator) -> String {
+    const PREFIX: &str = "移动车辆失败：";
+    let fail = |e: String| format!("{PREFIX}{e}");
+    let ids = match string_list(params, "vehicleIdList") {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let mut columns: [Vec<f64>; 4] = [Vec::new(), Vec::new(), Vec::new(), Vec::new()];
+    for (slot, key) in columns.iter_mut().zip(["xList", "yList", "zList", "angleList"]) {
+        match number_list(params, key) {
+            Ok(v) => *slot = v,
+            Err(e) => return fail(e),
+        }
+    }
+    let n = ids.len();
+    if columns.iter().any(|c| c.len() != n) {
+        return fail("车辆列表和坐标列表长度不一致".to_string());
+    }
+    let mut failed: Vec<&str> = Vec::new();
+    for (i, id) in ids.iter().enumerate() {
+        let Some(landing) = landing_at_xy(&sim.net, columns[0][i], columns[1][i]) else {
+            failed.push(id.as_str());
+            continue;
+        };
+        if !sim.move_vehicle_to(id, landing) {
+            failed.push(id.as_str());
+        }
+    }
+    if failed.is_empty() {
+        "移动车辆成功".to_string()
+    } else {
+        fail(format!(
+            "车辆[{}]移动失败，可能车辆不在路网中或坐标不在路网上",
+            failed.join(", ")
+        ))
+    }
+}
+
+/// `removeVehicle`（#23）：从活动表移除，**不计入 arrived**、**不删**「曾出现」统计。
+///
+/// 源码依据 `ChangeVehicleState.removeVehicle`（`vehicleMap.remove`；`allVehicleMap` 是另一张表，
+/// 不受影响）。三表语义分叉是这三个命令的核心契约，见共识 §4.6。
+fn remove_vehicle(params: &Value, sim: &mut Simulator) -> String {
+    const PREFIX: &str = "移除车辆失败：";
+    let id = id_param(params);
+    if sim.remove_vehicle(&id) {
+        "移除车辆成功".to_string()
+    } else {
+        format!("{PREFIX}车辆{id}不在路网中")
+    }
+}
+
 /// 车辆实体族命令的**唯一入口**。
 ///
 /// 返回 `None` = 本模块不认这条命令，交回 `server::dispatch` 的既有分支
-/// （最终落到 `请求失败：未实现 <func>`）。T-103 只认领 `getMultipleVehiclesInfo`；
-/// 其余 22 条由后续票在**本文件内部**登记。
+/// （最终落到 `请求失败：未实现 <func>`）。认领进度：T-103 的 `getMultipleVehiclesInfo` +
+/// T-104 的 6 条写入 + T-105 的 2 条目标车道 + T-106 的 2 条路径 + T-107 的 5 条增删摆位
+/// = **16 条**；剩下 7 条读取补充由 T-108 在本文件内部登记（`src/server.rs` 不再被逐条命令触碰）。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
     match func {
         "getMultipleVehiclesInfo" => Some(get_multiple_vehicles_info(params, sim)),
@@ -756,6 +982,11 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
         "setMultipleVehiclesMaxSpeed" => Some(set_multiple_vehicles_max_speed(params, sim)),
         "setSingleVehicleRoute" => Some(set_single_vehicle_route(params, sim)),
         "setMultipleVehiclesRoute" => Some(set_multiple_vehicles_route(params, sim)),
+        "addVehicle" => Some(add_vehicle(params, sim)),
+        "addVehicleXY" => Some(add_vehicle_xy(params, sim)),
+        "moveSingleVehicle" => Some(move_single_vehicle(params, sim)),
+        "moveMultipleVehicles" => Some(move_multiple_vehicles(params, sim)),
+        "removeVehicle" => Some(remove_vehicle(params, sim)),
         "setSingleVehicleTargetLane" => Some(set_single_vehicle_target_lane(params, sim)),
         "setMultipleVehiclesTargetLane" => Some(set_multiple_vehicles_target_lane(params, sim)),
         _ => None,
@@ -1719,5 +1950,410 @@ mod tests {
                      &mut sim).expect("认领"),
             "设置车辆路径失败：车辆[NOPE]不在路网中");
         assert_eq!(sim.vehicles["a"].route_map, BTreeMap::from([(1, 3)]), "部分失败不回滚");
+    }
+
+    // ============ T-107 增删摆位 5 条（add / addXY / move×2 / remove）============
+    //
+    // 期望值来源：`spike-orig-online.md` §Q1（存活与字段）、§Q2（XY 判据）、§Q3（冻结细节）
+    // + 共识 §1.3 #19–#23 的逐字串文案。断言走协议面（`dispatch` / `vehicle_attrs`）与
+    // `Simulator` 的三张表（`departed_tick` / `arrived_tick` / `veh_stats`）。
+
+    /// 给合成路网补一条「车型表」需求源：`vehicleTypeId` 的车型查表来自 `car_inputs[].vehicle_types`。
+    /// `volume = 0` ⇒ 不产生任何自然车。
+    fn with_vehicle_types(mut net: Network, road_no: i32) -> Network {
+        net.car_inputs.push(CarInput {
+            road_no,
+            start_time: 0.0,
+            end_time: 10.0,
+            volume: 0.0,
+            cino: 0,
+            vehicle_types: vec![VehicleType::default()],
+        });
+        net
+    }
+
+    /// 读取一辆在网车辆的若干属性（`Strict` 口径）。
+    fn car_attrs(sim: &Simulator, id: &str, keys: &[&str]) -> Map<String, Value> {
+        let v = sim.vehicles.get(id).expect("车在网");
+        attrs(sim, v, keys)
+    }
+
+    /// 验收 1：`addVehicle` 进**活动表**、初速 = 车型 `normSpeed`、`lastSpeed/distance = 0`、
+    /// 路径取当前路径（终点边加车时两者 `-1`）、入 `departed_tick`、且**参与动力学**。
+    #[test]
+    fn add_vehicle_places_car_in_active_table() {
+        let mut sim = Simulator::new(with_vehicle_types(chain4_net(60.0, 1.0), 1), 0.1);
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "EXT", "vehicleTypeId": 3,
+                                         "edgeId": 1, "laneId": 1, "position": 42.5}),
+                     &mut sim).expect("认领"),
+            "添加车辆成功");
+        assert!(sim.departed_tick.contains(&"EXT".to_string()), "入「本步出发」增量表");
+        let m = car_attrs(&sim, "EXT",
+                          &["edgeId", "laneId", "position", "speed", "lastSpeed", "distance",
+                            "routeEdgeId", "nextEdgeId"]);
+        assert_eq!(m["edgeId"], Value::from(1));
+        assert_eq!(m["laneId"], Value::from(1));
+        assert_eq!(m["position"], Value::from(42.5));
+        // 初速 = 车型 normSpeed（16.67），**不是** safe_init_speed 的结果
+        assert_eq!(m["speed"], Value::from(16.67), "初速 = normSpeed");
+        assert_eq!(m["lastSpeed"], Value::from(0.0));
+        assert_eq!(m["distance"], Value::from(0.0));
+        assert_eq!(m["routeEdgeId"], Value::from(4), "取当前路径的行程终点边（T-103 口径）");
+        assert_eq!(m["nextEdgeId"], Value::from(2));
+
+        // 终点边加车 ⇒ 两者都是 -1（spike §Q1(b) 实测）
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "TAIL", "vehicleTypeId": 3,
+                                         "edgeId": 4, "laneId": 1, "position": 10.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆成功");
+        let tail = car_attrs(&sim, "TAIL", &["routeEdgeId", "nextEdgeId"]);
+        assert_eq!(tail["routeEdgeId"], Value::from(-1));
+        assert_eq!(tail["nextEdgeId"], Value::from(-1));
+
+        // 参与动力学：一步 ≈ 1.667 m（初速 16.67 m/s × 0.1 s）
+        sim.step();
+        let after = car_attrs(&sim, "EXT", &["position"])["position"].as_f64().expect("数字");
+        assert!(after > 42.5 + 1.5 && after < 42.5 + 1.9, "一步应前进约 1.67 m，实际到 {after}");
+    }
+
+    /// 验收 2（Falsify ①）：校验**定序** —— 车型 → 重复 id → 边 → 车道。
+    ///
+    /// 每级都带上「后面几级的错误」，只有定序正确才会报出预期的那一条。
+    #[test]
+    fn add_vehicle_validation_order_is_type_id_edge_lane() {
+        let mut sim = Simulator::new(with_vehicle_types(chain4_net(60.0, 1.0), 1), 0.1);
+        put_vehicle(&mut sim, "DUP", 1, 1, 5.0);
+        // ① 车型错（同时 id 重复 + 边错 + 车道错）⇒ 只报车型
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "DUP", "vehicleTypeId": 9,
+                                         "edgeId": 9, "laneId": 9, "position": 10.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：未识别车辆类型：9");
+        // ② 车型对、id 重复（同时边错 + 车道错）⇒ 报重复 id
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "DUP", "vehicleTypeId": 3,
+                                         "edgeId": 9, "laneId": 9, "position": 10.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：车辆DUP已存在于路网中");
+        // ③ id 新、边错（同时车道错）⇒ 报边
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "NEW1", "vehicleTypeId": 3,
+                                         "edgeId": 9, "laneId": 9, "position": 10.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：路段9不存在");
+        // ④ 只剩车道错
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "NEW1", "vehicleTypeId": 3,
+                                         "edgeId": 1, "laneId": 9, "position": 10.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：路段1的车道9不存在");
+        // 失败不得留下半成品
+        assert!(!sim.vehicles.contains_key("NEW1"));
+        // ⑤ 全合法 ⇒ 成功；`position` **不校验范围**（负数 / 超长都接受）
+        for pos in [-5.0, 0.0, 10_000.0] {
+            let id = format!("OK{pos}");
+            assert_eq!(
+                dispatch("addVehicle",
+                         &serde_json::json!({"vehicleId": id, "vehicleTypeId": 3,
+                                             "edgeId": 1, "laneId": 1, "position": pos}),
+                         &mut sim).expect("认领"),
+                "添加车辆成功",
+                "position={pos} 不校验范围");
+        }
+    }
+
+    /// 验收 3（Falsify ⑤）：外部车**不写首边进入时刻**（`edgeEntranceTime` 缺键），
+    /// 与自然投放车（`entrance_t == Some(..)`）形成对照（spike §Q1(b) 实测）。
+    #[test]
+    fn add_vehicle_does_not_write_edge_entrance_time() {
+        let mut net = with_vehicle_types(chain4_net(60.0, 1.0), 1);
+        if let Some(ci) = net.car_inputs.last_mut() {
+            ci.volume = 40.0;
+            ci.end_time = 20.0;
+        }
+        let mut sim = Simulator::new(net, 0.1);
+        let natural = {
+            let mut id = None;
+            for _ in 0..40 {
+                sim.step();
+                if let Some(first) = sim.vehicles.keys().min().cloned() {
+                    id = Some(first);
+                    break;
+                }
+            }
+            id.expect("volume=40 时 4 s 内必然投放出自然车")
+        };
+        let natural_edge = sim.vehicles[&natural].edge;
+        assert!(
+            sim.veh_stats[&natural].edges[&natural_edge].entrance_t.is_some(),
+            "自然车写 `edgeEntranceTime`（对照基线）");
+
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "EXT", "vehicleTypeId": 3,
+                                         "edgeId": 1, "laneId": 1, "position": 5.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆成功");
+        assert!(sim.veh_stats.contains_key("EXT"), "「曾出现」统计出生即建");
+        assert!(
+            sim.veh_stats["EXT"].edges.values().all(|e| e.entrance_t.is_none()),
+            "外部车不写 `edgeEntranceTime`（实测该车 `edgeEntranceTime: {{}}`）");
+        // 走几步后仍然没有（速度采样会建边条目，但进入时刻一直是 None）
+        for _ in 0..10 {
+            sim.step();
+        }
+        assert!(
+            sim.veh_stats["EXT"].edges.values().all(|e| e.entrance_t.is_none()),
+            "走过之后 `edgeEntranceTime` 仍缺键");
+        let e = &sim.veh_stats["EXT"].edges[&1];
+        assert!(e.speed_n > 0, "但 `edgeAverageSpeed` 有采样（实测只有这一个属性）");
+    }
+
+    /// 两段**带间隙**的直路（edge1 x∈[0,100]、edge2 x∈[110,210]）+ 两条 10 m 连接器。
+    ///
+    /// 间隙 `x∈(100,110)` 只有连接器走廊覆盖 ⇒ 用来测 XY 反解的「连接器落位」分支；
+    /// 车道横向中心 = 中心线 ±1.75（lane1 −1.75 / lane2 +1.75，见 `spike §Q2(c)` 实测）。
+    fn gap_net() -> Network {
+        let mut net = Network::default();
+        let mut r1 = road_only(1, 100.0, 2);
+        r1.points = vec![(0.0, 0.0), (100.0, 0.0)];
+        let mut r2 = road_only(2, 100.0, 2);
+        r2.points = vec![(110.0, 0.0), (210.0, 0.0)];
+        net.roads.insert(1, r1);
+        net.roads.insert(2, r2);
+        for lane in [1, 2] {
+            net.connectors.push(Connector {
+                from_edge: 1,
+                from_lane: lane,
+                to_edge: 2,
+                to_lane: lane,
+                node_id: 1,
+                speed: 20.0,
+                length: 10.0,
+            });
+        }
+        net.edge_order = vec![1, 2];
+        with_vehicle_types(net, 1)
+    }
+
+    /// 验收 4（Falsify ②）：`addVehicleXY` 的几何判据 —— 车道带内落位、分界点归低号车道、
+    /// 连接器走廊落 transfer 态、路网外报坐标错误。
+    #[test]
+    fn add_vehicle_xy_resolves_geometry() {
+        let mut sim = Simulator::new(gap_net(), 0.1);
+        // 车道带内：y=+1.75 是 lane2 中心、x=50 是里程 50（几何：edge1 从 x=0 起）
+        assert_eq!(
+            dispatch("addVehicleXY",
+                     &serde_json::json!({"vehicleId": "A", "vehicleTypeId": 3,
+                                         "x": 50.0, "y": 1.75, "z": 0.0, "angle": 0.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆成功");
+        let a = car_attrs(&sim, "A", &["edgeId", "laneId", "position", "speed", "lastSpeed"]);
+        assert_eq!(a["edgeId"], Value::from(1));
+        assert_eq!(a["laneId"], Value::from(2), "y=+1.75 = lane2 中心");
+        assert!((a["position"].as_f64().expect("数字") - 50.0).abs() < 1e-6, "pos = 几何投影");
+        assert_eq!(a["speed"], Value::from(16.67), "与 addVehicle 同一内核");
+        assert_eq!(a["lastSpeed"], Value::from(0.0));
+
+        // 分界点（y=0，两车道带边界）归**低号**车道
+        assert_eq!(
+            dispatch("addVehicleXY",
+                     &serde_json::json!({"vehicleId": "B", "vehicleTypeId": 3, "x": 20.0, "y": 0.0, "z": 0.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆成功");
+        assert_eq!(car_attrs(&sim, "B", &["laneId"])["laneId"], Value::from(1));
+
+        // 车道带外（y=5.0 距 lane2 中心 3.25 m > 半宽 1.75）⇒ 坐标错误
+        let outside = dispatch("addVehicleXY",
+                               &serde_json::json!({"vehicleId": "C", "vehicleTypeId": 3,
+                                                   "x": 20.0, "y": 5.0, "z": 0.0}),
+                               &mut sim).expect("认领");
+        assert_eq!(outside, "添加车辆失败：坐标[20.0,5.0,0.0]不在路网上");
+
+        // 连接器走廊（x=105 落在两段路的间隙里）⇒ transfer 落位：edge=下游、pos 为负、isTransfer=1
+        assert_eq!(
+            dispatch("addVehicleXY",
+                     &serde_json::json!({"vehicleId": "D", "vehicleTypeId": 3, "x": 105.0, "y": 1.75, "z": 0.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆成功");
+        let d = car_attrs(&sim, "D", &["isTransfer", "position", "edgeId", "laneId"]);
+        assert_eq!(d["isTransfer"], Value::from(1), "连接器相位");
+        assert_eq!(d["edgeId"], Value::from(1), "协议口径记上游边");
+        assert_eq!(d["laneId"], Value::from(2));
+        let progress = d["position"].as_f64().expect("数字");
+        assert!(progress > 0.0 && progress < 10.0, "position ∈ (0, len)，实际 {progress}");
+        assert!((progress - 5.0).abs() < 1e-6, "走廊中点 ⇒ 进度 5，实际 {progress}");
+        assert_eq!(sim.vehicles["D"].pos, -5.0, "内部 pos = progress - len（既有 transfer 口径）");
+
+        // 路网外 ⇒ 坐标错误串（`z` 只进文案）。注：本 fixture 的路从原点起，故「路网外」
+        // 取远点而不是 (0,0)——(0,0) 恰好落在 lane1 带内（原版路网整体在 (2600,1980) 附近，
+        // 那里的 (0,0) 才是路网外；`spike §Q2(b)` 的实测也是那个语境）。
+        assert_eq!(
+            dispatch("addVehicleXY",
+                     &serde_json::json!({"vehicleId": "E", "vehicleTypeId": 3,
+                                         "x": -500.0, "y": -500.0, "z": 0.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：坐标[-500.0,-500.0,0.0]不在路网上");
+        let far = dispatch("addVehicleXY",
+                           &serde_json::json!({"vehicleId": "F", "vehicleTypeId": 3, "x": 3800.0, "y": 1991.0}),
+                           &mut sim).expect("认领");
+        assert_eq!(far, "添加车辆失败：坐标[3800.0,1991.0,0.0]不在路网上");
+        // `z` / `angle` 不参与判定：同一个合法点带任意 z/angle 都成功
+        for (z, angle) in [(-1.0, 0.0), (5.0, 0.0), (0.0, 90.0), (0.0, -90.0)] {
+            let id = format!("Z{z}A{angle}");
+            assert_eq!(
+                dispatch("addVehicleXY",
+                         &serde_json::json!({"vehicleId": id, "vehicleTypeId": 3,
+                                             "x": 60.0, "y": 1.75, "z": z, "angle": angle}),
+                         &mut sim).expect("认领"),
+                "添加车辆成功",
+                "z={z} angle={angle} 不参与判定");
+            assert_eq!(car_attrs(&sim, &format!("Z{z}A{angle}"), &["zCoordinate"])["zCoordinate"],
+                       Value::from(0.0), "zCoordinate 恒 0（不入状态）");
+        }
+        // 车型 / 重复 id 的校验与 addVehicle 同序
+        assert_eq!(
+            dispatch("addVehicleXY",
+                     &serde_json::json!({"vehicleId": "G", "vehicleTypeId": 99, "x": 50.0, "y": 1.75}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：未识别车辆类型：99");
+        assert_eq!(
+            dispatch("addVehicleXY",
+                     &serde_json::json!({"vehicleId": "A", "vehicleTypeId": 3, "x": 50.0, "y": 1.75}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：车辆A已存在于路网中",
+            "有意偏差：原版静默覆盖，本实现按 id 冲突报错");
+    }
+
+    /// 验收 5（Falsify ③）：`moveSingleVehicle` 冻结 —— 响应逐字、`frozen` 置位、
+    /// 10 步后 `pos`/`x_y`/`speed` 全不变，且仍在活动表；无车时报串。
+    #[test]
+    fn move_single_vehicle_freezes_at_target() {
+        let mut sim = Simulator::new(gap_net(), 0.1);
+        put_vehicle(&mut sim, "M", 1, 1, 20.0); // speed 7.0
+        let before_speed = sim.vehicles["M"].speed;
+        // 挪到 lane2 的 x=70（同一路段内换车道 + 换里程）
+        assert_eq!(
+            dispatch("moveSingleVehicle",
+                     &serde_json::json!({"vehicleId": "M", "x": 70.0, "y": 1.75, "z": 0.0, "angle": 0.0}),
+                     &mut sim).expect("认领"),
+            "移动车辆成功");
+        let m = car_attrs(&sim, "M", &["position", "laneId", "speed", "distance"]);
+        assert!((m["position"].as_f64().expect("数字") - 70.0).abs() < 1e-6);
+        assert_eq!(m["laneId"], Value::from(2));
+        assert!(sim.vehicles["M"].frozen, "`moved` 永不复位");
+        assert_eq!(m["speed"], Value::from(before_speed), "speed 保持原值、不归零");
+        let pos_before = sim.vehicles["M"].pos;
+        let xy_before = sim.vehicles["M"].x_y(&sim.net);
+        let dist_before = sim.vehicles["M"].distance;
+        for _ in 0..10 {
+            sim.step();
+        }
+        assert!(sim.vehicles.contains_key("M"), "冻结车仍在活动表");
+        assert_eq!(sim.vehicles["M"].pos, pos_before, "位移不再发生");
+        assert_eq!(sim.vehicles["M"].x_y(&sim.net), xy_before, "坐标不再变化");
+        assert_eq!(sim.vehicles["M"].speed, before_speed, "速度保持不变");
+        assert_eq!(sim.vehicles["M"].distance, dist_before, "里程不再累积");
+        // 移到连接器走廊 ⇒ transfer 落位（同一套 XY 反解 + `Landing::on_connector`）
+        put_vehicle(&mut sim, "N", 1, 1, 10.0);
+        assert_eq!(
+            dispatch("moveSingleVehicle",
+                     &serde_json::json!({"vehicleId": "N", "x": 105.0, "y": 1.75, "z": 0.0}),
+                     &mut sim).expect("认领"),
+            "移动车辆成功");
+        let n = car_attrs(&sim, "N", &["isTransfer", "position", "edgeId"]);
+        assert_eq!(n["isTransfer"], Value::from(1), "连接器相位");
+        assert_eq!(n["edgeId"], Value::from(1), "协议口径记上游边");
+        let progress = n["position"].as_f64().expect("数字");
+        assert!(progress > 0.0 && progress < 10.0, "position ∈ (0, len)，实际 {progress}");
+        assert!(sim.vehicles["N"].frozen, "连接器上的落位同样冻结");
+        // 反例：不存在的 id / 路网外坐标
+        assert_eq!(
+            dispatch("moveSingleVehicle",
+                     &serde_json::json!({"vehicleId": "NOPE", "x": 70.0, "y": 1.75}),
+                     &mut sim).expect("认领"),
+            "移动车辆失败：车辆NOPE不在路网中");
+        assert_eq!(
+            dispatch("moveSingleVehicle",
+                     &serde_json::json!({"vehicleId": "M", "x": -500.0, "y": -500.0, "z": 0.0}),
+                     &mut sim).expect("认领"),
+            "移动车辆失败：坐标[-500.0,-500.0,0.0]不在路网上");
+        assert!(sim.vehicles["M"].frozen, "失败不得解冻");
+    }
+
+    /// 验收 6：`moveMultipleVehicles` 校验**全部 5 个列表**（原版漏检 `zList` 是缺陷，不复刻）。
+    #[test]
+    fn move_multiple_vehicles_validates_all_lists() {
+        let mut sim = Simulator::new(gap_net(), 0.1);
+        put_vehicle(&mut sim, "a", 1, 1, 20.0);
+        put_vehicle(&mut sim, "b", 1, 1, 40.0);
+        let ok = serde_json::json!({
+            "vehicleIdList": ["a", "b"],
+            "xList": [30.0, 60.0], "yList": [1.75, 1.75],
+            "zList": [0.0, 0.0], "angleList": [0.0, 0.0],
+        });
+        // 只有 zList 短（原版会 IndexOutOfBounds ⇒ 本实现按意图报长度不一致）
+        let mut short_z = ok.clone();
+        short_z["zList"] = serde_json::json!([0.0]);
+        assert_eq!(
+            dispatch("moveMultipleVehicles", &short_z, &mut sim).expect("认领"),
+            "移动车辆失败：车辆列表和坐标列表长度不一致");
+        // 元素类型 / 列表类型
+        let mut bad_x = ok.clone();
+        bad_x["xList"] = serde_json::json!(["30"]);
+        assert_eq!(
+            dispatch("moveMultipleVehicles", &bad_x, &mut sim).expect("认领"),
+            "移动车辆失败：xList中包含非数字类型");
+        let mut bad_ids = ok.clone();
+        bad_ids["vehicleIdList"] = serde_json::json!("a");
+        assert_eq!(
+            dispatch("moveMultipleVehicles", &bad_ids, &mut sim).expect("认领"),
+            "移动车辆失败：vehicleIdList不是列表类型");
+        let mut bad_angle = ok.clone();
+        bad_angle["angleList"] = serde_json::json!(0.0);
+        assert_eq!(
+            dispatch("moveMultipleVehicles", &bad_angle, &mut sim).expect("认领"),
+            "移动车辆失败：angleList不是列表类型");
+        // 全合法 ⇒ 成功且两车都冻结
+        assert_eq!(
+            dispatch("moveMultipleVehicles", &ok, &mut sim).expect("认领"),
+            "移动车辆成功");
+        assert!(sim.vehicles["a"].frozen && sim.vehicles["b"].frozen);
+        // 部分失败：不存在的 id 与路网外坐标都进失败列表（原版同串）
+        let partial = serde_json::json!({
+            "vehicleIdList": ["a", "NOPE", "b"],
+            "xList": [30.0, 40.0, -500.0], "yList": [1.75, 1.75, -500.0],
+            "zList": [0.0, 0.0, 0.0], "angleList": [0.0, 0.0, 0.0],
+        });
+        assert_eq!(
+            dispatch("moveMultipleVehicles", &partial, &mut sim).expect("认领"),
+            "移动车辆失败：车辆[NOPE, b]移动失败，可能车辆不在路网中或坐标不在路网上");
+    }
+
+    /// 验收 7（Falsify ④）：`removeVehicle` 三表语义分叉 —— 出活动表、**不进** `arrived`、
+    /// 统计表**仍保留**；无车时报串。
+    #[test]
+    fn remove_vehicle_keeps_stats_but_not_arrived() {
+        let mut sim = Simulator::new(gap_net(), 0.1);
+        put_vehicle(&mut sim, "R", 1, 1, 20.0);
+        // `put_vehicle` 是直插（不走投放），统计条目手工补上以模拟「曾出现」
+        sim.veh_stats.entry("R".to_string()).or_default();
+        assert_eq!(
+            dispatch("removeVehicle", &serde_json::json!({"vehicleId": "R"}), &mut sim).expect("认领"),
+            "移除车辆成功");
+        assert!(!sim.vehicles.contains_key("R"), "出活动表");
+        assert!(!sim.arrived_tick.contains(&"R".to_string()), "移除**不计入**驶离");
+        assert!(sim.veh_stats.contains_key("R"), "「曾出现」统计保留");
+        assert_eq!(
+            dispatch("removeVehicle", &serde_json::json!({"vehicleId": "R"}), &mut sim).expect("认领"),
+            "移除车辆失败：车辆R不在路网中");
     }
 }
