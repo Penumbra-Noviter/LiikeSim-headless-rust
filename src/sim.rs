@@ -498,12 +498,6 @@ pub struct SimStats {
     pub lc_nt_mand: u64,
     /// 增益分支返回「无目标」的车辆步数
     pub lc_nt_gain: u64,
-    /// 强制分支「至少一侧方向可用、但所有候选都不安全」而无目标的车辆步数。
-    ///
-    /// **T-001c 起恒为 0**：强制分支不再在选目标层过滤不安全候选，该类无目标已不存在。
-    /// 字段保留是为了 `SimStats` 接口稳定（公开结构 + stderr 全量打印，删字段会破坏
-    /// 历史 `[stats]` 行的可比性），本票的验收点之一就是它实测为 0。
-    pub lc_nt_mand_unsafe: u64,
     /// 增益分支「两侧方向都不可用」而无目标的车辆步数
     pub lc_nt_both_blocked: u64,
     /// 增益分支「至少一侧可用、但意愿所在的那一侧不可用」而无目标的车辆步数
@@ -2224,7 +2218,6 @@ impl Simulator {
         self.stats.lc_try_gain += stats_delta.lc_try_gain;
         self.stats.lc_nt_mand += stats_delta.lc_nt_mand;
         self.stats.lc_nt_gain += stats_delta.lc_nt_gain;
-        self.stats.lc_nt_mand_unsafe += stats_delta.lc_nt_mand_unsafe;
         self.stats.lc_nt_both_blocked += stats_delta.lc_nt_both_blocked;
         self.stats.lc_nt_dir_not_allowed += stats_delta.lc_nt_dir_not_allowed;
         self.stats.lc_line_bound_hit += stats_delta.lc_line_bound_hit;
@@ -2826,8 +2819,7 @@ impl Simulator {
                     _ => self.pick_mandatory_target(&v, left_ok, right_ok, index),
                 };
                 if picked.is_none() {
-                    // 选目标层已无安全过滤，故 None 只剩「两侧方向都不可用」一种原因；
-                    // `lc_nt_mand_unsafe`（候选不安全导致的无目标）因此恒为 0。
+                    // 选目标层已无安全过滤（T-001c），故 None 只剩「两侧方向都不可用」一种原因。
                     stats_delta.lc_nt_mand += 1;
                 }
                 picked

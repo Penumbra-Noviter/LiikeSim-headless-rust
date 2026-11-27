@@ -58,9 +58,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/main.rs` | 69 |
 | `src/network.rs` | 646 |
 | `src/server.rs` | 624 |
-| `src/sim.rs` | 4773 |
+| `src/sim.rs` | 4765 |
 | `src/vehicle_api.rs` | 3074 |
-| **合计** | **10127** |
+| **合计** | **10119** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -585,57 +585,57 @@ cargo test --release                  # 124/124 通过
 | `well_formed_request_still_gets_its_exact_bytes_over_the_socket` | `src/server.rs:531` |
 | `line_limit_boundary_accepts_exactly_at_limit_and_rejects_one_byte_more` | `src/server.rs:561` |
 | `frame_response_is_exactly_one_line` | `src/server.rs:612` |
-| `connector_position_extrapolates_upstream` | `src/sim.rs:3376` |
-| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:3386` |
-| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:3395` |
-| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:3409` |
-| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:3435` |
-| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:3473` |
-| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:3505` |
-| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:3522` |
-| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:3554` |
-| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:3568` |
-| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:3582` |
-| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:3594` |
-| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:3605` |
-| `leftmost_lane_has_no_left_direction` | `src/sim.rs:3631` |
-| `rightmost_lane_has_no_right_direction` | `src/sim.rs:3640` |
-| `middle_lane_has_both_directions` | `src/sim.rs:3649` |
-| `solid_line_at_position_blocks_only_that_side` | `src/sim.rs:3658` |
-| `solid_line_within_lookahead_blocks_even_when_position_is_clear` | `src/sim.rs:3668` |
-| `solid_line_behind_position_does_not_block` | `src/sim.rs:3678` |
-| `road_length_bound_none_falls_back_to_solid_line_semantics` | `src/sim.rs:3688` |
-| `road_length_bound_blocks_both_directions_outside_road` | `src/sim.rs:3714` |
-| `single_lane_road_disables_both_directions` | `src/sim.rs:3731` |
-| `accel_escape_moves_away_from_occupied_right_acceleration_lane` | `src/sim.rs:3747` |
-| `accel_escape_moves_away_from_occupied_left_acceleration_lane` | `src/sim.rs:3753` |
-| `accel_escape_checks_left_neighbour_first_when_both_sides_occupied` | `src/sim.rs:3761` |
-| `accel_escape_does_not_trigger_without_occupied_acceleration_lane` | `src/sim.rs:3767` |
-| `new_simulator_has_inert_extensions` | `src/sim.rs:3827` |
-| `reset_clears_extensions` | `src/sim.rs:3845` |
-| `step_clears_departed_tick` | `src/sim.rs:3882` |
-| `veh_stats_records_entrance_and_sample` | `src/sim.rs:3893` |
-| `arrived_tick_only_on_exit` | `src/sim.rs:3912` |
-| `interpolate_uses_geom_lane_center_offset` | `src/sim.rs:3938` |
-| `controlled_vehicle_ignores_target_lane_for_one_step` | `src/sim.rs:3951` |
-| `frozen_vehicle_keeps_position_and_speed` | `src/sim.rs:3973` |
-| `veh_stats_samples_once_per_step` | `src/sim.rs:3994` |
-| `lane_speed_cap_matches_type_cap_at_default` | `src/sim.rs:4053` |
-| `classify_forced_lc_matches_source_semantics` | `src/sim.rs:4169` |
-| `no_final_target_leaves_mandatory_decision_untouched` | `src/sim.rs:4189` |
-| `final_target_lane_hook_moves_one_neighbour_per_step` | `src/sim.rs:4207` |
-| `final_target_lane_survives_edge_change` | `src/sim.rs:4237` |
-| `arrived_target_suppresses_lane_change` | `src/sim.rs:4267` |
-| `route_between_prefers_fewest_hops_and_is_deterministic` | `src/sim.rs:4307` |
-| `route_between_handles_degenerate_nets_without_panic` | `src/sim.rs:4343` |
-| `refresh_route_applies_only_when_plan_hits_current_edge` | `src/sim.rs:4367` |
-| `route_plan_takes_effect_on_edge_entry_and_survives_plan_exhaustion` | `src/sim.rs:4411` |
-| `plan_with_unknown_edges_never_fires` | `src/sim.rs:4455` |
-| `internal_id_generation_skips_ids_taken_by_external_vehicles` | `src/sim.rs:4483` |
-| `blocked_target_keeps_mandatory_without_changing_side` | `src/sim.rs:4517` |
-| `env_flag_tristate_semantics` | `src/sim.rs:4593` |
-| `env_flag_default_on_tristate_semantics` | `src/sim.rs:4632` |
-| `env_switches_wire_to_correct_polarity` | `src/sim.rs:4691` |
+| `connector_position_extrapolates_upstream` | `src/sim.rs:3368` |
+| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:3378` |
+| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:3387` |
+| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:3401` |
+| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:3427` |
+| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:3465` |
+| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:3497` |
+| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:3514` |
+| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:3546` |
+| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:3560` |
+| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:3574` |
+| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:3586` |
+| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:3597` |
+| `leftmost_lane_has_no_left_direction` | `src/sim.rs:3623` |
+| `rightmost_lane_has_no_right_direction` | `src/sim.rs:3632` |
+| `middle_lane_has_both_directions` | `src/sim.rs:3641` |
+| `solid_line_at_position_blocks_only_that_side` | `src/sim.rs:3650` |
+| `solid_line_within_lookahead_blocks_even_when_position_is_clear` | `src/sim.rs:3660` |
+| `solid_line_behind_position_does_not_block` | `src/sim.rs:3670` |
+| `road_length_bound_none_falls_back_to_solid_line_semantics` | `src/sim.rs:3680` |
+| `road_length_bound_blocks_both_directions_outside_road` | `src/sim.rs:3706` |
+| `single_lane_road_disables_both_directions` | `src/sim.rs:3723` |
+| `accel_escape_moves_away_from_occupied_right_acceleration_lane` | `src/sim.rs:3739` |
+| `accel_escape_moves_away_from_occupied_left_acceleration_lane` | `src/sim.rs:3745` |
+| `accel_escape_checks_left_neighbour_first_when_both_sides_occupied` | `src/sim.rs:3753` |
+| `accel_escape_does_not_trigger_without_occupied_acceleration_lane` | `src/sim.rs:3759` |
+| `new_simulator_has_inert_extensions` | `src/sim.rs:3819` |
+| `reset_clears_extensions` | `src/sim.rs:3837` |
+| `step_clears_departed_tick` | `src/sim.rs:3874` |
+| `veh_stats_records_entrance_and_sample` | `src/sim.rs:3885` |
+| `arrived_tick_only_on_exit` | `src/sim.rs:3904` |
+| `interpolate_uses_geom_lane_center_offset` | `src/sim.rs:3930` |
+| `controlled_vehicle_ignores_target_lane_for_one_step` | `src/sim.rs:3943` |
+| `frozen_vehicle_keeps_position_and_speed` | `src/sim.rs:3965` |
+| `veh_stats_samples_once_per_step` | `src/sim.rs:3986` |
+| `lane_speed_cap_matches_type_cap_at_default` | `src/sim.rs:4045` |
+| `classify_forced_lc_matches_source_semantics` | `src/sim.rs:4161` |
+| `no_final_target_leaves_mandatory_decision_untouched` | `src/sim.rs:4181` |
+| `final_target_lane_hook_moves_one_neighbour_per_step` | `src/sim.rs:4199` |
+| `final_target_lane_survives_edge_change` | `src/sim.rs:4229` |
+| `arrived_target_suppresses_lane_change` | `src/sim.rs:4259` |
+| `route_between_prefers_fewest_hops_and_is_deterministic` | `src/sim.rs:4299` |
+| `route_between_handles_degenerate_nets_without_panic` | `src/sim.rs:4335` |
+| `refresh_route_applies_only_when_plan_hits_current_edge` | `src/sim.rs:4359` |
+| `route_plan_takes_effect_on_edge_entry_and_survives_plan_exhaustion` | `src/sim.rs:4403` |
+| `plan_with_unknown_edges_never_fires` | `src/sim.rs:4447` |
+| `internal_id_generation_skips_ids_taken_by_external_vehicles` | `src/sim.rs:4475` |
+| `blocked_target_keeps_mandatory_without_changing_side` | `src/sim.rs:4509` |
+| `env_flag_tristate_semantics` | `src/sim.rs:4585` |
+| `env_flag_default_on_tristate_semantics` | `src/sim.rs:4624` |
+| `env_switches_wire_to_correct_polarity` | `src/sim.rs:4683` |
 | `all_22_attributes_present` | `src/vehicle_api.rs:1301` |
 | `is_transfer_is_integer` | `src/vehicle_api.rs:1316` |
 | `transfer_edge_is_upstream` | `src/vehicle_api.rs:1331` |
@@ -782,8 +782,8 @@ python scripts/doc_sync.py --write    # 重算并写回机械标记
 - `SimStats` 全部字段（`veh_steps`、`mandatory_slow`、`zip_slow`、`lookahead_lead`、`free`、
   `dual_occupy`、`conn_blocked`、`lc_yield`、`lc_will_left/right`、`lc_left/right_unsafe`、
   `lc_start_left/right`、`lc_no_target`、`lc_try_mand/gain`、`lc_nt_mand/gain`、
-  `lc_nt_mand_unsafe`、`lc_nt_both_blocked`、`lc_nt_dir_not_allowed`、`lc_line_bound_hit`、
-  `lc_esc_will/start/unsafe`）
+  `lc_nt_both_blocked`、`lc_nt_dir_not_allowed`、`lc_line_bound_hit`、
+  `lc_esc_will/start/unsafe`、`lc_esc_prob_drop`）
   都是**每步计数累计**，用于定位瓶颈而非语义。
 - `lc_line_bound_hit` 的口径：本次换道决策中，位置边界（`pos ∉ [0, 路段长度]`，见
   `network.rs::pos_within_road`）否决了**至少一个原本被实线判定放行**的方向的车辆步数。
@@ -795,8 +795,11 @@ python scripts/doc_sync.py --write    # 重算并写回机械标记
   （计数点在**意愿判定段**，对应源码 `isWillingToChangeLane:187-191`）；
   `lc_esc_start` = 逃逸选定的目标车道**实际发起**换道的车辆步数（口径同 `lc_start_*`，过闸门+概率）；
   `lc_esc_unsafe` = 逃逸选定的目标车道被**执行闸门**否决的车辆步数。
-  三者只统计逃逸目标，**不替代** `lc_left/right_unsafe` / `lc_start_*`（逃逸发起/被拒同时照常记入后者）。
-  前置判据口径：`lc_esc_unsafe / (lc_esc_start + lc_esc_unsafe)`，> 0.90 判「空转」。
+  `lc_esc_prob_drop` = 逃逸尝试通过安全闸门、但被**概率闸门**丢弃的车辆步数
+  （T-705 新增；此前这类尝试没有任何计数器，空转比的分母不完整）。
+  四者只统计逃逸目标，**不替代** `lc_left/right_unsafe` / `lc_start_*`（逃逸发起/被拒同时照常记入后者）。
+  前置判据口径：`lc_esc_unsafe / (lc_esc_start + lc_esc_unsafe)`，> 0.90 判「空转」；
+  含概率丢弃的完整分母为 `lc_esc_start + lc_esc_unsafe + lc_esc_prob_drop`。
 - `lc_no_target` 的拆分口径（`lc_try_*` = 进入目标选择的车辆步数，`lc_nt_*` = 其中返回「无目标」的车辆步数）：
   `lc_nt_mand + lc_nt_gain == lc_no_target`；`lc_nt_both_blocked + lc_nt_dir_not_allowed == lc_nt_gain`。
   后两者的划界由纯函数 `classify_gain_target` 唯一给出（「两侧方向都不可用」vs「意愿侧方向不可用」）。
@@ -804,9 +807,8 @@ python scripts/doc_sync.py --write    # 重算并写回机械标记
   一处（源码两段式：`getTargetLane:389-393` 返回车道 → `changeLane:87` 一票否决）。因此：
   - `lc_left_unsafe` / `lc_right_unsafe` = **选定了方向但闸门拒绝**，**含强制分支**；
   - `lc_no_target` = 只剩「方向不可用」一类，**不含**任何安全拒绝；
-  - `lc_nt_mand_unsafe` **恒为 0**（强制分支不再在选目标层过滤不安全候选）；恒 0 是**代码结构
-    的后果**（T-001c 删掉了唯一计数点，字段此后无写入点），**不是恒等式、不是可证伪的探针**——
-    不要拿它做回归校验，口径见 `PROJECT_REFERENCE.md` §2.3.1；
+    （历史注记：曾用 `lc_nt_mand_unsafe` 记「强制分支候选不安全」，该字段自 T-001c 起无写入点、
+    已于 td-burndown 批次删除；安全拒绝一律看 `lc_left_unsafe` / `lc_right_unsafe`。）
   - `lc_no_target` 的下降必然伴随
     `lc_left_unsafe` 等量的上升（重分类，非行为变化——核对口径见 `PROJECT_REFERENCE.md` §2.3.1）。
 - 跑着 `liikesim-rs.exe` 时 `cargo build` 会因 exe 占用失败 → 先 `Stop-Process`。
