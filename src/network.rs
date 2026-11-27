@@ -50,8 +50,14 @@ fn solid_covering(segments: &[(f64, f64)], pos: f64) -> bool {
 /// 的第一道边界：位置不是路段里程时两个方向都判「禁止换道」——`pos < 0` 是车还在连接器
 /// 相位（原版 `isTransfer`），`pos > length` 是已越过路段末端。
 ///
-/// 非有限值（`NaN`）按「不在路段内」处理：位置不可信时不放行换道。仿真里 `pos` 由有限
-/// 几何点与有限速度推进得出，该分支实测不可达，故不构成对源码语义的偏离。
+/// 非有限值（`NaN`）按「不在路段内」处理：位置不可信时不放行换道。
+///
+/// **`NaN` 保守性在默认路径上不生效**：该谓词只由 `sim::lane_change_allowance` 调用，
+/// 而调用点只在 `road_length = Some(..)` 时传上界，上界又只在 `LS_LC_LINE_BOUND=1`
+/// 打开时传入。默认构建（开关关）一路传 `None`，位置边界整条判定被跳过 ⇒
+/// 「`NaN` 判不在路段内」这个保守分支在默认下**不参与任何判定**。
+/// 该行为已实测判负、维持默认关，登记为已知差异：见 `PROJECT_REFERENCE.md` §4 #20
+/// 与 `CODE_WIKI.md` §6.3 的 `LS_LC_LINE_BOUND` 条目。
 pub fn pos_within_road(pos: f64, length: f64) -> bool {
     pos >= 0.0 && pos <= length
 }
