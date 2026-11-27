@@ -928,20 +928,32 @@ fn pick_lane_candidate(candidates: &[LaneCandidate], tie_break: LaneTieBreak) ->
 /// 「能不能向左 / 向右换道」的判定结果——决策点的即时量，**不含任何仿真状态**。
 ///
 /// 前两个字段对应源码 `LaneDto.isLeftLaneChangeAllowed` / `isRightLaneChangeAllowed`
-/// 的两道条件（邻车道存在、实线禁换区间）；第三个字段是源码第三道条件
+/// 的两道条件（邻车道存在、实线禁换区间）；`blocked_by_road_bound` 是源码第三道条件
 /// （`pos` 落在路段 `[0, length]` 内）的否决标记，供 T-001e 的命中计数使用。
+///
+/// **一次求值给出两套判定**（TD-11）：`solid_*` 是「只看实线」的基线，`*_ok` 是接上
+/// 位置上界后的最终结论。调用点据此**不必**对同一输入求值两次——原先「`None` 一次 +
+/// `Some(len)` 一次」的写法正是 `blocked_by_road_bound` 记账所需的两次求值，现在合到一次。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LaneChangeAllowance {
-    /// 左邻车道存在且当前位置/前方 40 m 都未踩左侧实线 → 可以向左换道
+    /// 只看实线时的左向可用（位置边界未参与）
+    solid_left_ok: bool,
+    /// 只看实线时的右向可用（位置边界未参与）
+    solid_right_ok: bool,
+    /// 接上位置上界（若 `road_length.is_some()`）后的最终左向可用
     left_ok: bool,
-    /// 右邻车道存在且当前位置/前方 40 m 都未踩右侧实线 → 可以向右换道
+    /// 接上位置上界（若 `road_length.is_some()`）后的最终右向可用
     right_ok: bool,
-    /// 被「路段长度上界」否决（`pos` 不在 `[0, length]` 内）：两个方向都判禁换。
+    /// 位置边界是否否决了至少一个原本被实线放行的方向。
     ///
     /// 只有调用点传入 `road_length = Some(..)` 时可能为真——即 `LS_LC_LINE_BOUND=1` 打开时；
     /// 开关关闭（**默认**）时调用点一律传 `None`，位置边界整条判定被跳过，该字段恒 `false`。
     /// 即源码那条「`pos ∉ [0, length]` 判禁换」在默认构建里不执行（已知差异见
     /// `PROJECT_REFERENCE.md` §4 #20）。
+    ///
+    /// **口径必须是「否决了至少一个原本被实线放行的方向」**，不是「越界了」：单车道或
+    /// 实线把两侧都封死时，越界没有否决任何东西，不得计入 `lc_line_bound_hit`
+    /// （否则重演 T-001c 那类记账谎言）。
     blocked_by_road_bound: bool,
 }
 
@@ -969,21 +981,21 @@ fn lane_change_allowance(
     pos: f64,
     road_length: Option<f64>,
 ) -> LaneChangeAllowance {
-    if road_length.is_some_and(|len| !pos_within_road(pos, len)) {
-        return LaneChangeAllowance {
-            left_ok: false,
-            right_ok: false,
-            blocked_by_road_bound: true,
-        };
-    }
     // 邻车道存在：左 `lane − 1 ≥ 1` ⟺ `lane > 1`，右 `lane + 1 ≤ lane_num` ⟺ `lane < lane_num`
     // （写成比较而非加减，避免车道号取极端值时溢出）。
-    let left_ok = lane > 1 && cur.can_change_left(pos) && cur.can_change_left(pos + LC_SOLID_LOOKAHEAD);
-    let right_ok = lane < lane_num && cur.can_change_right(pos) && cur.can_change_right(pos + LC_SOLID_LOOKAHEAD);
+    let solid_left_ok = lane > 1 && cur.can_change_left(pos) && cur.can_change_left(pos + LC_SOLID_LOOKAHEAD);
+    let solid_right_ok = lane < lane_num && cur.can_change_right(pos) && cur.can_change_right(pos + LC_SOLID_LOOKAHEAD);
+    // 位置边界（源码第三道条件）：越界时两个最终方向都判禁换。口径与拆分前逐字一致——
+    // 越界即两侧全封，`solid_*` 保持原值供调用点判断「是否否决了原本放行的方向」。
+    let out_of_road = road_length.is_some_and(|len| !pos_within_road(pos, len));
+    let (left_ok, right_ok) = if out_of_road { (false, false) } else { (solid_left_ok, solid_right_ok) };
     LaneChangeAllowance {
+        solid_left_ok,
+        solid_right_ok,
         left_ok,
         right_ok,
-        blocked_by_road_bound: false,
+        // 只有「越界」且「实线原本放行过至少一个方向」才算一次否决。
+        blocked_by_road_bound: out_of_road && (solid_left_ok || solid_right_ok),
     }
 }
 
@@ -2691,21 +2703,22 @@ impl Simulator {
 
             let left_id = v.lane - 1;
             let right_id = v.lane + 1;
-            // 方向可用性只由 S3 一处判定。位置边界只在 `LS_LC_LINE_BOUND=1` 时接上：
-            // 先算「只看实线」的基线，再接上路段长度上界，两者之差即本次被否决的方向。
+            // 方向可用性只由 S3 一处判定，**一次求值同时给出两套判定**（TD-11）：
+            // `solid_*` 是「只看实线」的基线，`*_ok` 是接上路段长度上界后的最终结论。
+            // 位置边界只在 `LS_LC_LINE_BOUND=1` 时接上（开关关时传 `None`，整条判定不参与）。
+            let allow = lane_change_allowance(
+                v.lane,
+                lane_num,
+                &cur_lane,
+                v.pos,
+                self.lc_line_bound.then_some(road.length),
+            );
             // 命中量**只在这里记**一次（礼让减速与安全目标探测处不计数）。
-            let solid_only = lane_change_allowance(v.lane, lane_num, &cur_lane, v.pos, None);
-            let allow = match self.lc_line_bound.then_some(road.length) {
-                Some(len) => {
-                    let bounded = lane_change_allowance(v.lane, lane_num, &cur_lane, v.pos, Some(len));
-                    // 口径：位置边界否决了**至少一个原本被实线判定放行**的方向才记一次
-                    if bounded.blocked_by_road_bound && (solid_only.left_ok || solid_only.right_ok) {
-                        stats_delta.lc_line_bound_hit += 1;
-                    }
-                    bounded
-                }
-                None => solid_only,
-            };
+            // 口径：位置边界否决了**至少一个原本被实线判定放行**的方向才记一次
+            // ——该条件已由 `blocked_by_road_bound` 承载，此处不重算。
+            if allow.blocked_by_road_bound {
+                stats_delta.lc_line_bound_hit += 1;
+            }
             let left_ok = allow.left_ok;
             let right_ok = allow.right_ok;
 
@@ -3748,6 +3761,66 @@ mod tests {
         let lane = lane_with(&[], &[]);
         let allow = lane_change_allowance(1, 1, &lane, 10.0, None);
         assert_eq!((allow.left_ok, allow.right_ok), (false, false));
+    }
+
+    /// 一次求值给出两套判定：`solid_*` 只看「邻车道存在 + 实线区间」，
+    /// 完全不理会路段长度上界；`*_ok` 才是接上位置边界后的最终结论。
+    ///
+    /// 手算（`pos = -5`、`length = 300`、车道 2 / 3、无实线）：
+    /// - 邻车道都在（2 有左右邻），实线都不封 ⇒ `solid_left_ok = solid_right_ok = true`；
+    /// - 位置边界：`-5 ∉ [0, 300]` ⇒ 被否决，两个最终方向都不可用。
+    #[test]
+    fn solid_directions_ignore_road_bound_while_final_directions_apply_it() {
+        let lane = lane_with(&[], &[]);
+        let allow = lane_change_allowance(2, 3, &lane, -5.0, Some(300.0));
+        assert!(
+            allow.solid_left_ok && allow.solid_right_ok,
+            "只看实线时两侧都应放行（无实线、邻车道存在），位置边界不得污染 solid_* 字段"
+        );
+        assert!(
+            !allow.left_ok && !allow.right_ok,
+            "pos=-5 在路段外，最终两个方向都必须被判禁换"
+        );
+    }
+
+    /// `blocked_by_road_bound` 的口径：**位置边界否决了至少一个原本被实线放行的方向**才为真。
+    ///
+    /// 单车道（`lane_num = 1`）上两侧本来就没有邻车道，位置越界没有否决任何东西——
+    /// 因此该字段必须为假。这条锁住的正是 `lc_line_bound_hit` 的记账条件：
+    /// 「越界」本身不计数，只有「越界且实线原本放行过某方向」才计一次。
+    #[test]
+    fn road_bound_field_requires_an_actually_vetoed_direction() {
+        let lane = lane_with(&[], &[]);
+        let allow = lane_change_allowance(1, 1, &lane, -5.0, Some(300.0));
+        assert!(
+            !allow.blocked_by_road_bound,
+            "单车道两侧本无邻车道，位置越界没有否决任何被实线放行的方向，不得计入 line_bound 命中"
+        );
+        assert!(!allow.solid_left_ok && !allow.solid_right_ok, "单车道两侧都无邻车道");
+        assert!(!allow.left_ok && !allow.right_ok, "位置越界时最终结论同样是两侧禁换");
+    }
+
+    /// `LS_LC_LINE_BOUND` 关闭（`road_length = None`）时，位置边界整条判定不参与：
+    /// 最终结论必须与「只看实线」的结论逐位相等。
+    ///
+    /// 这是 Falsify（工单硬要求）：「开关关时 `left_ok == solid_left_ok && right_ok == solid_right_ok`」。
+    #[test]
+    fn line_bound_off_leaves_final_directions_equal_to_solid() {
+        // 覆盖会触发位置边界的越界位置与正常位置；实线配置让两侧一开一封，避免两侧同为 true
+        // 时断言无区分力。
+        let lane = lane_with(&[(0.0, 100.0)], &[]);
+        for (pos, length) in [(-5.0, 300.0), (0.0, 300.0), (150.0, 300.0), (300.5, 300.0)] {
+            let allow = lane_change_allowance(2, 3, &lane, pos, None);
+            assert_eq!(
+                (allow.left_ok, allow.right_ok),
+                (allow.solid_left_ok, allow.solid_right_ok),
+                "pos={pos} length={length}: 上界为 None 时最终结论必须等于只看实线的结论"
+            );
+            assert!(
+                !allow.blocked_by_road_bound,
+                "pos={pos}: 上界为 None 时不得判「被长度上界否决」"
+            );
+        }
     }
 
     // ---------------- 逃离被占用加速车道（S4：逃往哪一侧的唯一实现点） ----------------
