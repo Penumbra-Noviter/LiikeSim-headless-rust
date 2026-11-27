@@ -1,0 +1,779 @@
+//! 纯几何与浮点文本工具：点 → (边, 车道, 里程) 反解、连接器走廊反解、
+//! 车道左/右/中心边界距离、前推路径点、Java 风格 4 位浮点文本。
+//!
+//! 本模块是**无状态纯函数**集合：只读 [`crate::network`] 的路网数据结构，不持有任何
+//! 仿真状态、不调用随机数、不依赖 `HashMap` 迭代顺序，因此可以脱离 `Simulator` 单测。
+//!
+//! 源码依据为反编译一手事实（`research-protocol-semantics.md` §2.15–§2.21），逐条写在各
+//! 函数文档的「源码依据」段：`Road.isPointOnLane` / `Road.findClosestPointOnLine` /
+//! `Road.getLeft|Right|CenterSegmentPointsByPosition` / `Road.getSegment3DPointsByPositionInterval` /
+//! `Utils.roundFloat`。
+//!
+//! 调用方顺序约定（`addVehicleXY` / `moveSingleVehicle` 的 XY 摆位）：先
+//! [`project_to_lane`]，未命中再 [`project_to_connector`]。
+
+use crate::network::{Connector, Network, Road};
+
+/// 折线段的两个端点 `(起点, 终点)`（均在世界坐标 (x, y)）。
+type Segment = ((f64, f64), (f64, f64));
+
+/// 车道候选的排序键：`(横向距离, 边, 车道)` —— 并列取字典序最小，故与遍历顺序无关。
+type LaneKey = (f64, i32, i32);
+
+/// 连接器候选的排序键：`(横向距离, from_edge, from_lane, to_edge, to_lane)`。
+type ConnKey = (f64, i32, i32, i32, i32);
+
+/// Java 风格的 4 位浮点文本：4 位四舍五入 + 去尾零 + 整数值补 `.0`。
+///
+/// 源码依据 `Utils.roundFloat(x, 4)` → `Float.toString(...)`：原版对协议里每个
+/// 浮点值都先 4 位四舍五入再交给 `toString`，故 `-1.0`/`0.0`/`1.75` 都带小数点。
+///
+/// 已知限制（spec Further Notes 4，不在本函数内修补）：Java `Float.toString` 的最短
+/// 往返表示无法在零依赖下逐字符复刻——指数形式（`1.0E20`）与 `float`(32 位) 精度截断
+/// 两处与本实现不同。4 位四舍五入本身是硬契约，由 T-110 的 1e-3 容差吸收上述差异。
+///
+/// 非有限值按 Java 的文本给（`NaN`/`Infinity`/`-Infinity`）：几何上不可达（上游一律拒绝），
+/// 但避免输出 `NaN.0` 这类畸形串。
+pub fn java_float(x: f64) -> String {
+    if x.is_nan() {
+        return "NaN".to_string();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
+    }
+    // 4 位四舍五入：等价 Java `Math.round(x * 1e4) / 1e4`（`round` 为 half-up）。
+    // 极大值乘 1e4 会溢出成 inf，此时保留原值（该量级下小数位无意义）。
+    let scaled = x * 1e4;
+    let y = if scaled.is_finite() { scaled.round() / 1e4 } else { x };
+    let mut s = format!("{y}");
+    if let Some(dot) = s.find('.') {
+        while s.len() > dot + 1 && s.ends_with('0') {
+            s.pop();
+        }
+    }
+    // `-0.0` 在 Rust 里打印成 `-0`；四舍五入到 0 的负数必须回到 `0.0`（工单 §6.7）。
+    if s == "-0" {
+        s = "0".to_string();
+    }
+    if !s.contains('.') {
+        s.push_str(".0");
+    }
+    s
+}
+
+/// 车道中心相对路段中心线的横向偏移（沿 [`seg_normal`] 的法向，正 = 车道号增大方向）。
+///
+/// 源码依据：车道横向排布 `LaneDto`（车道号 1 = 最左，号增则右移；见 `network.rs`
+/// `LaneInfo` 文档）。公式与 `sim.rs::lane_center_offset` **逐字同口径**——T-102 会把
+/// `sim.rs` 的调用点指到本函数并删除私有副本，届时由既有测试
+/// `lane_offset_is_consistent_between_interpolate_and_extrapolate` 兜底；本票不改
+/// `sim.rs`，故先在此留一份等价实现。
+///
+/// 退化：无车道宽 → `0.0`；车道号不在 `lane_numbers` 里 → 按最左车道取（同 `sim.rs` 的
+/// `position(...).unwrap_or(0)`，调用方若要「车道不存在」语义须先自行校验）。
+pub fn lane_center_offset(road: &Road, lane: i32) -> f64 {
+    if road.lane_widths.is_empty() {
+        return 0.0;
+    }
+    let lane_idx = road.lane_numbers.iter().position(|&l| l == lane).unwrap_or(0);
+    let total: f64 = road.lane_widths.iter().sum();
+    -total / 2.0
+        + road.lane_widths[..lane_idx.min(road.lane_widths.len())].iter().sum::<f64>()
+        + road.lane_widths[lane_idx.min(road.lane_widths.len() - 1)] / 2.0
+}
+
+/// 单位法向与长度的单段几何帧：`(len, nx, ny)`，法向与 `sim.rs::interpolate` 同向
+/// （`n = (-dy, dx)/len`，即车道号增大侧）。零长/非有限段返回 `None`。
+fn seg_normal(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64, f64)> {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len = (dx * dx + dy * dy).sqrt();
+    if !len.is_finite() || len <= 1e-9 {
+        return None;
+    }
+    Some((len, -dy / len, dx / len))
+}
+
+/// 车道半宽（`lane_widths` 与 [`lane_center_offset`] 同一索引口径）。
+/// 无车道宽表 → `0.0`（于是任何点都不匹配）。
+fn lane_half_width(road: &Road, lane: i32) -> f64 {
+    if road.lane_widths.is_empty() {
+        return 0.0;
+    }
+    let idx = road.lane_numbers.iter().position(|&l| l == lane).unwrap_or(0);
+    road.lane_widths[idx.min(road.lane_widths.len() - 1)] / 2.0
+}
+
+/// 点到线段的投影：`(t∈[0,1], 距离)`。线段由 `a` + `len` 与单位方向隐含给出。
+fn project_on_segment(p: (f64, f64), a: (f64, f64), b: (f64, f64), len: f64) -> (f64, f64) {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let t = (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / (len * len)).clamp(0.0, 1.0);
+    let (qx, qy) = (a.0 + dx * t, a.1 + dy * t);
+    (t, ((p.0 - qx).powi(2) + (p.1 - qy).powi(2)).sqrt())
+}
+
+/// 点 → `(边, 车道, 里程)` 反解：返回横向最近的车道落位。
+///
+/// 源码依据 `Road.isPointOnLane` + `Road.findClosestPointOnLine`：判据是「点到车道中心
+/// 折线的距离 ≤ 车道宽/2」，里程取投影长度（共识 §4.5 的等价实现——本路网全是单段直线，
+/// JavaFX 描边 `contains` 与「点到线距离」等价）。
+///
+/// 三条确定性/退化口径：
+/// - 候选按 `(横向距离, edge, lane)` 取最小 ⇒ 结果与遍历顺序无关（不依赖 `HashMap`
+///   迭代序；原版在重叠区是「HashMap 首命中」，不可复现，这里不复制该不确定性）；
+///   边界线上的点同属两车道时判给车道号更小者。
+/// - `pos` **不夹**到 `[0, length]`：路网声明长度与几何长度不必相等，里程一律取几何投影。
+/// - 纵向超出几何两端的点不会命中（投影 `t` 夹在段内 ⇒ 横向距离随越界量增大）。
+///
+/// 退化：单点路段视为长度 0 的圆带，命中时 `pos == 0.0`；车道宽 `0`/`NaN`、坐标
+/// 非有限、空车道表 → 一律不匹配（不 panic）。
+pub fn project_to_lane(net: &Network, x: f64, y: f64) -> Option<(i32, i32, f64)> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let mut edges: Vec<i32> = net.roads.keys().copied().collect();
+    edges.sort_unstable();
+    let mut best: Option<(LaneKey, f64)> = None;
+    for edge in edges {
+        let Some(road) = net.roads.get(&edge) else { continue };
+        let mut lanes = road.lane_numbers.clone();
+        lanes.sort_unstable();
+        for lane in lanes {
+            let half = lane_half_width(road, lane);
+            if !half.is_finite() || half <= 0.0 {
+                continue; // 宽度 0 / NaN / 负：一律不匹配
+            }
+            if road.points.len() < 2 {
+                // 退化几何（单点）：没有方向可施加横向偏移，带 = 以该点为心、半径 w/2 的圆
+                let Some(&(px, py)) = road.points.first() else { continue };
+                let lat = ((x - px).powi(2) + (y - py).powi(2)).sqrt();
+                if lat.is_finite() && lat < half {
+                    let key = (lat, edge, lane);
+                    if best.as_ref().is_none_or(|(k, _)| key < *k) {
+                        best = Some((key, 0.0));
+                    }
+                }
+                continue;
+            }
+            let off = lane_center_offset(road, lane);
+            let mut cum = 0.0;
+            for pair in road.points.windows(2) {
+                let Some((len, nx, ny)) = seg_normal(pair[0], pair[1]) else { continue };
+                let a = (pair[0].0 + nx * off, pair[0].1 + ny * off);
+                let b = (pair[1].0 + nx * off, pair[1].1 + ny * off);
+                let (t, lat) = project_on_segment((x, y), a, b, len);
+                if lat.is_finite() && lat <= half {
+                    let key = (lat, edge, lane);
+                    if best.as_ref().is_none_or(|(k, _)| key < *k) {
+                        best = Some((key, cum + t * len));
+                    }
+                }
+                cum += len;
+            }
+        }
+    }
+    best.map(|((_, edge, lane), pos)| (edge, lane, pos))
+}
+
+/// 车道号是否存在于该路段（`lane_numbers` 是路网里真实存在的车道集合）。
+fn lane_exists(road: &Road, lane: i32) -> bool {
+    road.lane_numbers.contains(&lane)
+}
+
+/// 里程 `pos` 落在折线的哪一段：`(段起点下标, 段内比例 t)`。
+///
+/// 与 `sim.rs::interpolate` 同口径：逐段累计里程，命中段内按比例插值；`pos` 超出几何
+/// 总长时取最后一段并让 `t > 1`（沿末段外推，不夹到端点）。零长段跳过。
+fn segment_at(points: &[(f64, f64)], pos: f64) -> Option<(usize, f64)> {
+    let mut remaining = pos.max(0.0);
+    let mut last: Option<(usize, f64)> = None;
+    for i in 0..points.len().saturating_sub(1) {
+        let Some((len, _, _)) = seg_normal(points[i], points[i + 1]) else { continue };
+        if remaining <= len {
+            return Some((i, remaining / len));
+        }
+        last = Some((i, remaining / len));
+        remaining -= len;
+    }
+    last
+}
+
+/// 车道中心折线上里程 `pos` 处的点（横向偏移按该段自身法向施加，与 `sim.rs::interpolate`
+/// 同口径）。单点退化几何返回该点本身；没有任何可用段时返回 `None`。
+fn lane_point_at(road: &Road, lane: i32, pos: f64) -> Option<(f64, f64)> {
+    if road.points.len() < 2 {
+        return road.points.first().copied();
+    }
+    let (i, t) = segment_at(&road.points, pos)?;
+    let (a, b) = (road.points[i], road.points[i + 1]);
+    let (_, nx, ny) = seg_normal(a, b)?;
+    let off = lane_center_offset(road, lane);
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    Some((a.0 + dx * t + nx * off, a.1 + dy * t + ny * off))
+}
+
+/// 连接器走廊几何：上游车道末端中心点 → 下游车道起点中心点，返回 `(走廊段, 半宽)`。
+///
+/// `ponytail:` 原版用 JavaFX 路口多边形 + 最近 `Connection` 绑定；本路网连接器就是两段路
+/// 之间的空隙（共识 §4.5，3→4 实测 30.07 m 与声明长度一致），故用直线近似，横向容差取
+/// 上游车道半宽。升级路径：若将来路网给出连接器折线，只替换本函数取端点的方式，反解算法不动。
+fn corridor_geometry(net: &Network, conn: &Connector) -> Option<(Segment, f64)> {
+    let from = net.roads.get(&conn.from_edge)?;
+    let to = net.roads.get(&conn.to_edge)?;
+    if !lane_exists(from, conn.from_lane) || !lane_exists(to, conn.to_lane) {
+        return None;
+    }
+    let a = lane_point_at(from, conn.from_lane, from.length)?;
+    let b = lane_point_at(to, conn.to_lane, 0.0)?;
+    let half = {
+        let h = lane_half_width(from, conn.from_lane);
+        if h > 0.0 { h } else { lane_half_width(to, conn.to_lane) }
+    };
+    if !half.is_finite() || half <= 0.0 {
+        return None;
+    }
+    Some(((a, b), half))
+}
+
+/// 点 → 连接器落位：返回命中的连接器与走廊进度（米，夹在 `[0, conn.length]`）。
+///
+/// 源码依据 `ChangeVehicleState.addVehicleXY` / `moveVehicleToXY` 的「车道全部未命中 →
+/// 试路口多边形 → 建 transfer 车并绑最近 `Connection`」（research §2.20）；本实现用
+/// 走廊直线近似（见 [`corridor_geometry`] 的 `ponytail:` 说明）。
+///
+/// **调用顺序约定**：先 [`project_to_lane`]，未命中再调本函数（原版语义即「所有车道都
+/// 不匹配才试路口」）。候选按 `(横向距离, from_edge, from_lane, to_edge, to_lane)` 取最小
+/// ⇒ 与 `net.connectors` 的元素顺序无关；连接器引用的边/车道不存在、走廊退化、坐标非
+/// 有限 → 不命中（不 panic）。
+///
+/// `progress` 是沿走廊的投影长度；调用方按 `pos = progress - conn.length` 落位（共识 §4.7）。
+pub fn project_to_connector(net: &Network, x: f64, y: f64) -> Option<(&Connector, f64)> {
+    if !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let mut best: Option<(ConnKey, &Connector, f64)> = None;
+    for conn in &net.connectors {
+        let Some(((a, b), half)) = corridor_geometry(net, conn) else { continue };
+        let Some((len, _, _)) = seg_normal(a, b) else { continue };
+        let (t, lat) = project_on_segment((x, y), a, b, len);
+        if !lat.is_finite() || lat > half {
+            continue;
+        }
+        let key = (lat, conn.from_edge, conn.from_lane, conn.to_edge, conn.to_lane);
+        if best.as_ref().is_none_or(|(k, _, _)| key < *k) {
+            best = Some((key, conn, (t * len).min(conn.length)));
+        }
+    }
+    best.map(|(_, conn, progress)| (conn, progress))
+}
+
+/// 车道的三条边界线口径，对应 `getSingleVehicleDistanceToLaneLeft` /
+/// `…Right` / `…Center`（`Road.getLeft|Right|CenterSegmentPointsByPosition`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaneBoundary {
+    /// 车道号减小侧（车道号 1 = 最左 ⇒ 左边界是横向偏移更小的一侧）
+    Left,
+    /// 车道号增大侧
+    Right,
+    /// 车道中心线
+    Center,
+}
+
+/// 点到直线（过 `a`、`b` 的无限长直线）的垂距；`a == b` 退化为欧氏点距。
+///
+/// 源码依据 `Road.distanceToLine`（`|Ax+By+C| / |AB|`，退化时用点距）：注意这里**不是**
+/// 点到线段距离——车辆与目标车道沿程错位时按斜距算（research §2.15 的连带含义 2）。
+fn distance_to_line(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len2 = dx * dx + dy * dy;
+    if !len2.is_finite() || len2 <= 1e-18 {
+        return ((p.0 - a.0).powi(2) + (p.1 - a.1).powi(2)).sqrt();
+    }
+    ((dx * (p.1 - a.1) - dy * (p.0 - a.0)).abs()) / len2.sqrt()
+}
+
+/// 车道边界线在里程 `pos` 所在几何段上的两个端点（已加横向偏移 `shift`）。
+/// 单点退化几何返回同一个点两次（于是距离退化为欧氏点距）。
+fn boundary_line(road: &Road, shift: f64, pos: f64) -> Option<Segment> {
+    if road.points.len() < 2 {
+        let p = road.points.first().copied()?;
+        return Some((p, p));
+    }
+    let (i, _) = segment_at(&road.points, pos)?;
+    let (a, b) = (road.points[i], road.points[i + 1]);
+    let (_, nx, ny) = seg_normal(a, b)?;
+    Some(((a.0 + nx * shift, a.1 + ny * shift), (b.0 + nx * shift, b.1 + ny * shift)))
+}
+
+/// 车辆当前点 `(x, y)` 到**目标车道**在车辆里程 `pos` 处左/右/中心边界线的垂距。
+///
+/// 源码依据 `VehicleValueRetrieval.getSingleVehicleDistanceToLane{Left,Right,Center}` →
+/// `Road.getLeft|Right|CenterSegmentPointsByPosition` + `Road.distanceToLine`：分段位置用
+/// **本车**的纵向里程（不是目标车道上某辆车的坐标），三个口径互相独立。
+///
+/// 车道号不在该路段、或任一入参非有限 → `None`（错误串由调用方抛，对应
+/// `车辆所在路段{edge}中不存在车道{lane}`）。连接器相位（`isTransfer`）的 `-1.0` 由调用方
+/// 判断，不进本函数。单点退化路段退化为欧氏点距（不 panic）。
+pub fn lane_boundary_distance(
+    road: &Road,
+    lane: i32,
+    pos: f64,
+    x: f64,
+    y: f64,
+    boundary: LaneBoundary,
+) -> Option<f64> {
+    if !lane_exists(road, lane) {
+        return None;
+    }
+    if !pos.is_finite() || !x.is_finite() || !y.is_finite() {
+        return None;
+    }
+    let center = lane_center_offset(road, lane);
+    let half = lane_half_width(road, lane);
+    let shift = match boundary {
+        LaneBoundary::Left => center - half,
+        LaneBoundary::Right => center + half,
+        LaneBoundary::Center => center,
+    };
+    let (a, b) = boundary_line(road, shift, pos)?;
+    Some(distance_to_line((x, y), a, b))
+}
+
+/// 车辆前方 `distance` 内的**既有折线顶点**（车道中心线，`z` 恒 `0.0`）。
+///
+/// 源码依据 `Road.getSegment3DPointsByPositionInterval`（research §2.18）：只收
+/// 「段起点 ≥ 车辆位置 `pos`」的段起点顶点，不按 `distance` 定步长重采样、不跨路段、
+/// 不含车辆自身；某段跨过窗口末端（`pos + distance`）时补 1 个该处的点后停止。
+///
+/// **本路网恒空**（假设 A1）：每条路只有 1 个几何段，`段起点 = 0 >= pos` 只有 `pos <= 0`
+/// 才成立，故 `pos > 0` 一律返回 `[]`。这是源码事实，不是缺口——照抄语义，不「改进」成
+/// 重采样，将来换多段路网自然正确。
+///
+/// 退化：`distance <= 0`（错误串由调用方抛 `获取失败：前瞻距离必须大于0`）、任一入参
+/// 非有限、单点路段 → 返回空表，不 panic。
+pub fn forward_path_points(road: &Road, lane: i32, pos: f64, distance: f64) -> Vec<[f64; 3]> {
+    let mut out = Vec::new();
+    if !pos.is_finite() || !distance.is_finite() || distance <= 0.0 || road.points.len() < 2 {
+        return out;
+    }
+    let off = lane_center_offset(road, lane);
+    let (start, end) = (pos, pos + distance);
+    let mut cum = 0.0;
+    for pair in road.points.windows(2) {
+        let Some((len, nx, ny)) = seg_normal(pair[0], pair[1]) else { continue };
+        let (seg_start, seg_end) = (cum, cum + len);
+        if seg_start >= start {
+            if seg_end <= end {
+                out.push([pair[0].0 + nx * off, pair[0].1 + ny * off, 0.0]);
+            } else {
+                // 跨过窗口末端：补末端处的点（按该段自身法向施加偏移）后停止
+                let (dx, dy) = (pair[1].0 - pair[0].0, pair[1].1 - pair[0].1);
+                let t = (end - seg_start) / len;
+                out.push([pair[0].0 + dx * t + nx * off, pair[0].1 + dy * t + ny * off, 0.0]);
+                break;
+            }
+        } else if seg_end > end {
+            break; // 本段起点在车辆之前且已越过窗口末端 → 窗口内再无段起点
+        }
+        cum = seg_end;
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::{Connector, Road};
+
+    /// 合成路：沿 +x 的两点直线，`lanes` 条 `width` 米宽车道（车道号 1..=lanes，
+    /// 1 = 最左），声明长度 `length`（可与几何长度不等）。
+    fn straight_road(edge: i32, x0: f64, x1: f64, length: f64, lanes: usize, width: f64) -> Road {
+        let n = lanes as i32;
+        Road {
+            edge,
+            length,
+            lane_num: lanes,
+            width: width * lanes as f64,
+            points: vec![(x0, 0.0), (x1, 0.0)],
+            lane_widths: vec![width; lanes],
+            lane_numbers: (1..=n).collect(),
+            lanes: Vec::new(),
+            speed_limit: 30.0,
+        }
+    }
+
+    /// 合成路网：把若干条路塞进 `Network`（连接器留空，供 `project_to_lane` 用）。
+    fn network(roads: Vec<Road>) -> Network {
+        let mut net = Network::default();
+        for r in roads {
+            net.roads.insert(r.edge, r);
+        }
+        net
+    }
+
+    /// 合成连接器：`from_edge/from_lane → to_edge/to_lane`，声明长度 `length`。
+    fn connector(from: (i32, i32), to: (i32, i32), length: f64) -> Connector {
+        Connector {
+            from_edge: from.0,
+            from_lane: from.1,
+            to_edge: to.0,
+            to_lane: to.1,
+            node_id: 1,
+            speed: 20.0,
+            length,
+        }
+    }
+
+    /// 「两段路 + 30 m 空隙」的合成路网：edge1 在 x∈[0,100]、edge2 在 x∈[130,230]，
+    /// 车道 2 中心 y = +1.75，于是连接器走廊就是 y = 1.75、x∈[100,130] 的直线。
+    fn ramp_network(connectors: Vec<Connector>) -> Network {
+        let mut net = network(vec![
+            straight_road(1, 0.0, 100.0, 100.0, 2, 3.5),
+            straight_road(2, 130.0, 230.0, 100.0, 2, 3.5),
+        ]);
+        net.connectors = connectors;
+        net
+    }
+
+    // ---------------- 前方路径点 ----------------
+    //
+    // 语义（共识 §1.2 #18）：只收「段的起点 ≥ 车辆位置」的折线顶点，不重采样、不跨路段、
+    // 不含车辆自身。期望点按「车道中心点 = 段起点 + 段法向 × 偏移」手算。
+
+    /// 单段路（本路网每条路只有 1 段，假设 A1）：`pos > 0` 恒空；`pos <= 0` 且
+    /// `distance >= length` 恰好给出 1 个顶点。工单 §6.6。
+    #[test]
+    fn forward_path_points_on_single_segment_road() {
+        let road = straight_road(1, 0.0, 100.0, 100.0, 2, 3.5);
+        // pos > 0：段的起点（0）不满足「段起点 >= 车辆位置」→ 空
+        assert!(forward_path_points(&road, 1, 30.0, 100.0).is_empty());
+        // pos = 0 且 distance >= 长度 → 恰 1 个点：车道 1 中心（y = −1.75）
+        let pts = forward_path_points(&road, 1, 0.0, 100.0);
+        assert_eq!(pts.len(), 1, "pts={pts:?}");
+        assert!((pts[0][0] - 0.0).abs() < 1e-9 && (pts[0][1] + 1.75).abs() < 1e-9, "pts={pts:?}");
+        assert_eq!(pts[0][2], 0.0, "z 恒 0.0（本路网不解析高度）");
+        // 前瞻距离超过路段长度仍然只给这 1 个顶点（不在 pos+distance 处补点）
+        assert_eq!(forward_path_points(&road, 1, 0.0, 500.0).len(), 1);
+    }
+
+    /// 多段路（合成）：收窗口内的既有顶点；跨过窗口末端时补 1 个点后停止。
+    #[test]
+    fn forward_path_points_collects_vertices_then_one_crossing_point() {
+        let mut road = straight_road(1, 0.0, 200.0, 200.0, 2, 3.5);
+        road.points = vec![(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)];
+        // 车辆在 pos = 10（第 1 段内），窗口 [10, 210]：第 2 段（起 100、止 200）整段落入
+        // ⇒ 收它的起点顶点：车道 2（偏移 +1.75，第 2 段法向 = (−1, 0)）→ (98.25, 0)
+        let pts = forward_path_points(&road, 2, 10.0, 200.0);
+        assert_eq!(pts.len(), 1, "pts={pts:?}");
+        assert!((pts[0][0] - 98.25).abs() < 1e-9 && pts[0][1].abs() < 1e-9, "pts={pts:?}");
+        // 窗口 [10, 160] 跨过第 2 段末端：补窗口末端处的点（段内 60% → (98.25, 60)）后停止
+        let pts = forward_path_points(&road, 2, 10.0, 150.0);
+        assert_eq!(pts.len(), 1, "pts={pts:?}");
+        assert!((pts[0][0] - 98.25).abs() < 1e-9 && (pts[0][1] - 60.0).abs() < 1e-9, "pts={pts:?}");
+    }
+
+    /// 真实路网抽样（**默认跳过**）：几何模块是路网适配器，合成 fixture 只编码了我们对格式
+    /// 的想象，必须再用真实样本证伪一次。设 `LS_GEOM_NET=<路网.xml>` 时执行：
+    /// 每条路每条车道的里程中点必须反解回**同一条**路段车道（自身一致性）。
+    #[test]
+    fn real_network_lane_midpoints_project_back_to_themselves() {
+        let Ok(path) = std::env::var("LS_GEOM_NET") else { return };
+        let net = crate::network::load_network(std::path::Path::new(&path)).expect("路网可解析");
+        let mut checked = 0;
+        let mut edges: Vec<i32> = net.roads.keys().copied().collect();
+        edges.sort_unstable();
+        for edge in edges {
+            let road = &net.roads[&edge];
+            let mut lanes = road.lane_numbers.clone();
+            lanes.sort_unstable();
+            for lane in lanes {
+                let (x, y) = lane_point_at(road, lane, road.length / 2.0).expect("有几何");
+                let got = project_to_lane(&net, x, y).expect("路网内点必命中");
+                assert_eq!((got.0, got.1), (edge, lane), "lane center of {edge}/{lane} maps to {got:?}");
+                assert!((got.2 - road.length / 2.0).abs() < 1e-6, "pos={} expect={}", got.2, road.length / 2.0);
+                checked += 1;
+            }
+        }
+        assert!(checked > 0, "路网里应至少有一条车道");
+        eprintln!("[geom] 真实路网反解自一致：{checked} 条车道中点全部回到自身");
+    }
+
+    /// 反例：`distance <= 0` → 空（错误串由调用方抛）；非有限入参、单点退化几何 → 空。
+    #[test]
+    fn forward_path_points_rejects_non_positive_distance_and_degenerate_input() {
+        let road = straight_road(1, 0.0, 100.0, 100.0, 2, 3.5);
+        assert!(forward_path_points(&road, 1, 0.0, 0.0).is_empty());
+        assert!(forward_path_points(&road, 1, 0.0, -5.0).is_empty());
+        assert!(forward_path_points(&road, 1, f64::NAN, 100.0).is_empty());
+        assert!(forward_path_points(&road, 1, 0.0, f64::NAN).is_empty());
+        assert!(forward_path_points(&road, 1, 0.0, f64::INFINITY).is_empty());
+        let mut single = straight_road(1, 10.0, 10.0, 100.0, 2, 3.5);
+        single.points = vec![(10.0, 20.0)];
+        assert!(forward_path_points(&single, 1, 0.0, 100.0).is_empty());
+    }
+
+    //
+    // 语义（共识 §1.2 #15–#17）：取**车辆自身**里程处的目标车道边界分段，再对车辆当前点
+    // 求点到直线垂距；期望值全部按「车道中心 = 偏移、边界 = 中心 ± 宽/2」手算。
+
+    /// 居中车辆查本车道：中心 0.0、左右各 1.75（容差 1e-9）。工单 §6.4。
+    #[test]
+    fn lane_boundary_distance_of_own_lane_is_half_width() {
+        let road = straight_road(2, 0.0, 100.0, 100.0, 3, 3.5);
+        // 车道 2 是中间车道：中心偏移 0.0；车辆在 (50, 0) 即其中心线上
+        for (boundary, expect) in [
+            (LaneBoundary::Center, 0.0),
+            (LaneBoundary::Left, 1.75),
+            (LaneBoundary::Right, 1.75),
+        ] {
+            let d = lane_boundary_distance(&road, 2, 50.0, 50.0, 0.0, boundary)
+                .expect("本路段有该车道");
+            assert!((d - expect).abs() < 1e-9, "{boundary:?} d={d}");
+        }
+    }
+
+    /// 查询**别**的车道：分段位置用本车里程、距离是对该车道边界线的垂距。
+    /// 车辆在车道 2 中心（y=0）查车道 1（中心 −3.5）⇒ 中心 3.5、左 5.25（路外沿）、右 1.75。
+    /// 这同时锁住左右符号约定（车道号 1 = 最左 ⇒ 左边界是偏移更小侧）。
+    #[test]
+    fn lane_boundary_distance_uses_vehicle_position_and_side_sign() {
+        let road = straight_road(2, 0.0, 100.0, 100.0, 3, 3.5);
+        for (boundary, expect) in [
+            (LaneBoundary::Center, 3.5),
+            (LaneBoundary::Left, 5.25),
+            (LaneBoundary::Right, 1.75),
+        ] {
+            let d = lane_boundary_distance(&road, 1, 50.0, 50.0, 0.0, boundary)
+                .expect("本路段有该车道");
+            assert!((d - expect).abs() < 1e-9, "{boundary:?} d={d}");
+        }
+    }
+
+    /// 折线路：边界按**车辆自身里程**所在段取法向。第 2 段沿 +y，车道 2 中心在 x = 98.25。
+    #[test]
+    fn lane_boundary_distance_picks_segment_by_vehicle_position() {
+        let mut road = straight_road(2, 0.0, 100.0, 100.0, 2, 3.5);
+        road.points = vec![(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)];
+        // 车辆里程 150 = 第 2 段内 50 m 处；车道 2（偏移 +1.75）中心点 = (98.25, 50)
+        let (x, y) = (98.25, 50.0);
+        for (boundary, expect) in [
+            (LaneBoundary::Center, 0.0),
+            (LaneBoundary::Left, 1.75),
+            (LaneBoundary::Right, 1.75),
+        ] {
+            let d = lane_boundary_distance(&road, 2, 150.0, x, y, boundary)
+                .expect("本路段有该车道");
+            assert!((d - expect).abs() < 1e-9, "{boundary:?} d={d}");
+        }
+        // 查车道 1（中心 x = 101.75）→ 中心距离 3.5（说明偏移方向按本段法向施加）
+        let d = lane_boundary_distance(&road, 1, 150.0, x, y, LaneBoundary::Center)
+            .expect("本路段有该车道");
+        assert!((d - 3.5).abs() < 1e-9, "d={d}");
+    }
+
+    /// 反例：车道号不在该路段 → `None`（错误串由调用方抛）；非有限输入 → `None` 不 panic。
+    /// 单点退化路段退化为欧氏点距（不 panic）。工单 §6.4、§6.5。
+    #[test]
+    fn lane_boundary_distance_rejects_unknown_lane_and_non_finite() {
+        let road = straight_road(2, 0.0, 100.0, 100.0, 2, 3.5);
+        assert!(lane_boundary_distance(&road, 9, 50.0, 50.0, 0.0, LaneBoundary::Left).is_none());
+        assert!(lane_boundary_distance(&road, 1, f64::NAN, 50.0, 0.0, LaneBoundary::Left).is_none());
+        assert!(lane_boundary_distance(&road, 1, 50.0, f64::NAN, 0.0, LaneBoundary::Left).is_none());
+        assert!(lane_boundary_distance(&road, 1, 50.0, 50.0, f64::INFINITY, LaneBoundary::Left).is_none());
+        // 退化几何：只有一个几何点 → 边界退化为该点，距离 = 欧氏点距
+        let mut single = straight_road(2, 10.0, 10.0, 100.0, 2, 3.5);
+        single.points = vec![(10.0, 20.0)];
+        let d = lane_boundary_distance(&single, 1, 0.0, 10.0, 21.0, LaneBoundary::Left)
+            .expect("车道存在");
+        assert!((d - 1.0).abs() < 1e-9, "d={d}");
+        // 零宽车道：左右退化到中心线，仍给出有限值（不 panic、不 NaN）
+        let zero = straight_road(2, 0.0, 100.0, 100.0, 2, 0.0);
+        let d = lane_boundary_distance(&zero, 1, 50.0, 50.0, 0.0, LaneBoundary::Left)
+            .expect("车道存在");
+        assert!(d.is_finite(), "d={d}");
+    }
+
+
+    /// 走廊内（车道带外、连接器直线内）的点 → `progress ∈ (0, len)`；路网外 → `None`。
+    /// 工单 §6.3。走廊几何 = 上游车道末端中心点 → 下游车道起点中心点（共识 §4.5）。
+    #[test]
+    fn project_to_connector_reports_progress_inside_corridor() {
+        let net = ramp_network(vec![connector((1, 2), (2, 2), 30.0)]);
+        // 走廊中点：x = 115 在 100..130 之间、y = 1.75 = 车道 2 中心线
+        let (c, progress) = project_to_connector(&net, 115.0, 1.75).expect("走廊内应命中");
+        assert_eq!((c.from_edge, c.to_edge), (1, 2));
+        assert!(progress > 0.0 && progress < 30.0, "progress={progress}");
+        assert!((progress - 15.0).abs() < 1e-9, "progress={progress}");
+        // 路网外
+        assert!(project_to_connector(&net, 1e9, 1e9).is_none());
+        // 走廊横向外（1.8 > 车道宽/2 = 1.75）
+        assert!(project_to_connector(&net, 115.0, 3.55).is_none());
+        // 非有限坐标
+        assert!(project_to_connector(&net, f64::NAN, 1.75).is_none());
+    }
+
+    /// 走廊端点的夹紧口径：横向仍在半宽内的近端点，进度夹到走廊端点（不越界成负/超长）。
+    /// 注意纵向越界量超过半宽的点不命中（横向距离随之增大，见上一个测试）。
+    #[test]
+    fn project_to_connector_clamps_progress_to_corridor_ends() {
+        let net = ramp_network(vec![connector((1, 2), (2, 2), 30.0)]);
+        // x = 130.5 已越过上游 100..130 的走廊末端 0.5 m（< 半宽 1.75）→ 进度夹到 30
+        let (_, progress) = project_to_connector(&net, 130.5, 1.75).expect("近端点应命中");
+        assert!((progress - 30.0).abs() < 1e-9, "progress={progress}");
+        // 起点侧同样夹到 0
+        let (_, progress) = project_to_connector(&net, 99.5, 1.75).expect("近起点应命中");
+        assert!(progress.abs() < 1e-9, "progress={progress}");
+    }
+
+    /// Falsify：连接器指向不存在的边/车道、走廊退化成零长 → 跳过而不是 panic。
+    #[test]
+    fn project_to_connector_skips_unresolvable_connectors() {
+        // 下游边不存在
+        let net = ramp_network(vec![connector((1, 2), (99, 2), 30.0)]);
+        assert!(project_to_connector(&net, 115.0, 1.75).is_none());
+        // 上游车道号不存在（连接器拓扑与路网不一致）→ 跳过，不做「按最左车道猜」的静默落位
+        let net = ramp_network(vec![connector((1, 99), (2, 2), 30.0)]);
+        assert!(project_to_connector(&net, 115.0, 1.75).is_none());
+        // 两条路之间没有空隙（走廊零长）→ 不命中
+        let mut net = ramp_network(vec![connector((1, 2), (2, 2), 0.0)]);
+        for r in net.roads.values_mut() {
+            if r.edge == 2 {
+                r.points = vec![(100.0, 0.0), (200.0, 0.0)];
+            }
+        }
+        assert!(project_to_connector(&net, 100.0, 1.75).is_none());
+        // 空连接器表
+        assert!(project_to_connector(&ramp_network(Vec::new()), 115.0, 1.75).is_none());
+    }
+
+    //
+    // 期望值手算自「车道中心 = 路段中心线 ± 车道中心偏移」：沿 +x 的两点路，车道 1 中心
+    // y = −1.75、车道 2 中心 y = +1.75（宽度 3.5）；纵向里程 = 沿几何的累计投影。
+
+    /// 带内点落位，`pos` 是几何纵向投影且**不夹**到声明长度 `[0, length]`。
+    /// 工单 §6.1：本 fixture 特意让几何长度（200 m）> 声明长度（100 m），
+    /// 于是 `x=150` 的合法点必须返回 `pos = 150.0` 而不是被夹成 `100.0`。
+    #[test]
+    fn project_to_lane_returns_projection_without_clamping_to_declared_length() {
+        let net = network(vec![straight_road(7, 0.0, 200.0, 100.0, 2, 3.5)]);
+        // 车道 1 带内（y 在 [−3.5, 0]）：横向距离 0 → 命中车道 1，里程 = 50
+        assert_eq!(project_to_lane(&net, 50.0, -1.75), Some((7, 1, 50.0)));
+        // 超过声明长度的点仍按几何投影给 pos = 150（不夹到 length）
+        assert_eq!(project_to_lane(&net, 150.0, -1.75), Some((7, 1, 150.0)));
+        // 车道 2 带内 → 命中车道 2
+        assert_eq!(project_to_lane(&net, 20.0, 1.75), Some((7, 2, 20.0)));
+    }
+
+    /// 重叠区归属确定性：落在两车道公共边界线上时判给车道号更小者，且同输入两次同结果。
+    /// 工单 §6.2：三车道路（中心 −3.5 / 0.0 / +3.5）的 lane2/lane3 公共边界在 y = +1.75。
+    #[test]
+    fn project_to_lane_breaks_boundary_ties_by_lane_number() {
+        let net = network(vec![straight_road(2, 0.0, 100.0, 100.0, 3, 3.5)]);
+        // lane2(0.0) 与 lane3(+3.5) 的公共边界 → 车道号更小者 lane2
+        assert_eq!(project_to_lane(&net, 40.0, 1.75), Some((2, 2, 40.0)));
+        // lane1(−3.5) 与 lane2(0.0) 的公共边界 → lane1
+        assert_eq!(project_to_lane(&net, 40.0, -1.75), Some((2, 1, 40.0)));
+        // 同输入两次调用必须给出相同结果（不得依赖 HashMap 迭代序）
+        assert_eq!(project_to_lane(&net, 40.0, 1.75), project_to_lane(&net, 40.0, 1.75));
+    }
+
+    /// 路网外 / 非有限坐标 → `None`（工单 §6.3、§6.5 的 NaN 保守口径）。
+    #[test]
+    fn project_to_lane_rejects_points_outside_network_and_non_finite() {
+        let net = network(vec![straight_road(1, 0.0, 100.0, 100.0, 2, 3.5)]);
+        assert_eq!(project_to_lane(&net, 1e9, 1e9), None);
+        assert_eq!(project_to_lane(&net, f64::NAN, 0.0), None);
+        assert_eq!(project_to_lane(&net, 0.0, f64::NAN), None);
+        assert_eq!(project_to_lane(&net, f64::INFINITY, 0.0), None);
+        // 空路网
+        assert_eq!(project_to_lane(&Network::default(), 0.0, 0.0), None);
+    }
+
+    /// 退化几何：单点路段视为长度 0 的圆带（半径 = 车道宽/2），命中时 `pos == 0.0`；
+    /// 车道宽 0 / NaN 一律不匹配（工单 §6.5）。
+    #[test]
+    fn project_to_lane_handles_degenerate_geometry_without_panicking() {
+        let mut single = straight_road(3, 10.0, 10.0, 100.0, 2, 3.5);
+        single.points = vec![(10.0, 20.0)];
+        let net = network(vec![single]);
+        // 距该点 1.0 < 1.75 → 命中，并列取车道号小者，里程 0
+        assert_eq!(project_to_lane(&net, 10.0, 21.0), Some((3, 1, 0.0)));
+        // 距该点 2.0 > 1.75 → 不匹配
+        assert_eq!(project_to_lane(&net, 10.0, 22.0), None);
+        // 恰好等于半径：单点退化按严格小于（工单 §6.5 写的是 `< width/2`）
+        assert_eq!(project_to_lane(&net, 10.0, 21.75), None);
+
+        // 零宽车道：任何点都不匹配（不得靠「命中中心线」侥幸成功）
+        let zero = network(vec![straight_road(4, 0.0, 100.0, 100.0, 2, 0.0)]);
+        assert_eq!(project_to_lane(&zero, 50.0, 0.0), None);
+        // 宽度 NaN：同样不匹配（NaN 比较恒假，必须显式拦截）
+        let mut nan_width = straight_road(5, 0.0, 100.0, 100.0, 2, 3.5);
+        nan_width.lane_widths = vec![f64::NAN, f64::NAN];
+        let nan_net = network(vec![nan_width]);
+        assert_eq!(project_to_lane(&nan_net, 50.0, 0.0), None);
+        // 没有车道编号的路段：不得 panic，直接判不匹配
+        let mut no_lanes = straight_road(6, 0.0, 100.0, 100.0, 2, 3.5);
+        no_lanes.lane_numbers.clear();
+        assert_eq!(project_to_lane(&network(vec![no_lanes]), 50.0, 0.0), None);
+        // 几何点本身是 NaN（坏 XML）：不得 panic，也不得靠 NaN 比较侥幸命中
+        let mut nan_geom = straight_road(8, 0.0, 100.0, 100.0, 2, 3.5);
+        nan_geom.points = vec![(f64::NAN, 0.0), (100.0, 0.0)];
+        assert_eq!(project_to_lane(&network(vec![nan_geom]), 50.0, 0.0), None);
+    }
+
+    //
+    // 期望值手算自「车道号 1 = 最左，号增则右移」+ 车道均分路宽：3 条 3.5 m 车道的
+    // 中心线在 −3.5 / 0.0 / +3.5；2 条时在 −1.75 / +1.75。不复用实现表达式。
+
+    #[test]
+    fn lane_center_offset_places_lane_centers_symmetrically() {
+        let three = straight_road(1, 0.0, 100.0, 100.0, 3, 3.5);
+        for (lane, expect) in [(1, -3.5), (2, 0.0), (3, 3.5)] {
+            assert!((lane_center_offset(&three, lane) - expect).abs() < 1e-12, "lane={lane}");
+        }
+        let two = straight_road(1, 0.0, 100.0, 100.0, 2, 3.5);
+        for (lane, expect) in [(1, -1.75), (2, 1.75)] {
+            assert!((lane_center_offset(&two, lane) - expect).abs() < 1e-12, "lane={lane}");
+        }
+    }
+
+    /// Falsify：没有车道宽的退化路不得除零/越界 panic；未知车道号按最左车道取（同 sim.rs
+    /// 的 `position(...).unwrap_or(0)` 口径），不 panic。
+    #[test]
+    fn lane_center_offset_survives_degenerate_roads() {
+        let mut r = straight_road(1, 0.0, 100.0, 100.0, 2, 3.5);
+        r.lane_widths.clear();
+        assert_eq!(lane_center_offset(&r, 1), 0.0);
+        let r = straight_road(1, 0.0, 100.0, 100.0, 2, 3.5);
+        assert_eq!(lane_center_offset(&r, 99), lane_center_offset(&r, 1));
+    }
+
+    // ---------------- Java 风格浮点文本（`Utils.roundFloat` + `Float.toString`） ----------------
+    //
+    // 期望值是工单 §6.7 给出的字面量（`-1.0`/`0.0`/`1.75`/`1.2346`/`2.0`/`0.0`），
+    // 不是用实现重算的。
+
+    #[test]
+    fn java_float_matches_ticket_literals() {
+        for (input, expect) in [
+            (-1.0, "-1.0"),
+            (0.0, "0.0"),
+            (1.75, "1.75"),
+            (1.234567, "1.2346"),
+            (2.0, "2.0"),
+            // 负零：四舍五入到 0 的负数必须回 `0.0`，不得是 `-0.0`（工单 §6.7 反例）
+            (-0.00001, "0.0"),
+        ] {
+            assert_eq!(java_float(input), expect, "input={input}");
+        }
+    }
+
+    /// 非有限值不得产出 `NaN.0` / `inf.0` 这类畸形串（Falsify：几何上游一旦漏放）。
+    #[test]
+    fn java_float_keeps_non_finite_readable() {
+        assert_eq!(java_float(f64::NAN), "NaN");
+        assert_eq!(java_float(f64::INFINITY), "Infinity");
+        assert_eq!(java_float(f64::NEG_INFINITY), "-Infinity");
+        // 有限极大值：不得因 `x * 1e4` 溢出而变成 `inf`
+        assert!(!java_float(f64::MAX).contains("inf"), "{}", java_float(f64::MAX));
+    }
+}
