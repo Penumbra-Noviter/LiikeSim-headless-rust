@@ -104,12 +104,22 @@ fn placement(v: &Vehicle) -> Placement {
 /// 4 位四舍五入（原版 `Utils.roundFloat(x, 4)`：`Math.round(x*1e4)/1e4`）。
 ///
 /// **只用于序列化**：不回写 `Vehicle`/`Simulator` 的任何字段，也不进 `traj_diag` 的 CSV。
-/// 非有限值原样返回（几何上不可达；避免 `NaN*1e4` 传播出畸形串）。
+///
+/// 两条保守口径（都是为了「数值属性永远是数」）：
+/// - 非有限值原样返回（几何上不可达；避免 `NaN*1e4` 传播出畸形串）；
+/// - **`|x| * 1e4` 溢出**时原样返回 `x`（不做 4 位取整）。否则 `inf / 1e4 = inf`，
+///   `Value::from(inf)` 会落成 JSON **`null`**，把「很大的有限数」静默变成「没有值」
+///   （波末审核实测：`setSingleVehicleSpeed speed:1e308` 走一步后 `speed: null`）。
+///   该量级下 4 位小数无意义，保数值才是正确取舍。
 fn round4(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
     }
-    (x * 1e4).round() / 1e4
+    let scaled = x * 1e4;
+    if !scaled.is_finite() {
+        return x;
+    }
+    scaled.round() / 1e4
 }
 
 /// 数值属性的 JSON 值（统一走 [`round4`]）。
@@ -516,14 +526,18 @@ fn set_multiple_vehicles_max_speed(params: &Value, sim: &mut Simulator) -> Strin
 // 源码依据：`ClientRequest` 的 #9/#10 → `ChangeVehicleState.setSingleVehicleTargetLane`
 // （只写 `finalTargetLaneId`，不搬车）；语义细节见共识 §4.3 与 `spike-orig-online.md` §Q4(f)。
 
-/// 取整数参数（`laneId`）：JSON 整数直接取；`2.0` 也接受（原版用
-/// `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))` 吃掉 Gson 的 `.0` 尾巴）。
+/// 取整数参数（`laneId` / `edgeId` / `vehicleTypeId`）：JSON 整数直接取；`2.0` 也接受
+/// （原版用 `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))` 吃掉 Gson 的 `.0` 尾巴）。
+///
+/// **越界一律按类型错误**（返回 `{key}不是数字类型`）：`i64` 分支必须先做范围检查再转 `i32`，
+/// 否则 Rust 的 `as` 会**静默截断**——波末审核实测 `vehicleTypeId: 4294967299`（2³²+3）被截成
+/// 3 并返回「添加车辆成功」，`4294967301` 的错误串还会引用客户端从未发过的 5。
+/// 口径与 [`int_list`] 的 `|x| <= i32::MAX` 守卫一致（原版 `Integer.parseInt` 对超范围也抛）。
 fn int_param(params: &Value, key: &str) -> Result<i32, String> {
-    let Some(v) = params.get(key) else {
-        return Err(format!("{key}不是数字类型"));
-    };
+    let err = || format!("{key}不是数字类型");
+    let Some(v) = params.get(key) else { return Err(err()) };
     if let Some(i) = v.as_i64() {
-        return Ok(i as i32);
+        return i32::try_from(i).map_err(|_| err());
     }
     if let Some(f) = v.as_f64() {
         // `2.0` → 2；`2.5` / 非有限 / 超范围 → 类型错误（原版 `Integer.parseInt` 抛异常）
@@ -531,7 +545,7 @@ fn int_param(params: &Value, key: &str) -> Result<i32, String> {
             return Ok(f as i32);
         }
     }
-    Err(format!("{key}不是数字类型"))
+    Err(err())
 }
 
 /// 整数列表（批量目标车道用）；`display` 是错误串里用的名字（原版变量叫 `targetLanes`，
@@ -2826,5 +2840,131 @@ mod tests {
                             &serde_json::json!({"vehicleId": "EXT", "laneId": 1}), &mut sim).expect("认领");
         assert_eq!(dist, "0.0");
         assert!(serde_json::from_str::<Value>(&dist).is_ok(), "单个数字本身也是合法 JSON，这里只锁文本形态");
+    }
+
+    // ============ 波末增量审核回归（Critical：i32 越界截断 / Recommended：round4 溢出）============
+    //
+    // 来源：波末审核的 6 轮真 socket 探针（审核者已复现）。两条都是「静默错误」：
+    // 前者把客户端没发过的数字当成合法 id，后者把有限值序列化成 JSON `null`。
+
+    /// Critical 回归：`int_param` 必须拒绝 **i32 越界**输入，且错误串里**不得**出现截断后的数字。
+    ///
+    /// 修复前实测（审核者 7033 端口复现）：`vehicleTypeId: 4294967299` → `添加车辆成功`（截断成 3）、
+    /// `edgeId: 4294967297` → 成功（落在 edge 1）、`laneId: 4294967298` → `设置车辆目标车道成功`。
+    #[test]
+    fn integer_params_reject_out_of_range_values() {
+        let mut sim = Simulator::new(with_vehicle_types(chain4_net(12.0, 1.0), 1), 0.1);
+        // ① vehicleTypeId = 2^32 + 3（截断会变成 3 ⇒ 修复前「添加车辆成功」）
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "BIG", "vehicleTypeId": 4_294_967_299i64,
+                                         "edgeId": 1, "laneId": 1, "position": 5.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：vehicleTypeId不是数字类型");
+        assert!(!sim.vehicles.contains_key("BIG"), "越界输入不得落车");
+        // ② edgeId = 2^32 + 1（截断会变成 1 ⇒ 修复前落在 edge 1）
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "BIG", "vehicleTypeId": 3,
+                                         "edgeId": 4_294_967_297i64, "laneId": 1, "position": 5.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：edgeId不是数字类型");
+        // 负向越界同样拒绝（截断会变成 −1 之类的小数）
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "BIG", "vehicleTypeId": 3,
+                                         "edgeId": -4_294_967_297i64, "laneId": 1, "position": 5.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：edgeId不是数字类型");
+        // ③ setSingleVehicleTargetLane 的 laneId = 2^32 + 2（截断会变成 2 ⇒ 修复前「成功」）
+        put_vehicle(&mut sim, "v", 1, 1, 5.0);
+        assert_eq!(
+            dispatch("setSingleVehicleTargetLane",
+                     &serde_json::json!({"vehicleId": "v", "laneId": 4_294_967_298i64}),
+                     &mut sim).expect("认领"),
+            "设置车辆目标车道失败：laneId不是数字类型");
+        assert_eq!(sim.vehicles["v"].final_target_lane, None, "越界不得写字段");
+        // 同族入口（审核者的第四条实测）：距离命令的 laneId
+        assert_eq!(
+            dispatch("getSingleVehicleDistanceToLaneLeft",
+                     &serde_json::json!({"vehicleId": "v", "laneId": 4_294_967_299i64}),
+                     &mut sim).expect("认领"),
+            "获取失败：laneId不是数字类型");
+        // i32 边界本身仍然合法（只拒绝越界，不拒绝大数）：会走到「路段不存在」而不是类型错误
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "MAXI", "vehicleTypeId": 3,
+                                         "edgeId": i32::MAX as i64, "laneId": 1, "position": 5.0}),
+                     &mut sim).expect("认领"),
+            format!("添加车辆失败：路段{}不存在", i32::MAX));
+    }
+
+    /// 同族数值入口的越界复核：`int_list`（批量车道）/ `edge_no`（路径边号，`parse::<i32>`）/
+    /// `num_param`（浮点）都**不得**静默截断或放行非有限值。
+    ///
+    /// 三处实现本来就带守卫（`int_list` 有 `|x| <= i32::MAX`、`edge_no` 走 `parse`、`num_param`
+    /// 过滤 `is_finite`），本测试把它们锁住，防止将来「统一简化」时退化成 `as` 截断。
+    #[test]
+    fn other_numeric_entries_do_not_truncate() {
+        let mut sim = Simulator::new(with_vehicle_types(chain4_net(12.0, 1.0), 1), 0.1);
+        put_vehicle(&mut sim, "v", 1, 1, 5.0);
+        // int_list：2^32+3 的元素 ⇒ 元素类型错误（不截断成 3 去写 final_target_lane）
+        assert_eq!(
+            dispatch("setMultipleVehiclesTargetLane",
+                     &serde_json::json!({"vehicleIdList": ["v"], "laneIdList": [4_294_967_299i64]}),
+                     &mut sim).expect("认领"),
+            "设置车辆目标车道失败：targetLaneList中包含非数字类型");
+        assert_eq!(sim.vehicles["v"].final_target_lane, None);
+        // edge_no：超范围边号 ⇒ `NumberFormatException` 文本（不截断成合法边号）
+        assert_eq!(
+            dispatch("setSingleVehicleRoute",
+                     &serde_json::json!({"vehicleId": "v", "route": "4294967299 1"}),
+                     &mut sim).expect("认领"),
+            "设置车辆路径失败：For input string: \"4294967299\"");
+        assert!(sim.vehicles["v"].route_map.is_empty(), "解析失败不得写计划");
+        // num_param：非有限值 ⇒ 类型错误（不写进 inject_next_speed / 共享上限）
+        assert_eq!(
+            dispatch("setSingleVehicleSpeed",
+                     &serde_json::json!({"vehicleId": "v", "speed": f64::INFINITY}), &mut sim).expect("认领"),
+            "设置车辆速度失败：speed不是数字类型");
+        assert_eq!(sim.vehicles["v"].inject_next_speed, None);
+    }
+
+    /// Recommended（强）回归：`round4` 在 `|x| * 1e4` 溢出时**保持数值**，序列化不得变 `null`。
+    ///
+    /// 修复前实测：`speed:1e308` 走一步后 `{"speed":null,"lastSpeed":16.67,"acceleration":null}`；
+    /// `maxSpeed:1e305` 同样 `null`；统计的 `edgeAverageSpeed` 也会出 `null` 并跨步残留。
+    #[test]
+    fn round4_overflow_keeps_a_number() {
+        let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
+        put_vehicle(&mut sim, "v", 1, 1, 5.0);
+        assert_eq!(
+            dispatch("setSingleVehicleSpeed",
+                     &serde_json::json!({"vehicleId": "v", "speed": 1e308}), &mut sim).expect("认领"),
+            "设置车辆速度成功");
+        sim.step();
+        let m = car_attrs(&sim, "v", &["speed", "acceleration"]);
+        assert!(m["speed"].is_number(), "1e308 的 speed 必须仍是数值，实际 {:?}", m["speed"]);
+        assert!(m["speed"].as_f64().expect("数值") >= 1e300, "数值本身不得被改小");
+        // `acceleration` 的值是**真无穷**（(1e308−16.67)/0.1 溢出），JSON 无法表达 ⇒ null 是赋值事实，
+        // 不是 round4 的取整溢出（后者才是本回归要消灭的静默 null）。
+        assert!(!sim.vehicles["v"].accel.is_finite(), "前提：加速度值本身溢出成无穷");
+        assert!(m["acceleration"].is_null(), "无穷值 ⇒ null（这条不属本修复范围，如实锁定）");
+
+        // `maxSpeed` 走同一条序列化路径
+        assert_eq!(
+            dispatch("setSingleVehicleMaxSpeed",
+                     &serde_json::json!({"vehicleId": "v", "maxSpeed": 1e305}), &mut sim).expect("认领"),
+            "设置车辆最大速度成功");
+        let m = car_attrs(&sim, "v", &["maxSpeed"]);
+        assert!(m["maxSpeed"].is_number(), "1e305 的 maxSpeed 必须仍是数值：{:?}", m["maxSpeed"]);
+
+        // 统计均值同路径：`edgeAverageSpeed` 不得出 null
+        let resp = dispatch("getAllVehiclesStatistics",
+                            &serde_json::json!({"attributes": ["edgeAverageSpeed"]}), &mut sim).expect("认领");
+        let stats: Value = serde_json::from_str(&resp).expect("JSON");
+        let per_edge = stats["v"]["edgeAverageSpeed"].as_object().expect("边→值");
+        assert!(!per_edge.is_empty(), "应有采样：{resp}");
+        assert!(per_edge.values().all(|v| v.is_number()), "统计值不得是 null：{resp}");
     }
 }
