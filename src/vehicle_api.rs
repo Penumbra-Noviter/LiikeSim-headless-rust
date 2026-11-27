@@ -9,9 +9,14 @@
 //!    `server::dispatch` 的 `请求失败：未实现 <func>`），后续票（写入/读取/增删摆位）
 //!    的增量全部落在本文件内部，`src/server.rs` 不再被逐条命令触碰（spec「协议口只开一个钩子」）。
 //!
-//! **不变量**：本模块只读 `Simulator` / `Vehicle` / `Network`，不写任何状态；
-//! 数值只在**序列化时**做 4 位四舍五入（原版 `Utils.roundFloat`），绝不回写状态字段，
-//! 因此默认轨迹逐字节不变（`traj_diag` 的 CSV 也不经过本模块）。
+//! **两条不变量**：
+//! 1. **只读命令不写状态**：`vehicle_attrs` 只在**序列化时**做 4 位四舍五入（原版
+//!    `Utils.roundFloat`），绝不回写 `Simulator`/`Vehicle` 字段；写入只发生在 `set*` 命令
+//!    （T-104 起）且只写 `Vehicle`/`Simulator` 上已声明的字段。
+//! 2. **默认路径零影响**：所有写入/重算都由协议命令触发，不调用即无行为 ⇒ `traj_diag` 的 CSV
+//!    逐字节不变（该 CSV 也不经过本模块）。
+
+use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
@@ -108,16 +113,20 @@ fn num(x: f64) -> Value {
     Value::from(round4(x))
 }
 
-/// `routeEdgeId` 属性（原版 `getRouteEdgeId`）——**双口径**，见 `spike-orig-online.md` §Q7(a)。
+/// `routeEdgeId` 属性（原版 `getRouteEdgeId`）——**字段 + 双口径**，见 `spike-orig-online.md` §Q7。
 ///
-/// - `route_map` 命中**当前边** → 该边的目标边（原版 `routeMap[current]`）；
-/// - 未命中 → 当前路径的终点边（自然车 = 行程终点边；原版在 map 无 key 时保留此值，
-///   spike 实测「edge1 上设 `2 3` 后 `routeEdgeId` 仍是 4」）；
-/// - 路径已走完（`route` 空）→ `-1`（spike 实测跨到 map 无 key 的边后为 −1）。
+/// 三级取值，依次是「字段 → 计划命中当前边 → 自然路径」：
+/// 1. `route_edge`：跨边处被 `sim::Simulator::refresh_route` / `plan_route` 改写过的**字段值**
+///    （原版 `VehicleDto.routeEdgeId` 就是可变字段）——命中计划为 `routeMap[边]`，未命中为 `-1`；
+/// 2. `route_map[当前边]`：计划命中但尚未经过跨边的读法（例如手工构造的状态）；
+/// 3. 未命中 → 当前路径的终点边（自然车 = 行程终点边；路径走完 ⇒ `-1`）。
 ///
-/// 与前一条的关系：跨边时由路径票（T-106）按 `routeMap[新边]` 重算 `route`，
-/// 因此「map 未命中」时 `route.last()` 正是原版此刻保留的那个值。
+/// 第 1 级不能省：跨到「计划里没有 key 的边」时 `route` 仍带着自然续行（车辆照常继续行驶），
+/// 此时只有字段能表达实测的 `-1`。
 fn route_edge_id(v: &Vehicle) -> i32 {
+    if let Some(t) = v.route_edge {
+        return t;
+    }
     if let Some(t) = v.route_map.get(&v.edge) {
         return *t;
     }
@@ -615,6 +624,122 @@ fn set_multiple_vehicles_target_lane(params: &Value, sim: &mut Simulator) -> Str
     "设置车辆目标车道成功".to_string()
 }
 
+// ---------------------------------------------------------------- 路径 2 条
+//
+// 源码依据：`ChangeVehicleState.setSingleVehicleRoute` / `setMultipleVehiclesRoute` 只写
+// `routeMap: {边 → 该边上的目标边}`；真正生效在原版 `VehicleManagement.planVehicleNextRouteWhenRunning`
+// （每次驶入新边时重算）。本实现的命令面只负责「解析 → 写 `route_map` → 立即重算一次」
+// （`Simulator::refresh_route`），跨边重算点在 `sim.rs::update_vehicles`。
+// 实测细节（`spike-orig-online.md` §Q7，权威优先于反编译）：`n<2` token 完全 no-op、不校验边存在性、
+// 跨到 map 无 key 的边 ⇒ `routeEdgeId = −1`。
+
+/// 单个边号 token → `i32`；失败串照抄 Java `Integer.parseInt` 的 `NumberFormatException`
+/// （`For input string: "2.0"`，实测原文）。
+fn edge_no(tok: &str) -> Result<i32, String> {
+    tok.parse::<i32>()
+        .map_err(|_| format!("For input string: \"{tok}\""))
+}
+
+/// 空格分隔的边号串 → `routeMap`（相邻边对表）；`Ok(None)` = **不足 2 个 token（完全 no-op）**。
+///
+/// 三条实测口径（`spike-orig-online.md` §Q7(b)）：
+/// 1. 分词照抄 Java `String.split(" ")` 并去掉**尾部**空 token（`""` / `" "` / `"2 "` 都只剩
+///    1 个 token）⇒ 这些输入**成功且什么都不做**，不是解析失败；
+/// 2. 只有 **≥2 token 且含非整数** 才报 `For input string: "…"`；
+/// 3. **不校验边是否存在**（`"9 4"` 成功进表，只在跨边后按表取值）。
+///
+/// 重复左值后写覆盖（`"2 2 3"` → `{2: 3}`），与 Java `HashMap.put` 同。
+fn route_plan(text: &str) -> Result<Option<BTreeMap<i32, i32>>, String> {
+    let mut tokens: Vec<&str> = text.split(' ').collect();
+    while tokens.last().is_some_and(|t| t.is_empty()) {
+        tokens.pop();
+    }
+    if tokens.len() < 2 {
+        return Ok(None);
+    }
+    let mut plan = BTreeMap::new();
+    for pair in tokens.windows(2) {
+        plan.insert(edge_no(pair[0])?, edge_no(pair[1])?);
+    }
+    Ok(Some(plan))
+}
+
+/// `setSingleVehicleRoute`（#7）：写 `route_map` 并**立即重算一次**（未命中当前边则不改路径）。
+///
+/// 校验顺序：分词/解析 → 车辆存在性 → 写入 + 重算。解析先于查车与原版结构一致（先建 `routeMap`
+/// 再取车辆），于是「未知车 + 非法路线」报解析错；而 `n<2` token 在解析阶段即返回成功，
+/// **连车都不查**（`spike` 未覆盖该组合，按「完全 no-op」口径取最简，登记为假设）。
+fn set_single_vehicle_route(params: &Value, sim: &mut Simulator) -> String {
+    const PREFIX: &str = "设置车辆路径失败：";
+    let fail = |e: String| format!("{PREFIX}{e}");
+    let text = params.get("route").and_then(|v| v.as_str()).unwrap_or("");
+    let plan = match route_plan(text) {
+        Ok(p) => p,
+        Err(e) => return fail(e),
+    };
+    let Some(plan) = plan else {
+        // `n < 2` token ⇒ 成功且完全 no-op（缺 `route` 键也落此支：不复刻原版的缺键 NPE，
+        // 与 `id_param` 同口径）
+        return "设置车辆路径成功".to_string();
+    };
+    let id = id_param(params);
+    if !sim.vehicles.contains_key(&id) {
+        return fail(format!("车辆{id}不在路网中"));
+    }
+    if let Some(v) = sim.vehicles.get_mut(&id) {
+        v.route_map = plan;
+    }
+    sim.refresh_route(&id);
+    "设置车辆路径成功".to_string()
+}
+
+/// `setMultipleVehiclesRoute`（#8）：逐车同语义；**空列表成功**（实测，与 speed/accel 不同）。
+///
+/// 校验顺序沿用家族口径：`vehicleIdList` → `routeList`（列表类型 → 元素类型）→ 长度不相等
+/// （串里**没有**「或为空」）→ 逐车 id 存在性 + 解析 + 写入。**部分失败不回滚**，错误串只列
+/// 不存在的 id（Java `List.toString()` 形态）。
+///
+/// 未复用 [`run_multi`]：那个内核的价值列是**数字**列表（`number_list` + `f64` 闭包），
+/// 路径的价值列是字符串列表且需要逐项 `route_plan` 解析，套壳会把它变成两套分支的实现；
+/// 这里只复用 [`string_list`] 与同样的「先校验、再逐项、收集失败 id」结构。
+fn set_multiple_vehicles_route(params: &Value, sim: &mut Simulator) -> String {
+    const PREFIX: &str = "设置车辆路径失败：";
+    let fail = |e: String| format!("{PREFIX}{e}");
+    let ids = match string_list(params, "vehicleIdList") {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let routes = match string_list(params, "routeList") {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    if ids.len() != routes.len() {
+        return fail("车辆ID列表和路线列表长度不一致".to_string());
+    }
+    let mut failed: Vec<&str> = Vec::new();
+    for (id, text) in ids.iter().zip(routes.iter()) {
+        if !sim.vehicles.contains_key(id.as_str()) {
+            failed.push(id.as_str());
+            continue;
+        }
+        let plan = match route_plan(text) {
+            Ok(Some(p)) => p,
+            // 该车 `n<2` token ⇒ 它是 no-op（不是错误）
+            Ok(None) => continue,
+            Err(e) => return fail(e),
+        };
+        if let Some(v) = sim.vehicles.get_mut(id.as_str()) {
+            v.route_map = plan;
+        }
+        sim.refresh_route(id);
+    }
+    if failed.is_empty() {
+        "设置车辆路径成功".to_string()
+    } else {
+        fail(format!("车辆[{}]不在路网中", failed.join(", ")))
+    }
+}
+
 /// 车辆实体族命令的**唯一入口**。
 ///
 /// 返回 `None` = 本模块不认这条命令，交回 `server::dispatch` 的既有分支
@@ -629,6 +754,8 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
         "setMultipleVehiclesAcceleration" => Some(set_multiple_vehicles_acceleration(params, sim)),
         "setSingleVehicleMaxSpeed" => Some(set_single_vehicle_max_speed(params, sim)),
         "setMultipleVehiclesMaxSpeed" => Some(set_multiple_vehicles_max_speed(params, sim)),
+        "setSingleVehicleRoute" => Some(set_single_vehicle_route(params, sim)),
+        "setMultipleVehiclesRoute" => Some(set_multiple_vehicles_route(params, sim)),
         "setSingleVehicleTargetLane" => Some(set_single_vehicle_target_lane(params, sim)),
         "setMultipleVehiclesTargetLane" => Some(set_multiple_vehicles_target_lane(params, sim)),
         _ => None,
@@ -696,6 +823,7 @@ mod tests {
             inject_next_speed: None,
             final_target_lane: None,
             route_map: BTreeMap::new(),
+            route_edge: None,
             frozen: false,
         };
         sim.vehicles.insert(id.to_string(), v.clone());
@@ -1340,5 +1468,256 @@ mod tests {
         assert_eq!(dispatch("setMultipleVehiclesTargetLane",
                             &serde_json::json!({"vehicleIdList": ["a"], "laneIdList": [9]}), &mut sim).expect("认领"),
                    "设置车辆目标车道失败：车辆所在路段不存在车道9");
+    }
+
+    // ============ T-106 路径 2 条（`route_map` + 即时重算）============
+    //
+    // 期望值来源：`spike-orig-online.md` §Q7(b) 的逐条实测响应串（`n<2` token 成功、`"9 4"` 成功、
+    // 只有 ≥2 token 且非整数才报 `For input string`）+ 工单 §6 验收条。
+    // 断言全部走协议面（`dispatch` / `vehicle_attrs`），不碰内部实现表达式。
+
+    /// 4 边直链（1→2→3→4，单车道，边与连接器都很短）——跨边时序的最小 fixture。
+    fn chain4_net(len: f64, conn_len: f64) -> Network {
+        let mut net = Network::default();
+        for e in 1..=4 {
+            net.roads.insert(e, road_only(e, len, 1));
+        }
+        for e in 1..=3 {
+            net.connectors.push(Connector {
+                from_edge: e,
+                from_lane: 1,
+                to_edge: e + 1,
+                to_lane: 1,
+                node_id: e,
+                speed: 20.0,
+                length: conn_len,
+            });
+        }
+        net.edge_order = vec![1, 2, 3, 4];
+        net
+    }
+
+    /// 读一个整数属性（走 `vehicle_attrs` 的 `Strict` 口径，即协议面口径）。
+    fn attr_i(sim: &Simulator, id: &str, key: &str) -> i64 {
+        let v = sim.vehicles.get(id).expect("车在网");
+        attrs(sim, v, &[key])[key].as_i64().expect("整数属性")
+    }
+
+    /// 带**捷径**的 4 边网：`1→2→3→4` 之外再加一条 `1→3` 直达连接器。
+    ///
+    /// 用途：让「计划展开」与「自然链」在同一条边上给出**不同**结果，从而让断言对
+    /// 「命令写完 map 却不做即时重算」这类等价突变敏感（chain4 上两者恰好相同，会假绿）。
+    fn bypass_net(len: f64, conn_len: f64) -> Network {
+        let mut net = chain4_net(len, conn_len);
+        net.connectors.push(Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 3,
+            to_lane: 1,
+            node_id: 9,
+            speed: 20.0,
+            length: conn_len,
+        });
+        net
+    }
+
+    /// 验收 1：`"1 2 3 4"` → 成功串逐字 + `route_map == {1:2, 2:3, 3:4}` + 立即重算
+    /// （`route == [2, 3, 4]`、`routeEdgeId == 2`、`nextEdgeId == route[0]`）。
+    #[test]
+    fn set_single_vehicle_route_writes_plan_and_refreshes_on_hit() {
+        let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
+        put_vehicle(&mut sim, "v", 1, 1, 10.0); // 自然 route = [2,3,4]，行程终点边 4
+        assert_eq!(attr_i(&sim, "v", "routeEdgeId"), 4, "命令前 = 行程终点边");
+        assert_eq!(attr_i(&sim, "v", "nextEdgeId"), 2);
+
+        assert_eq!(
+            dispatch("setSingleVehicleRoute",
+                     &serde_json::json!({"vehicleId": "v", "route": "1 2 3 4"}), &mut sim).expect("认领"),
+            "设置车辆路径成功");
+        assert_eq!(
+            sim.vehicles["v"].route_map,
+            BTreeMap::from([(1, 2), (2, 3), (3, 4)]),
+            "route_map = 相邻边对表");
+        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "重算后 route 锚住 route_map");
+        assert_eq!(attr_i(&sim, "v", "routeEdgeId"), 2, "命中当前边 ⇒ 新目标边");
+        assert_eq!(attr_i(&sim, "v", "nextEdgeId"), 2, "重算后 nextEdgeId == route[0]");
+    }
+
+    /// 验收 1 的**灵敏度对照**：捷径网 + 计划 `"1 3"` ⇒ 即时重算必须给出 `[3, 4]`（`1→3` 直达 1 跳
+    /// 胜过两跳，其后接自然续行 4），`routeEdgeId` 必须是计划目标 3（自然车是 4）。
+    ///
+    /// 这条专门杀「写了 `route_map` 但没调 `refresh_route`」的突变：在 i直链网上计划展开与自然链
+    /// 恰好相同（都是 `[2,3,4]`），只靠上一条会假绿。
+    #[test]
+    fn set_single_vehicle_route_refresh_uses_plan_shortcut() {
+        let mut sim = Simulator::new(bypass_net(12.0, 1.0), 0.1);
+        put_vehicle(&mut sim, "v", 1, 1, 2.0);
+        assert_eq!(attr_i(&sim, "v", "routeEdgeId"), 4, "命令前 = 自然行程终点边");
+        assert_eq!(attr_i(&sim, "v", "nextEdgeId"), 2);
+        assert_eq!(
+            dispatch("setSingleVehicleRoute",
+                     &serde_json::json!({"vehicleId": "v", "route": "1 3"}), &mut sim).expect("认领"),
+            "设置车辆路径成功");
+        assert_eq!(sim.vehicles["v"].route_map, BTreeMap::from([(1, 3)]));
+        assert_eq!(sim.vehicles["v"].route, vec![3, 4], "走捷径 1→3（1 跳），其后接自然续行 4");
+        assert_eq!(attr_i(&sim, "v", "routeEdgeId"), 3, "命中当前边 ⇒ 计划目标边");
+        assert_eq!(attr_i(&sim, "v", "nextEdgeId"), 3, "nextEdgeId == route[0]");
+    }
+
+    /// Falsify ①：`n < 2` token ⇒ **成功且完全 no-op**（`"abc"` / `""` / `" "` / `"4"` / `"2"`），    /// 已有计划不得被改写（spike §Q7(b)：原版此支不解析、不报错）。
+    #[test]
+    fn set_single_vehicle_route_no_ops_below_two_tokens() {
+        let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
+        put_vehicle(&mut sim, "v", 1, 1, 10.0);
+        // 先登记一个有效计划
+        assert_eq!(
+            dispatch("setSingleVehicleRoute",
+                     &serde_json::json!({"vehicleId": "v", "route": "1 2"}), &mut sim).expect("认领"),
+            "设置车辆路径成功");
+        let plan_before = sim.vehicles["v"].route_map.clone();
+        let route_before = sim.vehicles["v"].route.clone();
+        for text in ["abc", "", " ", "4", "2"] {
+            assert_eq!(
+                dispatch("setSingleVehicleRoute",
+                         &serde_json::json!({"vehicleId": "v", "route": text}), &mut sim).expect("认领"),
+                "设置车辆路径成功",
+                "输入 {text:?} 必须成功（n<2 token 不解析、不报错）");
+            assert_eq!(sim.vehicles["v"].route_map, plan_before, "输入 {text:?} 不得改计划");
+            assert_eq!(sim.vehicles["v"].route, route_before, "输入 {text:?} 不得改路径");
+        }
+        // `route` 键缺失同属「0 token」支（不复刻原版缺键 NPE，与 T-104 的 `id_param` 同口径）
+        assert_eq!(
+            dispatch("setSingleVehicleRoute", &serde_json::json!({"vehicleId": "v"}), &mut sim).expect("认领"),
+            "设置车辆路径成功");
+    }
+
+    /// Falsify ②：`≥2 token` 且含非整数 ⇒ `设置车辆路径失败：For input string: "2.0"`
+    /// （前缀逐字 + 内层照抄 Java `NumberFormatException`），且不写任何状态。
+    #[test]
+    fn set_single_vehicle_route_reports_java_parse_message() {
+        let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
+        put_vehicle(&mut sim, "v", 1, 1, 10.0);
+        assert_eq!(
+            dispatch("setSingleVehicleRoute",
+                     &serde_json::json!({"vehicleId": "v", "route": "2.0 3"}), &mut sim).expect("认领"),
+            "设置车辆路径失败：For input string: \"2.0\"");
+        assert!(sim.vehicles["v"].route_map.is_empty(), "解析失败不得留下脏计划");
+        // 尾部空 token 被 Java `split(" ")` 吃掉 ⇒ 仍只有 1 个 token ⇒ 成功
+        assert_eq!(
+            dispatch("setSingleVehicleRoute",
+                     &serde_json::json!({"vehicleId": "v", "route": "2 "}), &mut sim).expect("认领"),
+            "设置车辆路径成功");
+        // 工单验收 3：单元素路线（`"4"`）⇒ 成功且 `route_map` 为空
+        assert_eq!(
+            dispatch("setSingleVehicleRoute",
+                     &serde_json::json!({"vehicleId": "v", "route": "4"}), &mut sim).expect("认领"),
+            "设置车辆路径成功");
+        assert!(sim.vehicles["v"].route_map.is_empty(), "单元素路线 ⇒ route_map 为空");
+        // 不存在的车（计划合法）⇒ 失败串
+        assert_eq!(
+            dispatch("setSingleVehicleRoute",
+                     &serde_json::json!({"vehicleId": "NO_SUCH", "route": "1 2"}), &mut sim).expect("认领"),
+            "设置车辆路径失败：车辆NO_SUCH不在路网中");
+    }
+
+    /// Falsify ③：**不校验边是否存在** —— `"9 4"` 成功进表，但不命中当前边 ⇒ 路径与
+    /// `routeEdgeId` 都不变（spike §Q7(b) 实测）。
+    #[test]
+    fn set_single_vehicle_route_accepts_unknown_edges_without_effect() {
+        let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
+        put_vehicle(&mut sim, "v", 1, 1, 10.0);
+        assert_eq!(
+            dispatch("setSingleVehicleRoute",
+                     &serde_json::json!({"vehicleId": "v", "route": "9 4"}), &mut sim).expect("认领"),
+            "设置车辆路径成功");
+        assert_eq!(sim.vehicles["v"].route_map, BTreeMap::from([(9, 4)]), "边号照抄进表");
+        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "未命中当前边 ⇒ 路径不变");
+        assert_eq!(attr_i(&sim, "v", "routeEdgeId"), 4, "未命中 ⇒ 仍是行程终点边");
+    }
+
+    /// 验收 2：**提前登记语义** —— 计划 `"3 4"` 在 edge1 上不生效（`route` 不变），
+    /// 驶入 edge3 后才变成 `[4]`；跨过无 key 的 edge2 时 `routeEdgeId` 已是 −1（spike §Q7(a)）。
+    #[test]
+    fn route_plan_fires_only_after_entering_the_planned_edge() {
+        let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
+        let mut v = put_vehicle(&mut sim, "v", 1, 1, 0.0);
+        v.route = vec![2, 3, 4];
+        sim.vehicles.insert("v".to_string(), v);
+        assert_eq!(
+            dispatch("setSingleVehicleRoute",
+                     &serde_json::json!({"vehicleId": "v", "route": "3 4"}), &mut sim).expect("认领"),
+            "设置车辆路径成功");
+        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "尚未走到计划里的边 ⇒ 路径不变");
+        assert_eq!(attr_i(&sim, "v", "routeEdgeId"), 4);
+
+        let mut on_edge3: Option<(Vec<i32>, i64, i64)> = None;
+        let mut on_edge2: Option<i64> = None;
+        for _ in 0..400 {
+            sim.step();
+            let Some(cur) = sim.vehicles.get("v") else { break };
+            match cur.edge {
+                2 if on_edge2.is_none() => on_edge2 = Some(attr_i(&sim, "v", "routeEdgeId")),
+                3 if on_edge3.is_none() => {
+                    on_edge3 = Some((cur.route.clone(), attr_i(&sim, "v", "routeEdgeId"),
+                                     attr_i(&sim, "v", "nextEdgeId")));
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(on_edge2, Some(-1), "edge2 不在计划里 ⇒ routeEdgeId = −1（实测同）");
+        assert_eq!(
+            on_edge3,
+            Some((vec![4], 4, 4)),
+            "驶入 edge3（计划命中）后才重算成 [4]，routeEdgeId/nextEdgeId 均为 4");
+    }
+
+    /// 验收 3/4：批量语义 —— 空列表成功、长度不等（**无「或为空」**）、元素类型、部分失败不回滚。
+    #[test]
+    fn set_multiple_vehicles_route_batch_semantics() {
+        let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
+        put_vehicle(&mut sim, "a", 1, 1, 10.0);
+        put_vehicle(&mut sim, "b", 1, 1, 30.0);
+        // 空列表 ⇒ 成功（spike §Q7 修订：route 的空列表不算错）
+        assert_eq!(
+            dispatch("setMultipleVehiclesRoute",
+                     &serde_json::json!({"vehicleIdList": [], "routeList": []}), &mut sim).expect("认领"),
+            "设置车辆路径成功");
+        // 全合法 ⇒ 两车 route_map 均写入并各按自身当前边重算
+        assert_eq!(
+            dispatch("setMultipleVehiclesRoute",
+                     &serde_json::json!({"vehicleIdList": ["a", "b"], "routeList": ["1 2", "1 2"]}),
+                     &mut sim).expect("认领"),
+            "设置车辆路径成功");
+        assert_eq!(sim.vehicles["a"].route_map, BTreeMap::from([(1, 2)]));
+        assert_eq!(sim.vehicles["b"].route_map, BTreeMap::from([(1, 2)]));
+        assert_eq!(sim.vehicles["a"].route, vec![2, 3, 4], "命中 edge1 ⇒ 2 之后接自然续行");
+        assert_eq!(attr_i(&sim, "a", "routeEdgeId"), 2);
+        // 长度不等：串里**没有**「或为空」（与 speed/accel 不同）
+        assert_eq!(
+            dispatch("setMultipleVehiclesRoute",
+                     &serde_json::json!({"vehicleIdList": ["a"], "routeList": ["1 2", "2 3"]}),
+                     &mut sim).expect("认领"),
+            "设置车辆路径失败：车辆ID列表和路线列表长度不一致");
+        assert_eq!(
+            dispatch("setMultipleVehiclesRoute",
+                     &serde_json::json!({"vehicleIdList": ["a"], "routeList": "1 2"}),
+                     &mut sim).expect("认领"),
+            "设置车辆路径失败：routeList不是列表类型");
+        assert_eq!(
+            dispatch("setMultipleVehiclesRoute",
+                     &serde_json::json!({"vehicleIdList": ["a"], "routeList": [1, 2]}),
+                     &mut sim).expect("认领"),
+            "设置车辆路径失败：routeList中包含非字符串类型");
+        assert_eq!(
+            dispatch("setMultipleVehiclesRoute",
+                     &serde_json::json!({"vehicleIdList": "a", "routeList": []}), &mut sim).expect("认领"),
+            "设置车辆路径失败：vehicleIdList不是列表类型");
+        // 部分失败不回滚：坏 id 只列进错误串，合法车照常写入
+        assert_eq!(
+            dispatch("setMultipleVehiclesRoute",
+                     &serde_json::json!({"vehicleIdList": ["a", "NOPE"], "routeList": ["1 3", "1 2"]}),
+                     &mut sim).expect("认领"),
+            "设置车辆路径失败：车辆[NOPE]不在路网中");
+        assert_eq!(sim.vehicles["a"].route_map, BTreeMap::from([(1, 3)]), "部分失败不回滚");
     }
 }

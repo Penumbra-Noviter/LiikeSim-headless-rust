@@ -10,7 +10,7 @@
 //!   横向 5 次多项式轨迹（换道期同时占用两条车道）
 //! - 节点合流 = 「按到达顺序排序 + 额外间距 5 m」的 zipper 规则（`VehicleFollower.zipperMergeVehicles`）
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::geom::lane_center_offset;
 use crate::network::{pos_within_road, LaneInfo, Network, Road, VehicleType};
@@ -249,6 +249,16 @@ pub struct Vehicle {
     /// 路径覆盖计划 `{边 → 该边上的目标边}`（`setSingleVehicleRoute` 的 `routeMap`）。
     /// 默认空 = 不覆盖，随车辆移除/`reset()` 消失。
     pub route_map: BTreeMap<i32, i32>,
+    /// `routeEdgeId` 的**字段化状态**（原版 `VehicleDto.routeEdgeId` 是这个可变字段，不是纯函数）。
+    ///
+    /// 原版只有两处改写它：路径命令命中**当前边**时（`routeMap.get(currentEdgeId)`），以及每次
+    /// 驶入新边时（`VehicleManagement.planVehicleNextRouteWhenRunning`：命中 → `routeMap[新边]`，
+    /// **未命中 → −1**，见 `spike-orig-online.md` §Q7(a) 实测 edge3/edge4 均为 −1）。
+    ///
+    /// 因此它**不能**由 `route_map` + `route` 纯函数推出来：跨到无 key 的边时 `route` 里仍带着
+    /// 自然续行（原版车辆照常继续行驶，实测 edge3 `nextEdgeId=4` 而 `routeEdgeId=−1`）。
+    /// `None` = 从未被路径计划改写 ⇒ 属性口径沿用既有实现（`route.last()`，自然车 = 行程终点边）。
+    pub route_edge: Option<i32>,
     /// 冻结为原地静止障碍（`moveSingleVehicle` / `moveMultipleVehicles` 的 `moved`）。
     ///
     /// **永不复位**（原版 `setMoved(true)` 只在 `moveVehicleToXY` 出现，无任何清除点）：
@@ -1283,6 +1293,7 @@ impl Simulator {
             inject_next_speed: None,
             final_target_lane: None,
             route_map: BTreeMap::new(),
+            route_edge: None,
             frozen: false,
         });
         // 本步出发增量 + 「曾出现」统计出生即建（原版 `departVehicle` / `allVehicleMap` 同点）
@@ -1401,6 +1412,118 @@ impl Simulator {
             }
         }
         route
+    }
+
+    // ------------------------------------------------- 路径计划（T-106 / 共识 §4.4）
+    //
+    // 源码依据：原版 `VehicleManagement.planVehicleNextRouteWhenRunning` 在**每次驶入新边**时用
+    // `routeMap: HashMap<边, 目标边>` 重算下一跳，并把结果写进 `VehicleDto.routeEdgeId` 字段；
+    // `ChangeVehicleState.setSingleVehicleRoute` 只写 `routeMap`，不直接改路径。
+    // 实测细节（`spike-orig-online.md` §Q7，权威）：`n<2` token 完全 no-op、不校验边存在性、
+    // 跨到 map 无 key 的边 ⇒ `routeEdgeId = −1` 而车辆**照常继续行驶**。
+
+    /// 连接器表上 `from → to` 的**最少跳**路径（不含 `from`、含 `to`；`from == to` ⇒ 空）。
+    /// 不可达 → `None`（不 panic）。
+    ///
+    /// 确定性：分层 BFS，层内与后继都按**边号升序**展开，首个到达者胜出 ⇒ 与 `HashMap`/插入序无关、
+    /// **零 RNG**。原版 `searchRoute` 每层 `Collections.shuffle`（原版此处本身不确定），本实现取
+    /// 「最少跳 + 同层边号最小」是项目 sd=0 方向的既有取舍（工单 §4 #1 已登记为偏差）。
+    ///
+    /// 边号**存在性不校验**：连接器表写什么就走什么（原版同，`"9 4"` 也成功）。
+    pub fn route_between(&self, from: i32, to: i32) -> Option<Vec<i32>> {
+        if from == to {
+            return Some(Vec::new());
+        }
+        // 邻接表：一边一行、后继升序（`BTreeSet`）⇒ 同层展开天然有序
+        let mut succ: BTreeMap<i32, BTreeSet<i32>> = BTreeMap::new();
+        for c in &self.net.connectors {
+            succ.entry(c.from_edge).or_default().insert(c.to_edge);
+        }
+        let mut prev: BTreeMap<i32, i32> = BTreeMap::new();
+        let mut seen: BTreeSet<i32> = BTreeSet::from([from]);
+        let mut layer: Vec<i32> = vec![from];
+        while !layer.is_empty() {
+            let mut next: Vec<i32> = Vec::new();
+            for e in &layer {
+                let Some(list) = succ.get(e) else { continue };
+                for &n in list {
+                    if n == to {
+                        // 回溯：`to ← 上一层 ← … ← from`，去掉 `from` 后返回
+                        let mut path = vec![to];
+                        let mut cur = *e;
+                        loop {
+                            path.push(cur);
+                            if cur == from {
+                                break;
+                            }
+                            match prev.get(&cur) {
+                                Some(&p) => cur = p,
+                                None => return None,
+                            }
+                        }
+                        path.reverse();
+                        path.remove(0);
+                        return Some(path);
+                    }
+                    if seen.insert(n) {
+                        prev.insert(n, *e);
+                        next.push(n);
+                    }
+                }
+            }
+            next.sort_unstable();
+            layer = next;
+        }
+        None
+    }
+
+    /// 把路径计划从 `from` 边**展开**成剩余路段序列（原版 `planVehicleNextRouteWhenRunning` 的重算）：
+    /// 逐段 `route_between(cur, routeMap[cur])` 拼接，计划用尽后用**既有自然链** `route_for` 续行。
+    ///
+    /// 用 `route_for` 续行是实测要求而不是便利：spike §Q7(a) 的 step141 记录里，车跨到计划没有 key
+    /// 的 edge3 后 `routeEdgeId` 已是 −1，**但仍驶入 edge4**（原版靠连接器/routeRate 自行续行）。
+    /// 若在这里把 `route` 清空，车会在 edge3 末端提前消失，与该记录矛盾。
+    ///
+    /// `routeMap` 无 `from` 键、或任一段不可达 ⇒ `None`（调用方回落既有链，不静默清空 —— 工单 §4 #2）。
+    /// 自环（`{2:2}`）与环状计划由 `map.len()` 轮数上限 + `next != cur` 判定兜住，不会死循环。
+    fn plan_route(&self, from: i32, map: &BTreeMap<i32, i32>) -> Option<Vec<i32>> {
+        let mut target = *map.get(&from)?;
+        let mut route: Vec<i32> = Vec::new();
+        let mut cur = from;
+        for _ in 0..map.len() {
+            let seg = self.route_between(cur, target)?;
+            route.extend_from_slice(&seg);
+            cur = target;
+            match map.get(&cur) {
+                Some(&next) if next != cur => target = next,
+                _ => break,
+            }
+        }
+        route.extend_from_slice(&self.route_for(cur));
+        Some(route)    }
+
+    /// 路径命令的**即时重算**（`setSingleVehicleRoute` 写完 `route_map` 后调用）。
+    ///
+    /// 三条语义（共识 §4.4 + spike §Q7(b)）：
+    /// 1. `route_map` **未命中当前边** ⇒ 完全不动（计划只登记未来转向：实测在 edge1 设 `"2 3"` 后
+    ///    当场 `routeEdgeId` 仍是 4）；
+    /// 2. 命中 ⇒ `route_edge = routeMap[当前边]`，`route` = 计划展开（命中即写字段，即使目标边不可达
+    ///    —— 那时 `route` 保持现状，见 `plan_route`）；
+    /// 3. 不存在的车 ⇒ 静默返回（命令层已先判存在性并报错）。
+    pub fn refresh_route(&mut self, id: &str) {
+        let Some(v) = self.vehicles.get(id) else { return };
+        if v.route_map.is_empty() {
+            return;
+        }
+        let edge = v.edge;
+        let Some(target) = v.route_map.get(&edge).copied() else { return };
+        let planned = self.plan_route(edge, &v.route_map);
+        if let Some(v) = self.vehicles.get_mut(id) {
+            v.route_edge = Some(target);
+            if let Some(route) = planned {
+                v.route = route;
+            }
+        }
     }
 
     // ------------------------------------------------------------ 车道与合流
@@ -2007,6 +2130,18 @@ impl Simulator {
             if !route.is_empty() {
                 route.remove(0);
             }
+            // 跨进新边 ⇒ 路径计划此时生效（原版 `planVehicleNextRouteWhenRunning` 的唯一触发点）：
+            // 命中 `routeMap[新边]` ⇒ `route_edge` = 该目标边且 `route` 换成计划展开；未命中 ⇒
+            // `route_edge = −1`（spike §Q7(a) 的 edge3/edge4），`route` 保持现状（自然续行照旧，
+            // 车不得因计划用尽而提前消失）。
+            // **闸门**：`route_map` 为空 ⇒ 整段不进入（默认构建零行为，G1 逐字节护栏）。
+            let mut route_edge = v.route_edge;
+            if !v.route_map.is_empty() {
+                route_edge = Some(v.route_map.get(&to_edge).copied().unwrap_or(-1));
+                if let Some(planned) = self.plan_route(to_edge, &v.route_map) {
+                    route = planned;
+                }
+            }
             let progress = d - remaining;
             let mut landed = false;
             {
@@ -2028,6 +2163,7 @@ impl Simulator {
                     veh.lane = to_lane;
                     veh.pos = progress - conn_len;
                     veh.route = route;
+                    veh.route_edge = route_edge;
                 } else {
                     // 一步走完整个连接器
                     veh.edge = to_edge;
@@ -2035,6 +2171,7 @@ impl Simulator {
                     veh.pos = progress - conn_len;
                     veh.conn = None;
                     veh.route = route;
+                    veh.route_edge = route_edge;
                     veh.edge_enter_time = self.time;
                     landed = true;
                 }
@@ -3808,6 +3945,7 @@ mod tests {
             inject_next_speed: None,
             final_target_lane: None,
             route_map: BTreeMap::new(),
+            route_edge: None,
             frozen: false,
         };
         sim.vehicles.insert(id.to_string(), v);
@@ -3966,6 +4104,197 @@ mod tests {
         assert_eq!(v.lane, 2, "已到位 ⇒ 不换道（即使 lane2 无法直达下一路段）");
         assert!(v.change.is_none());
         assert!(!v.willing, "原版该分支置 willing=false（覆盖掉进入本步前的意愿）");
+    }
+
+    // ============ T-106 路径 2 条 + `route_map` + 确定性 BFS `refresh_route` ============
+    //
+    // 期望值来源：`spike-orig-online.md` §Q7（权威实测：`4 → 3 → −1` 序列、`n<2` token 为 no-op、
+    // 不校验边存在性）+ 工单 §6 验收条。断言只落在公共接口（`route_between` / `refresh_route` /
+    // `step()` 后的车辆状态），不碰私有实现表达式。
+
+    /// 加一条连接器（边 → 边，单车道直达）。
+    fn link(net: &mut Network, from: i32, to: i32, len: f64) {
+        net.connectors.push(Connector {
+            from_edge: from,
+            from_lane: 1,
+            to_edge: to,
+            to_lane: 1,
+            node_id: from,
+            speed: 20.0,
+            length: len,
+        });
+    }
+
+    /// 验收 5：`route_between` 取**最少跳**；同跳数取边号最小的中间边；两次调用结果相同。
+    #[test]
+    fn route_between_prefers_fewest_hops_and_is_deterministic() {
+        // (a) 一条直达 + 一条两跳 ⇒ 取直达
+        let mut net = Network::default();
+        for e in [1, 2, 9] {
+            net.roads.insert(e, straight_road_t102(e, 50.0, 1));
+        }
+        link(&mut net, 1, 9, 1.0);
+        link(&mut net, 1, 2, 1.0);
+        link(&mut net, 2, 9, 1.0);
+        let sim = Simulator::new(net, 0.1);
+        assert_eq!(sim.route_between(1, 9), Some(vec![9]), "直达（1 跳）优先于两跳");
+
+        // (b) 两条同等跳数的路径（经 2 / 经 3）⇒ 取边号最小的中间边
+        let mut net = Network::default();
+        for e in [1, 2, 3, 9] {
+            net.roads.insert(e, straight_road_t102(e, 50.0, 1));
+        }
+        link(&mut net, 1, 3, 1.0);
+        link(&mut net, 3, 9, 1.0);
+        link(&mut net, 1, 2, 1.0);
+        link(&mut net, 2, 9, 1.0);
+        let sim = Simulator::new(net, 0.1);
+        assert_eq!(sim.route_between(1, 9), Some(vec![2, 9]), "同跳数取边号最小的中间边（2 < 3）");
+        assert_eq!(
+            sim.route_between(1, 9),
+            sim.route_between(1, 9),
+            "同一 (from, to) 两次调用必须逐位相同（零 RNG）"
+        );
+        // 逆向不可达
+        assert_eq!(sim.route_between(9, 1), None);
+        // from == to ⇒ 空路径（不含 from、含 to）
+        assert_eq!(sim.route_between(2, 2), Some(Vec::new()));
+    }
+
+    /// 验收 5（Falsify）：空连接器表 / 目标边不在表上 / 自环 ⇒ 一律不 panic。
+    #[test]
+    fn route_between_handles_degenerate_nets_without_panic() {
+        // 连接器表全空
+        let mut net = Network::default();
+        net.roads.insert(1, straight_road_t102(1, 50.0, 1));
+        net.roads.insert(2, straight_road_t102(2, 50.0, 1));
+        let sim = Simulator::new(net, 0.1);
+        assert_eq!(sim.route_between(1, 2), None, "空连接器表 ⇒ 不可达");
+        assert_eq!(sim.route_between(1, 99), None);
+
+        // 自环 + 目标边号不存在（不校验存在性：连接器上写什么就走什么）
+        let mut net = Network::default();
+        net.roads.insert(1, straight_road_t102(1, 50.0, 1));
+        net.roads.insert(2, straight_road_t102(2, 50.0, 1));
+        link(&mut net, 1, 1, 1.0);
+        link(&mut net, 1, 2, 1.0);
+        link(&mut net, 2, 99, 1.0);
+        let sim = Simulator::new(net, 0.1);
+        assert_eq!(sim.route_between(1, 2), Some(vec![2]), "自环不得让 BFS 死循环");
+        assert_eq!(sim.route_between(1, 99), Some(vec![2, 99]), "边号不存在也照连接器表走");
+        assert_eq!(sim.route_between(1, 7), None, "表上不存在的目标 ⇒ 不可达");
+    }
+
+    /// 验收 1/2 + Falsify ④ 的前半：`refresh_route` 只在**命中当前边**时重算。
+    #[test]
+    fn refresh_route_applies_only_when_plan_hits_current_edge() {
+        let mut net = Network::default();
+        for e in [1, 2, 3, 4] {
+            net.roads.insert(e, straight_road_t102(e, 50.0, 1));
+        }
+        for e in 1..=3 {
+            link(&mut net, e, e + 1, 1.0);
+        }
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "v", 1, 1, 10.0);
+        sim.vehicles.get_mut("v").expect("车在网").route = vec![2, 3, 4];
+
+        // (a) 计划 {3:4}：当前边 1 未命中 ⇒ route 完全不动、`route_edge` 保持未改写
+        sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(3, 4)]);
+        sim.refresh_route("v");
+        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "未命中当前边 ⇒ 保持现状");
+        assert_eq!(sim.vehicles["v"].route_edge, None, "未命中 ⇒ 字段未被改写");
+
+        // (b) 计划 {1:2}：命中 ⇒ route = BFS(1,2) + 目标边的自然续行（{2,3,4} 里 2 之后是 3、4）
+        sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(1, 2)]);
+        sim.refresh_route("v");
+        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "命中 ⇒ 取计划目标并接自然续行");
+        assert_eq!(sim.vehicles["v"].route_edge, Some(2), "命中 ⇒ 字段 = 计划目标边");
+
+        // (c) 计划 {1:2, 2:3, 3:4}："1 2 3 4" ⇒ 展开整条计划链（工单验收 1 的锚）
+        sim.vehicles.get_mut("v").expect("车在网").route_map =
+            BTreeMap::from([(1, 2), (2, 3), (3, 4)]);
+        sim.refresh_route("v");
+        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4]);
+        assert_eq!(sim.vehicles["v"].route_edge, Some(2));
+
+        // (d) 目标不可达（边号 9 无连接器）：不静默清空 —— route 回落既有自然链
+        sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(1, 9)]);
+        sim.refresh_route("v");
+        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "不可达 ⇒ 回落 natural chain，不清空");
+        assert_eq!(sim.vehicles["v"].route_edge, Some(9), "命中即写字段（可诊断）");
+
+        // 不存在的车 ⇒ 静默返回（不 panic）
+        sim.refresh_route("NOPE");
+    }
+
+    /// 验收 2 + Falsify ④：跨边处的三态 `4 → 3 → −1`，且计划用尽后车**照常继续行驶**
+    /// （spike §Q7(a) 的 step141 记录：edge4 上 `routeEdgeId=-1` 而 `nextEdgeId=-1`）。
+    #[test]
+    fn route_plan_takes_effect_on_edge_entry_and_survives_plan_exhaustion() {
+        let mut net = Network::default();
+        // 边短、连接器短 ⇒ 几十步内跨完 3 条边
+        for e in [1, 2, 3, 4] {
+            net.roads.insert(e, straight_road_t102(e, 12.0, 1));
+        }
+        for e in 1..=3 {
+            link(&mut net, e, e + 1, 1.0);
+        }
+        net.edge_order = vec![1, 2, 3, 4];
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "v", 1, 1, 0.0);
+        {
+            let v = sim.vehicles.get_mut("v").expect("车在网");
+            v.route = vec![2, 3, 4];
+            v.speed = 20.0;
+            v.last_speed = 20.0;
+        }
+        // 命令前：自然车三态 = (edge 1, routeEdgeId 4, nextEdgeId 2)
+        sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(2, 3)]);
+        sim.refresh_route("v");
+        assert_eq!(sim.vehicles["v"].route_edge, None, "计划未命中 edge1 ⇒ 字段仍未被改写");
+
+        let mut seen: Vec<(i32, Option<i32>, i32)> = Vec::new();
+        for _ in 0..400 {
+            sim.step();
+            let Some(v) = sim.vehicles.get("v") else { break };
+            let next = v.route.first().copied().unwrap_or(-1);
+            seen.push((v.edge, v.route_edge, next));
+        }
+        // 每个边上的第一帧
+        let first_on = |e: i32| seen.iter().find(|(edge, _, _)| *edge == e).copied();
+        assert_eq!(first_on(2), Some((2, Some(3), 3)), "跨到 edge2：计划生效 ⇒ 3");
+        assert_eq!(first_on(3), Some((3, Some(-1), 4)), "edge3 无 key ⇒ −1，但仍朝 4 继续");
+        assert_eq!(first_on(4), Some((4, Some(-1), -1)), "edge4：−1，无下一跳");
+        assert!(
+            !sim.vehicles.contains_key("v"),
+            "计划用尽后车走完自然链才驶出路网（不得在 edge3 提前消失）"
+        );
+        assert_eq!(sim.arrived_tick, vec!["v".to_string()], "驶离记录走既有通道");
+    }
+
+    /// Falsify ③：目标边号不存在（`"9 4"`）⇒ 计划永不命中，路线与字段都不变。
+    #[test]
+    fn plan_with_unknown_edges_never_fires() {
+        let mut net = Network::default();
+        for e in [1, 2] {
+            net.roads.insert(e, straight_road_t102(e, 12.0, 1));
+        }
+        link(&mut net, 1, 2, 1.0);
+        net.edge_order = vec![1, 2];
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "v", 1, 1, 0.0);
+        sim.vehicles.get_mut("v").expect("车在网").route = vec![2];
+        sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(9, 4)]);
+        sim.refresh_route("v");
+        assert_eq!(sim.vehicles["v"].route, vec![2], "命中不了当前边 ⇒ 不动");
+        for _ in 0..200 {
+            if !sim.vehicles.contains_key("v") {
+                break;
+            }
+            sim.step();
+        }
+        assert_eq!(sim.arrived_tick, vec!["v".to_string()], "边号不存在不影响自然行驶");
     }
 
     /// Falsify ③：目标在左侧但左向实线禁换 ⇒ 保持强制意愿但**不换**，
