@@ -4,3 +4,4 @@ pub mod geom;
 pub mod network;
 pub mod server;
 pub mod sim;
+pub mod vehicle_api;
