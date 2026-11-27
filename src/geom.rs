@@ -472,11 +472,11 @@ mod tests {
     }
 
     /// 真实路网抽样（**默认跳过**）：几何模块是路网适配器，合成 fixture 只编码了我们对格式
-    /// 的想象，必须再用真实样本证伪一次。设 `LS_GEOM_NET=<路网.xml>` 时执行：
+    /// 的想象，必须再用真实样本证伪一次。设 `GEOM_REAL_NET=<路网.xml>` 时执行（非仿真开关，故不用 `LS_` 前缀）：
     /// 每条路每条车道的里程中点必须反解回**同一条**路段车道（自身一致性）。
     #[test]
     fn real_network_lane_midpoints_project_back_to_themselves() {
-        let Ok(path) = std::env::var("LS_GEOM_NET") else { return };
+        let Ok(path) = std::env::var("GEOM_REAL_NET") else { return };
         let net = crate::network::load_network(std::path::Path::new(&path)).expect("路网可解析");
         let mut checked = 0;
         let mut edges: Vec<i32> = net.roads.keys().copied().collect();
