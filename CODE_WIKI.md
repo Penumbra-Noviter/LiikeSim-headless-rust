@@ -26,11 +26,15 @@
 
 ```text
 src/
-  network.rs   路网 XML 解析（base64、车道属性/实线区间/加速车道、连接器长度、车型、需求）
-  sim.rs       仿真内核（Krauss、逐秒泊松需求、LC2013、zipper 合流、VSL 共享开关、BSM）
-  server.rs    socket 兼容层（协议分派与响应写帧）
-  main.rs      CLI（serve / diag）
-  lib.rs       库入口，只做 `pub mod` 声明
+  network.rs     路网 XML 解析（base64、车道属性/实线区间/加速车道、连接器长度、车型、需求）
+  geom.rs        纯几何（无仿真状态）：车道横向偏移、XY → (edge,lane,pos) 反解、连接器反解、
+                 车道边界垂距、前推路径点、Java 浮点/列表文本格式化
+  sim.rs         仿真内核（Krauss、逐秒泊松需求、LC2013、zipper 合流、VSL 共享开关、BSM）
+  vehicle_api.rs M1 车辆实体族 23 条命令装配（参数解析 → Simulator 调用 → 响应串）
+                 + 22 属性单一装配 `vehicle_attrs`；协议侧只经 `dispatch` 一个入口
+  server.rs      socket 兼容层（13 条既有命令的分派、响应写帧、`vehicle_api::dispatch` 兜底前的一次尝试）
+  main.rs        CLI（serve / diag）
+  lib.rs         库入口，只做 `pub mod` 声明
   bin/
     parse_diag.rs  路网解析诊断（打印 road/connector/carInput 摘要）
     sim_diag.rs    车辆数增长曲线
@@ -48,12 +52,14 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/bin/parse_diag.rs` | 37 |
 | `src/bin/sim_diag.rs` | 23 |
 | `src/bin/traj_diag.rs` | 57 |
-| `src/lib.rs` | 5 |
-| `src/main.rs` | 67 |
+| `src/geom.rs` | 817 |
+| `src/lib.rs` | 7 |
+| `src/main.rs` | 69 |
 | `src/network.rs` | 640 |
-| `src/server.rs` | 324 |
-| `src/sim.rs` | 3122 |
-| **合计** | **4275** |
+| `src/server.rs` | 310 |
+| `src/sim.rs` | 4451 |
+| `src/vehicle_api.rs` | 3021 |
+| **合计** | **9432** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -61,29 +67,110 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | 模块 | 只做 | 不做 |
 |---|---|---|
 | `network.rs` | XML → `Network`/`Road`/`LaneInfo`/`Connector`/`CarInput` 数据类 | 不做任何仿真推进 |
-| `sim.rs` | 单步物理推进、LC2013、zipper、VSL 开关、BSM 生成、需求投放 | 不做 socket I/O、不解析 XML |
-| `server.rs` | 请求分派、响应序列化与写帧 | 不改仿真状态语义（只调 `Simulator` 公有方法） |
+| `geom.rs` | 无状态几何：反解、边界垂距、前推点、浮点/列表文本格式化 | 不读仿真状态、不掷骰、不写任何字段 |
+| `sim.rs` | 单步物理推进、LC2013、zipper、VSL 开关、BSM 生成、需求投放、M1 新增状态字段 | 不做 socket I/O、不解析 XML、不拼协议响应串 |
+| `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、22 属性装配、`dispatch` 唯一入口 | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数） |
+| `server.rs` | 既有 13 条命令的请求分派、响应序列化与写帧；`vehicle_api::dispatch` 返回 `None` 时的兜底 | 不含 M1 命令逻辑（新增能力一律在 `vehicle_api` 加 arm） |
 | `main.rs` | CLI 参数解析、起服务或跑诊断 | 不含业务逻辑 |
 
-依赖方向单向：`main → server → sim → network`。**`network.rs` 不依赖其余任何模块**。
+依赖方向单向：`main → server → {vehicle_api, sim} → geom → network`。
+`network.rs` 与 `geom.rs` **不依赖任何上层模块**（`geom` 只依赖 `network` 的类型）；
+`vehicle_api` 不反被 `sim` 依赖（方向永远是"协议层调内核"）。
 
 ---
 
 ## 2. 已实现的 socket 接口
 
+**共 36 条 = 13 条既有 + 23 条 M1 车辆实体族**（M1 于 2026-11-27 交付，批次总结见 `DEV_LOG.md`）。
+协议为 TCP **单行 JSON**：`{"clientRequestFunction": ..., "clientRequestParameter": {...}}\n`。
+
+### 2.1 既有 13 条（`src/server.rs`）
+
 `start`、`simulationStep`、`simulationRestart`、`getSimulationTime`、`getSimulationSpeed`、
 `setRsuSpeedLimit`、`getRsuReceivedBsms`、`getAllVehiclesInfo`、`getSingleVehicleInfo`、
 `getVehicleCount`、`getVehicleIdList`、`getEdgeIdList`、`getSingleEdgeInfo`
 
-协议为 TCP **单行 JSON**：`{"clientRequestFunction": ..., "clientRequestParameter": {...}}\n`。
+### 2.2 M1 新增 23 条（`src/vehicle_api.rs::dispatch`，唯一入口）
 
-**协议能力边界（已抽干）**：`getAllVehiclesInfo` 可取的属性就是原版
-`VehicleValueRetrieval.getSingleVehicleInfo` 那一个大 switch 的全部：
-`speed / lastSpeed / acceleration / isTransfer / edgeId / laneId / position / lateralOffset /
-x,y,z / angle / routeEdgeId / nextEdgeId / targetLaneIdList / distance / length / width /
-maxSpeed / maxAccel / maxDecel / vehicleType`（共 21 个）。
-**没有 `gap2pred`、`havePredVehicle`、`predVehicle`、`transferPosRe`** —— 靠协议反推跟驰前车是徒劳的，
-需要这类量只能走插桩（`tools/shadow/`）。
+**写入 10 条**：`setSingleVehicleSpeed`、`setMultipleVehiclesSpeed`、
+`setSingleVehicleAcceleration`、`setMultipleVehiclesAcceleration`、
+`setSingleVehicleMaxSpeed`、`setMultipleVehiclesMaxSpeed`、
+`setSingleVehicleRoute`、`setMultipleVehiclesRoute`、
+`setSingleVehicleTargetLane`、`setMultipleVehiclesTargetLane`
+
+**读取 8 条**：`getMultipleVehiclesInfo`、`getDepartedVehicleIdList`、`getArrivedVehicleIdList`、
+`getAllVehiclesStatistics`、`getSingleVehicleDistanceToLaneLeft`、
+`getSingleVehicleDistanceToLaneRight`、`getSingleVehicleDistanceToLaneCenter`、
+`getSingleVehicleForwardPathPoints`
+
+**增删摆位 5 条**：`addVehicle`、`addVehicleXY`、`moveSingleVehicle`、`moveMultipleVehicles`、
+`removeVehicle`
+
+逐条的参数、语义与**成功串/失败串原文**以 `.scratch/parity-m1/CONSENSUS.md` §1 为规格、
+以原版在线实测（`tools/orig_cmd_probe.py` 的黄金响应 + `tools/m1_parity_diff.py` 的逐字段 diff）为仲裁；
+协议冒烟 `tools/proto_smoke.py` 逐字断言这 23 条 + 5 条负例（35 项断言全绿）。
+`dispatch` 返回 `None` = 不认领，交回 `server.rs` 的既有分支（最终落 `请求失败：未实现 <func>`）。
+
+### 2.3 属性白名单：**22 项**（三处读取共用同一装配函数）
+
+`speed` `lastSpeed` `acceleration` `isTransfer` `edgeId` `laneId` `position` `lateralOffset`
+`xCoordinate` `yCoordinate` `zCoordinate` `angle` `routeEdgeId` `nextEdgeId` `targetLaneIdList`
+`distance` `length` `width` `maxSpeed` `maxAccel` `maxDecel` `vehicleType`
+
+`getAllVehiclesInfo` / `getSingleVehicleInfo`（既有）+ `getMultipleVehiclesInfo`（M1 新增）三处
+共用 `vehicle_api::vehicle_attrs`，**属性值只有一种答案**；差异只在「未知属性键」的处理
+（既有命令静默忽略、新命令报错，见 §2.4 末行）。
+
+> **纠错（2026-11-27，带计数证据）**：本文件 2026-11-26 版曾写「`getAllVehiclesInfo` 可取的属性
+> 就是原版 switch 的全部（共 21 个）**已完整覆盖**」——**该断言不成立**。M1 前的 `src/server.rs`
+> 实测 `Select-String -Path src\server.rs -Pattern 'wants\("' | Measure-Object` = **14**（`getAllVehiclesInfo`）、
+> `getSingleVehicleInfo` 那条路径只发 **12** 个（复核记录见 `.scratch/parity-m1/CONSENSUS.md` 附录 A）；
+> 原版 `VehicleValueRetrieval.getSingleVehicleInfo` 的 switch 白名单是 **22** 个 case
+> （`research-protocol-semantics.md` §2.11 逐 case 抄录），本文件旧版把它记成 21 也是漏计。
+> **现状**：M1 把三处收敛到单一装配函数后为 **22 项白名单**，其中
+> **4 个统计属性（`edgeTravelTime` / `edgeEntranceTime` / `edgeAverageSpeed` / `edgeAverageAcceleration`）
+> 只属 `getAllVehiclesStatistics`，与 22 项两套不混用**——向 `getMultipleVehiclesInfo` 请求统计属性
+> 会报 `未知车辆参数请求: {a}`，向 `getAllVehiclesStatistics` 请求 22 项之一会报
+> `未知车辆统计参数请求: {a}`。
+> **仍然没有** `gap2pred`、`havePredVehicle`、`predVehicle`、`transferPosRe` —— 靠协议反推跟驰前车是徒劳的，
+> 需要这类量只能走插桩（`tools/shadow/`）。
+
+### 2.4 四类返回形态（**不可混用**）
+
+| 形态 | 命令 | 样例 |
+|---|---|---|
+| **中文成功串** | 写入 10 条 + 增删摆位 5 条 | `设置车辆速度成功` / `添加车辆成功`；失败一律 `前缀：内层消息` |
+| **JSON** | `getAllVehiclesInfo`、`getSingleVehicleInfo`、`getMultipleVehiclesInfo`、`getAllVehiclesStatistics` | `{"1_0_1": {"speed": 17.37, "isTransfer": 0, …}}`；数值全部 4 位四舍五入 |
+| **Java List 文本** | `getDepartedVehicleIdList`、`getArrivedVehicleIdList`、`getSingleVehicleForwardPathPoints` | `[1_0_1, 5_1_1]`（逗号 + 空格、**无引号**）、空 `[]`；嵌套 `[[x, y, z], …]` |
+| **Float 文本** | `getSingleVehicleDistanceToLane{Left,Right,Center}` | `1.75` / `0.0` / `-1.0`（整数值带 `.0`） |
+
+要点：**Java List 文本必须让 `json.loads` 失败**（训练程序用 `strip("[]").split(",")` 解析，
+发 JSON 字符串数组会把引号当成 id 的一部分）；`isTransfer` 是 **Integer `0`/`1`，不是 bool**
+（原版 getter 返回 `Integer`；训练侧 `bool(0/1)` 安全）；未知 attribute 在**新命令**上报错、
+在既有命令上静默忽略（后者属 Q-A 的 B 半，未在 M1 落地）。
+
+### 2.5 transfer 四元组口径（连接器相位）
+
+| 口径 | `isTransfer` | `edgeId`/`laneId` | `position` |
+|---|---|---|---|
+| 路段上 | `0` | 当前 `edge`/`lane` | `pos`（车中心里程） |
+| 连接器相位 | `1` | **上游**（`conn.from_edge/from_lane`） | **连接器进度** `pos + conn.len ∈ (0, len)`，正数 |
+
+`xCoordinate/yCoordinate` 由几何反算（本实现不存 x/y）；`zCoordinate` 恒 `0.0`；
+`angle` = 车辆所在段的纵向方位角（度）；`targetLaneIdList` 在本路网恒 `[]`。
+
+### 2.6 `routeEdgeId` 双口径
+
+| 情形 | 值 |
+|---|---|
+| 自然车（从未被路径命令改写） | **行程终点边**（本路网 = 4） |
+| `setSingleVehicleRoute` 设过 `routeMap` | `routeMap[当前边]`（`"1 2"` ⇒ 2） |
+| 跨到**无 key** 的边 | `-1`（车辆仍按自然链继续行驶，`nextEdgeId` 不因此变 −1） |
+| 路径走完 | `-1`（`nextEdgeId` 也 `-1`） |
+
+原版是**可变字段**（`VehicleDto.routeEdgeId`），只在「命令命中当前边」与「驶入新边」两处改写；
+本实现照实落成 `Vehicle.route_edge: Option<i32>`（`None` = 从未被计划改写），**不能**由
+`route_map` + `route` 纯函数推出——见 §10。
 
 ---
 
@@ -246,6 +333,12 @@ maxSpeed / maxAccel / maxDecel / vehicleType`（共 21 个）。
 | `LS_NO_MANDATORY_SLOW=1` | 关闭强制换道礼让减速（见 PROJECT_REFERENCE「已知差异」第 4 条） |
 | `LS_NO_LC=1` / `LS_NO_ZIP=1` / `LS_NO_LOOKAHEAD=1` / `LS_IGNORE_CONN_LEADER=1` | 分别关闭换道 / zipper 合流 / 跨连接器前视 / 把连接器内车辆当前车 |
 
+> **M1（车辆实体族）没有新增任何开关，计数仍是 25**：23 条命令的触发面是**协议调用本身**——
+> 不调用即零行为，比"默认关闭的开关"更强，也不需要为每一条维护配置面。
+> 唯一两处偏离源码的决定（`setMultipleVehiclesTargetLane` 修掉原版的 `ClassCastException`、
+> 目标车道钩子沿用确定性概率闸）都是**入默认**的决定，不用开关包。
+> 由命令写入的状态（受控速度、目标车道、路径计划、冻结）全部默认惰性 ⇒ 不调用时默认轨迹逐字节不变。
+
 <!-- doc_sync:begin env_switch_count -->
 源码中出现的 `LS_*` 开关名去重后共 **25** 个，本文件登记 **25** 个。
 
@@ -256,10 +349,23 @@ maxSpeed / maxAccel / maxDecel / vehicleType`（共 21 个）。
 
 ## 7. 诊断工具全表
 
-**连接器样本口径（贯穿所有轨迹对照工具）**：原版把连接器上的车标成 `is_transfer=1`
-（`position` 是连接器相对里程、0–40 m，`edge` 记**下游**路段）；本实现记 `pos < 0`
-（`edge` 仍是**上游**路段）。只按 `is_transfer` 过滤会造成「原版剔了、本实现没剔」的
-隐式双口径。**逐车道对照必须两侧同口径剔除**，见 §8.3。
+**连接器样本口径（贯穿所有轨迹对照工具）**：原版 `is_transfer=1` 时**保留 `from_edge/from_lane`
+（上游）**，`position` 是**连接器进度**（正数，0–40 m）；本实现记 `pos < 0`，而 `edge` 是
+**`to_edge`（下游）**。只按 `is_transfer` 过滤会造成「原版剔了、本实现没剔」的隐式双口径。
+**逐车道对照必须两侧同口径剔除**，见 §8.3。
+
+> **纠错（2026-11-27，带实测证据）**：本文件 2026-11-26 版与 `AGENTS.md` 旧 §3.4 都写成
+> 「原版 `is_transfer=1` 记**下游** edge，本实现 `pos<0` 记**上游** edge」——**父子关系写反了**。
+> `runs/orig_sock_highM/traj.csv`（原版 socket 抓的 3700 s 轨迹，**185,255 条** transfer 样本）实测两行：
+>
+> ```text
+> 9.5,1_2_1,1,1,30.0,1.4085,1,2822.7599,1979.0328     ← edge=1（上游）  position=1.4085（连接器 1→2 进度）
+> 18.3,1_2_1,3,1,30.0,6.1981,1,3086.7593,1978.9094    ← edge=3（上游）  position=6.1981（连接器 3→4 进度）
+> ```
+>
+> 即**原版是记上游 + 正进度**，**本实现才是记 `to_edge` + 负 `pos`** 的一方。
+> 结论不变（逐车道对照仍必须两侧同口径剔除），**理由改正**：不是"原版剔下游、我们剔上游"，
+> 而是"原版与我们的 `edge` 归属相反、`position` 符号相反"。
 
 ### 7.1 抓原版
 
@@ -312,13 +418,24 @@ maxSpeed / maxAccel / maxDecel / vehicleType`（共 21 个）。
 |---|---|
 | `tools/vsl_probe.py` | VSL 语义对照探针：同一组步骤打两个仿真器，比较限速真实效果（§5 的表就是它出的） |
 | `tools/orig_capture.py` | 原版抓包（原始 response 落盘，供离线解析） |
-| `tools/run_e2e_train.ps1` | **`--mode train` 端到端验证**：起 serve(7021) → 跑指定回合 → 收尾停服并落 `train.log` |
+| `tools/run_e2e_train.ps1` | **端到端验证**：起 serve(7021) → 跑指定回合 → 收尾停服并落日志。M1 起参数化：`-Root`/`-Out`/`-Mode`（`train` 或 `baseline`）/`-MaxEpisode`/`-Port`，全部带默认值且默认行为与第 6 轮等价；末尾 `exit $code` 使退出码可作确定性门 |
 | `bin/traj_diag.rs` | 本实现的轨迹导出（`traj_diag <net> <end> <out.csv>`），stderr 打需求层与换道诊断计数器 |
 | `bin/parse_diag.rs` | 路网解析诊断（road/connector/carInput 摘要） |
 | `bin/sim_diag.rs` | 车辆数增长曲线 |
 
+### 7.6 M1 协议平价工具（三条，串成一条证据链）
+
+| 工具 | 用途 |
+|---|---|
+| `tools/proto_smoke.py` | **协议冒烟（真 socket，自起自停）**：23 条命令 + 5 条负例共 35 项断言，成功串**逐字相等**、JSON 断键集合、文本断 `^\[.*\]$` 且不含 `"`。子进程**剔除继承的 `LS_*`**（验默认构建）；退出码 `0` 全绿 / `1` 有失败 / `2` 环境错误。默认端口 7033 |
+| `tools/orig_cmd_probe.py` | **原版黄金响应采集**：起 `simapp-socket.jar`（端口 7000）→ warm-up `start` 重试 → 逐 phase 发同一批命令并把 `raw + 解析值 + 哨兵状态` 落 `runs/orig_cmds*`（gitignored）。每步用 `getEdgeIdList` 做哨兵；环境不可用时退出码 `3` + 落 `UNAVAILABLE.log`/`ASSUMPTIONS_PENDING.md`（**不静默跳过**） |
+| `tools/m1_parity_diff.py` | **逐字段 diff**：原版黄金响应 vs 本实现响应，7 桶分类（`一致` / `容差内` / `不一致` / `预期不一致` / `参考（动态量）` / `原版未确认` / `本实现未实现`），浮点容差 1e-3；退出码 `0` 无不一致 / `1` 有 / `3` 环境不可用。**可用「原版 vs 原版」自比做可重复性对照**（M1 实测 177 项：一致 165 / 容差内 3 / 不一致 0），再用「原版 vs 本实现」判平价 |
+
+> 两条工具都依赖原版 jar 的**起停规程**（第一次 `start` 必失败、换道 NPE 会重置整场景、
+> 两个调用会断连接）——规程见 `AGENTS.md` §6，别在别处另抄一份。
+
 <!-- doc_sync:begin tools_count -->
-`tools/` 下脚本共 **28** 个，本文件 §7 登记 **28** 个。
+`tools/` 下脚本共 **31** 个，本文件 §7 登记 **31** 个。
 
 登记完整。
 <!-- doc_sync:end -->
@@ -348,18 +465,23 @@ sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
 - 路段上：`pos` 是沿车道的里程（**车中心**）。
 - 连接器上（本实现）：`pos ∈ (-conn_len, 0)`，即「到下游路段起点的负里程」。
   `-pos` 才是「距合流点还有多远」——`x_y` / `zipper_constraints` 用的是后者。
-- 原版：`is_transfer=1` 时 `position` 是连接器相对里程（0–40 m），`edge` 记下游路段。
+- 原版：`is_transfer=1` 时 `position` 是**连接器进度**（0–40 m，正数），`edge` 记**上游**路段
+  （即 `conn.from_edge`）。**与本实现的 `edge` 归属相反、`position` 符号相反**——见 §8.3。
 
 ### 8.3 连接器样本归属（**最容易造成伪结论**）
 
-| | 样本数（典型 3700 s 一轮） | 占总样本 | `edge` 归属 |
-|---|---|---|---|
-| 原版 `is_transfer=1` | ~185,255 | ~10.3% | **下游**路段 |
-| 本实现 `pos < 0` | ~144,093 | ~8.9% | **上游**路段 |
+| | 样本数（典型 3700 s 一轮） | 占总样本 | `edge` 归属 | `position` 符号 |
+|---|---|---|---|---|
+| 原版 `is_transfer=1` | ~185,255 | ~10.3% | **上游**（`from_edge`） | **正**（连接器进度） |
+| 本实现 `pos < 0` | ~144,093 | ~8.9% | **下游**（`to_edge`） | **负** |
 
-两侧占比接近但**归属方向相反**。做逐车道对照时若不一并剔除，本实现的车道占用会被系统性抬高。
+两侧占比接近但**归属方向相反、符号相反**。做逐车道对照时若不一并剔除，本实现的车道占用会被系统性抬高
+（本实现的车被算进下游车道、原版的车算在上游车道）。
 `tools/lane_band_profile.py` 与 `tools/lc_matrix.py` 已默认两侧都剔；
 `tools/lane_occupancy.py` 提供 A/B/C 三种口径便于复核。
+
+> 证据与纠错记录见 §7 开头：`runs/orig_sock_highM/traj.csv` 的样例行（185,255 条 transfer 样本）。
+> 旧版本文与 `AGENTS.md` §3.4 曾把父子关系写反（称原版记下游、本实现记上游），2026-11-27 已改正两处。
 
 ### 8.4 `[spawn] per_road` 诊断
 
@@ -373,7 +495,7 @@ sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
 
 ```powershell
 cargo build --release                 # 必须干净（无 error）
-cargo test --release                  # 29/29 通过
+cargo test --release                  # 117/117 通过
 ```
 
 ### 机械标记：测试清单
@@ -381,37 +503,125 @@ cargo test --release                  # 29/29 通过
 <!-- doc_sync:begin test_list -->
 | 测试 | 位置 |
 |---|---|
+| `forward_path_points_on_single_segment_road` | `src/geom.rs:447` |
+| `forward_path_points_collects_vertices_then_one_crossing_point` | `src/geom.rs:462` |
+| `real_network_lane_midpoints_project_back_to_themselves` | `src/geom.rs:480` |
+| `forward_path_points_rejects_non_positive_distance_and_degenerate_input` | `src/geom.rs:504` |
+| `lane_boundary_distance_of_own_lane_is_half_width` | `src/geom.rs:522` |
+| `lane_boundary_distance_uses_vehicle_position_and_side_sign` | `src/geom.rs:540` |
+| `lane_boundary_distance_picks_segment_by_vehicle_position` | `src/geom.rs:555` |
+| `lane_boundary_distance_rejects_unknown_lane_and_non_finite` | `src/geom.rs:578` |
+| `project_to_connector_reports_progress_inside_corridor` | `src/geom.rs:601` |
+| `project_to_connector_clamps_progress_to_corridor_ends` | `src/geom.rs:619` |
+| `project_to_connector_skips_unresolvable_connectors` | `src/geom.rs:631` |
+| `project_to_lane_returns_projection_without_clamping_to_declared_length` | `src/geom.rs:658` |
+| `project_to_lane_boundary_between_lanes_belongs_to_no_lane` | `src/geom.rs:674` |
+| `project_to_lane_breaks_cross_edge_overlaps_by_distance_then_ids` | `src/geom.rs:695` |
+| `project_to_lane_rejects_points_outside_network_and_non_finite` | `src/geom.rs:718` |
+| `project_to_lane_handles_degenerate_geometry_without_panicking` | `src/geom.rs:731` |
+| `lane_center_offset_places_lane_centers_symmetrically` | `src/geom.rs:765` |
+| `lane_center_offset_survives_degenerate_roads` | `src/geom.rs:779` |
+| `java_float_matches_ticket_literals` | `src/geom.rs:793` |
+| `java_float_keeps_non_finite_readable` | `src/geom.rs:809` |
 | `decodes_base64_and_parses_roads` | `src/network.rs:611` |
 | `pos_within_road_covers_closed_interval_boundaries` | `src/network.rs:623` |
 | `pos_within_road_treats_nan_as_outside` | `src/network.rs:636` |
-| `connector_position_extrapolates_upstream` | `src/sim.rs:2727` |
-| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:2737` |
-| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:2746` |
-| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:2760` |
-| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:2786` |
-| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:2824` |
-| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:2856` |
-| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:2873` |
-| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:2905` |
-| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:2919` |
-| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:2933` |
-| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:2945` |
-| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:2956` |
-| `leftmost_lane_has_no_left_direction` | `src/sim.rs:2982` |
-| `rightmost_lane_has_no_right_direction` | `src/sim.rs:2991` |
-| `middle_lane_has_both_directions` | `src/sim.rs:3000` |
-| `solid_line_at_position_blocks_only_that_side` | `src/sim.rs:3009` |
-| `solid_line_within_lookahead_blocks_even_when_position_is_clear` | `src/sim.rs:3019` |
-| `solid_line_behind_position_does_not_block` | `src/sim.rs:3029` |
-| `road_length_bound_none_falls_back_to_solid_line_semantics` | `src/sim.rs:3039` |
-| `road_length_bound_blocks_both_directions_outside_road` | `src/sim.rs:3065` |
-| `single_lane_road_disables_both_directions` | `src/sim.rs:3082` |
-| `accel_escape_moves_away_from_occupied_right_acceleration_lane` | `src/sim.rs:3098` |
-| `accel_escape_moves_away_from_occupied_left_acceleration_lane` | `src/sim.rs:3104` |
-| `accel_escape_checks_left_neighbour_first_when_both_sides_occupied` | `src/sim.rs:3112` |
-| `accel_escape_does_not_trigger_without_occupied_acceleration_lane` | `src/sim.rs:3118` |
+| `connector_position_extrapolates_upstream` | `src/sim.rs:3325` |
+| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:3335` |
+| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:3344` |
+| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:3358` |
+| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:3384` |
+| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:3422` |
+| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:3454` |
+| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:3471` |
+| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:3503` |
+| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:3517` |
+| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:3531` |
+| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:3543` |
+| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:3554` |
+| `leftmost_lane_has_no_left_direction` | `src/sim.rs:3580` |
+| `rightmost_lane_has_no_right_direction` | `src/sim.rs:3589` |
+| `middle_lane_has_both_directions` | `src/sim.rs:3598` |
+| `solid_line_at_position_blocks_only_that_side` | `src/sim.rs:3607` |
+| `solid_line_within_lookahead_blocks_even_when_position_is_clear` | `src/sim.rs:3617` |
+| `solid_line_behind_position_does_not_block` | `src/sim.rs:3627` |
+| `road_length_bound_none_falls_back_to_solid_line_semantics` | `src/sim.rs:3637` |
+| `road_length_bound_blocks_both_directions_outside_road` | `src/sim.rs:3663` |
+| `single_lane_road_disables_both_directions` | `src/sim.rs:3680` |
+| `accel_escape_moves_away_from_occupied_right_acceleration_lane` | `src/sim.rs:3696` |
+| `accel_escape_moves_away_from_occupied_left_acceleration_lane` | `src/sim.rs:3702` |
+| `accel_escape_checks_left_neighbour_first_when_both_sides_occupied` | `src/sim.rs:3710` |
+| `accel_escape_does_not_trigger_without_occupied_acceleration_lane` | `src/sim.rs:3716` |
+| `new_simulator_has_inert_extensions` | `src/sim.rs:3776` |
+| `reset_clears_extensions` | `src/sim.rs:3794` |
+| `step_clears_departed_tick` | `src/sim.rs:3831` |
+| `veh_stats_records_entrance_and_sample` | `src/sim.rs:3842` |
+| `arrived_tick_only_on_exit` | `src/sim.rs:3861` |
+| `interpolate_uses_geom_lane_center_offset` | `src/sim.rs:3887` |
+| `controlled_vehicle_ignores_target_lane_for_one_step` | `src/sim.rs:3900` |
+| `frozen_vehicle_keeps_position_and_speed` | `src/sim.rs:3922` |
+| `veh_stats_samples_once_per_step` | `src/sim.rs:3943` |
+| `lane_speed_cap_matches_type_cap_at_default` | `src/sim.rs:4002` |
+| `classify_forced_lc_matches_source_semantics` | `src/sim.rs:4118` |
+| `no_final_target_leaves_mandatory_decision_untouched` | `src/sim.rs:4138` |
+| `final_target_lane_hook_moves_one_neighbour_per_step` | `src/sim.rs:4156` |
+| `final_target_lane_survives_edge_change` | `src/sim.rs:4186` |
+| `arrived_target_suppresses_lane_change` | `src/sim.rs:4216` |
+| `route_between_prefers_fewest_hops_and_is_deterministic` | `src/sim.rs:4256` |
+| `route_between_handles_degenerate_nets_without_panic` | `src/sim.rs:4292` |
+| `refresh_route_applies_only_when_plan_hits_current_edge` | `src/sim.rs:4316` |
+| `route_plan_takes_effect_on_edge_entry_and_survives_plan_exhaustion` | `src/sim.rs:4360` |
+| `plan_with_unknown_edges_never_fires` | `src/sim.rs:4404` |
+| `blocked_target_keeps_mandatory_without_changing_side` | `src/sim.rs:4429` |
+| `all_22_attributes_present` | `src/vehicle_api.rs:1283` |
+| `is_transfer_is_integer` | `src/vehicle_api.rs:1298` |
+| `transfer_edge_is_upstream` | `src/vehicle_api.rs:1313` |
+| `max_speed_reads_shared_type_value` | `src/vehicle_api.rs:1334` |
+| `route_edge_id_vs_next_edge_id` | `src/vehicle_api.rs:1352` |
+| `unknown_attribute_errors_on_new_command` | `src/vehicle_api.rs:1391` |
+| `get_multiple_vehicles_info_fails_whole_on_missing_id` | `src/vehicle_api.rs:1421` |
+| `legacy_attributes_unchanged_except_a_half` | `src/vehicle_api.rs:1454` |
+| `round4_applies_to_protocol_values_only` | `src/vehicle_api.rs:1478` |
+| `constant_and_derived_attributes` | `src/vehicle_api.rs:1494` |
+| `segment_angle_handles_unknown_edge` | `src/vehicle_api.rs:1514` |
+| `set_single_vehicle_speed_one_step_semantics` | `src/vehicle_api.rs:1623` |
+| `set_single_vehicle_speed_rejects_unknown_id_and_clamps_at_application` | `src/vehicle_api.rs:1640` |
+| `set_multiple_vehicles_speed_validation_and_no_rollback` | `src/vehicle_api.rs:1658` |
+| `set_single_vehicle_acceleration_adds_a_dt` | `src/vehicle_api.rs:1693` |
+| `set_single_vehicle_max_speed_is_shared` | `src/vehicle_api.rs:1718` |
+| `empty_list_semantics_differ_per_command` | `src/vehicle_api.rs:1750` |
+| `controlled_vehicle_skips_lane_change_decisions` | `src/vehicle_api.rs:1768` |
+| `controlled_vehicle_skips_zip_and_following` | `src/vehicle_api.rs:1787` |
+| `write_commands_reject_non_finite_values` | `src/vehicle_api.rs:1808` |
+| `set_single_vehicle_target_lane_writes_field_without_teleport` | `src/vehicle_api.rs:1835` |
+| `set_single_vehicle_target_lane_rejects_bad_lane_and_missing_id` | `src/vehicle_api.rs:1854` |
+| `set_multiple_vehicles_target_lane_implements_intent` | `src/vehicle_api.rs:1885` |
+| `set_single_vehicle_route_writes_plan_and_refreshes_on_hit` | `src/vehicle_api.rs:1969` |
+| `set_single_vehicle_route_refresh_uses_plan_shortcut` | `src/vehicle_api.rs:1994` |
+| `set_single_vehicle_route_no_ops_below_two_tokens` | `src/vehicle_api.rs:2011` |
+| `set_single_vehicle_route_reports_java_parse_message` | `src/vehicle_api.rs:2039` |
+| `set_single_vehicle_route_accepts_unknown_edges_without_effect` | `src/vehicle_api.rs:2068` |
+| `route_plan_fires_only_after_entering_the_planned_edge` | `src/vehicle_api.rs:2083` |
+| `set_multiple_vehicles_route_batch_semantics` | `src/vehicle_api.rs:2118` |
+| `add_vehicle_places_car_in_active_table` | `src/vehicle_api.rs:2195` |
+| `add_vehicle_validation_order_is_type_id_edge_lane` | `src/vehicle_api.rs:2238` |
+| `add_vehicle_does_not_write_edge_entrance_time` | `src/vehicle_api.rs:2287` |
+| `add_vehicle_xy_resolves_geometry` | `src/vehicle_api.rs:2361` |
+| `move_single_vehicle_freezes_at_target` | `src/vehicle_api.rs:2459` |
+| `move_multiple_vehicles_validates_all_lists` | `src/vehicle_api.rs:2514` |
+| `remove_vehicle_keeps_stats_but_not_arrived` | `src/vehicle_api.rs:2564` |
+| `tick_lists_are_step_deltas` | `src/vehicle_api.rs:2589` |
+| `statistics_cover_every_seen_vehicle` | `src/vehicle_api.rs:2634` |
+| `lane_boundary_distances_three_flavors` | `src/vehicle_api.rs:2724` |
+| `forward_path_points_semantics` | `src/vehicle_api.rs:2770` |
+| `text_replies_are_java_lists_not_json` | `src/vehicle_api.rs:2824` |
+| `acceleration_is_computed_on_read` | `src/vehicle_api.rs:2869` |
+| `acceleration_of_natural_vehicle_matches_kernel_cache` | `src/vehicle_api.rs:2889` |
+| `integer_params_reject_out_of_range_values` | `src/vehicle_api.rs:2905` |
+| `other_numeric_entries_do_not_truncate` | `src/vehicle_api.rs:2958` |
+| `round4_overflow_keeps_a_number` | `src/vehicle_api.rs:2988` |
 
-共 **29** 个测试，分布在 `src/network.rs`, `src/sim.rs`。
+共 **117** 个测试，分布在 `src/geom.rs`, `src/network.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 现有 29 个测试全部是**纯函数**测试，无一构造仿真状态：`network.rs` 3 个（base64 解包解析 +
@@ -425,6 +635,40 @@ cargo test --release                  # 29/29 通过
 **物理内核（跟驰/zipper/需求/换道执行）仍无单元测试**——它依赖车道占用索引与步骤时序，
 无法在不构造仿真的前提下断言，其正确性靠「默认构建逐字节可复现 + 两侧轨迹对拍」保障，
 见 PROJECT_REFERENCE「验收基线」。补测试的候选方向登记在 `TECH_DEBT.md` TD-03。
+
+### M1 新增测试的组织与 fixture 手册（改这些测试前必读）
+
+M1 把 29 → **117** 个测试，新增的 88 个分三类：
+`src/geom.rs`（纯几何/格式化，表驱动 + 退化输入）、`src/vehicle_api.rs`（23 条命令的响应串 + 状态回读，
+走 `dispatch` 这一个 seam）、`src/sim.rs`（新字段生命周期：受控一步、冻结、`route_map`/`route_edge`、
+`reset()` 完整性、统计累加）。
+
+**fixture（复用，不要另造）**
+
+| 文件 | fixture | 用途 |
+|---|---|---|
+| `src/vehicle_api.rs`（测试模块） | `straight_net(edge, len, lanes)` | 一条沿 +x 的直线路 + 一条投放需求源（`volume` 可控） |
+| | `road_only(edge, len, lanes)` | 只要路段、无需求源（手工摆车场景） |
+| | `put_vehicle(sim, id, edge, lane, pos)` | 放一辆**取值完全可控**的车（7.0 / 50.0 / 6.5 / 12.5 那组魔数就是它的固定取值，便于逐字节断言） |
+| | `attrs(sim, &v, &keys)` / `all_keys()` | 取属性 map / 22 键全表 |
+| | `hot_sim(with_leader)` | 「有强制换道背景、计数非零」的热状态（测受控/冻结要它才看得见差异） |
+| | `merge_sim()` | 合流队列场景（测 zipper 相关的受控跳过） |
+| | `chain4_net()` / `gap_net()` / `bypass_net()` | 4 边链 / 带车距参数的直线路 / 带捷径（1→3）的路网（测路径规划与 `refresh_route` 灵敏度） |
+| | `two_lane_road_net()` / `three_lane_road_net()` / `with_vehicle_types()` | 2 车道 / 3 车道 / 带多车型的路网 |
+| `src/sim.rs`（测试模块） | `straight_road_t102(lanes 空)` | 只有路段、`lanes` 留空（测 `road.lane()` 缺失路径） |
+| | `straight_net(edge, len, lanes, volume)` | 带需求源的合成路网 |
+| | `lc_road(...)` | **`lanes` 必填**的换道场景路 |
+| | `three_lane_net()` / `mandatory_net()` | 三车道 / 强制换道场景 |
+| | `put_car(...)` / `run_until_vehicle(...)` | 摆车 / 推到出现第一辆车 |
+
+**硬记四条（踩过的坑）**：
+(a) `road.lanes` 不填 ⇒ `lane_change_decisions` 直接 `continue`，换道测试会**假绿**；
+(b) 投放只在**整秒**发生 ⇒ 至少 10 步才有车；
+(c) 一次换道约 **25 步**；
+(d) `Vehicle.change` 没有 `PartialEq`，断言用 `.is_none()`。
+
+**断言纪律**：响应串一律**逐字相等**（不用「包含」）；期望值来自规格/原版实测/手算，
+**不复用实现表达式**（例：`acceleration` 的期望写死字面量 `166.7`，不写 `(speed-lastSpeed)/dt`）。
 
 ### 主入口冒烟（不做端到端时的最快验证）
 
@@ -455,6 +699,21 @@ python scripts/doc_sync.py --write    # 重算并写回机械标记
 - `LIIKESIM_LOG_REQ=1`：把每对请求/响应摘要写入 `_req.log`。
 - `traj_diag` 的 stderr 在每 6000 步打一次进度，结束时打 `[stats] SimStats {...}` 与
   `[spawn] peak_deferred=... per_road=...`（口径见 §8.4）。
+
+### 10.1 M1 新增的状态字段与访问器（定位 M1 相关问题时看这里）
+
+| 位置 | 名称 | 一句话用途 |
+|---|---|---|
+| `Vehicle.route_edge`: `Option<i32>` | **第 5 个** M1 新增字段（前 4 个是 `inject_next_speed` / `final_target_lane` / `route_map` / `frozen`） | `routeEdgeId` 的字段化状态；`None` = 从未被路径计划改写（自然车口径），**不能**由 `route_map` + `route` 纯函数推出 |
+| `Simulator.departed_tick`: `Vec<String>` | 本步**出发**的车辆 id 增量 | `getDepartedVehicleIdList` 的数据源；`step()` 开头清空 |
+| `Simulator.arrived_tick`: `Vec<String>` | 本步**驶出路网**的车辆 id 增量 | `getArrivedVehicleIdList` 的数据源；`removeVehicle` 的车**不**进 |
+| `Simulator.veh_stats`: `BTreeMap<String, VehStats>` | 「曾出现过」全部车辆的逐边统计 | `getAllVehiclesStatistics` 的数据源；出生即建、移除/驶出不删 |
+| `Simulator.type_class_name`: `HashMap<i32, String>` | 车型 id → 中文名 | `vehicleType` 属性（避免给 `VehicleParams` 加 `String` 破坏 `Copy`） |
+| `Simulator::type_max_speed(type_id)` / `set_type_max_speed(type_id, v)` | 按车型**共享**的速度上限读写 | `maxSpeed` 属性与 `setSingleVehicleMaxSpeed` 共用同一张表（与 VSL 写入点同源） |
+| `Simulator::remove_vehicle(id) -> bool` | 从在网车辆表移除 | 返回是否命中；**不**写 `arrived_tick`、**不**删 `veh_stats` |
+| `Simulator::insert_external_vehicle(id, params, landing)` / `move_vehicle_to(id, landing) -> bool` | 外部加车 / 摆位的唯一内核 | `addVehicle`/`addVehicleXY` 与 `move*` 共用；`Landing` 把「路段落位 / 连接器落位」的 `pos` 负值约定收敛在一处 |
+| `Simulator::route_between(from, to)` / `refresh_route(id)` | 确定性 BFS（最少跳、同层边号最小）/ 按 `route_map` 重算路径 | `setSingleVehicleRoute` 的落地点；跨边时命中新边才重算 |
+
 - `SimStats` 全部字段（`veh_steps`、`mandatory_slow`、`zip_slow`、`lookahead_lead`、`free`、
   `dual_occupy`、`conn_blocked`、`lc_yield`、`lc_will_left/right`、`lc_left/right_unsafe`、
   `lc_start_left/right`、`lc_no_target`、`lc_try_mand/gain`、`lc_nt_mand/gain`、

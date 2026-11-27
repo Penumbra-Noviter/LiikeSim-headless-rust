@@ -43,10 +43,26 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 | `mean_vehicle_count` | 48.7 ± 3 | 48.653 | **44.001** | ✗ |
 | `lane_changes` | 2178 ± 3% | 2178 | 2243 | ✓（贴上限 2243.3） |
 | 注入率 edge1 | ≥ 0.619 | 0.726 | 0.622 | ✓（余量 0.003） |
-| 端到端 `mean_reward` | [−2.5, −1.5] | −3.21±1.22 | −2.677 | ✗（带外，但在原版分布内） |
+| 端到端 `mean_reward` | [−2.5, −1.5] | −3.21±1.22 | −2.6912 | ✗（带外，但在原版分布内） |
 
 **四个 ✓ 的余量都极薄**（ramp +0.47、merge +0.07、lane +0.3、注入 +0.003）——
 **任何机理改动都必须重跑全套 7 项轨迹验收，不能只看单项。**
+
+**端到端基线（M1 之后，2026-11-27 起以此为准）**
+
+| 模态 | 命令 | 新基线 | 对照 |
+|---|---|---|---|
+| baseline（恒定 108 km/h，**唯一可做控制变量比对的模态**） | `--mode baseline --max_episode 1` | **−2.6912** | 旧 −2.677，**Δ −0.0146**（−0.55%），由 `isTransfer` 口径修正**算术闭合**（无残差） |
+| train（`--mode train --max_episode 1`） | 同左 | **−4.9797** | pre-M1 二进制同命令 **−4.9569** ⇒ **Δ −0.0228/窗**，114/114 动作逐字节相同、`observation`/`state`/`received_bsm_count` 逐位相同 ⇒ **M1 无回归**，差额同源于 `isTransfer` 口径（同样算术闭合） |
+
+> **`DEV_LOG.md` 6.6 的 −4.0907 不再作对照**：该记录不可复现（同一 seed 下动作 114/114 由
+> `np.random.randint` 决定，离线复算逐窗吻合，连跑两次逐位相同；而 pre-M1 实测 −4.9569 与它差 0.866），
+> 属**不同代码或参数状态下的历史单点**。train 方式的新基线是 **−4.9797**。
+> 归因与逐窗对照的完整表格只在 `DEV_LOG.md`〈M1 批次总结〉，此处不复制。
+
+> 这两处位移都是**修口径**不是性能变化：改前 `isTransfer` 恒 `false`，训练侧
+> `LiikesimEnv` 的「剔除连接器相位车」分支从不生效，区域车辆样本虚高 11–12%；
+> 改后与原版同口径。轨迹侧（`traj_diag`）逐字节未变，因为属性只在协议层、不进动力学。
 
 归一化误差总和（`tools/accept_error.py`，各越界距离 ÷ 带半宽之和）= **4.77**，
 其中 `rsu_mean_halting` 独占 4.20。
@@ -193,6 +209,50 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 9. **`getSingleEdgeInfo.timeExitVehicleTravelTimeList` 恒空**（训练未用 `--throughput_edge` 时无影响）。
 10. **结果确定性**：本实现逐位可复现（sd = 0），原版 sd 1.22。这是能力差异不是缺陷，
     但意味着不能复现原版的运行间离散度（反过来可作"无噪声基座"）。
+11. **`maxSpeed` 的共享粒度按 `type_id`（原版按「车型实例」）**。原版写的是
+    `vehicleDto.getVehicleType().setMaxSpeed(..)`，本路网有**两组车型实例**（`1_*` 与 `5_*`），
+    写其中一组不影响另一组；本实现按 `type_id` 单键 ⇒ **一次写入影响该车型的全部车**。
+    依据：原版在线实测 `setSingleVehicleMaxSpeed(10)` 后覆盖面 `coverage_count` = 11（原版，`1_*` 组）
+    vs 9（本实现，type_id 全员）；约束效果一致（目标车都是 10.0，VSL 后都出现 `16.6667`）。
+    影响面：只在「写 maxSpeed 后有多少辆车变化」上可见，不改变单车的物理行为。
+    技术债登记见 `TECH_DEBT.md`。
+12. **`addVehicleXY` 对同 id 报冲突（原版静默覆盖并返回成功）**。原版实测同 id 再 `addVehicleXY`
+    返回 `添加车辆成功`（覆盖）；本实现报 `添加车辆失败：车辆{id}已存在于路网中`。
+    **注意 `addVehicle`（非 XY）两侧都报错**——「静默覆盖」只发生在 XY 版本。
+    依据：`.scratch/parity-m1/spike-orig-online.md` §Q2(b) + 对拍 `addVehicleXY.dup_id_text`（预期不一致）。
+    影响面：外部注入用重复 id 时行为可观察地不同；id 冲突按硬错误处理是 spec 已裁决的方向。
+13. **`moveSingleVehicle` 之后 `xCoordinate/yCoordinate` 走几何反算（原版保留旧坐标）**。
+    原版 `moveVehicleToXY` 只改位置与 `moved`，属性里的 x/y 仍是被移动前的值；本实现不存 x/y，
+    属性由 `(edge, lane, pos)` 反算 ⇒ 读到的是**移动后**的坐标。
+    依据：`.scratch/parity-m1/spike-orig-online.md` 修正表第 5 条（`position` 变、`x/y` 属性不变）。
+    影响面：只影响冻结车的坐标读数（其 `position`/`speed`/`distance` 两侧都不再变）；
+    要逐位一致就得加 `xy_override` 字段，代价大于收益，不做。
+14. **注入车的「加速启动延迟」未对齐（冻结车的「speed 保持原值不强零」已对齐）**。
+    原版对一个 `addVehicle` 注入的车，前 **4 步**保持初速（实测 speed 序列
+    `[16.67, 16.67, 16.67, 16.67, 17.37]`）；本实现第 1 步就开始加速（`[17.37, 18.07, …]`）。
+    位移口径两侧一致（都用步后速度，原版第 5 步位置 298.405 可复算），差异**只**在「第 1 步要不要加速」。
+    机理未明（`lastSpeed=0` / `isMoved` 是否抑制前 N 步加速需新探针），故**不修、登记技术债**。
+    影响面：外部注入车的 0.4 s / ~3 m 启动偏差，不触及自然车与训练链路。
+    依据：T-110 对拍 `getArrivedVehicleIdList.speed_trace` + `T-110-fix` 的「不修的项」。
+15. **`java_double` 与 Java `Double.toString` 在 |x| ≥ 1e7 分叉**。本实现的浮点文本走 Rust 最短往返
+    （`1e7` 风格），Java 给 `1.0E7`。只影响 `addVehicleXY`/`moveSingleVehicle` **错误串里的数字文本**，
+    无客户端依赖；4 位四舍五入的硬契约不受影响（真正 4 位内的数字两侧一致）。
+    依据：波末审核判定「弱/不修」，见 `.scratch/parity-m1/evidence/T-108.md` §7.5 第 1 条。
+16. **连接器相位车「自带 x/y 回填」被拒**。`x_y` 对 `pos < 0` 的分支是**沿上游路段首段向后外推**，
+    与真实连接器走廊（斜向）可差约 9 m，因此把一辆连接器相位车的 x/y 原样回投给
+    `addVehicleXY`/`moveSingleVehicle` 会被判「不在路网上」。修它要改 `x_y`，而 `x_y` 进轨迹 CSV
+    ⇒ **会破默认轨迹 hash**，故明确不修。依据：波末审核（`T-108.md` §7.5 第 2 条）。
+17. **`setMultipleVehiclesTargetLane` 按意图实现（原版恒崩）**。原版因
+    `(Integer) targetLanes.get(i)` 强转 Gson 的 `Double` 恒抛 `ClassCastException`（单元素也崩），
+    本实现正常返回 `设置车辆目标车道成功`。这是本批**唯一一处「明知原版如此、仍故意不照抄」**的决定
+    （复刻一个功能性为 0 的崩溃没有收益，也没有客户端依赖它）。
+    依据：`.scratch/parity-m1/spike-orig-online.md` §Q4(f)、对拍 `setMultipleVehiclesTargetLane.text`（预期不一致）。
+18. **原版换道 NPE 导致的「整场景重置」不复刻**。原版 `LaneChange.mainLaneChange` 在外部加车后
+    进入换道评估时会抛 NPE（`KraussModelImpl.maxNextSpeed` 拿到 null leader），随后**整个场景被清空**
+    （`getSimulationTime` 回 0、`getEdgeIdList` 变 `[]`），直到下一次 `start`。本实现无此缺陷。
+    影响面：这是**能力差异不是缺陷**；但它曾造成两次误判（「addVehicle 加完就消失」、
+    「addVehicleXY 在本路网不可用」），对拍时必须用 `getEdgeIdList` 做哨兵，见 `AGENTS.md` §6。
+    依据：`.scratch/parity-m1/spike-orig-online.md` §0.2 + 修正表第 1/2/13 条。
 
 ## 5. 基准数据
 
@@ -234,6 +294,26 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 按旧验收带 [−2.5, −1.5]：只有前两行在内；但**那个带是原版「好分支」取的**，
 原版自己 5 次里也只有 2 次落在带内。按分布口径，−2.44 / −2.68 比 −1.93 **更靠近**原版均值 −3.21。
 **两个口径都要看：单带看是退步，分布看是进步。**
+
+> 本表是**历史观测点**（第 4–7 轮）：末行的 −2.677 已被 M1 之后的 **−2.6912** 取代。
+> 当前默认基线见 §2.2 的「端到端基线」表，分布位置见 §5.2.1。
+
+### 5.2.1 端到端分布新测量点（M1 前后，2026-11-27）
+
+> **口径前提**：本实现 sd = 0（确定性），下列每个数都是**一次**单回合的结果，但同一 seed
+> 连跑两次**逐位相同**（T-112 已复核），故单点即该配置的确定值，不是"抽到一个样本"。
+> 原版那一侧才有运行间离散度（±1.22）。
+
+| 测量点 | 模态 | `mean_reward` | 相对原版分布（−3.21 ± 1.22，实测区间 [−4.608, −1.427]） |
+|---|---|---|---|
+| pre-M1（`fa0d265` 二进制） | train | **−4.9569** | 区间外（−1.43 sd），原版无训练探索模态观测 ⇒ 不可比 |
+| **post-M1（本批，新基线）** | train | **−4.9797** | 同上 |
+| **post-M1（本批，新基线）** | baseline | **−2.6912** | **在分布内**（比原版均值高约 0.42 sd）；按旧带 [−2.5, −1.5] 仍带外 |
+
+**判据**：pre/post 的 train 差 **−0.0228/窗**，同时 114/114 动作逐字节相同、
+`observation`/`state`/`received_bsm_count` 逐位相同 ⇒ 差额只能来自奖励口径（`isTransfer`），
+**M1 未引入回归**。逐窗对照与算术闭合的完整表格在 `DEV_LOG.md`〈M1 批次总结〉，
+本节只承载「分布上的位置」这一个结论。
 
 ### 5.3 逐车轨迹对拍（同 jar `simapp-socket.jar`、无 VSL、3700 s）
 
