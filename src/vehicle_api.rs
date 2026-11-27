@@ -290,14 +290,13 @@ fn string_list(params: &Value, key: &str) -> Result<Vec<String>, String> {
 /// `attributes` 必须是列表、空列表给空 map、未知键报错。失败串统一
 /// `获取车辆信息失败：{内层消息}`。
 fn get_multiple_vehicles_info(params: &Value, sim: &Simulator) -> String {
-    const PREFIX: &str = "获取车辆信息失败：";
     let ids = match string_list(params, "vehicleIdList") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::GET_INFO, e),
     };
     let names = match string_list(params, "attributes") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::GET_INFO, e),
     };
     // 原版先做存在性检查（`failed` 列表），再逐车装配
     let missing: Vec<&str> = ids
@@ -307,7 +306,7 @@ fn get_multiple_vehicles_info(params: &Value, sim: &Simulator) -> String {
         .collect();
     if !missing.is_empty() {
         // Java `List.toString()` 形态：`[a, b]`
-        return format!("{PREFIX}车辆[{}]不在路网中", missing.join(", "));
+        return fail_with(prefix::GET_INFO, format_args!("车辆[{}]不在路网中", missing.join(", ")));
     }
     let mut out = Map::new();
     for id in &ids {
@@ -316,10 +315,64 @@ fn get_multiple_vehicles_info(params: &Value, sim: &Simulator) -> String {
             Ok(m) => {
                 out.insert(id.clone(), Value::Object(m));
             }
-            Err(e) => return format!("{PREFIX}{e}"),
+            Err(e) => return fail_with(prefix::GET_INFO, e),
         }
     }
     serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
+}
+
+// ---------------------------------------------------------------- 失败串（TD-32）
+
+/// 命令失败串的**唯一组织点**：11 条互异协议前缀收在这里，正文由 [`fail_with`] 拼接。
+///
+/// 前缀文本是**契约文本**：`tools/m1_parity_diff.py` 的黄金响应逐字比对（`checks` 的 `text`
+/// 类别）会把它们与本实现的实际输出逐字节对齐，改动任何一个字都会让对拍失败。
+/// 因此这些字符串**只是集中到这里**，文本一字未改（技术债 TD-32）。
+///
+/// 同一前缀被多条命令共用时只声明**一次**（`ADD` 供 3 条添加命令、`GET` 供 3 条垂距命令 +
+/// 前推点命令、`SET_TARGET_LANE` / `SET_ROUTE` / `MOVE` 各供单/多车两条命令），于是
+/// 「加一条同族命令」只需要新增命令本身，不必再动前缀表。
+mod prefix {
+    /// `getMultipleVehiclesInfo` 的失败前缀。
+    pub const GET_INFO: &str = "获取车辆信息失败：";
+    /// `setSingle|MultipleVehiclesSpeed` 的失败前缀。
+    pub const SET_SPEED: &str = "设置车辆速度失败：";
+    /// `setSingle|MultipleVehiclesAcceleration` 的失败前缀。
+    pub const SET_ACCEL: &str = "设置车辆加速度失败：";
+    /// `setSingle|MultipleVehiclesMaxSpeed` 的失败前缀。
+    pub const SET_MAX_SPEED: &str = "设置车辆最大速度失败：";
+    /// `setSingle|MultipleVehiclesTargetLane` 的失败前缀。
+    pub const SET_TARGET_LANE: &str = "设置车辆目标车道失败：";
+    /// `setSingle|MultipleVehiclesRoute` 的失败前缀。
+    pub const SET_ROUTE: &str = "设置车辆路径失败：";
+    /// `addVehicle` / `addVehicleXY` 及其前置校验的失败前缀。
+    pub const ADD: &str = "添加车辆失败：";
+    /// `moveSingleVehicle` / `moveMultipleVehicles` 的失败前缀。
+    pub const MOVE: &str = "移动车辆失败：";
+    /// `removeVehicle` 的失败前缀。
+    pub const REMOVE: &str = "移除车辆失败：";
+    /// `getAllVehiclesStatistics` 的失败前缀。
+    pub const GET_STATS: &str = "获取车辆统计信息失败：";
+    /// 三条垂距命令与 `getSingleVehicleForwardPathPoints` 的失败前缀。
+    pub const GET: &str = "获取失败：";
+}
+
+/// 命令失败串的唯一构造点：`{前缀}{正文}`。
+///
+/// 语义与收敛前逐字相同：仅做拼接，不加分隔符、不做消毒（`\r`/`\n` 的替换在
+/// `server::frame_response` 的写帧层一处完成）——否则同一失败串在不同命令里就会有两种形态。
+///
+/// **文本是协议契约**（`tools/m1_parity_diff.py` 逐字比对），此处只为消除「加一条命令动两处」
+/// 的样板（技术债 TD-32）。
+///
+/// # 参数
+/// - `prefix`：协议前缀，取 [`prefix`] 模块里的常量。
+/// - `body`：正文，任意 [`Display`]；`&str` / `String` / 数字 / `format_args!` 均可。
+///
+/// # 返回
+/// 拼接结果，不额外分配前缀（`prefix` 为 `&str`，`format!` 只分配一次最终 `String`）。
+fn fail_with(prefix: &str, body: impl std::fmt::Display) -> String {
+    format!("{prefix}{body}")
 }
 
 // ---------------------------------------------------------------- 写入 6 条
@@ -392,7 +445,7 @@ fn run_multi(
     spec: &BatchSpec,
     mut apply: impl FnMut(&mut Simulator, &str, f64),
 ) -> String {
-    let fail = |e: String| format!("{}{e}", spec.prefix);
+    let fail = |e: String| fail_with(spec.prefix, e);
     let ids = match string_list(params, "vehicleIdList") {
         Ok(v) => v,
         Err(e) => return fail(e),
@@ -425,14 +478,13 @@ fn run_multi(
 /// **不做任何范围校验**（负速度/超限都接受），故这里也不夹 `maxSpeed`；`max(0, ·)`
 /// 由仿真内核在应用时施加（`update_vehicles` 的受控分支）。
 fn set_single_vehicle_speed(params: &Value, sim: &mut Simulator) -> String {
-    const PREFIX: &str = "设置车辆速度失败：";
     let speed = match num_param(params, "speed") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::SET_SPEED, e),
     };
     let id = id_param(params);
     let Some(v) = sim.vehicles.get_mut(&id) else {
-        return format!("{PREFIX}车辆{id}不在路网中");
+        return fail_with(prefix::SET_SPEED, format_args!("车辆{id}不在路网中"));
     };
     v.inject_next_speed = Some(speed);
     "设置车辆速度成功".to_string()
@@ -443,15 +495,14 @@ fn set_single_vehicle_speed(params: &Value, sim: &mut Simulator) -> String {
 /// 源码依据 `ChangeVehicleState.setVehicleAcceleration`：指令时刻就用**当前速度**算出
 /// 下一步速度并置受控（不是把加速度交给跟驰模型）。
 fn set_single_vehicle_acceleration(params: &Value, sim: &mut Simulator) -> String {
-    const PREFIX: &str = "设置车辆加速度失败：";
     let accel = match num_param(params, "acceleration") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::SET_ACCEL, e),
     };
     let id = id_param(params);
     let dt = sim.dt;
     let Some(v) = sim.vehicles.get_mut(&id) else {
-        return format!("{PREFIX}车辆{id}不在路网中");
+        return fail_with(prefix::SET_ACCEL, format_args!("车辆{id}不在路网中"));
     };
     v.inject_next_speed = Some((v.speed + accel * dt).max(0.0));
     "设置车辆加速度成功".to_string()
@@ -463,14 +514,13 @@ fn set_single_vehicle_acceleration(params: &Value, sim: &mut Simulator) -> Strin
 /// ——写的是共享的 `VehicleType.maxSpeed`（与 VSL 同一张表），故同型所有车一起变；
 /// 它**不置受控**（不接管该车速度），也不做范围校验。
 fn set_single_vehicle_max_speed(params: &Value, sim: &mut Simulator) -> String {
-    const PREFIX: &str = "设置车辆最大速度失败：";
     let max_speed = match num_param(params, "maxSpeed") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::SET_MAX_SPEED, e),
     };
     let id = id_param(params);
     let Some(type_id) = sim.vehicles.get(&id).map(|v| v.params.type_id) else {
-        return format!("{PREFIX}车辆{id}不在路网中");
+        return fail_with(prefix::SET_MAX_SPEED, format_args!("车辆{id}不在路网中"));
     };
     sim.set_type_max_speed(type_id, max_speed);
     "设置车辆最大速度成功".to_string()
@@ -485,7 +535,7 @@ fn set_multiple_vehicles_speed(params: &Value, sim: &mut Simulator) -> String {
             value_key: "speedList",
             empty_is_error: true,
             length_msg: "车辆ID列表和速度列表长度不一致或为空",
-            prefix: "设置车辆速度失败：",
+            prefix: prefix::SET_SPEED,
             success: "设置车辆速度成功",
         },
         |sim, id, value| {
@@ -506,7 +556,7 @@ fn set_multiple_vehicles_acceleration(params: &Value, sim: &mut Simulator) -> St
             value_key: "accelerationList",
             empty_is_error: true,
             length_msg: "车辆ID列表和加速度列表长度不一致或为空",
-            prefix: "设置车辆加速度失败：",
+            prefix: prefix::SET_ACCEL,
             success: "设置车辆加速度成功",
         },
         |sim, id, value| {
@@ -526,7 +576,7 @@ fn set_multiple_vehicles_max_speed(params: &Value, sim: &mut Simulator) -> Strin
             value_key: "maxSpeedList",
             empty_is_error: false,
             length_msg: "车辆ID列表和最大速度列表长度不一致",
-            prefix: "设置车辆最大速度失败：",
+            prefix: prefix::SET_MAX_SPEED,
             success: "设置车辆最大速度成功",
         },
         |sim, id, value| {
@@ -597,17 +647,16 @@ fn lane_on_road(sim: &Simulator, edge: i32, lane: i32) -> bool {
 /// `设置车辆目标车道失败：车辆所在路段不存在车道99`）：`车辆所在路段不存在车道{lane}`
 /// —— **不带 edge 编号**，与共识 §1.1 #9 的 `车辆所在路段{e}中不存在车道{l}` 写法不同，以实测为准。
 fn set_single_vehicle_target_lane(params: &Value, sim: &mut Simulator) -> String {
-    const PREFIX: &str = "设置车辆目标车道失败：";
     let lane = match int_param(params, "laneId") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::SET_TARGET_LANE, e),
     };
     let id = id_param(params);
     let Some(edge) = sim.vehicles.get(&id).map(|v| v.edge) else {
-        return format!("{PREFIX}车辆{id}不在路网中");
+        return fail_with(prefix::SET_TARGET_LANE, format_args!("车辆{id}不在路网中"));
     };
     if !lane_on_road(sim, edge, lane) {
-        return format!("{PREFIX}车辆所在路段不存在车道{lane}");
+        return fail_with(prefix::SET_TARGET_LANE, format_args!("车辆所在路段不存在车道{lane}"));
     }
     if let Some(v) = sim.vehicles.get_mut(&id) {
         v.final_target_lane = Some(lane);
@@ -625,8 +674,7 @@ fn set_single_vehicle_target_lane(params: &Value, sim: &mut Simulator) -> String
 /// 校验顺序沿用家族口径：列表类型/元素类型 → 长度 → id 存在性 → 车道存在性（首个不合法者报错）；
 /// 部分成功不回滚。
 fn set_multiple_vehicles_target_lane(params: &Value, sim: &mut Simulator) -> String {
-    const PREFIX: &str = "设置车辆目标车道失败：";
-    let fail = |e: String| format!("{PREFIX}{e}");
+    let fail = |e: String| fail_with(prefix::SET_TARGET_LANE, e);
     let ids = match string_list(params, "vehicleIdList") {
         Ok(v) => v,
         Err(e) => return fail(e),
@@ -706,8 +754,7 @@ fn route_plan(text: &str) -> Result<Option<BTreeMap<i32, i32>>, String> {
 /// 再取车辆），于是「未知车 + 非法路线」报解析错；而 `n<2` token 在解析阶段即返回成功，
 /// **连车都不查**（`spike` 未覆盖该组合，按「完全 no-op」口径取最简，登记为假设）。
 fn set_single_vehicle_route(params: &Value, sim: &mut Simulator) -> String {
-    const PREFIX: &str = "设置车辆路径失败：";
-    let fail = |e: String| format!("{PREFIX}{e}");
+    let fail = |e: String| fail_with(prefix::SET_ROUTE, e);
     let text = params.get("route").and_then(|v| v.as_str()).unwrap_or("");
     let plan = match route_plan(text) {
         Ok(p) => p,
@@ -739,8 +786,7 @@ fn set_single_vehicle_route(params: &Value, sim: &mut Simulator) -> String {
 /// 路径的价值列是字符串列表且需要逐项 `route_plan` 解析，套壳会把它变成两套分支的实现；
 /// 这里只复用 [`string_list`] 与同样的「先校验、再逐项、收集失败 id」结构。
 fn set_multiple_vehicles_route(params: &Value, sim: &mut Simulator) -> String {
-    const PREFIX: &str = "设置车辆路径失败：";
-    let fail = |e: String| format!("{PREFIX}{e}");
+    let fail = |e: String| fail_with(prefix::SET_ROUTE, e);
     let ids = match string_list(params, "vehicleIdList") {
         Ok(v) => v,
         Err(e) => return fail(e),
@@ -836,15 +882,14 @@ fn xy_param(params: &Value) -> Result<(f64, f64, f64), String> {
 /// 它出现在 `getVehicleIdList` 里却无法被任何按 id 的命令寻址（原版此路径是 NPE 关连接，
 /// 不复刻异常，按「车不在路网中」拒绝）。空 id 校验放在车型之后，保持「车型优先」的定序。
 fn add_precheck(sim: &Simulator, id: &str, type_id: i32) -> Option<String> {
-    const PREFIX: &str = "添加车辆失败：";
     if sim.vehicle_type(type_id).is_none() {
-        return Some(format!("{PREFIX}未识别车辆类型：{type_id}"));
+        return Some(fail_with(prefix::ADD, format_args!("未识别车辆类型：{type_id}")));
     }
     if id.is_empty() {
-        return Some(format!("{PREFIX}车辆不在路网中"));
+        return Some(fail_with(prefix::ADD, "车辆不在路网中"));
     }
     if sim.vehicles.contains_key(id) {
-        return Some(format!("{PREFIX}车辆{id}已存在于路网中"));
+        return Some(fail_with(prefix::ADD, format_args!("车辆{id}已存在于路网中")));
     }
     None
 }
@@ -872,32 +917,31 @@ fn add_vehicle_core(sim: &mut Simulator, id: &str, type_id: i32, landing: Landin
 /// 校验定序：车型 → 重复 id → 边 → 车道（每一级独立报错，前一级不通过不查后一级）。
 /// `position` **不校验范围**：原版同（实测可加在 `position=290` 的越界处，车下一步自行驶出）。
 fn add_vehicle(params: &Value, sim: &mut Simulator) -> String {
-    const PREFIX: &str = "添加车辆失败：";
     let id = id_param(params);
     let type_id = match int_param(params, "vehicleTypeId") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::ADD, e),
     };
     if let Some(err) = add_precheck(sim, &id, type_id) {
         return err;
     }
     let edge = match int_param(params, "edgeId") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::ADD, e),
     };
     let Some(road) = sim.net.roads.get(&edge) else {
-        return format!("{PREFIX}路段{edge}不存在");
+        return fail_with(prefix::ADD, format_args!("路段{edge}不存在"));
     };
     let lane = match int_param(params, "laneId") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::ADD, e),
     };
     if !road.lane_numbers.contains(&lane) {
-        return format!("{PREFIX}路段{edge}的车道{lane}不存在");
+        return fail_with(prefix::ADD, format_args!("路段{edge}的车道{lane}不存在"));
     }
     let pos = match coord_param(params, "position") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::ADD, e),
     };
     add_vehicle_core(sim, &id, type_id, Landing::on_road(edge, lane, pos))
 }
@@ -910,21 +954,20 @@ fn add_vehicle(params: &Value, sim: &mut Simulator) -> String {
 /// **有意偏差**：同 id 时本实现报 `车辆{id}已存在于路网中`，原版实测是**静默覆盖并返回成功**
 /// （`spike-orig-online.md` §Q2(b)）——按 spec「id 冲突是硬错误」执行，已登记已知差异。
 fn add_vehicle_xy(params: &Value, sim: &mut Simulator) -> String {
-    const PREFIX: &str = "添加车辆失败：";
     let id = id_param(params);
     let type_id = match int_param(params, "vehicleTypeId") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::ADD, e),
     };
     if let Some(err) = add_precheck(sim, &id, type_id) {
         return err;
     }
     let (x, y, z) = match xy_param(params) {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::ADD, e),
     };
     let Some(landing) = landing_at_xy(&sim.net, x, y) else {
-        return format!("{PREFIX}{}", coord_error(x, y, z));
+        return fail_with(prefix::ADD, coord_error(x, y, z));
     };
     add_vehicle_core(sim, &id, type_id, landing)
 }
@@ -935,17 +978,16 @@ fn add_vehicle_xy(params: &Value, sim: &mut Simulator) -> String {
 /// （不清零）、仍在 `getVehicleIdList`；后车会为它减速但**能被穿过**（软障碍，详见
 /// `spike-orig-online.md` §Q3）。
 fn move_single_vehicle(params: &Value, sim: &mut Simulator) -> String {
-    const PREFIX: &str = "移动车辆失败：";
     let id = id_param(params);
     if !sim.vehicles.contains_key(&id) {
-        return format!("{PREFIX}车辆{id}不在路网中");
+        return fail_with(prefix::MOVE, format_args!("车辆{id}不在路网中"));
     }
     let (x, y, z) = match xy_param(params) {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::MOVE, e),
     };
     let Some(landing) = landing_at_xy(&sim.net, x, y) else {
-        return format!("{PREFIX}{}", coord_error(x, y, z));
+        return fail_with(prefix::MOVE, coord_error(x, y, z));
     };
     sim.move_vehicle_to(&id, landing);
     "移动车辆成功".to_string()
@@ -959,8 +1001,7 @@ fn move_single_vehicle(params: &Value, sim: &mut Simulator) -> String {
 /// 逐车失败（车不在网 / 坐标不可落位）**不中断**：收集失败 id，最后统一报
 /// `车辆[a, b]移动失败，可能车辆不在路网中或坐标不在路网上`（部分成功保留）。
 fn move_multiple_vehicles(params: &Value, sim: &mut Simulator) -> String {
-    const PREFIX: &str = "移动车辆失败：";
-    let fail = |e: String| format!("{PREFIX}{e}");
+    let fail = |e: String| fail_with(prefix::MOVE, e);
     let ids = match string_list(params, "vehicleIdList") {
         Ok(v) => v,
         Err(e) => return fail(e),
@@ -1001,12 +1042,11 @@ fn move_multiple_vehicles(params: &Value, sim: &mut Simulator) -> String {
 /// 源码依据 `ChangeVehicleState.removeVehicle`（`vehicleMap.remove`；`allVehicleMap` 是另一张表，
 /// 不受影响）。三表语义分叉是这三个命令的核心契约，见共识 §4.6。
 fn remove_vehicle(params: &Value, sim: &mut Simulator) -> String {
-    const PREFIX: &str = "移除车辆失败：";
     let id = id_param(params);
     if sim.remove_vehicle(&id) {
         "移除车辆成功".to_string()
     } else {
-        format!("{PREFIX}车辆{id}不在路网中")
+        fail_with(prefix::REMOVE, format_args!("车辆{id}不在路网中"))
     }
 }
 
@@ -1062,13 +1102,12 @@ fn get_arrived_vehicle_id_list(sim: &Simulator) -> String {
 ///    `edgeAverageSpeed: {"4": …}`，`spike §Q1(b)`）；「边条目存在但值是 `None`」与
 ///    「压根没有这条边的条目」在输出上等价（都是缺键），因此序列化按 `Option` 过滤。
 fn get_all_vehicles_statistics(params: &Value, sim: &Simulator) -> String {
-    const PREFIX: &str = "获取车辆统计信息失败：";
     let names = match string_list(params, "attributes") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::GET_STATS, e),
     };
     if let Some(bad) = names.iter().find(|n| !VEHICLE_STAT_ATTRS.contains(&n.as_str())) {
-        return format!("{PREFIX}未知车辆统计参数请求: {bad}");
+        return fail_with(prefix::GET_STATS, format_args!("未知车辆统计参数请求: {bad}"));
     }
     let mut out = Map::new();
     for (id, stats) in &sim.veh_stats {
@@ -1109,10 +1148,9 @@ fn get_all_vehicles_statistics(params: &Value, sim: &Simulator) -> String {
 /// 3. 车道不在车辆当前路段 ⇒ `车辆所在路段{edge}中不存在车道{lane}`（**带边号**，
 ///    与 `setSingleVehicleTargetLane` 的 `车辆所在路段不存在车道{lane}`（不带边号）不同）。
 fn vehicle_lane_distance(params: &Value, sim: &Simulator, boundary: LaneBoundary) -> String {
-    const PREFIX: &str = "获取失败：";
     let id = id_param(params);
     let Some(v) = sim.vehicles.get(&id) else {
-        return format!("{PREFIX}车辆{id}不在路网中");
+        return fail_with(prefix::GET, format_args!("车辆{id}不在路网中"));
     };
     // 连接器相位先判：此时「当前路段」在协议口径上是上游边，垂距无定义
     if v.conn.is_some() {
@@ -1120,19 +1158,19 @@ fn vehicle_lane_distance(params: &Value, sim: &Simulator, boundary: LaneBoundary
     }
     let lane = match int_param(params, "laneId") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::GET, e),
     };
     let Some(road) = sim.net.roads.get(&v.edge) else {
-        return format!("{PREFIX}车辆所在路段{}中不存在车道{lane}", v.edge);
+        return fail_with(prefix::GET, format_args!("车辆所在路段{}中不存在车道{lane}", v.edge));
     };
     let (x, y) = v.x_y(&sim.net);
     match lane_boundary_distance(road, lane, v.pos, x, y, boundary) {
         Some(d) => java_float(d),
         None if !road.lane_numbers.contains(&lane) => {
-            format!("{PREFIX}车辆所在路段{}中不存在车道{lane}", v.edge)
+            fail_with(prefix::GET, format_args!("车辆所在路段{}中不存在车道{lane}", v.edge))
         }
         // 防御：车道存在但入参非有限（几何上游一律拒绝，这里不 panic）
-        None => format!("{PREFIX}车辆{id}不在车道上"),
+        None => fail_with(prefix::GET, format_args!("车辆{id}不在车道上")),
     }
 }
 
@@ -1147,26 +1185,25 @@ fn vehicle_lane_distance(params: &Value, sim: &Simulator, boundary: LaneBoundary
 ///
 /// 返回 Java 嵌套 `ArrayList` 文本 `[[x, y, z], …]`（无引号、每值 4 位小数）。
 fn get_single_vehicle_forward_path_points(params: &Value, sim: &Simulator) -> String {
-    const PREFIX: &str = "获取失败：";
     let distance = match num_param(params, "distance") {
         Ok(v) => v,
-        Err(e) => return format!("{PREFIX}{e}"),
+        Err(e) => return fail_with(prefix::GET, e),
     };
     if distance <= 0.0 {
-        return format!("{PREFIX}前瞻距离必须大于0");
+        return fail_with(prefix::GET, "前瞻距离必须大于0");
     }
     let id = id_param(params);
     let Some(v) = sim.vehicles.get(&id) else {
-        return format!("{PREFIX}车辆{id}不在路网中");
+        return fail_with(prefix::GET, format_args!("车辆{id}不在路网中"));
     };
     if v.conn.is_some() {
         return "[]".to_string();
     }
     let Some(road) = sim.net.roads.get(&v.edge) else {
-        return format!("{PREFIX}车辆{id}不在车道上");
+        return fail_with(prefix::GET, format_args!("车辆{id}不在车道上"));
     };
     if road.lane(v.lane).is_none() {
-        return format!("{PREFIX}车辆{id}不在车道上");
+        return fail_with(prefix::GET, format_args!("车辆{id}不在车道上"));
     }
     let points = forward_path_points(road, v.lane, v.pos, distance);
     let inner: Vec<String> = points
@@ -3070,5 +3107,95 @@ mod tests {
         let per_edge = stats["v"]["edgeAverageSpeed"].as_object().expect("边→值");
         assert!(!per_edge.is_empty(), "应有采样：{resp}");
         assert!(per_edge.values().all(|v| v.is_number()), "统计值不得是 null：{resp}");
+    }
+
+    // ------------------------------------------------ TD-32 失败串样板收敛（T-703）
+
+    /// 拼接契约：`{前缀}{正文}`，**逐字**，不加分隔符、不加空白（TD-32）。
+    ///
+    /// 期望值取**字面量**（协议契约原文），不由 `fail_with` 重算，否则是恒真测试。
+    #[test]
+    fn fail_with_joins_prefix_and_body_verbatim() {
+        assert_eq!(fail_with("添加车辆失败：", "路段9不存在"), "添加车辆失败：路段9不存在");
+        assert_eq!(
+            fail_with("设置车辆速度失败：", "车辆[1, 2]不在路网中"),
+            "设置车辆速度失败：车辆[1, 2]不在路网中"
+        );
+        // 纯英文 / 纯数字 / 混排口径一致（前缀不动、正文不动）
+        assert_eq!(fail_with("获取失败：", "For input string: \"2.0\""), "获取失败：For input string: \"2.0\"");
+        assert_eq!(fail_with("", "body"), "body", "空前缀 ⇒ 只剩正文");
+        assert_eq!(fail_with("prefix", ""), "prefix", "空正文 ⇒ 只剩前缀");
+        assert_eq!(fail_with("", ""), "", "两者皆空 ⇒ 空串（不 panic）");
+    }
+
+    /// 任意 `Display` 都能作正文且**不改变文本**：数字沿用 `Display` 的既有写法。
+    #[test]
+    fn fail_with_accepts_any_display_body() {
+        assert_eq!(fail_with("添加车辆失败：", 9), "添加车辆失败：9");
+        assert_eq!(fail_with("添加车辆失败：", "路段9不存在"), "添加车辆失败：路段9不存在");
+        let owned = String::from("车辆NOPE不在路网中");
+        assert_eq!(fail_with("移除车辆失败：", &owned), "移除车辆失败：车辆NOPE不在路网中");
+        assert_eq!(
+            fail_with("添加车辆失败：", format_args!("路段{}不存在", i32::MAX)),
+            "添加车辆失败：路段2147483647不存在"
+        );
+    }
+
+    /// Falsify ③：空输入 / 超长输入 / 含换行与特殊字符 ⇒ 不得 panic，且**内容原样保留**
+    /// （消毒是写帧层的职责，见 `server::frame_response`；helper 不做二次加工）。
+    ///
+    /// 期望值一律写成**字面量**（含显式转义），不由 `format!("{{prefix}}{{body}}")` 重算
+    /// —— `fail_with` 的实现就是那次拼接，重算即恒真。
+    #[test]
+    fn fail_with_survives_hostile_bodies() {
+        // 换行/制表/引号/emoji/裸 NUL：逐字保留
+        assert_eq!(
+            fail_with("移除车辆失败：", "a\nb\tc\"d🚗\u{0}end"),
+            "移除车辆失败：a\nb\tc\"d🚗\u{0}end"
+        );
+        // 超长正文：长度用独立算式核对（前缀 7 个全角字符 = 21 字节）
+        let long = "x".repeat(4096);
+        let got = fail_with("移除车辆失败：", &long);
+        assert_eq!(got.len(), 21 + 4096, "字节数 = 前缀字节 + 正文字节，未插入任何分隔符");
+        assert_eq!(got.chars().count(), 7 + 4096, "字符数同理");
+        assert!(got.starts_with("移除车辆失败：") && got.ends_with(&long), "首尾即前缀与正文");
+    }
+
+    /// 11 条前缀的**逐字黄金锁**：期望值照抄协议契约原文（对拍黄金响应里出现过的字符串）。
+    ///
+    /// 这是 TD-32 收敛的**不变量**：收敛只许搬位置，不许改字。任何一处措辞漂移
+    /// （含把全角「：」换成半角）都会在这里失败，而不是等 `m1_parity_diff.py` 的
+    /// 端到端对拍才发现。
+    #[test]
+    fn protocol_prefixes_are_locked_verbatim() {
+        assert_eq!(prefix::GET_INFO, "获取车辆信息失败：");
+        assert_eq!(prefix::SET_SPEED, "设置车辆速度失败：");
+        assert_eq!(prefix::SET_ACCEL, "设置车辆加速度失败：");
+        assert_eq!(prefix::SET_MAX_SPEED, "设置车辆最大速度失败：");
+        assert_eq!(prefix::SET_TARGET_LANE, "设置车辆目标车道失败：");
+        assert_eq!(prefix::SET_ROUTE, "设置车辆路径失败：");
+        assert_eq!(prefix::ADD, "添加车辆失败：");
+        assert_eq!(prefix::MOVE, "移动车辆失败：");
+        assert_eq!(prefix::REMOVE, "移除车辆失败：");
+        assert_eq!(prefix::GET_STATS, "获取车辆统计信息失败：");
+        assert_eq!(prefix::GET, "获取失败：");
+
+        // 前缀一律以**全角冒号**收尾（原版契约的形态）：半角会静默改变协议文本
+        for (name, p) in [
+            ("GET_INFO", prefix::GET_INFO),
+            ("SET_SPEED", prefix::SET_SPEED),
+            ("SET_ACCEL", prefix::SET_ACCEL),
+            ("SET_MAX_SPEED", prefix::SET_MAX_SPEED),
+            ("SET_TARGET_LANE", prefix::SET_TARGET_LANE),
+            ("SET_ROUTE", prefix::SET_ROUTE),
+            ("ADD", prefix::ADD),
+            ("MOVE", prefix::MOVE),
+            ("REMOVE", prefix::REMOVE),
+            ("GET_STATS", prefix::GET_STATS),
+            ("GET", prefix::GET),
+        ] {
+            assert!(p.ends_with('：'), "{name} 必须以全角冒号收尾，实际 {p:?}");
+            assert!(!p.contains(':'), "{name} 不得含半角冒号，实际 {p:?}");
+        }
     }
 }
