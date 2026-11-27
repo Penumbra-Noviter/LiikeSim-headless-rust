@@ -244,6 +244,26 @@ impl Landing {
     }
 }
 
+/// `routeEdgeId` 字段的三态（原版 `VehicleDto.routeEdgeId` 是可变字段）。
+///
+/// 用枚举而非 `Option<i32>`：`Some(-1)` 与 `None` 语义完全不同
+/// （前者是「计划命中但目标不可达」，后者是「从未被计划改写过」），
+/// 用一个 `Option` 兼两义会让「无值」与「计划耗尽」混淆（技术债 TD-27）。
+///
+/// 与 `Option<i32>` 相比还有一处**能力**差异：`Planned(-1)` 与 `Exhausted` 现在可区分
+/// （旧口径下两者都是 `Some(-1)`）。前者是「计划表明确把目标边登记成 `-1`」，
+/// 后者是「计划命中当前边、但计划表里没有这一条」；协议出口两者都给 `-1`，语义不同。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RouteEdge {
+    /// 从未被 `route_map` 改写过（协议口径回落到计划命中/自然终点边）
+    #[default]
+    Unset,
+    /// 计划命中当前边，但计划里的目标边不可达（协议出口为 `-1`）
+    Exhausted,
+    /// 计划命中，值为目标边
+    Planned(i32),
+}
+
 /// 车辆运行时状态
 #[derive(Debug, Clone)]
 pub struct Vehicle {
@@ -295,8 +315,8 @@ pub struct Vehicle {
     ///
     /// 因此它**不能**由 `route_map` + `route` 纯函数推出来：跨到无 key 的边时 `route` 里仍带着
     /// 自然续行（原版车辆照常继续行驶，实测 edge3 `nextEdgeId=4` 而 `routeEdgeId=−1`）。
-    /// `None` = 从未被路径计划改写 ⇒ 属性口径沿用既有实现（`route.last()`，自然车 = 行程终点边）。
-    pub route_edge: Option<i32>,
+    /// `Unset` = 从未被路径计划改写 ⇒ 属性口径沿用既有实现（`route.last()`，自然车 = 行程终点边）。
+    pub route_edge: RouteEdge,
     /// 冻结为原地静止障碍（`moveSingleVehicle` / `moveMultipleVehicles` 的 `moved`）。
     ///
     /// **永不复位**（原版 `setMoved(true)` 只在 `moveVehicleToXY` 出现，无任何清除点）：
@@ -1414,7 +1434,7 @@ impl Simulator {
             inject_next_speed: None,
             final_target_lane: None,
             route_map: BTreeMap::new(),
-            route_edge: None,
+            route_edge: RouteEdge::Unset,
             frozen: false,
         });
         // 本步出发增量 + 「曾出现」统计出生即建（原版 `departVehicle` / `allVehicleMap` 同点）
@@ -1495,7 +1515,7 @@ impl Simulator {
             inject_next_speed: None,
             final_target_lane: None,
             route_map: BTreeMap::new(),
-            route_edge: None,
+            route_edge: RouteEdge::Unset,
             frozen: false,
         };
         self.vehicles.insert(id.to_string(), vehicle);
@@ -1729,7 +1749,7 @@ impl Simulator {
         let Some(target) = v.route_map.get(&edge).copied() else { return };
         let planned = self.plan_route(edge, &v.route_map);
         if let Some(v) = self.vehicles.get_mut(id) {
-            v.route_edge = Some(target);
+            v.route_edge = RouteEdge::Planned(target);
             if let Some(route) = planned {
                 v.route = route;
             }
@@ -2322,7 +2342,10 @@ impl Simulator {
             // **闸门**：`route_map` 为空 ⇒ 整段不进入（默认构建零行为，G1 逐字节护栏）。
             let mut route_edge = v.route_edge;
             if !v.route_map.is_empty() {
-                route_edge = Some(v.route_map.get(&to_edge).copied().unwrap_or(-1));
+                route_edge = match v.route_map.get(&to_edge) {
+                    Some(t) => RouteEdge::Planned(*t),
+                    None => RouteEdge::Exhausted,
+                };
                 if let Some(planned) = self.plan_route(to_edge, &v.route_map) {
                     route = planned;
                 }
@@ -4138,7 +4161,7 @@ mod tests {
             inject_next_speed: None,
             final_target_lane: None,
             route_map: BTreeMap::new(),
-            route_edge: None,
+            route_edge: RouteEdge::Unset,
             frozen: false,
         };
         sim.vehicles.insert(id.to_string(), v);
@@ -4396,29 +4419,73 @@ mod tests {
         sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(3, 4)]);
         sim.refresh_route("v");
         assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "未命中当前边 ⇒ 保持现状");
-        assert_eq!(sim.vehicles["v"].route_edge, None, "未命中 ⇒ 字段未被改写");
+        assert_eq!(sim.vehicles["v"].route_edge, RouteEdge::Unset, "未命中 ⇒ 字段未被改写");
 
         // (b) 计划 {1:2}：命中 ⇒ route = BFS(1,2) + 目标边的自然续行（{2,3,4} 里 2 之后是 3、4）
         sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(1, 2)]);
         sim.refresh_route("v");
         assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "命中 ⇒ 取计划目标并接自然续行");
-        assert_eq!(sim.vehicles["v"].route_edge, Some(2), "命中 ⇒ 字段 = 计划目标边");
+        assert_eq!(sim.vehicles["v"].route_edge, RouteEdge::Planned(2), "命中 ⇒ 字段 = 计划目标边");
 
         // (c) 计划 {1:2, 2:3, 3:4}："1 2 3 4" ⇒ 展开整条计划链（工单验收 1 的锚）
         sim.vehicles.get_mut("v").expect("车在网").route_map =
             BTreeMap::from([(1, 2), (2, 3), (3, 4)]);
         sim.refresh_route("v");
         assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4]);
-        assert_eq!(sim.vehicles["v"].route_edge, Some(2));
+        assert_eq!(sim.vehicles["v"].route_edge, RouteEdge::Planned(2));
 
         // (d) 目标不可达（边号 9 无连接器）：不静默清空 —— route 回落既有自然链
         sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(1, 9)]);
         sim.refresh_route("v");
         assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "不可达 ⇒ 回落 natural chain，不清空");
-        assert_eq!(sim.vehicles["v"].route_edge, Some(9), "命中即写字段（可诊断）");
+        assert_eq!(sim.vehicles["v"].route_edge, RouteEdge::Planned(9), "命中即写字段（可诊断）");
 
         // 不存在的车 ⇒ 静默返回（不 panic）
         sim.refresh_route("NOPE");
+    }
+
+    /// TD-27 的**新增能力**断言：枚举化之前，「计划表把目标边登记成 `-1`」与「计划命中当前边、
+    /// 但表里没有这一条」**都是 `Some(-1)`**，状态层无从区分；`RouteEdge` 必须能分开。
+    ///
+    /// 计划串 `"1 -1"` 是协议面可达的（`Integer.parseInt("-1")` 合法，`route_plan` 照抄进表），
+    /// 不是人造状态：`Planned(-1)` = 计划明确指定 −1，`Exhausted` = 计划没有这一条。
+    /// 两者协议出口都输出 `-1`（见 `vehicle_api::route_edge_id`），所以本断言只看**字段**。
+    #[test]
+    fn route_edge_distinguishes_planned_minus_one_from_exhausted() {
+        let mut net = Network::default();
+        for e in [1, 2, 3] {
+            net.roads.insert(e, straight_road_t102(e, 50.0, 1));
+        }
+        for e in 1..=2 {
+            link(&mut net, e, e + 1, 1.0);
+        }
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "v", 1, 1, 10.0);
+        sim.vehicles.get_mut("v").expect("车在网").route = vec![2, 3];
+
+        // (a) 计划命中当前边，且表里的目标值就是 −1 ⇒ Planned(−1)
+        sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(1, -1)]);
+        sim.refresh_route("v");
+        assert_eq!(
+            sim.vehicles["v"].route_edge,
+            RouteEdge::Planned(-1),
+            "命中即写字段，值原样取表里的 −1"
+        );
+        assert_ne!(
+            sim.vehicles["v"].route_edge,
+            RouteEdge::Exhausted,
+            "「计划登记 −1」≠「计划耗尽」——旧 `Option<i32>` 下两者都是 `Some(-1)`，无灵敏度"
+        );
+
+        // (b) 计划没命中当前边 ⇒ 字段保持 Unset（不是 Exhausted，也不是 Planned）
+        sim.vehicles.get_mut("v").expect("车在网").route_edge = RouteEdge::Unset;
+        sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(3, 2)]);
+        sim.refresh_route("v");
+        assert_eq!(
+            sim.vehicles["v"].route_edge,
+            RouteEdge::Unset,
+            "未命中当前边 ⇒ 完全不动（≠ Exhausted：耗尽只发生在跨边命中时）"
+        );
     }
 
     /// 验收 2 + Falsify ④：跨边处的三态 `4 → 3 → −1`，且计划用尽后车**照常继续行驶**
@@ -4445,9 +4512,9 @@ mod tests {
         // 命令前：自然车三态 = (edge 1, routeEdgeId 4, nextEdgeId 2)
         sim.vehicles.get_mut("v").expect("车在网").route_map = BTreeMap::from([(2, 3)]);
         sim.refresh_route("v");
-        assert_eq!(sim.vehicles["v"].route_edge, None, "计划未命中 edge1 ⇒ 字段仍未被改写");
+        assert_eq!(sim.vehicles["v"].route_edge, RouteEdge::Unset, "计划未命中 edge1 ⇒ 字段仍未被改写");
 
-        let mut seen: Vec<(i32, Option<i32>, i32)> = Vec::new();
+        let mut seen: Vec<(i32, RouteEdge, i32)> = Vec::new();
         for _ in 0..400 {
             sim.step();
             let Some(v) = sim.vehicles.get("v") else { break };
@@ -4456,9 +4523,17 @@ mod tests {
         }
         // 每个边上的第一帧
         let first_on = |e: i32| seen.iter().find(|(edge, _, _)| *edge == e).copied();
-        assert_eq!(first_on(2), Some((2, Some(3), 3)), "跨到 edge2：计划生效 ⇒ 3");
-        assert_eq!(first_on(3), Some((3, Some(-1), 4)), "edge3 无 key ⇒ −1，但仍朝 4 继续");
-        assert_eq!(first_on(4), Some((4, Some(-1), -1)), "edge4：−1，无下一跳");
+        assert_eq!(first_on(2), Some((2, RouteEdge::Planned(3), 3)), "跨到 edge2：计划生效 ⇒ 3");
+        assert_eq!(
+            first_on(3),
+            Some((3, RouteEdge::Exhausted, 4)),
+            "edge3 无 key ⇒ 计划耗尽（旧口径 Some(−1)），但仍朝 4 继续"
+        );
+        assert_eq!(
+            first_on(4),
+            Some((4, RouteEdge::Exhausted, -1)),
+            "edge4：仍是 Exhausted（每次跨边重算，未命中就一直耗尽），无下一跳"
+        );
         assert!(
             !sim.vehicles.contains_key("v"),
             "计划用尽后车走完自然链才驶出路网（不得在 edge3 提前消失）"
