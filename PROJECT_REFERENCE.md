@@ -273,6 +273,23 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
     （完整数字见 `CODE_WIKI.md` §6.3 的 `LS_LC_LINE_BOUND` 条目与 `DEV_LOG.md` T-001e 节）。
     该行为**已否证**，不要为了"更贴近源码"把它改成默认做位置检查——那会改机理并打破基线轨迹。
 
+> **已对齐（原已知差异，T-716 关闭）：协议层浮点溢出给 `±9.223372036854776E14`，不是 `null`**。
+> 原记载（`TECH_DEBT.md` TD-30）称「`num()` 对非有限中间值落成 JSON `null`，与原版 Gson 输出
+> `Infinity` 字面量同属不可用态」——**本次在线探针实测把这一记载两半都推翻了**：原版既没有
+> `Infinity` 字面量，也不是不可用态，而是**可复刻的有限大数**。
+>
+> - **原版实测**（`.scratch/td-burndown/evidence/probe-orig.md` §TD-30）：`speed:1e308` 一步后
+>   `{"acceleration":9.223372036854776E14,"lastSpeed":30.0,"position":105.6409,"speed":9.223372036854776E14}`。
+> - **机理**（反编译 `Interface/Utils.java:15-19`）：`roundDouble(x,4)` =
+>   `(double)Math.round(x*1e4)/1e4`，而 Java `Math.round(±∞) = ±Long.MAX_VALUE`
+>   ⇒ `9223372036854775807/1e4` = **`9.223372036854776E14`**；`Math.round(NaN) = 0`。
+>   钳制阈值实测落在 `9e14`（不钳）与 `9.3e14`（钳）之间，与该预测一致。
+> - **本实现**：`src/vehicle_api.rs` 的 `round4` 已按 `Math.round` 规格逐条复刻（有限值
+>   `floor(x*1e4+0.5)` / `NaN ⇒ 0` / `±∞ 与越界 ⇒ ±Long.MAX_VALUE`），`speed`、`acceleration`
+>   及所有数值属性同走 `num()`，`position` 等同一 `roundDouble` 家族量一并一致。
+> - **因此本项不再是已知差异**（协议序列化层已与原版逐字对齐）；`G1` 轨迹哈希不变
+>   （`round4` 只作用于序列化，不入轨迹 CSV）。
+
 ## 5. 基准数据
 
 ### 5.1 原版奖励分布（**后续一切端到端对照以本表为准**）

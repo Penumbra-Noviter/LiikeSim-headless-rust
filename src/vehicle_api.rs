@@ -101,34 +101,52 @@ fn placement(v: &Vehicle) -> Placement {
     }
 }
 
-/// 4 位四舍五入（原版 `Utils.roundFloat(x, 4)`：`Math.round(x*1e4)/1e4`）。
+/// Java `Long.MAX_VALUE` 的 `double` 值（`2^63`；`Long.MAX_VALUE` 本身不能精确表示）。
+///
+/// 用于复刻 `Math.round(double)` 的饱和边界：`(double)Math.round(x) / 1e4` 里那个 long
+/// 一旦饱和成 `Long.MAX_VALUE`，转回 `double` 就是 `2^63`。
+const JAVA_LONG_MAX_AS_F64: f64 = 9_223_372_036_854_775_808.0;
+
+/// 4 位四舍五入（复刻原版 `Utils.roundDouble(x, 4)`：`(double)Math.round(x*1e4)/1e4`）。
 ///
 /// **只用于序列化**：不回写 `Vehicle`/`Simulator` 的任何字段，也不进 `traj_diag` 的 CSV。
 ///
-/// 两条口径：
-/// - **`|x| * 1e4` 溢出**时原样返回 `x`（不做 4 位取整）。否则 `inf / 1e4 = inf`，
-///   `Value::from(inf)` 会落成 JSON **`null`**，把「很大的有限数」静默变成「没有值」
-///   （波末审核实测：`setSingleVehicleSpeed speed:1e308` 走一步后 `speed: null`）。
-///   该量级下 4 位小数无意义，保数值才是正确取舍。
-/// - **非有限值**（`NaN`/`±∞`，例如 `(1e308 − lastSpeed)/dt` 这类数学溢出得到的中间值）
-///   原样返回 ⇒ `num()` 落成 JSON `null`。**这是不可用态而非本函数能修的问题**：JSON 没有
-///   无穷/NaN 字面量；原版同处是 Gson 对特殊浮点抛错，两者都不可用。已登记为已知差异，
-///   不要在这里造一个假数值。
+/// 语义按 Java `Math.round(double)` 的规范逐条对齐（反编译依据 `Interface/Utils.java:15-19`
+/// 的 `roundDouble`）：
+/// - 有限值 ⇒ 四舍五入到最近 long，即 `floor(x*1e4 + 0.5)`（**半值向 +∞**，不是 Rust
+///   `f64::round` 的「远离零」）；
+/// - `NaN` ⇒ `0`；
+/// - `+∞` 或 `x*1e4 ≥ Long.MAX_VALUE` ⇒ `Long.MAX_VALUE` ⇒ 输出 **`9.223372036854776E14`**；
+/// - `-∞` 或 `x*1e4 ≤ Long.MIN_VALUE` ⇒ `Long.MIN_VALUE` ⇒ 输出 **`-9.223372036854776E14`**。
+///
+/// **这是原版的真实行为，不是本实现的权宜之计**：原版在线探针实测 `speed:1e308` 一步后
+/// `{"acceleration":9.223372036854776E14,...,"speed":9.223372036854776E14}`——有限大数
+/// （`.scratch/td-burndown/evidence/probe-orig.md` §TD-30；钳制阈值落在 `9e14` 不钳 /
+/// `9.3e14` 钳之间，与 `Long.MAX_VALUE/1e4` 的预测一致）。
+/// 旧注释称「原版 Gson 输出 `Infinity` 字面量、与本实现 `null` 同属不可用态」——**该记载已被
+/// 实测推翻（两半都错）**，不要再据此把溢出值放回 `null`。
 fn round4(x: f64) -> f64 {
-    if !x.is_finite() {
-        return x;
-    }
     let scaled = x * 1e4;
-    if !scaled.is_finite() {
-        return x;
+    // `Math.round(NaN)` 的 Java 规范值是 0（`(long) NaN` ⇒ 0）
+    if scaled.is_nan() {
+        return 0.0;
     }
-    scaled.round() / 1e4
+    // 饱和：`(long)` 强转对「≥ Long.MAX_VALUE」与「±∞」都给 Long.MAX_VALUE
+    if scaled >= JAVA_LONG_MAX_AS_F64 {
+        return JAVA_LONG_MAX_AS_F64 / 1e4;
+    }
+    if scaled <= -JAVA_LONG_MAX_AS_F64 {
+        return -JAVA_LONG_MAX_AS_F64 / 1e4;
+    }
+    // `floor(x + 0.5)` 与 `Math.round` 等价（含半值向 +∞；也顺带把 `-0.0` 归一成 `0.0`，
+    // 与 Java 的 `0L / 1e4` 一致）
+    (scaled + 0.5).floor() / 1e4
 }
 
 /// 数值属性的 JSON 值（统一走 [`round4`]）。
 ///
-/// `serde_json` 把非有限 `f64` 序列化为 `null`（见 [`round4`] 的第二条口径）：
-/// 这是一类**不可用态**（值本身无法用 JSON 表达），不是缺失值，也不得用 0 冒充。
+/// 有限性与饱和都由 [`round4`] 兜住：本函数**永远不会**产出 `null`，因此「值本身无法用
+/// JSON 表达」不再是任何属性的终态（原版 `Math.round` 钳制已在此复刻）。
 fn num(x: f64) -> Value {
     Value::from(round4(x))
 }
@@ -1493,6 +1511,134 @@ mod tests {
             got,
             r#"{"acceleration":5.0,"distance":12.5,"lastSpeed":6.5,"length":5.0,"speed":7.0,"width":1.8,"xCoordinate":12.5,"yCoordinate":-1.75}"#
         );
+    }
+
+    /// Falsify ② + ④：`acceleration` 走 `(speed − lastSpeed)/dt` **现算**，溢出时同样被钳制
+    /// （不是 `null`）；钳制阈值落在 `9e14`（不钳）与 `9.3e14`（钳）之间。
+    ///
+    /// 阈值点与原版探针同源（`probe-orig.md` §TD-30 的 `1e14 / 9e14 / 9.3e14 / 1e15 / 1e18` 五行）：
+    /// `Long.MAX_VALUE/1e4 = 9.223372036854776E14` ⇒ `9e14 < 阈值 < 9.3e14`。
+    #[test]
+    fn acceleration_overflow_is_clamped_not_null() {
+        let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
+        put_vehicle(&mut sim, "v", 1, 1, 5.0);
+        sim.vehicles.get_mut("v").expect("车在网").speed = 1e308;
+        sim.vehicles.get_mut("v").expect("车在网").last_speed = 30.0;
+        // `(1e308 − 30.0)/0.1` 数学溢出成 +∞ —— 前提断言，防止将来 dt/speed 改动让本测试空转
+        let raw = (1e308_f64 - 30.0) / 0.1;
+        assert!(!raw.is_finite(), "前提：现算加速度本身溢出，实际 {raw}");
+        let a = car_attrs(&sim, "v", &["acceleration"])["acceleration"].clone();
+        assert!(a.is_number(), "溢出 acceleration 不得是 null：{a:?}");
+        assert_eq!(a.as_f64().expect("数值"), 9.223_372_036_854_776e14);
+
+        // 负向溢出（`(-1e308 − 30.0)/0.1 ⇒ -∞`）⇒ 负钳制值
+        sim.vehicles.get_mut("v").expect("车在网").speed = -1e308;
+        let a = car_attrs(&sim, "v", &["acceleration"])["acceleration"].clone();
+        assert_eq!(a.as_f64().expect("数值"), -9.223_372_036_854_776e14, "负向钳制");
+
+        // ---- 阈值边界（Falsify ④）：与探针实测同点 ----
+        // 用 speed 直接观测 round4 的边界（acceleration 现算会被 dt 除法放大，改走 speed 更清晰）
+        let mut v = sim.vehicles["v"].clone();
+        for (raw, want, note) in [
+            (1e14_f64, 1e14_f64, "1e14 不钳（探针同点：speed 未钳）"),
+            (9e14_f64, 9e14_f64, "9e14 不钳（探针同点）"),
+            (9.3e14_f64, 9.223_372_036_854_776e14_f64, "9.3e14 已钳（探针同点）"),
+            (9.223_372_036_854_776e14_f64, 9.223_372_036_854_776e14_f64, "恰在阈值：不越界"),
+            (-9e14_f64, -9e14_f64, "负侧 9e14 不钳"),
+            (-9.3e14_f64, -9.223_372_036_854_776e14_f64, "负侧 9.3e14 已钳"),
+        ] {
+            v.speed = raw;
+            sim.vehicles.insert("v".to_string(), v.clone());
+            let got = attrs(&sim, &v, &["speed"])["speed"].as_f64().expect("数值");
+            assert_eq!(got, want, "{note}: round4({raw})");
+        }
+    }
+
+    /// 工单要求 3：4 位小数已无意义的**大数**（但仍在钳制阈值内）不得丢精度——
+    /// 原值原样返回，不得被四舍五入或钳制改动。
+    ///
+    /// 分界说明（易误读，故写清）：钳制由**`Math.round` 的 long 域**决定，阈值是
+    /// `Long.MAX_VALUE/1e4 ≈ 9.22e14`，**不是** `f64` 溢出点（`x*1e4 > 1.8e308`）。
+    /// 因此 `1e300` 这类「有限但极大」的值**也会钳制**（原版探针 `1e300` 行亦如此），
+    /// 保精度区间是 `|x| ≲ 9.22e14`。旧实现「非有限才放行」的口径在 `1e15…1e308` 区间
+    /// 与原版不一致，正是 T-716 修正的部分。
+    #[test]
+    fn round4_large_finite_values_keep_precision() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2), 0.1);
+        let mut v = put_vehicle(&mut sim, "v1", 1, 1, 12.5);
+        for raw in [1e7_f64, 1e10, 1e14, 9e14, -1e10, -9e14] {
+            // 前提：落在钳制阈值以内，且 `x*1e4` 仍是有限数
+            assert!((raw * 1e4).is_finite(), "前提：{raw}*1e4 应有限");
+            assert!((raw * 1e4).abs() < 9.223_372_036_854_776e18, "前提：{raw} 应在阈值内");
+            v.speed = raw;
+            sim.vehicles.insert("v1".to_string(), v.clone());
+            let got = attrs(&sim, &v, &["speed"])["speed"].as_f64().expect("数值");
+            assert_eq!(got, raw, "round4({raw}) 应原值返回（4 位小数在此量级无意义）");
+            assert!(got.is_finite(), "不得变成无穷/NaN");
+        }
+    }
+
+    /// Falsify：**正常值不得被钳制逻辑误伤**——4 位四舍五入在常规量级上逐档成立，
+    /// 且半值方向按 Java `Math.round`（`floor(x+0.5)`，**向 +∞**）而不是 Rust `f64::round`
+    /// （远离零）。
+    ///
+    /// 期望值来源：Java 语义手算（`Interface/Utils.java:15-19`），不由本实现重算——
+    /// 例如 `0.00035 ⇒ 3.5 ⇒ floor(4.0) ⇒ 0.0004`，而 `-0.00035 ⇒ -3.5 ⇒ floor(-3.0) ⇒ -0.0003`
+    /// （若误用 `f64::round` 会得到 `-0.0004`，本测试即失败）。
+    #[test]
+    fn round4_regular_values_keep_four_decimals() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2), 0.1);
+        let mut v = put_vehicle(&mut sim, "v1", 1, 1, 12.5);
+        // (输入, 期望) —— 期望全部手算自 Java `(double)Math.round(x*1e4)/1e4`
+        let cases: [(f64, f64); 9] = [
+            (5.0, 5.0),               // 整数原样
+            (28.57, 28.57),           // 4 位内值原样（探针 §TD-30 E/M5 行）
+            (33.33, 33.33),           // maxSpeed 常量
+            (105.6409, 105.6409),     // 探针 M1 的 position
+            (1.23456789, 1.2346),     // 第 5 位进位
+            (-1.23456789, -1.2346),   // 负向同样被 round4 处理（不是被钳制）
+            (0.00035, 0.0004),        // 半值向 +∞
+            (-0.00035, -0.0003),      // 半值向 +∞（负侧向零靠）
+            (0.0, 0.0),               // 零
+        ];
+        for (raw, want) in cases {
+            v.speed = raw;
+            sim.vehicles.insert("v1".to_string(), v.clone());
+            let got = attrs(&sim, &v, &["speed"])["speed"].as_f64().expect("数值");
+            assert_eq!(got, want, "round4({raw})");
+        }
+        // `-0.0` 归一成 `0.0`（Java 的 `0L / 1e4`），且 JSON 上不出现 `-0.0`
+        v.speed = -0.0;
+        sim.vehicles.insert("v1".to_string(), v.clone());
+        let neg_zero = attrs(&sim, &v, &["speed"])["speed"].clone();
+        assert_eq!(neg_zero.as_f64().expect("数值"), 0.0);
+        assert_eq!(serde_json::to_string(&neg_zero).expect("序列化"), "0.0", "-0.0 应归一");
+    }
+
+    /// TD-30 复刻：溢出值走原版 `Utils.roundDouble` 的 `Math.round` 钳制，**不是 `null`**。
+    ///
+    /// 反编译依据 `Interface/Utils.java:15-19`（`(double)Math.round(value * 1e4) / 1e4`）：
+    /// `Math.round(±∞) = ±Long.MAX_VALUE` ⇒ `9223372036854775807 / 1e4` = **`±9.223372036854776E14`**。
+    /// 原版在线探针实测同一值（`.scratch/td-burndown/evidence/probe-orig.md` §TD-30）。
+    #[test]
+    fn round4_clamps_overflow_like_java_math_round() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2), 0.1);
+        let mut v = put_vehicle(&mut sim, "v1", 1, 1, 12.5);
+        for (raw, want) in [
+            (1e308_f64, 9.223_372_036_854_776e14_f64),
+            (-1e308_f64, -9.223_372_036_854_776e14_f64),
+            (f64::INFINITY, 9.223_372_036_854_776e14_f64),
+            (f64::NEG_INFINITY, -9.223_372_036_854_776e14_f64),
+            // `Math.round(NaN)` 的 Java 规范值是 0；探针未构造出可达 NaN 路径
+            // （probe-orig.md §TD-30 末条），此处按 Java 规格锁定
+            (f64::NAN, 0.0_f64),
+        ] {
+            v.speed = raw;
+            sim.vehicles.insert("v1".to_string(), v.clone());
+            let got = attrs(&sim, &v, &["speed"])["speed"].clone();
+            assert!(got.is_number(), "speed={raw} 不得落 null，实际 {got:?}");
+            assert_eq!(got.as_f64().expect("数值"), want, "speed={raw} 的 4 位钳制值");
+        }
     }
 
     /// Falsify：`round4` 只作用于**序列化值**——属性被四舍五入，源字段保持原值
@@ -3034,12 +3180,22 @@ mod tests {
         assert_eq!(sim.vehicles["v"].inject_next_speed, None);
     }
 
-    /// Recommended（强）回归：`round4` 在 `|x| * 1e4` 溢出时**保持数值**，序列化不得变 `null`。
+    /// Recommended（强）回归：溢出值序列化后**必须仍是数值**（不得落 `null`），且数值等于
+    /// 原版 `Math.round` 钳制值 `±9.223372036854776E14`（TD-30 / T-716）。
     ///
-    /// 修复前实测：`speed:1e308` 走一步后 `{"speed":null,"lastSpeed":16.67,"acceleration":null}`；
-    /// `maxSpeed:1e305` 同样 `null`；统计的 `edgeAverageSpeed` 也会出 `null` 并跨步残留。
+    /// **本测试的断言在 T-716 被更新过一次，原因是行为按实测纠正，不是弱化**：
+    /// - 改前锁定「`speed:1e308` ⇒ `speed` 仍 ≥ 1e300（保原值）」+「`acceleration` 为 `null`」。
+    ///   那两条记录的是"非有限值原样返回"的旧口径。
+    /// - 改后锁定「`speed` **恰等于** `9.223372036854776E14`」+「`acceleration` 也恰等于
+    ///   同一值」。原版在线探针实测 `speed:1e308` 一步后正是
+    ///   `{"acceleration":9.223372036854776E14,...,"speed":9.223372036854776E14}`
+    ///   （`.scratch/td-burndown/evidence/probe-orig.md` §TD-30），旧口径两半都错。
+    /// - **核心不变量「不得落 `null`」原样保留并加强**：从 `is_number()` 提升为「`is_number()`
+    ///   + 精确值相等」，`null` 依然会失败。
     #[test]
     fn round4_overflow_keeps_a_number() {
+        // 原版 `Long.MAX_VALUE / 1e4`，与 `probe-orig.md` §TD-30 的实测字面量一致
+        const CLAMP: f64 = 9.223_372_036_854_776e14;
         let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
         put_vehicle(&mut sim, "v", 1, 1, 5.0);
         assert_eq!(
@@ -3049,11 +3205,12 @@ mod tests {
         sim.step();
         let m = car_attrs(&sim, "v", &["speed", "acceleration"]);
         assert!(m["speed"].is_number(), "1e308 的 speed 必须仍是数值，实际 {:?}", m["speed"]);
-        assert!(m["speed"].as_f64().expect("数值") >= 1e300, "数值本身不得被改小");
-        // `acceleration` 的值是**真无穷**（(1e308−16.67)/0.1 溢出），JSON 无法表达 ⇒ null 是赋值事实，
-        // 不是 round4 的取整溢出（后者才是本回归要消灭的静默 null）。
+        assert_eq!(m["speed"].as_f64().expect("数值"), CLAMP, "溢出 ⇒ 钳制到 Long.MAX_VALUE/1e4");
+        // `acceleration` 的值是**真无穷**（(1e308−16.67)/0.1 溢出），经 `round4` 钳制后同样是
+        // 有限大数——原版同一场景给的就是这个数（探针 M1），不再是 `null`。
         assert!(!sim.vehicles["v"].accel.is_finite(), "前提：加速度值本身溢出成无穷");
-        assert!(m["acceleration"].is_null(), "无穷值 ⇒ null（这条不属本修复范围，如实锁定）");
+        assert!(m["acceleration"].is_number(), "无穷值 ⇒ 钳制，**不是** null：{:?}", m["acceleration"]);
+        assert_eq!(m["acceleration"].as_f64().expect("数值"), CLAMP, "无穷 ⇒ 钳制值");
 
         // `maxSpeed` 走同一条序列化路径
         assert_eq!(
@@ -3062,6 +3219,7 @@ mod tests {
             "设置车辆最大速度成功");
         let m = car_attrs(&sim, "v", &["maxSpeed"]);
         assert!(m["maxSpeed"].is_number(), "1e305 的 maxSpeed 必须仍是数值：{:?}", m["maxSpeed"]);
+        assert_eq!(m["maxSpeed"].as_f64().expect("数值"), CLAMP, "1e305 同走钳制");
 
         // 统计均值同路径：`edgeAverageSpeed` 不得出 null
         let resp = dispatch("getAllVehiclesStatistics",
