@@ -446,82 +446,108 @@ fn build_demand(inp: &crate::network::CarInput, seed: u64) -> DemandSource {
 /// 车道占用索引：每条车道按 (pos, id) 升序排列的车辆列表。
 type LaneIndex = HashMap<(i32, i32), Vec<(f64, String)>>;
 
-/// 单步诊断计数（用于和原版对拍时定位瓶颈，不影响仿真语义）
-#[derive(Debug, Default, Clone)]
-pub struct SimStats {
-    pub veh_steps: u64,
+/// `SimStats` 字段的**唯一清单**：结构体声明与逐字段累加都由这一处生成。
+///
+/// 历史上加一个计数器要改三处（struct 声明 / `step()` 里手写汇总 / 各决策点 `+=`），
+/// 漏改其中一处会得到「声明了但永远是 0」的假计数器（TD-09）。现在前两处由本宏从
+/// 同一张清单生成，只剩决策点那一处需要手写。
+///
+/// **两条契约**：
+/// * **字段顺序即 `Debug` 输出顺序**：`traj_diag` 的 `[stats] SimStats {...}` 行与既有
+///   stderr 比对工具按字段名/顺序识别，改序等于改诊断输出口径，须同步 `CODE_WIKI.md` §8.4。
+/// * **每个字段单语义**：不同类事件不得混装进同一个字段——混装会造出假主线
+///   （本项目第 7 轮 8 个换道计数器的教训，见 `DEV_LOG.md`）。
+macro_rules! sim_stats_fields {
+    ($( $(#[$doc:meta])* $name:ident : $ty:ty ),* $(,)?) => {
+        /// 单步诊断计数（用于和原版对拍时定位瓶颈，不影响仿真语义）
+        #[derive(Debug, Default, Clone)]
+        pub struct SimStats {
+            $( $(#[$doc])* pub $name: $ty, )*
+        }
+
+        /// 逐字段累加——与 `step()` 旧版手写的 25 行 `+=` 等价（等价性由单元测试锁定）。
+        impl std::ops::AddAssign<&SimStats> for SimStats {
+            fn add_assign(&mut self, other: &SimStats) {
+                $( self.$name += other.$name; )*
+            }
+        }
+    };
+}
+
+sim_stats_fields! {
+    veh_steps: u64,
     /// 因强制换道等待间隙而被 `adjustSpeed` 减速的车辆步数
-    pub mandatory_slow: u64,
+    mandatory_slow: u64,
     /// 被 zipper 合流额外间距压制的车辆步数
-    pub zip_slow: u64,
+    zip_slow: u64,
     /// 前车来自「下一路段/连接器」前视的车辆步数（跨节点跟驰生效）
-    pub lookahead_lead: u64,
+    lookahead_lead: u64,
     /// 车道内无前车（自由流）的车辆步数
-    pub free: u64,
+    free: u64,
     /// 换道执行中（双车道占位）的车辆步数
-    pub dual_occupy: u64,
+    dual_occupy: u64,
     /// 因连接器入口准入（尾部车未拉开足够距离）被压在路段末端的车辆步数
-    pub conn_blocked: u64,
+    conn_blocked: u64,
     /// 因「换道执行期目标车道后车让行」（`calculateFollowerSpeedWhenChangingLane`）
     /// 被压低速度的车辆步数
-    pub lc_yield: u64,
+    lc_yield: u64,
     /// 非强制换道里，左增益超过阈值（`leftBenefit > 0.5`）的车辆步数
-    pub lc_will_left: u64,
+    lc_will_left: u64,
     /// 非强制换道里，右增益超过阈值（`rightBenefit > 0.75`）的车辆步数
-    pub lc_will_right: u64,
+    lc_will_right: u64,
     /// 选定向左目标但被**执行闸门**的安全判定拒绝的车辆步数。
     ///
     /// 含强制分支：`getTargetLane:389-393` 只说「想去左车道」，`changeLane:87` 的
     /// `isSafeToChangeLane` 才一票否决。强制换道但左车道间隙不够的车辆步数记在这里，
     /// **不记入 `lc_no_target`**（T-001c 重分类）。
-    pub lc_left_unsafe: u64,
+    lc_left_unsafe: u64,
     /// 选定向右目标但被**执行闸门**的安全判定拒绝的车辆步数（口径同 `lc_left_unsafe`）
-    pub lc_right_unsafe: u64,
+    lc_right_unsafe: u64,
     /// 实际发起换道的车辆步数（按方向）
-    pub lc_start_left: u64,
-    pub lc_start_right: u64,
+    lc_start_left: u64,
+    lc_start_right: u64,
     /// 目标车道选不出来的车辆步数（willing 但目标选择返回「无目标」）。
     ///
     /// T-001c 后只剩「方向不可用」这一类：强制分支的「候选不安全」改由执行闸门否决并
     /// 计入 `lc_left_unsafe` / `lc_right_unsafe`；因此 `lc_no_target == lc_nt_mand + lc_nt_gain`
     /// 仍成立，但 `lc_nt_mand` 只数「两侧方向都不可用」。
-    pub lc_no_target: u64,
+    lc_no_target: u64,
     /// 强制换道分支进入目标选择的车辆步数
-    pub lc_try_mand: u64,
+    lc_try_mand: u64,
     /// 增益（非强制）换道分支进入目标选择的车辆步数
-    pub lc_try_gain: u64,
+    lc_try_gain: u64,
     /// 强制分支返回「无目标」的车辆步数。
     ///
     /// T-001c 后该分支**不再做安全过滤**，故只剩「两侧方向都不可用」一种原因。
     /// 本路网实测为 0（强制换道只出现在 `edge3 lane3`，该处左邻方向可用）；
     /// 与 `lc_no_target` 的关系仍是 `lc_nt_mand + lc_nt_gain == lc_no_target`。
-    pub lc_nt_mand: u64,
+    lc_nt_mand: u64,
     /// 增益分支返回「无目标」的车辆步数
-    pub lc_nt_gain: u64,
+    lc_nt_gain: u64,
     /// 增益分支「两侧方向都不可用」而无目标的车辆步数
-    pub lc_nt_both_blocked: u64,
+    lc_nt_both_blocked: u64,
     /// 增益分支「至少一侧可用、但意愿所在的那一侧不可用」而无目标的车辆步数
-    pub lc_nt_dir_not_allowed: u64,
+    lc_nt_dir_not_allowed: u64,
     /// 位置边界（`pos ∉ [0, 路段长度]`）否决了**至少一个原本被实线判定放行**的方向的车辆步数。
     ///
     /// 只在 `lane_change_decisions` 这一处计数（不在礼让减速与安全目标探测处计数）。
     /// 只有 `LS_LC_LINE_BOUND=1` 时才可能非零；开关关闭（默认）时恒为 0。
-    pub lc_line_bound_hit: u64,
+    lc_line_bound_hit: u64,
     /// 逃逸规则（`isWillingToChangeLane:187-191`）把「增益未达阈值、本不愿换道」的车
     /// 抬成愿意换道的车辆步数。
     ///
     /// 只有 `LS_LC_ACCEL_ESCAPE=1` 时才可能非零；开关关闭（默认）时恒为 0。
-    pub lc_esc_will: u64,
+    lc_esc_will: u64,
     /// 逃逸规则（`getTargetLane:564-574`）选定的目标车道**实际发起**换道的车辆步数。
     ///
     /// 口径与 `lc_start_*` 一致：过了执行闸门与概率闸门才计。开关关闭时恒为 0。
-    pub lc_esc_start: u64,
+    lc_esc_start: u64,
     /// 逃逸规则选定的目标车道被**执行闸门**（`is_safe_to_change`，源码 `changeLane:87`）
     /// 否决的车辆步数。
     ///
     /// `lc_esc_unsafe / (lc_esc_start + lc_esc_unsafe)` 是 `DEV_LOG.md` T-001f 的前置判据
     /// （逃逸是否空转）。开关关闭时恒为 0。
-    pub lc_esc_unsafe: u64,
+    lc_esc_unsafe: u64,
 }
 
 /// 需求层诊断：注入成败与顺延积压（只影响诊断输出，不改变仿真语义）。
@@ -1209,6 +1235,14 @@ impl Simulator {
             let seed = (inp.road_no as u64) * 2654435761 + 12345 + i as u64;
             self.demands.push(build_demand(inp, seed));
         }
+    }
+
+    /// 把本步的增量计数并入累计计数（逐字段累加）。
+    ///
+    /// 等价于宏清单里每个字段各写一行 `self.stats.f += delta.f`；由
+    /// `AddAssign<&SimStats>` 唯一承载，避免「清单加字段、汇总处漏改」造成恒 0 计数（TD-09）。
+    fn merge_stats(&mut self, delta: &SimStats) {
+        self.stats += delta;
     }
 
     /// 回到初始状态（`simulationRestart`）。
@@ -2199,31 +2233,7 @@ impl Simulator {
             }
             next_speed.insert(id.clone(), speed.max(0.0));
         }
-        self.stats.veh_steps += stats_delta.veh_steps;
-        self.stats.mandatory_slow += stats_delta.mandatory_slow;
-        self.stats.zip_slow += stats_delta.zip_slow;
-        self.stats.lookahead_lead += stats_delta.lookahead_lead;
-        self.stats.free += stats_delta.free;
-        self.stats.dual_occupy += stats_delta.dual_occupy;
-        self.stats.conn_blocked += stats_delta.conn_blocked;
-        self.stats.lc_yield += stats_delta.lc_yield;
-        self.stats.lc_will_left += stats_delta.lc_will_left;
-        self.stats.lc_will_right += stats_delta.lc_will_right;
-        self.stats.lc_left_unsafe += stats_delta.lc_left_unsafe;
-        self.stats.lc_right_unsafe += stats_delta.lc_right_unsafe;
-        self.stats.lc_start_left += stats_delta.lc_start_left;
-        self.stats.lc_start_right += stats_delta.lc_start_right;
-        self.stats.lc_no_target += stats_delta.lc_no_target;
-        self.stats.lc_try_mand += stats_delta.lc_try_mand;
-        self.stats.lc_try_gain += stats_delta.lc_try_gain;
-        self.stats.lc_nt_mand += stats_delta.lc_nt_mand;
-        self.stats.lc_nt_gain += stats_delta.lc_nt_gain;
-        self.stats.lc_nt_both_blocked += stats_delta.lc_nt_both_blocked;
-        self.stats.lc_nt_dir_not_allowed += stats_delta.lc_nt_dir_not_allowed;
-        self.stats.lc_line_bound_hit += stats_delta.lc_line_bound_hit;
-        self.stats.lc_esc_will += stats_delta.lc_esc_will;
-        self.stats.lc_esc_start += stats_delta.lc_esc_start;
-        self.stats.lc_esc_unsafe += stats_delta.lc_esc_unsafe;
+        self.merge_stats(&stats_delta);
 
         // 4) 应用位移（路段相位 / 连接器相位分开推进）
         //
@@ -4761,5 +4771,137 @@ mod tests {
             "LS_IGNORE_CONN_LEADER" => sim.enable_conn_leader,
             other => unreachable!("未登记的开关名：{other}"),
         }
+    }
+
+    // ============ T-705 TD-09：宏清单生成的 AddAssign 等价性 ============
+    //
+    // 期望值来自「宏化前的旧实现」——`step()` 里手写的 25 行
+    // `self.stats.f += delta.f`。这里把同一组期望值**独立写成一份显式台账**
+    // （下面的 `EXPECTED` 字面量），不复用 `AddAssign` 的实现表达式，
+    // 因此断言不是恒真的：删掉宏里任一行累加，对应字段就会与台账不符。
+
+    /// 宏清单生成的字段集合与顺序必须与 TD-09 宏化前的 `SimStats` 逐字一致。
+    ///
+    /// 顺序即 `Debug` 输出顺序（`traj_diag` 的 `[stats]` 行按它比对），故这里也锁顺序。
+    #[test]
+    fn sim_stats_field_names_and_order_match_pre_macro_declaration() {
+        let a = SimStats {
+            veh_steps: 1,
+            mandatory_slow: 2,
+            zip_slow: 3,
+            lookahead_lead: 4,
+            free: 5,
+            dual_occupy: 6,
+            conn_blocked: 7,
+            lc_yield: 8,
+            lc_will_left: 9,
+            lc_will_right: 10,
+            lc_left_unsafe: 11,
+            lc_right_unsafe: 12,
+            lc_start_left: 13,
+            lc_start_right: 14,
+            lc_no_target: 15,
+            lc_try_mand: 16,
+            lc_try_gain: 17,
+            lc_nt_mand: 18,
+            lc_nt_gain: 19,
+            lc_nt_both_blocked: 20,
+            lc_nt_dir_not_allowed: 21,
+            lc_line_bound_hit: 22,
+            lc_esc_will: 23,
+            lc_esc_start: 24,
+            lc_esc_unsafe: 25,
+        };
+        // 25 个互异值（1..=25）⇒ `Debug` 串里字段名与值恰好一一对应，顺序错位即失配。
+        assert_eq!(
+            format!("{a:?}"),
+            "SimStats { veh_steps: 1, mandatory_slow: 2, zip_slow: 3, lookahead_lead: 4, \
+free: 5, dual_occupy: 6, conn_blocked: 7, lc_yield: 8, lc_will_left: 9, lc_will_right: 10, \
+lc_left_unsafe: 11, lc_right_unsafe: 12, lc_start_left: 13, lc_start_right: 14, \
+lc_no_target: 15, lc_try_mand: 16, lc_try_gain: 17, lc_nt_mand: 18, lc_nt_gain: 19, \
+lc_nt_both_blocked: 20, lc_nt_dir_not_allowed: 21, lc_line_bound_hit: 22, lc_esc_will: 23, \
+lc_esc_start: 24, lc_esc_unsafe: 25 }",
+            "字段名/顺序是诊断输出口径，宏化前后必须逐字相同"
+        );
+    }
+
+    /// `AddAssign` 逐字段累加与旧版手写汇总等价（25 个字段全部走非零值，避免恒 0 掩盖漏加）。
+    #[test]
+    fn add_assign_is_equivalent_to_hand_written_fieldwise_sum() {
+        let delta = SimStats {
+            veh_steps: 1,
+            mandatory_slow: 2,
+            zip_slow: 3,
+            lookahead_lead: 4,
+            free: 5,
+            dual_occupy: 6,
+            conn_blocked: 7,
+            lc_yield: 8,
+            lc_will_left: 9,
+            lc_will_right: 10,
+            lc_left_unsafe: 11,
+            lc_right_unsafe: 12,
+            lc_start_left: 13,
+            lc_start_right: 14,
+            lc_no_target: 15,
+            lc_try_mand: 16,
+            lc_try_gain: 17,
+            lc_nt_mand: 18,
+            lc_nt_gain: 19,
+            lc_nt_both_blocked: 20,
+            lc_nt_dir_not_allowed: 21,
+            lc_line_bound_hit: 22,
+            lc_esc_will: 23,
+            lc_esc_start: 24,
+            lc_esc_unsafe: 25,
+        };
+        // 起点全 0，累加一次后每个字段应等于 delta 自身——即「旧版 += 一遍」的期望值。
+        let mut acc = SimStats::default();
+        acc += &delta;
+        // 手算：0 + delta == delta（25 个字段逐个写死期望，不复用累加表达式）
+        assert_eq!(acc.veh_steps, 1);
+        assert_eq!(acc.mandatory_slow, 2);
+        assert_eq!(acc.zip_slow, 3);
+        assert_eq!(acc.lookahead_lead, 4);
+        assert_eq!(acc.free, 5);
+        assert_eq!(acc.dual_occupy, 6);
+        assert_eq!(acc.conn_blocked, 7);
+        assert_eq!(acc.lc_yield, 8);
+        assert_eq!(acc.lc_will_left, 9);
+        assert_eq!(acc.lc_will_right, 10);
+        assert_eq!(acc.lc_left_unsafe, 11);
+        assert_eq!(acc.lc_right_unsafe, 12);
+        assert_eq!(acc.lc_start_left, 13);
+        assert_eq!(acc.lc_start_right, 14);
+        assert_eq!(acc.lc_no_target, 15);
+        assert_eq!(acc.lc_try_mand, 16);
+        assert_eq!(acc.lc_try_gain, 17);
+        assert_eq!(acc.lc_nt_mand, 18);
+        assert_eq!(acc.lc_nt_gain, 19);
+        assert_eq!(acc.lc_nt_both_blocked, 20);
+        assert_eq!(acc.lc_nt_dir_not_allowed, 21);
+        assert_eq!(acc.lc_line_bound_hit, 22);
+        assert_eq!(acc.lc_esc_will, 23);
+        assert_eq!(acc.lc_esc_start, 24);
+        assert_eq!(acc.lc_esc_unsafe, 25);
+
+        // 再来一次：两次累加应为 2 × delta —— 锁住「累加」而非「赋值」语义。
+        acc += &delta;
+        assert_eq!(acc.veh_steps, 2, "第二次累加必须是加法，不是覆盖");
+        assert_eq!(acc.lc_esc_unsafe, 50);
+        assert_eq!(acc.lc_nt_gain, 38);
+    }
+
+    /// `merge_stats` 与 `AddAssign` 同义：`step()` 的汇总口径没在这一层被改写。
+    #[test]
+    fn merge_stats_accumulates_like_add_assign() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 0.0), 0.1);
+        let delta = SimStats { veh_steps: 7, lc_no_target: 3, lc_esc_unsafe: 2, ..Default::default() };
+        sim.merge_stats(&delta);
+        sim.merge_stats(&delta);
+        assert_eq!(sim.stats.veh_steps, 14);
+        assert_eq!(sim.stats.lc_no_target, 6);
+        assert_eq!(sim.stats.lc_esc_unsafe, 4);
+        assert_eq!(sim.stats.free, 0, "未触碰的字段保持 0");
     }
 }
