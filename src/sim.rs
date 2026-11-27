@@ -928,6 +928,55 @@ fn accel_escape_side(left_accel_occupied: bool, right_accel_occupied: bool) -> O
     None
 }
 
+/// 目标车道钩子的本步结论（`setSingleVehicleTargetLane` 写入的 `final_target_lane`）。
+///
+/// 源码依据 `LC2013ModelImpl`：
+///
+/// ```text
+/// // isWillingToChangeLane:156-164
+/// if (finalTargetLaneId != null) {
+///     if (!finalTargetLaneId.equals(laneId)) { setWillingToChangeLane(true); setMandatoryLaneChange(true); }
+///     else setWillingToChangeLane(false);
+///     return;                       // 提前 return：绕过全部战略换道逻辑
+/// }
+/// // getTargetLane:343-351
+/// finalTargetLaneId < laneId ? leftLane : rightLane      // 车道号小 = 左侧
+/// ```
+///
+/// 于是「目标车道」只改变**意愿/强制标记**与**本步目标**，安全性仍由执行闸门
+/// （`is_safe_to_change`）一票否决，且一次只走一条邻车道（lane1→lane3 需两步）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForcedLc {
+    /// 朝目标方向换**一条**邻车道
+    Target(i32),
+    /// 已到目标车道：本步不换道（原版 `setWillingToChangeLane(false)`，该车失去自然换道意愿）
+    Arrived,
+    /// 目标方向不可用（实线禁换 / 位置越界 / 该侧无邻车道）：保持强制意愿但不选目标，
+    /// **不得**回落到通用强制选道（那会朝反方向换道）
+    Blocked,
+}
+
+/// 由「目标车道 + 当前车道 + 两侧方向许可」判定本步结论——**纯函数，唯一实现点**。
+///
+/// `left_ok` / `right_ok` 由 `lane_change_allowance`（实线区间 + 可选 `[0,length]` 边界 +
+/// 车道号边界）给出，本函数**不新造方向判定**。
+fn classify_forced_lc(
+    final_target: Option<i32>,
+    lane: i32,
+    left_ok: bool,
+    right_ok: bool,
+) -> Option<ForcedLc> {
+    let t = final_target?;
+    if t == lane {
+        return Some(ForcedLc::Arrived);
+    }
+    if t < lane {
+        Some(if left_ok { ForcedLc::Target(lane - 1) } else { ForcedLc::Blocked })
+    } else {
+        Some(if right_ok { ForcedLc::Target(lane + 1) } else { ForcedLc::Blocked })
+    }
+}
+
 impl Simulator {
     pub fn new(net: Network, dt: f64) -> Self {
         let merges = build_merge_points(&net);
@@ -2338,6 +2387,28 @@ impl Simulator {
             let left_ok = allow.left_ok;
             let right_ok = allow.right_ok;
 
+            // --- 目标车道钩子（`setSingleVehicleTargetLane` 写的 `final_target_lane`）---
+            //
+            // 源码依据 `LC2013ModelImpl.isWillingToChangeLane:156-164`（本步结论的唯一实现点是
+            // 纯函数 `classify_forced_lc`）：有目标且未到位 ⇒ 点亮强制意愿；已到位 ⇒ 本步
+            // `willing = false` 并**提前 return**（绕过全部战略换道），即该车此后失去自然换道意愿。
+            //
+            // **R5 守卫（`lane_changes` 验收余量 0.013%）**：只有 `is_some()` 才进入任何新分支，
+            // 无目标的车一个字段都不多写、一条判定都不多走 ⇒ 默认路径与钩子加入前逐位一致
+            // （由 G1 轨迹 hash 仲裁 + `no_final_target_leaves_mandatory_decision_untouched` 单测背书）。
+            let forced = classify_forced_lc(v.final_target_lane, v.lane, left_ok, right_ok);
+            match forced {
+                Some(ForcedLc::Arrived) => {
+                    // 原版该分支只 `setWillingToChangeLane(false)` 后 return：本步不做任何换道决策
+                    if let Some(veh) = self.vehicles.get_mut(id) {
+                        veh.willing = false;
+                    }
+                    continue;
+                }
+                Some(_) => mandatory = true,
+                None => {}
+            }
+
             // --- 逃离被占用加速车道（源码 `getTargetLane:564-574` / `isWillingToChangeLane:187-191`）---
             // 相邻车道是加速车道且有车 → 无条件想换到该加速车道的另一侧，**不做安全判定**。
             //
@@ -2435,7 +2506,14 @@ impl Simulator {
             let mut from_escape = false;
             let target: Option<i32> = if mandatory {
                 stats_delta.lc_try_mand += 1;
-                let picked = self.pick_mandatory_target(&v, left_ok, right_ok, index);
+                let picked = match forced {
+                    // 钩子接管目标选择：`Target` 就是本步唯一候选（逐条邻车道）；
+                    // `Blocked` = 目标方向不可用 ⇒ 本步无目标（**不得**回落到通用强制选道，
+                    // 否则会朝反方向换道）。`None` = 该车没有目标车道字段 ⇒ 走既有逻辑。
+                    Some(ForcedLc::Target(t)) => Some(t),
+                    Some(ForcedLc::Blocked) => None,
+                    _ => self.pick_mandatory_target(&v, left_ok, right_ok, index),
+                };
                 if picked.is_none() {
                     // 选目标层已无安全过滤，故 None 只剩「两侧方向都不可用」一种原因；
                     // `lc_nt_mand_unsafe`（候选不安全导致的无目标）因此恒为 0。
@@ -3681,5 +3759,237 @@ mod tests {
         // 调到车道限速：上限 = 车道限速（共享上限不再是天花板）
         sim.type_max_speed.insert(3, 100.0);
         assert_eq!(sim.lane_speed_cap(1, 1, &params), 100.0, "抬到车道限速");
+    }
+
+    // ============ T-105 目标车道钩子（LC2013 强制换道）============
+    //
+    // 期望值来源：`LC2013ModelImpl.isWillingToChangeLane:156-164` / `getTargetLane:343-351`
+    // （共识 §4.3 伪码）+ 线上实测 `spike-orig-online.md` §Q4(f)。
+
+    /// 带 `LaneInfo` 的合成路（`lane_change_decisions` 要求 `road.lane(no)` 存在）。
+    fn lc_road(edge: i32, len: f64, lanes: usize) -> Road {
+        let mut r = straight_road_t102(edge, len, lanes);
+        r.lanes = (1..=lanes as i32)
+            .map(|no| LaneInfo {
+                no,
+                width: 3.5,
+                speed: 30.0,
+                acceleration: false,
+                solid_left: Vec::new(),
+                solid_right: Vec::new(),
+            })
+            .collect();
+        r
+    }
+
+    /// 直接放一辆取值可控的车（不跑投放）。
+    fn put_car(sim: &mut Simulator, id: &str, edge: i32, lane: i32, pos: f64) {
+        let v = Vehicle {
+            id: id.to_string(),
+            edge,
+            lane,
+            pos,
+            conn: None,
+            conn_t0: 0.0,
+            speed: 20.0,
+            accel: 0.0,
+            last_speed: 20.0,
+            distance: 0.0,
+            edge_enter_time: 0.0,
+            route: Vec::new(),
+            params: VehicleParams::default(),
+            change: None,
+            left_speed_gain: 0.0,
+            left_space_gain: 0.0,
+            right_speed_gain: 0.0,
+            right_space_gain: 0.0,
+            willing: false,
+            mandatory: false,
+            inject_next_speed: None,
+            final_target_lane: None,
+            route_map: BTreeMap::new(),
+            frozen: false,
+        };
+        sim.vehicles.insert(id.to_string(), v);
+    }
+
+    /// 三车道直路网（无连接器、无需求源）：车的 `route` 为空 ⇒ 没有「强制换出」背景，
+    /// 换道只可能来自目标车道钩子。
+    fn three_lane_net() -> Network {
+        let mut net = Network::default();
+        net.roads.insert(1, lc_road(1, 1000.0, 3));
+        net.edge_order = vec![1];
+        net
+    }
+
+    /// 两车道 + 只有 lane1 能直达下一路段 ⇒ lane2 上的车天然 `mandatory`。
+    fn mandatory_net() -> Network {
+        let mut net = Network::default();
+        net.roads.insert(1, lc_road(1, 1000.0, 2));
+        net.roads.insert(2, lc_road(2, 1000.0, 2));
+        net.connectors.push(Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 2,
+            to_lane: 1,
+            node_id: 1,
+            speed: 20.0,
+            length: 10.0,
+        });
+        net.edge_order = vec![1, 2];
+        let mut sim_net = net.clone();
+        sim_net.car_inputs.push(CarInput {
+            road_no: 1,
+            start_time: 0.0,
+            end_time: 10.0,
+            volume: 0.0,
+            cino: 0,
+            vehicle_types: vec![VehicleType::default()],
+        });
+        sim_net
+    }
+
+    /// 纯函数 `classify_forced_lc`：四种结论 + 「方向不可用不得改走反侧」。
+    #[test]
+    fn classify_forced_lc_matches_source_semantics() {
+        // 没有目标车道字段 → 不进入钩子（R5 守卫的结构性前提）
+        assert_eq!(classify_forced_lc(None, 2, true, true), None);
+        // 已到位：只想「不想换」
+        assert_eq!(classify_forced_lc(Some(2), 2, true, true), Some(ForcedLc::Arrived));
+        // 目标在左 / 在右：只取**一条**邻车道
+        assert_eq!(classify_forced_lc(Some(1), 3, true, true), Some(ForcedLc::Target(2)));
+        assert_eq!(classify_forced_lc(Some(3), 1, true, true), Some(ForcedLc::Target(2)));
+        // 方向不可用（实线禁换 / 该侧无邻车道）：保持强制但不选目标，**不改走反侧**
+        assert_eq!(classify_forced_lc(Some(1), 2, false, true), Some(ForcedLc::Blocked));
+        assert_eq!(classify_forced_lc(Some(3), 2, true, false), Some(ForcedLc::Blocked));
+        // 越界/无许可的目标：不 panic，逐条邻车道推进直到边界
+        assert_eq!(classify_forced_lc(Some(9), 3, false, false), Some(ForcedLc::Blocked));
+        assert_eq!(classify_forced_lc(Some(0), 1, false, true), Some(ForcedLc::Blocked));
+        assert_eq!(classify_forced_lc(Some(9), 2, true, true), Some(ForcedLc::Target(3)));
+    }
+
+    /// **R5 守卫**：没有 `final_target_lane` 的车，强制换道决策与钩子无关——
+    /// lane2 因「无法直达下一路段」天然 mandatory，仍然按既有逻辑换到唯一可用方向 lane1。
+    #[test]
+    fn no_final_target_leaves_mandatory_decision_untouched() {
+        let mut sim = Simulator::new(mandatory_net(), 0.1);
+        put_car(&mut sim, "v1", 1, 2, 100.0);
+        sim.vehicles.get_mut("v1").expect("车在网").route = vec![2];
+        for _ in 0..60 {
+            sim.step();
+            if sim.vehicles["v1"].lane == 1 {
+                break;
+            }
+        }
+        let v = &sim.vehicles["v1"];
+        assert_eq!(v.final_target_lane, None, "钩子字段保持未设置");
+        assert_eq!(v.lane, 1, "既有强制换道逻辑照旧（lane2 无法直达 → 换到 lane1）");
+        assert!(sim.stats.lc_try_mand > 0, "仍走既有强制分支");
+    }
+
+    /// 验收 3：逐条邻车道——lane1 → lane3 需要两次换道，每次只走一格，目标字段永不清。
+    #[test]
+    fn final_target_lane_hook_moves_one_neighbour_per_step() {
+        let mut sim = Simulator::new(three_lane_net(), 0.1);
+        put_car(&mut sim, "v1", 1, 1, 100.0);
+        sim.vehicles.get_mut("v1").expect("车在网").final_target_lane = Some(3);
+        sim.step();
+        // 第一步只发起「到 lane2」的换道（不是瞬移、不是直接跳 lane3）
+        assert_eq!(sim.vehicles["v1"].lane, 1, "命令后第一步还没落地");
+        assert_eq!(sim.vehicles["v1"].change.map(|c| c.target), Some(2), "目标只能是邻车道 2");
+        let mut steps = 1;
+        while sim.vehicles["v1"].lane == 1 && steps < 100 {
+            sim.step();
+            steps += 1;
+        }
+        assert_eq!(sim.vehicles["v1"].lane, 2, "第一次换道落到 lane2");
+        assert_eq!(sim.vehicles["v1"].final_target_lane, Some(3), "目标字段永不清");
+        while sim.vehicles["v1"].lane == 2 && steps < 200 {
+            sim.step();
+            steps += 1;
+        }
+        assert_eq!(sim.vehicles["v1"].lane, 3, "第二次换道落到 lane3");
+        // 到位后：不再发起换道（Arrived 分支），车道稳定
+        for _ in 0..30 {
+            sim.step();
+        }
+        assert_eq!(sim.vehicles["v1"].lane, 3);
+        assert!(sim.vehicles["v1"].change.is_none());
+    }
+
+    /// 验收 6：跨路段后 `final_target_lane` 仍在（不清空），且新路段上仍会驱动换道。
+    #[test]
+    fn final_target_lane_survives_edge_change() {
+        let mut sim = Simulator::new(mandatory_net(), 0.1);
+        // lane1 能直达 lane1（同号车道存在），目标设成同号 ⇒ Arrived，不换道，直接跨边
+        put_car(&mut sim, "v1", 1, 1, 990.0);
+        {
+            let v = sim.vehicles.get_mut("v1").expect("车在网");
+            v.route = vec![2];
+            v.final_target_lane = Some(1);
+        }
+        let mut steps = 0;
+        while sim.vehicles["v1"].edge == 1 && steps < 100 {
+            sim.step();
+            steps += 1;
+        }
+        assert_eq!(sim.vehicles["v1"].edge, 2, "应已跨到 edge2");
+        assert_eq!(sim.vehicles["v1"].final_target_lane, Some(1), "跨边不清空");
+        assert_eq!(sim.vehicles["v1"].lane, 1, "同号车道存在 ⇒ 无需换道");
+        // 改目标到 lane2：新路段上钩子继续生效
+        sim.vehicles.get_mut("v1").expect("车在网").final_target_lane = Some(2);
+        let mut steps2 = 0;
+        while sim.vehicles["v1"].lane == 1 && steps2 < 100 {
+            sim.step();
+            steps2 += 1;
+        }
+        assert_eq!(sim.vehicles["v1"].lane, 2, "跨边后仍会朝目标换道");
+    }
+
+    /// Falsify ②：`final_target_lane == 当前 lane` ⇒ 本步「不想换」（原版 `willing = false`），
+    /// 即使该车本来有强制换道背景也不动。
+    #[test]
+    fn arrived_target_suppresses_lane_change() {
+        let mut sim = Simulator::new(mandatory_net(), 0.1);
+        put_car(&mut sim, "v1", 1, 2, 100.0);
+        {
+            let v = sim.vehicles.get_mut("v1").expect("车在网");
+            v.route = vec![2];
+            v.final_target_lane = Some(2); // 就在 lane2
+            // 前置：把它标成「本来就想换道」，这样下面才能观察到「被钩子强制熄灭」的效果
+            v.willing = true;
+        }
+        for _ in 0..40 {
+            sim.step();
+        }
+        let v = &sim.vehicles["v1"];
+        assert_eq!(v.lane, 2, "已到位 ⇒ 不换道（即使 lane2 无法直达下一路段）");
+        assert!(v.change.is_none());
+        assert!(!v.willing, "原版该分支置 willing=false（覆盖掉进入本步前的意愿）");
+    }
+
+    /// Falsify ③：目标在左侧但左向实线禁换 ⇒ 保持强制意愿但**不换**，
+    /// 且不得改走反侧（右侧）。
+    #[test]
+    fn blocked_target_keeps_mandatory_without_changing_side() {
+        let mut net = three_lane_net();
+        for road in net.roads.values_mut() {
+            for lane in road.lanes.iter_mut() {
+                if lane.no == 2 {
+                    // lane2 的左侧实线覆盖整条路 ⇒ left_ok = false
+                    lane.solid_left = vec![(0.0, 1000.0)];
+                }
+            }
+        }
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "v1", 1, 2, 100.0);
+        sim.vehicles.get_mut("v1").expect("车在网").final_target_lane = Some(1);
+        for _ in 0..30 {
+            sim.step();
+        }
+        let v = &sim.vehicles["v1"];
+        assert_eq!(v.lane, 2, "左向禁换 ⇒ 不换道");
+        assert!(v.change.is_none(), "也不得改走右侧");
+        assert!(v.mandatory, "强制意愿仍然点亮（等许可恢复）");
     }
 }

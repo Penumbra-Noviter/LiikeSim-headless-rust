@@ -498,6 +498,123 @@ fn set_multiple_vehicles_max_speed(params: &Value, sim: &mut Simulator) -> Strin
     )
 }
 
+// ---------------------------------------------------------------- 目标车道 2 条
+//
+// 源码依据：`ClientRequest` 的 #9/#10 → `ChangeVehicleState.setSingleVehicleTargetLane`
+// （只写 `finalTargetLaneId`，不搬车）；语义细节见共识 §4.3 与 `spike-orig-online.md` §Q4(f)。
+
+/// 取整数参数（`laneId`）：JSON 整数直接取；`2.0` 也接受（原版用
+/// `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))` 吃掉 Gson 的 `.0` 尾巴）。
+fn int_param(params: &Value, key: &str) -> Result<i32, String> {
+    let Some(v) = params.get(key) else {
+        return Err(format!("{key}不是数字类型"));
+    };
+    if let Some(i) = v.as_i64() {
+        return Ok(i as i32);
+    }
+    if let Some(f) = v.as_f64() {
+        // `2.0` → 2；`2.5` / 非有限 / 超范围 → 类型错误（原版 `Integer.parseInt` 抛异常）
+        if f.is_finite() && f.fract() == 0.0 && f.abs() <= i32::MAX as f64 {
+            return Ok(f as i32);
+        }
+    }
+    Err(format!("{key}不是数字类型"))
+}
+
+/// 整数列表（批量目标车道用）；`display` 是错误串里用的名字（原版变量叫 `targetLanes`，
+/// 实测错误串写的是 `targetLaneList`，见 `spike-orig-online.md` §Q4(f)）。
+fn int_list(params: &Value, key: &str, display: &str) -> Result<Vec<i32>, String> {
+    let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
+        return Err(format!("{display}不是列表类型"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let f = item.as_i64().map(|i| i as f64).or_else(|| item.as_f64());
+        match f.filter(|x| x.is_finite() && x.fract() == 0.0 && x.abs() <= i32::MAX as f64) {
+            Some(x) => out.push(x as i32),
+            None => return Err(format!("{display}中包含非数字类型")),
+        }
+    }
+    Ok(out)
+}
+
+/// 车道号是否存在于**该车当前路段**（原版 `setSingleVehicleTargetLane` 的校验）。
+fn lane_on_road(sim: &Simulator, edge: i32, lane: i32) -> bool {
+    sim.net.roads.get(&edge).is_some_and(|r| r.lane_numbers.contains(&lane))
+}
+
+/// `setSingleVehicleTargetLane`（#9）：只写 `final_target_lane`（**永不清**），不搬车。
+///
+/// 源码依据 `ChangeVehicleState.setSingleVehicleTargetLane`：`vehicleDto.setFinalTargetLaneId(target)`
+/// 是**唯一**写入点且没有任何 reset 点（research §2.9），生效时机是下一步的换道决策
+/// （`sim.rs` 的目标车道钩子）。校验顺序：车存在 → 本路段有该车道。
+///
+/// 失败串按实测（`spike-orig-online.md` §10 / 主会话裁决）：`车辆所在路段不存在车道{lane}`
+/// —— **不带 edge 编号**，与共识 §1.1 #9 的 `车辆所在路段{e}中不存在车道{l}` 写法不同，以实测为准。
+fn set_single_vehicle_target_lane(params: &Value, sim: &mut Simulator) -> String {
+    const PREFIX: &str = "设置车辆目标车道失败：";
+    let lane = match int_param(params, "laneId") {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    let id = id_param(params);
+    let Some(edge) = sim.vehicles.get(&id).map(|v| v.edge) else {
+        return format!("{PREFIX}车辆{id}不在路网中");
+    };
+    if !lane_on_road(sim, edge, lane) {
+        return format!("{PREFIX}车辆所在路段不存在车道{lane}");
+    }
+    if let Some(v) = sim.vehicles.get_mut(&id) {
+        v.final_target_lane = Some(lane);
+    }
+    "设置车辆目标车道成功".to_string()
+}
+
+/// `setMultipleVehiclesTargetLane`（#10）：**有意偏差** —— 按意图实现并成功返回。
+///
+/// 原版 `ChangeVehicleState` 用 `(Integer) targetLanes.get(i)` 强转 Gson 的 `Double`，该强转在
+/// `try` 之外 ⇒ **任何 ≥1 个数字元素的请求都抛 `ClassCastException`**（单元素也抛，
+/// `spike-orig-online.md` §Q4(f)/§9.2 实测复核）；空列表成功。复刻一个「功能性为 0 的崩溃」
+/// 无收益且无客户端依赖，故本实现按意图实现（共识 §4.3 末段 / spec Out of Scope，记为已知差异）。
+///
+/// 校验顺序沿用家族口径：列表类型/元素类型 → 长度 → id 存在性 → 车道存在性（首个不合法者报错）；
+/// 部分成功不回滚。
+fn set_multiple_vehicles_target_lane(params: &Value, sim: &mut Simulator) -> String {
+    const PREFIX: &str = "设置车辆目标车道失败：";
+    let fail = |e: String| format!("{PREFIX}{e}");
+    let ids = match string_list(params, "vehicleIdList") {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let lanes = match int_list(params, "laneIdList", "targetLaneList") {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    if ids.len() != lanes.len() {
+        return fail("车辆ID列表和目标车道列表长度不一致".to_string());
+    }
+    let mut failed: Vec<&str> = Vec::new();
+    for (id, lane) in ids.iter().zip(lanes.iter()) {
+        match sim.vehicles.get(id.as_str()) {
+            None => failed.push(id.as_str()),
+            Some(v) if !lane_on_road(sim, v.edge, *lane) => {
+                // 批量面在原版不存在（恒崩），故这里沿用单车的串，取**首个**不合法车道即返回
+                return fail(format!("车辆所在路段不存在车道{lane}"));
+            }
+            Some(_) => {}
+        }
+    }
+    if !failed.is_empty() {
+        return fail(format!("车辆[{}]不在路网中", failed.join(", ")));
+    }
+    for (id, lane) in ids.iter().zip(lanes.iter()) {
+        if let Some(v) = sim.vehicles.get_mut(id) {
+            v.final_target_lane = Some(*lane);
+        }
+    }
+    "设置车辆目标车道成功".to_string()
+}
+
 /// 车辆实体族命令的**唯一入口**。
 ///
 /// 返回 `None` = 本模块不认这条命令，交回 `server::dispatch` 的既有分支
@@ -512,6 +629,8 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
         "setMultipleVehiclesAcceleration" => Some(set_multiple_vehicles_acceleration(params, sim)),
         "setSingleVehicleMaxSpeed" => Some(set_single_vehicle_max_speed(params, sim)),
         "setMultipleVehiclesMaxSpeed" => Some(set_multiple_vehicles_max_speed(params, sim)),
+        "setSingleVehicleTargetLane" => Some(set_single_vehicle_target_lane(params, sim)),
+        "setMultipleVehiclesTargetLane" => Some(set_multiple_vehicles_target_lane(params, sim)),
         _ => None,
     }
 }
@@ -759,8 +878,8 @@ mod tests {
         .expect("认领");
         assert!(resp.ends_with("vehicleIdList中包含非字符串类型"), "{resp}");
         // 不认领的命令 → None（保持既有「请求失败：未实现 <func>」）。
-        // 用尚未实现的目标车道命令（T-105）做锚，避免与后续票的实现进度耦合。
-        assert!(dispatch("setSingleVehicleTargetLane", &serde_json::json!({}), &mut sim).is_none());
+        // 用一个**不存在**的命令名做锚：不随后续票的实现进度漂移。
+        assert!(dispatch("noSuchVehicleCommand", &serde_json::json!({}), &mut sim).is_none());
     }
 
     /// 验收 7：既有 8 键子集（旧 14 项去掉 A 半 6 项）在**4 位小数可精确表示**的 fixture 上
@@ -1136,5 +1255,90 @@ mod tests {
                             &serde_json::json!({"vehicleId": "v1", "maxSpeed": -5.0}), &mut sim).expect("认领");
         assert_eq!(resp, "设置车辆最大速度成功");
         assert_eq!(sim.type_max_speed(3), Some(-5.0));
+    }
+
+    // ============ T-105 目标车道 2 条 ============
+
+    /// 验收 1：单车目标车道只写字段（`final_target_lane`），**命令返回后车道不变**（不是瞬移）。
+    /// 验收 3 的「逐条邻车道」在 `sim.rs` 的 `final_target_lane_hook_moves_one_neighbour_per_step`。
+    #[test]
+    fn set_single_vehicle_target_lane_writes_field_without_teleport() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 3), 0.1);
+        put_vehicle(&mut sim, "v1", 1, 1, 50.0);
+        let resp = dispatch("setSingleVehicleTargetLane",
+                            &serde_json::json!({"vehicleId": "v1", "laneId": 2}), &mut sim).expect("认领");
+        assert_eq!(resp, "设置车辆目标车道成功");
+        assert_eq!(sim.vehicles["v1"].final_target_lane, Some(2));
+        assert_eq!(sim.vehicles["v1"].lane, 1, "命令不得瞬移");
+        assert!(sim.vehicles["v1"].change.is_none(), "也不得在同一条命令里直接起换道");
+        // `laneId` 允许 Gson 的 `.0` 尾巴（原版 `replaceAll("\\.0*$","")`）
+        assert_eq!(dispatch("setSingleVehicleTargetLane",
+                            &serde_json::json!({"vehicleId": "v1", "laneId": 3.0}), &mut sim).expect("认领"),
+                   "设置车辆目标车道成功");
+        assert_eq!(sim.vehicles["v1"].final_target_lane, Some(3), "后写覆盖先写");
+    }
+
+    /// 验收 2 + Falsify ①/④：车道不在当前路段、车不存在、非数字车道号；
+    /// 以及「先左后右」的后写覆盖。
+    #[test]
+    fn set_single_vehicle_target_lane_rejects_bad_lane_and_missing_id() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2), 0.1);
+        put_vehicle(&mut sim, "v1", 1, 1, 50.0);
+        // 本路段只有车道 1/2
+        assert_eq!(
+            dispatch("setSingleVehicleTargetLane", &serde_json::json!({"vehicleId": "v1", "laneId": 9}), &mut sim).expect("认领"),
+            // 实测串**不带 edge 编号**（spike §10 / lead 裁决，取实测优先于共识 §1.1 #9 的写法）
+            "设置车辆目标车道失败：车辆所在路段不存在车道9");
+        assert_eq!(
+            dispatch("setSingleVehicleTargetLane", &serde_json::json!({"vehicleId": "NOPE", "laneId": 2}), &mut sim).expect("认领"),
+            "设置车辆目标车道失败：车辆NOPE不在路网中");
+        assert_eq!(
+            dispatch("setSingleVehicleTargetLane", &serde_json::json!({"vehicleId": "v1", "laneId": "2"}), &mut sim).expect("认领"),
+            "设置车辆目标车道失败：laneId不是数字类型");
+        // 失败不得留下脏写入
+        assert_eq!(sim.vehicles["v1"].final_target_lane, None);
+        // 先左后右：后写覆盖（Falsify ④）
+        assert_eq!(dispatch("setSingleVehicleTargetLane",
+                            &serde_json::json!({"vehicleId": "v1", "laneId": 1}), &mut sim).expect("认领"),
+                   "设置车辆目标车道成功");
+        assert_eq!(sim.vehicles["v1"].final_target_lane, Some(1));
+        assert_eq!(dispatch("setSingleVehicleTargetLane",
+                            &serde_json::json!({"vehicleId": "v1", "laneId": 2}), &mut sim).expect("认领"),
+                   "设置车辆目标车道成功");
+        assert_eq!(sim.vehicles["v1"].final_target_lane, Some(2), "后写覆盖先写");
+    }
+
+    /// 验收 4：批量按**意图**实现并成功返回（有意偏差）——原版对任何 ≥1 个数字元素恒抛
+    /// `class java.lang.Double cannot be cast to class java.lang.Integer`（spike §Q4(f)/§9.2 实测）。
+    /// 依据：共识 §4.3 末段 + spec Out of Scope（复刻功能性为 0 的崩溃无收益）。
+    #[test]
+    fn set_multiple_vehicles_target_lane_implements_intent() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 3), 0.1);
+        put_vehicle(&mut sim, "a", 1, 1, 20.0);
+        put_vehicle(&mut sim, "b", 1, 2, 40.0);
+        // 空列表：原版也成功
+        assert_eq!(dispatch("setMultipleVehiclesTargetLane",
+                            &serde_json::json!({"vehicleIdList": [], "laneIdList": []}), &mut sim).expect("认领"),
+                   "设置车辆目标车道成功");
+        // 正常：两车都写入
+        assert_eq!(dispatch("setMultipleVehiclesTargetLane",
+                            &serde_json::json!({"vehicleIdList": ["a", "b"], "laneIdList": [3, 1]}), &mut sim).expect("认领"),
+                   "设置车辆目标车道成功");
+        assert_eq!(sim.vehicles["a"].final_target_lane, Some(3));
+        assert_eq!(sim.vehicles["b"].final_target_lane, Some(1));
+        // 元素类型：错误串用原版的变量名 `targetLaneList`
+        assert_eq!(dispatch("setMultipleVehiclesTargetLane",
+                            &serde_json::json!({"vehicleIdList": ["a"], "laneIdList": ["2"]}), &mut sim).expect("认领"),
+                   "设置车辆目标车道失败：targetLaneList中包含非数字类型");
+        // 长度不等 / 坏 id / 坏车道
+        assert_eq!(dispatch("setMultipleVehiclesTargetLane",
+                            &serde_json::json!({"vehicleIdList": ["a"], "laneIdList": [2, 3]}), &mut sim).expect("认领"),
+                   "设置车辆目标车道失败：车辆ID列表和目标车道列表长度不一致");
+        assert_eq!(dispatch("setMultipleVehiclesTargetLane",
+                            &serde_json::json!({"vehicleIdList": ["a", "NOPE"], "laneIdList": [2, 3]}), &mut sim).expect("认领"),
+                   "设置车辆目标车道失败：车辆[NOPE]不在路网中");
+        assert_eq!(dispatch("setMultipleVehiclesTargetLane",
+                            &serde_json::json!({"vehicleIdList": ["a"], "laneIdList": [9]}), &mut sim).expect("认领"),
+                   "设置车辆目标车道失败：车辆所在路段不存在车道9");
     }
 }
