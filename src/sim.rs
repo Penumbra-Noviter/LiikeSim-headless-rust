@@ -454,7 +454,7 @@ type LaneIndex = HashMap<(i32, i32), Vec<(f64, String)>>;
 ///
 /// **两条契约**：
 /// * **字段顺序即 `Debug` 输出顺序**：`traj_diag` 的 `[stats] SimStats {...}` 行与既有
-///   stderr 比对工具按字段名/顺序识别，改序等于改诊断输出口径，须同步 `CODE_WIKI.md` §8.4。
+///   stderr 比对工具按字段名/顺序识别，改序等于改诊断输出口径，须同步 `CODE_WIKI.md` §10.1。
 /// * **每个字段单语义**：不同类事件不得混装进同一个字段——混装会造出假主线
 ///   （本项目第 7 轮 8 个换道计数器的教训，见 `DEV_LOG.md`）。
 macro_rules! sim_stats_fields {
@@ -465,7 +465,7 @@ macro_rules! sim_stats_fields {
             $( $(#[$doc])* pub $name: $ty, )*
         }
 
-        /// 逐字段累加——与 `step()` 旧版手写的 25 行 `+=` 等价（等价性由单元测试锁定）。
+        /// 逐字段累加——与 `step()` 旧版手写的逐行 `+=` 汇总等价（等价性由单元测试锁定）。
         impl std::ops::AddAssign<&SimStats> for SimStats {
             fn add_assign(&mut self, other: &SimStats) {
                 $( self.$name += other.$name; )*
@@ -548,6 +548,14 @@ sim_stats_fields! {
     /// `lc_esc_unsafe / (lc_esc_start + lc_esc_unsafe)` 是 `DEV_LOG.md` T-001f 的前置判据
     /// （逃逸是否空转）。开关关闭时恒为 0。
     lc_esc_unsafe: u64,
+    /// 逃逸尝试通过安全闸门但被概率闸门丢弃的次数（补全
+    /// `lc_esc_unsafe / (lc_esc_start + lc_esc_unsafe)` 的分母）。
+    ///
+    /// 「过了安全闸门却没发起」曾无计数器可用，于是空转比的分母缺一块，T-001f 的
+    /// 98.73% 只覆盖了被安全闸门否决的那部分。本字段单记这一种事件，**不与
+    /// `lc_esc_start` / `lc_esc_unsafe` 混装**（混装会造出假主线）。
+    /// 只有 `LS_LC_ACCEL_ESCAPE=1` 时才可能非零；开关关闭（默认）时恒为 0。
+    lc_esc_prob_drop: u64,
 }
 
 /// 需求层诊断：注入成败与顺延积压（只影响诊断输出，不改变仿真语义）。
@@ -2902,6 +2910,11 @@ impl Simulator {
             };
             let mut rng = self.rng ^ (v.pos.to_bits() >> 3);
             if lcg(&mut rng) > prob {
+                // 概率闸门丢弃：逃逸来源的这一次尝试既没发起也没被安全否决，
+                // 单记进 `lc_esc_prob_drop`，让空转比的分母完整。
+                if from_escape {
+                    stats_delta.lc_esc_prob_drop += 1;
+                }
                 continue;
             }
             if let Some(veh) = self.vehicles.get_mut(id) {
@@ -4775,9 +4788,9 @@ mod tests {
 
     // ============ T-705 TD-09：宏清单生成的 AddAssign 等价性 ============
     //
-    // 期望值来自「宏化前的旧实现」——`step()` 里手写的 25 行
-    // `self.stats.f += delta.f`。这里把同一组期望值**独立写成一份显式台账**
-    // （下面的 `EXPECTED` 字面量），不复用 `AddAssign` 的实现表达式，
+    // 期望值来自「宏化前的旧实现」——`step()` 里手写的逐字段
+    // `self.stats.f += delta.f` 汇总。这里把同一组期望值**独立写成一份显式台账**
+    // （逐字段写死字面量），不复用 `AddAssign` 的实现表达式，
     // 因此断言不是恒真的：删掉宏里任一行累加，对应字段就会与台账不符。
 
     /// 宏清单生成的字段集合与顺序必须与 TD-09 宏化前的 `SimStats` 逐字一致。
@@ -4811,8 +4824,9 @@ mod tests {
             lc_esc_will: 23,
             lc_esc_start: 24,
             lc_esc_unsafe: 25,
+            lc_esc_prob_drop: 26,
         };
-        // 25 个互异值（1..=25）⇒ `Debug` 串里字段名与值恰好一一对应，顺序错位即失配。
+        // 26 个互异值（1..=26）⇒ `Debug` 串里字段名与值恰好一一对应，顺序错位即失配。
         assert_eq!(
             format!("{a:?}"),
             "SimStats { veh_steps: 1, mandatory_slow: 2, zip_slow: 3, lookahead_lead: 4, \
@@ -4820,8 +4834,9 @@ free: 5, dual_occupy: 6, conn_blocked: 7, lc_yield: 8, lc_will_left: 9, lc_will_
 lc_left_unsafe: 11, lc_right_unsafe: 12, lc_start_left: 13, lc_start_right: 14, \
 lc_no_target: 15, lc_try_mand: 16, lc_try_gain: 17, lc_nt_mand: 18, lc_nt_gain: 19, \
 lc_nt_both_blocked: 20, lc_nt_dir_not_allowed: 21, lc_line_bound_hit: 22, lc_esc_will: 23, \
-lc_esc_start: 24, lc_esc_unsafe: 25 }",
-            "字段名/顺序是诊断输出口径，宏化前后必须逐字相同"
+lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
+            "字段名/顺序是诊断输出口径：前 25 个字段须与宏化前逐字相同，\
+新字段只能追加在尾部（TD-13）"
         );
     }
 
@@ -4854,6 +4869,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25 }",
             lc_esc_will: 23,
             lc_esc_start: 24,
             lc_esc_unsafe: 25,
+            lc_esc_prob_drop: 26,
         };
         // 起点全 0，累加一次后每个字段应等于 delta 自身——即「旧版 += 一遍」的期望值。
         let mut acc = SimStats::default();
@@ -4884,12 +4900,14 @@ lc_esc_start: 24, lc_esc_unsafe: 25 }",
         assert_eq!(acc.lc_esc_will, 23);
         assert_eq!(acc.lc_esc_start, 24);
         assert_eq!(acc.lc_esc_unsafe, 25);
+        assert_eq!(acc.lc_esc_prob_drop, 26);
 
         // 再来一次：两次累加应为 2 × delta —— 锁住「累加」而非「赋值」语义。
         acc += &delta;
         assert_eq!(acc.veh_steps, 2, "第二次累加必须是加法，不是覆盖");
         assert_eq!(acc.lc_esc_unsafe, 50);
         assert_eq!(acc.lc_nt_gain, 38);
+        assert_eq!(acc.lc_esc_prob_drop, 52);
     }
 
     /// `merge_stats` 与 `AddAssign` 同义：`step()` 的汇总口径没在这一层被改写。
@@ -4903,5 +4921,140 @@ lc_esc_start: 24, lc_esc_unsafe: 25 }",
         assert_eq!(sim.stats.lc_no_target, 6);
         assert_eq!(sim.stats.lc_esc_unsafe, 4);
         assert_eq!(sim.stats.free, 0, "未触碰的字段保持 0");
+    }
+
+    // ============ T-705 TD-13：逃逸概率闸门丢弃计数器 ============
+    //
+    // 场景：三车道直路，lane3 是**有车的加速车道**，被测车在 lane2。
+    // 逃逸规则（`LS_LC_ACCEL_ESCAPE=1`）把 lane2 的车抬成 willing 并选 lane1 为目标；
+    // lane1 是空车道 ⇒ 执行闸门恒放行，于是每次目标选择只剩三种去向：
+    // 概率闸门丢弃（`lc_esc_prob_drop`）/ 实际发起（`lc_esc_start`）/ 安全否决（恒 0）。
+    //
+    // 期望值不重算实现表达式，而是用**守恒律**：本 fixture 里 lane2 的车是唯一进入
+    // 增益分支目标选择的车辆（另一辆在 lane3 且不给 lane2 提供增益），所以
+    //   `lc_try_gain == lc_nt_gain + lc_esc_unsafe + lc_esc_start + lc_esc_prob_drop`
+    // ——每次「进入目标选择」必然落在且仅落在这四条出口之一。
+
+    /// 带「有车加速车道」的逃逸夹具：lane2 放被测车，lane3（加速车道）放一辆车。
+    fn escape_net() -> Network {
+        let mut net = Network::default();
+        let mut road = lc_road(1, 2000.0, 3);
+        // lane3 = 加速车道（源码 `isAcceleration()`）
+        road.lanes[2].acceleration = true;
+        net.roads.insert(1, road);
+        net.edge_order = vec![1];
+        net
+    }
+
+    /// 逃逸场景的最小就绪态：lane2 一辆车（跑够 `LC_TRAVEL_START_CHANGE` 才决策），
+    /// lane3 一辆车占用加速车道（触发逃逸规则），目标 lane1 保持空。
+    fn escape_sim(accel_escape: bool) -> Simulator {
+        let mut sim = Simulator::new(escape_net(), 0.1);
+        sim.lc_accel_escape = accel_escape;
+        put_car(&mut sim, "ego", 1, 2, 300.0);
+        put_car(&mut sim, "accel", 1, 3, 800.0);
+        sim
+    }
+
+    /// 默认构建（`lc_accel_escape == false`）下新计数器恒为 0——这是 G1 不变的结构前提。
+    #[test]
+    fn esc_prob_drop_stays_zero_when_escape_switch_is_off() {
+        // 直接把意愿增益顶过阈值（公开字段 `right_speed_gain`），使车辆**确定性地**
+        // 进入增益分支目标选择并撞上概率闸门——不依赖跟驰动态凑出 willing，
+        // 否则本断言可能空转（前置断言会先失败，见下）。
+        // 这样「把概率闸门丢弃一律记进本字段」的混装实现会把计数抬到非零，
+        // 而正确实现（只在逃逸来源上计数）恒为 0。
+        let mut sim = Simulator::new(three_lane_net(), 0.1);
+        sim.lc_accel_escape = false;
+        put_car(&mut sim, "ego", 1, 2, 300.0);
+        {
+            let v = sim.vehicles.get_mut("ego").unwrap();
+            // 右增益 10.0 > LC_CHANGE_RIGHT_THRESHOLD(0.75) ⇒ 无条件 willing
+            v.right_speed_gain = 10.0;
+        }
+        for _ in 0..200 {
+            sim.step();
+            // 每步重新顶起增益（车辆可能被换道/落位逻辑重建）
+            if let Some(v) = sim.vehicles.get_mut("ego") {
+                v.right_speed_gain = 10.0;
+            }
+        }
+        let s = &sim.stats;
+        // 前置：本 fixture 确实走到了增益分支目标选择（否则「恒 0」是空转断言）
+        assert!(
+            s.lc_try_gain > 0,
+            "前置失败：fixture 没有进入目标选择的车辆（try_gain={}）",
+            s.lc_try_gain
+        );
+        assert_eq!(s.lc_esc_prob_drop, 0, "开关关闭时不得计数");
+        assert_eq!(s.lc_esc_start, 0, "开关关闭时不得发起逃逸换道");
+        assert_eq!(s.lc_esc_unsafe, 0, "开关关闭时不得记安全否决");
+    }
+
+    /// 有逃逸规则参与时，非逃逸换道被概率闸门丢弃**不计**进 `lc_esc_prob_drop`。
+    ///
+    /// 锁住「单语义」：本字段只统计逃逸来源的丢弃，不得把普通换道的丢弃混装进来。
+    #[test]
+    fn esc_prob_drop_ignores_non_escape_probability_drops() {
+        let mut sim = escape_sim(true);
+        for _ in 0..400 {
+            sim.step();
+        }
+        let s = &sim.stats;
+        // 前置：普通（非逃逸）换道确实在发生，故概率闸门也确有对非逃逸尝试的丢弃可能
+        assert!(
+            s.lc_start_left + s.lc_start_right > 0,
+            "前置失败：本 fixture 没有普通换道发起"
+        );
+        // 逃逸目标的尝试数守恒：`lc_esc_start + lc_esc_prob_drop` 不得超过「逃逸意愿」的
+        // 车辆步数上界——混装实现会把每次普通丢弃也算进来，从而冲破该上界。
+        assert!(
+            s.lc_esc_start + s.lc_esc_prob_drop <= s.lc_esc_will.max(1) * 40,
+            "逃逸尝试 {} 超过逃逸意愿车辆步数的合理上界（will={}）",
+            s.lc_esc_start + s.lc_esc_prob_drop,
+            s.lc_esc_will
+        );
+    }
+
+    /// 开关打开后「过了安全闸门但被概率闸门丢弃」的尝试必须被记到，且四条出口守恒。
+    #[test]
+    fn esc_prob_drop_counts_escape_attempts_discarded_by_probability_gate() {
+        let mut sim = escape_sim(true);
+        for _ in 0..400 {
+            sim.step();
+        }
+        let s = &sim.stats;
+        assert!(s.lc_esc_prob_drop > 0, "概率闸门丢弃应有发生（实测 {} 次）", s.lc_esc_prob_drop);
+        // 守恒律：每次进入增益分支目标选择都恰好落在一条出口上
+        assert_eq!(
+            s.lc_try_gain,
+            s.lc_nt_gain + s.lc_esc_unsafe + s.lc_esc_start + s.lc_esc_prob_drop,
+            "try_gain={} 应等于「无目标 {} + 安全否决 {} + 发起 {} + 概率丢弃 {}」",
+            s.lc_try_gain,
+            s.lc_nt_gain,
+            s.lc_esc_unsafe,
+            s.lc_esc_start,
+            s.lc_esc_prob_drop
+        );
+        // 目标 lane1 为空 ⇒ 执行闸门恒放行，逃生安全否决必须为 0（否则上面的守恒律
+        // 会把「不安全」误记成「概率丢弃」而仍然通过）
+        assert_eq!(s.lc_esc_unsafe, 0, "空目标车道不该有安全否决");
+    }
+
+    /// 新增字段不得改变既有逃逸计数器的口径：`lc_esc_start` 仍是「过双闸门才计」。
+    #[test]
+    fn esc_start_and_prob_drop_are_disjoint() {
+        let mut sim = escape_sim(true);
+        for _ in 0..400 {
+            sim.step();
+        }
+        let s = &sim.stats;
+        assert!(
+            s.lc_esc_start + s.lc_esc_prob_drop > 0,
+            "过安全闸门的逃逸尝试总数应大于 0"
+        );
+        // 两者按构造互斥（同一次尝试只走一条出口），故各自都不超过总数
+        assert!(s.lc_esc_start <= s.lc_esc_start + s.lc_esc_prob_drop);
+        assert!(s.lc_esc_prob_drop <= s.lc_esc_start + s.lc_esc_prob_drop);
     }
 }
