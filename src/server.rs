@@ -82,12 +82,30 @@ fn handle_client(mut stream: TcpStream, sim: SharedSim) -> std::io::Result<()> {
         // 必须把「内容 + 换行」在一次 write 中写出：
         // 分两次 write_all 会出现客户端在两次之间读到半条响应（无换行）的竞态，
         // 导致裸 recv(MAX_BYTE) 拿到不完整数据、后续请求全部错位。
-        let mut payload = resp.into_bytes();
-        payload.push(b'\n');
-        stream.write_all(&payload)?;
+        stream.write_all(&frame_response(&resp))?;
         stream.flush()?;
     }
     Ok(())
+}
+
+/// 把一条响应封成**恰好一行**的帧（内容 + 单个 `\n`）。
+///
+/// 协议是「一请求一响应、以换行分帧」（`BufRead::read_line` 对侧）。若响应体里带裸换行，
+/// 客户端会把**一条**响应读成两条 ⇒ 此后每条响应都错一格且无任何报错（期末四轴 Critical 实测：
+/// `removeVehicle{vehicleId:"a\nb"}` 之后 `getVehicleCount` 读到 `b不在路网中`、
+/// `getSimulationTime` 读到 `0`）。
+///
+/// 换行只可能来自**原样回显用户串的失败串**（`车辆{id}不在路网中` 这类）——合法 JSON 响应里的
+/// 换行由 `serde_json` 转义成 `\\n` 两个字符，不含裸换行。因此这里在写帧层把所有 `\r`/`\n`
+/// 替换成空格：一处覆盖全部 handler，不必在每个命令里逐个消毒。
+fn frame_response(resp: &str) -> Vec<u8> {
+    let mut payload: Vec<u8> = resp
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect::<String>()
+        .into_bytes();
+    payload.push(b'\n');
+    payload
 }
 
 fn dispatch(req: &str, sim: &SharedSim) -> String {
@@ -307,4 +325,61 @@ pub fn parse_port(args: &[String]) -> u16 {
         i += 1;
     }
     port
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::Network;
+
+    fn empty_sim() -> SharedSim {
+        Arc::new(Mutex::new(Simulator::new(Network::default(), 0.1)))
+    }
+
+    fn ask(sim: &SharedSim, func: &str, params: &str) -> String {
+        dispatch(
+            &format!(r#"{{"clientRequestFunction":"{func}","clientRequestParameter":{params}}}"#),
+            sim,
+        )
+    }
+
+    /// 期末四轴 Critical 回归：**响应体里的裸换行不得把帧拆开**。
+    ///
+    /// 复现：同一连接依次发 `removeVehicle{vehicleId:"a\nb"}` → `getVehicleCount` →
+    /// `getSimulationTime`。修复前（写帧不做消毒）第 2 个请求读到 `b不在路网中`、
+    /// 第 3 个读到 `0`——每条响应此后固定错一格且无任何报错。
+    /// 这里把三条响应按真实顺序封帧再按换行切分，等价于客户端逐条 `read_line`。
+    #[test]
+    fn response_newlines_do_not_break_framing() {
+        let sim = empty_sim();
+        let first = ask(&sim, "removeVehicle", r#"{"vehicleId":"a\nb"}"#);
+        assert!(first.contains('\n'), "前提：失败串原样回显了含换行的 id：{first:?}");
+        let second = ask(&sim, "getVehicleCount", "{}");
+        let third = ask(&sim, "getSimulationTime", "{}");
+
+        let stream: Vec<u8> = [frame_response(&first), frame_response(&second), frame_response(&third)]
+            .concat();
+        let text = String::from_utf8(stream).expect("utf8");
+        let lines: Vec<&str> = text.split('\n').collect();
+        assert_eq!(lines.len(), 4, "3 条响应 + 末尾空串，实际 {lines:?}");
+        assert_eq!(lines[0], "移除车辆失败：车辆a b不在路网中", "换行被替换成空格");
+        assert_eq!(lines[1], "0", "第 2 帧必须是车辆数（修复前读到的是 `b不在路网中`）");
+        assert_eq!(lines[2], "0.0000", "第 3 帧必须是仿真时刻");
+        assert_eq!(lines[3], "", "帧尾空串");
+    }
+
+    /// 封帧的两条不变量：一条响应只带**帧尾**一个换行；`\r` 同样被替换；
+    /// 合法 JSON（换行已由 `serde_json` 转义成 `\\n` 两个字符）逐字节不变。
+    #[test]
+    fn frame_response_is_exactly_one_line() {
+        let escaped = r#"{"a":"x\ny"}"#; // 反斜杠 + n 两个字符，不含裸换行
+        let framed = frame_response(escaped);
+        assert_eq!(
+            framed.iter().filter(|b| **b == b'\n').count(),
+            1,
+            "只允许帧尾一个换行：{framed:?}"
+        );
+        assert_eq!(String::from_utf8(framed).expect("utf8"), "{\"a\":\"x\\ny\"}\n", "JSON 原样保留");
+        assert_eq!(String::from_utf8(frame_response("a\r\nb")).expect("utf8"), "a  b\n");
+    }
 }

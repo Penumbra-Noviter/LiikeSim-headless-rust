@@ -64,13 +64,13 @@ pub fn java_float(x: f64) -> String {
 /// 车道中心相对路段中心线的横向偏移（沿 [`seg_normal`] 的法向，正 = 车道号增大方向）。
 ///
 /// 源码依据：车道横向排布 `LaneDto`（车道号 1 = 最左，号增则右移；见 `network.rs`
-/// `LaneInfo` 文档）。公式与 `sim.rs::lane_center_offset` **逐字同口径**——T-102 会把
-/// `sim.rs` 的调用点指到本函数并删除私有副本，届时由既有测试
-/// `lane_offset_is_consistent_between_interpolate_and_extrapolate` 兜底；本票不改
-/// `sim.rs`，故先在此留一份等价实现。
+/// `LaneInfo` 文档）。
 ///
-/// 退化：无车道宽 → `0.0`；车道号不在 `lane_numbers` 里 → 按最左车道取（同 `sim.rs` 的
-/// `position(...).unwrap_or(0)`，调用方若要「车道不存在」语义须先自行校验）。
+/// **本函数是全库唯一实现**：`sim.rs` 自 T-102 起改为 `use crate::geom::lane_center_offset`，
+/// 原先的私有副本已删除，因此几何口径（含退化取值）只在这里维护一处。
+///
+/// 退化：无车道宽 → `0.0`；车道号不在 `lane_numbers` 里 → 按最左车道取（与既有
+/// `position(...).unwrap_or(0)` 同口径，调用方若要「车道不存在」语义须先自行校验）。
 pub fn lane_center_offset(road: &Road, lane: i32) -> f64 {
     if road.lane_widths.is_empty() {
         return 0.0;

@@ -105,12 +105,15 @@ fn placement(v: &Vehicle) -> Placement {
 ///
 /// **只用于序列化**：不回写 `Vehicle`/`Simulator` 的任何字段，也不进 `traj_diag` 的 CSV。
 ///
-/// 两条保守口径（都是为了「数值属性永远是数」）：
-/// - 非有限值原样返回（几何上不可达；避免 `NaN*1e4` 传播出畸形串）；
+/// 两条口径：
 /// - **`|x| * 1e4` 溢出**时原样返回 `x`（不做 4 位取整）。否则 `inf / 1e4 = inf`，
 ///   `Value::from(inf)` 会落成 JSON **`null`**，把「很大的有限数」静默变成「没有值」
 ///   （波末审核实测：`setSingleVehicleSpeed speed:1e308` 走一步后 `speed: null`）。
 ///   该量级下 4 位小数无意义，保数值才是正确取舍。
+/// - **非有限值**（`NaN`/`±∞`，例如 `(1e308 − lastSpeed)/dt` 这类数学溢出得到的中间值）
+///   原样返回 ⇒ `num()` 落成 JSON `null`。**这是不可用态而非本函数能修的问题**：JSON 没有
+///   无穷/NaN 字面量；原版同处是 Gson 对特殊浮点抛错，两者都不可用。已登记为已知差异，
+///   不要在这里造一个假数值。
 fn round4(x: f64) -> f64 {
     if !x.is_finite() {
         return x;
@@ -123,6 +126,9 @@ fn round4(x: f64) -> f64 {
 }
 
 /// 数值属性的 JSON 值（统一走 [`round4`]）。
+///
+/// `serde_json` 把非有限 `f64` 序列化为 `null`（见 [`round4`] 的第二条口径）：
+/// 这是一类**不可用态**（值本身无法用 JSON 表达），不是缺失值，也不得用 0 冒充。
 fn num(x: f64) -> Value {
     Value::from(round4(x))
 }
@@ -586,7 +592,9 @@ fn lane_on_road(sim: &Simulator, edge: i32, lane: i32) -> bool {
 /// 是**唯一**写入点且没有任何 reset 点（research §2.9），生效时机是下一步的换道决策
 /// （`sim.rs` 的目标车道钩子）。校验顺序：车存在 → 本路段有该车道。
 ///
-/// 失败串按实测（`spike-orig-online.md` §10 / 主会话裁决）：`车辆所在路段不存在车道{lane}`
+/// 失败串按实测（`spike-orig-online.md` §Q4 的批量/合法池实验 +
+/// `runs/orig_cmds/setSingleVehicleTargetLane.json` 的 `bad_lane` 检查项：
+/// `设置车辆目标车道失败：车辆所在路段不存在车道99`）：`车辆所在路段不存在车道{lane}`
 /// —— **不带 edge 编号**，与共识 §1.1 #9 的 `车辆所在路段{e}中不存在车道{l}` 写法不同，以实测为准。
 fn set_single_vehicle_target_lane(params: &Value, sim: &mut Simulator) -> String {
     const PREFIX: &str = "设置车辆目标车道失败：";
@@ -819,14 +827,21 @@ fn xy_param(params: &Value) -> Result<(f64, f64, f64), String> {
     Ok((x, y, z))
 }
 
-/// 外部投放的**前置校验**（定序的第一、二级）：车型必须识别 → id 必须未占用。
+/// 外部投放的**前置校验**（定序的第一、二级）：车型必须识别 → id 必须非空且未被占用。
 ///
 /// 返回 `Some(失败串)` 表示被拦下；两级顺序即共识 §1.3 #19 的定序前两位
 /// （实测反例：坏车型 + 重复 id 同时成立时报车型，见工单验收 2）。
+///
+/// **空 id 必须拒绝**（期末四轴实测）：缺 `vehicleId` 时原实现会造出一辆 id 为 `""` 的车，
+/// 它出现在 `getVehicleIdList` 里却无法被任何按 id 的命令寻址（原版此路径是 NPE 关连接，
+/// 不复刻异常，按「车不在路网中」拒绝）。空 id 校验放在车型之后，保持「车型优先」的定序。
 fn add_precheck(sim: &Simulator, id: &str, type_id: i32) -> Option<String> {
     const PREFIX: &str = "添加车辆失败：";
     if sim.vehicle_type(type_id).is_none() {
         return Some(format!("{PREFIX}未识别车辆类型：{type_id}"));
+    }
+    if id.is_empty() {
+        return Some(format!("{PREFIX}车辆不在路网中"));
     }
     if sim.vehicles.contains_key(id) {
         return Some(format!("{PREFIX}车辆{id}已存在于路网中"));
@@ -1858,7 +1873,9 @@ mod tests {
         // 本路段只有车道 1/2
         assert_eq!(
             dispatch("setSingleVehicleTargetLane", &serde_json::json!({"vehicleId": "v1", "laneId": 9}), &mut sim).expect("认领"),
-            // 实测串**不带 edge 编号**（spike §10 / lead 裁决，取实测优先于共识 §1.1 #9 的写法）
+            // 实测串**不带 edge 编号**（`spike-orig-online.md` §Q4 +
+            // `runs/orig_cmds/setSingleVehicleTargetLane.json` 的 `bad_lane`；
+            // 取实测优先于共识 §1.1 #9 的写法）
             "设置车辆目标车道失败：车辆所在路段不存在车道9");
         assert_eq!(
             dispatch("setSingleVehicleTargetLane", &serde_json::json!({"vehicleId": "NOPE", "laneId": 2}), &mut sim).expect("认领"),
@@ -2860,6 +2877,35 @@ mod tests {
     //
     // 来源：波末审核的 6 轮真 socket 探针（审核者已复现）。两条都是「静默错误」：
     // 前者把客户端没发过的数字当成合法 id，后者把有限值序列化成 JSON `null`。
+
+    /// 期末四轴回归：缺 `vehicleId`（空 id）**不得**造出一辆「无名车」。
+    ///
+    /// 修复前：`addVehicle{vehicleTypeId:3, edgeId:2, laneId:2, position:20}`（无 id）返回
+    /// `添加车辆成功`，`getVehicleIdList` 里出现 `""` —— 该车的属性/删除命令全部无法寻址。
+    /// 原版此路径是 NPE 关连接（不复刻），本实现按「车不在路网中」拒绝。
+    #[test]
+    fn empty_vehicle_id_is_rejected() {
+        let mut sim = Simulator::new(with_vehicle_types(chain4_net(60.0, 1.0), 1), 0.1);
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleTypeId": 3, "edgeId": 1, "laneId": 1, "position": 20.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：车辆不在路网中");
+        assert_eq!(
+            dispatch("addVehicleXY",
+                     &serde_json::json!({"vehicleTypeId": 3, "x": 10.0, "y": 0.0, "z": 0.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：车辆不在路网中");
+        assert!(!sim.vehicles.contains_key(""), "空 id 不得进活动表");
+        assert!(sim.vehicles.is_empty(), "两条命令都不得落车");
+        // 空字符串显式传入同样拒绝
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "", "vehicleTypeId": 3,
+                                         "edgeId": 1, "laneId": 1, "position": 20.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：车辆不在路网中");
+    }
 
     /// T-110 回归：`acceleration` 必须**读取侧现算** `(speed − lastSpeed) / dt`。
     ///
