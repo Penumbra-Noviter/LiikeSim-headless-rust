@@ -184,8 +184,18 @@ fn attr_value(sim: &Simulator, v: &Vehicle, p: &Placement, key: &str) -> Value {
     match key {
         "speed" => num(v.speed),
         "lastSpeed" => num(v.last_speed),
-        // 原版 `acceleration = (speed - lastSpeed) / timeLength`，即步内加速度
-        "acceleration" => num(v.accel),
+        // 原版 `acceleration = (speed - lastSpeed) / timeLength`，即步内加速度 —— **读取时现算**。
+        //
+        // 为什么不读 `Vehicle.accel` 缓存：那个字段只在 `update_vehicles` 步进时写，
+        // 外部注入车（`addVehicle` / `addVehicleXY`）**尚未步进**时它还是初值 0.0，
+        // 而原版对同一时刻现算给 `(16.67 − 0)/0.1 = 166.7`（T-110 在线对拍实测）。
+        // 自然车两侧本来就一致（步进写的就是这同一个式子），故改成现算不改变已一致的部分。
+        // `dt <= 0` 是退化配置（构造时给正步长），退回缓存值以免除零产出 `NaN`/`inf`。
+        "acceleration" => num(if sim.dt > 0.0 {
+            (v.speed - v.last_speed) / sim.dt
+        } else {
+            v.accel
+        }),
         "isTransfer" => Value::from(if p.is_transfer { 1 } else { 0 }),
         "edgeId" => Value::from(p.edge),
         "laneId" => Value::from(p.lane),
@@ -1453,9 +1463,13 @@ mod tests {
             .expect("Legacy 不报错");
         let got = serde_json::to_string(&Value::Object(m)).expect("序列化");
         // 车在 (12.5, −1.75)：路段沿 +x、车道 1 中心 y = −1.75（3.5 m 车道）
+        //
+        // `acceleration` 自 T-110 起是**读取侧现算** `(speed − lastSpeed)/dt`
+        // = (7.0 − 6.5)/0.1 = 5.0。本 fixture 的 `accel` 缓存字段是 50.0（与自己的
+        // speed/lastSpeed 不自洽），旧断言锁的是那个缓存值；现按属性定义取 5.0。
         assert_eq!(
             got,
-            r#"{"acceleration":50.0,"distance":12.5,"lastSpeed":6.5,"length":5.0,"speed":7.0,"width":1.8,"xCoordinate":12.5,"yCoordinate":-1.75}"#
+            r#"{"acceleration":5.0,"distance":12.5,"lastSpeed":6.5,"length":5.0,"speed":7.0,"width":1.8,"xCoordinate":12.5,"yCoordinate":-1.75}"#
         );
     }
 
@@ -2846,6 +2860,43 @@ mod tests {
     //
     // 来源：波末审核的 6 轮真 socket 探针（审核者已复现）。两条都是「静默错误」：
     // 前者把客户端没发过的数字当成合法 id，后者把有限值序列化成 JSON `null`。
+
+    /// T-110 回归：`acceleration` 必须**读取侧现算** `(speed − lastSpeed) / dt`。
+    ///
+    /// 原版 `VehicleValueRetrieval.getAcceleration` 就是对两个字段现算（`timeLength = dt`）；
+    /// 未 step 的注入车（`addVehicle` 后立刻回读）原版给 `(16.67 − 0)/0.1 = 166.7`。
+    /// 修复前我们读的是步进缓存 `Vehicle.accel`（注入车初值 0.0）⇒ 返回 0.0。
+    #[test]
+    fn acceleration_is_computed_on_read() {
+        let mut sim = Simulator::new(with_vehicle_types(chain4_net(12.0, 1.0), 1), 0.1);
+        // 注入车：`addVehicle` 后**未 step**
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "EXT", "vehicleTypeId": 3,
+                                         "edgeId": 1, "laneId": 1, "position": 5.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆成功");
+        let a = car_attrs(&sim, "EXT", &["acceleration", "speed", "lastSpeed"]);
+        assert_eq!(a["speed"], Value::from(16.67), "前提：初速 = 车型 normSpeed");
+        assert_eq!(a["lastSpeed"], Value::from(0.0), "前提：外部车 lastSpeed = 0");
+        // 期望值来自定义式手算：(16.67 − 0)/0.1 = 166.7（字面量，不复用实现表达式）
+        let accel = a["acceleration"].as_f64().expect("数值");
+        assert!((accel - 166.7).abs() < 1e-9, "未步进的注入车应为 166.7，实际 {accel}");
+    }
+
+    /// T-110 回归的**对侧守卫**：自然车（每步都刷缓存的那些车）读取值必须与内核缓存一致
+    /// —— 两边同一式子，改成读取侧现算不得动到已经一致的项目。
+    #[test]
+    fn acceleration_of_natural_vehicle_matches_kernel_cache() {
+        let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
+        put_vehicle(&mut sim, "N", 1, 1, 30.0);
+        sim.step();
+        let cached = sim.vehicles["N"].accel;
+        let got = car_attrs(&sim, "N", &["acceleration"])["acceleration"]
+            .as_f64()
+            .expect("数值");
+        assert_eq!(got, round4(cached), "自然车读取值 == 内核缓存（取整后逐位相等）");
+    }
 
     /// Critical 回归：`int_param` 必须拒绝 **i32 越界**输入，且错误串里**不得**出现截断后的数字。
     ///
