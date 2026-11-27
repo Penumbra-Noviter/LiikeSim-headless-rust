@@ -2900,6 +2900,24 @@ impl Simulator {
         self.vehicles.len()
     }
 
+    /// 按车型共享的速度上限（**`maxSpeed` 属性的唯一读取口**）。
+    ///
+    /// 源码依据 `VehicleType.getMaxSpeed`：原版 `VehicleValueRetrieval` 的 `maxSpeed` 分支读的是
+    /// **共享可变**的 `VehicleType.maxSpeed`（VSL 与 `setSingleVehicleMaxSpeed` 写同一张表），
+    /// 不是逐车副本。表里没有该车型时返回 `None`，调用方回落到车型 XML 常量。
+    pub fn type_max_speed(&self, type_id: i32) -> Option<f64> {
+        self.type_max_speed.get(&type_id).copied()
+    }
+
+    /// 写按车型共享的速度上限（`setSingleVehicleMaxSpeed` / `setMultipleVehiclesMaxSpeed`
+    /// 的**唯一写入口**，对应原版 `VehicleType.setMaxSpeed`）。返回旧值。
+    ///
+    /// 副作用与原版一致：该车型**所有**车一起变；下一次 VSL「出区 clear」会用
+    /// `type_base_max_speed` 覆盖回 XML 原值。只做表读写，不改动力学路径。
+    pub fn set_type_max_speed(&mut self, type_id: i32, v: f64) -> Option<f64> {
+        self.type_max_speed.insert(type_id, v)
+    }
+
     /// 调试：待补发队列长度（入口受阻积压量）
     pub fn debug_backlog(&self) -> u32 {
         self.demands.iter().map(|d| d.deferred).sum()
