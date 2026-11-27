@@ -1304,8 +1304,17 @@ impl Simulator {
         let types = self.demands[src_idx].vehicle_types.clone();
         let params = VehicleParams::from_type(&pick_vehicle_type(&types, &mut seed));
         let speed = self.safe_init_speed(road_no, lane, &params);
-        let id = format!("{}_{}_1", road_no, self.next_id);
+        // 生成 id：`{路段}_{序号}_1`。**跳过已被外部投放占用的名字**——`addVehicle` /
+        // `addVehicleXY` 允许任意 id，若正好撞上生成器下一个名字（典型：`start` 后立刻
+        // `addVehicle{"1_0_1"}`），直接 `insert` 会静默覆盖在网车（位置/里程归零、
+        // `veh_stats` 两代混算，期末四轴实测）。默认路径 `vehicles` 里不可能有该名字 ⇒
+        // 循环体一次都不执行，id 序列与 `next_id` 推进逐位不变（G1 仲裁）。
+        let mut id = format!("{}_{}_1", road_no, self.next_id);
         self.next_id += 1;
+        while self.vehicles.contains_key(&id) {
+            id = format!("{}_{}_1", road_no, self.next_id);
+            self.next_id += 1;
+        }
         let route = self.route_for(road_no);
         self.vehicles.insert(id.clone(), Vehicle {
             id: id.clone(),
@@ -4422,6 +4431,43 @@ mod tests {
             sim.step();
         }
         assert_eq!(sim.arrived_tick, vec!["v".to_string()], "边号不存在不影响自然行驶");
+    }
+
+    /// 期末四轴回归：内部生成器 id 与**外部已占用 id** 相撞时必须跳过，不得静默覆盖在网车。
+    ///
+    /// 生成格式是 `{road}_{next_id}_1`，外部 `addVehicle` 允许任意 id ⇒ 第二辆自然车可能
+    /// 正好叫外部车已经用掉的名字（典型：`start` 后立刻 `addVehicle{"1_0_1"}`，实测该外部车的
+    /// `edge/position` 在 step30 被内部新车静默替换、里程归零、`veh_stats` 两代混算）。
+    #[test]
+    fn internal_id_generation_skips_ids_taken_by_external_vehicles() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 40.0), 0.1);
+        // 外部车抢先用掉「第 0 辆自然车」必然的名字
+        put_car(&mut sim, "1_0_1", 1, 1, 200.0);
+        // 注意不能用 `run_until_vehicle`：它取排序后第一个 id，而排序首位正是外部车 "1_0_1"
+        let mut spawned: Option<String> = None;
+        for _ in 0..40 {
+            sim.step();
+            if let Some(id) = sim
+                .vehicles
+                .keys()
+                .filter(|k| k.as_str() != "1_0_1")
+                .min()
+                .cloned()
+            {
+                spawned = Some(id);
+                break;
+            }
+        }
+        let spawned = spawned.expect("volume=40 时 4 s 内必然投放出自然车");
+        assert_ne!(spawned, "1_0_1", "新生成的自然车 id 必须跳过被占用的名字");
+        assert!(sim.vehicles.contains_key("1_0_1"), "外部车不得被覆盖");
+        let ext = &sim.vehicles["1_0_1"];
+        // 外部车一直在行驶 ⇒ 里程桩比 200 大、累计里程 > 0；被覆盖的新车会是 pos≈0、distance 0
+        assert!(ext.pos > 200.0, "外部车应继续行驶（pos={}）", ext.pos);
+        assert!(ext.distance > 0.0, "外部车的累计里程不得被清零（distance={}）", ext.distance);
+        // 默认路径（无冲突）下 id 序列不变：名字仍是 `1_0_1`（G1 的逐字节前提）
+        let mut clean = Simulator::new(straight_net(1, 300.0, 2, 40.0), 0.1);
+        assert_eq!(run_until_vehicle(&mut clean, 40), "1_0_1", "无冲突时 id 序列逐位不变");
     }
 
     /// Falsify ③：目标在左侧但左向实线禁换 ⇒ 保持强制意愿但**不换**，
