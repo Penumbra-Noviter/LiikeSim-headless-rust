@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use crate::geom::lane_center_offset;
 use crate::network::{pos_within_road, LaneInfo, Network, Road, VehicleType};
 
 /// 车辆动力学参数（来自路网 XML <vehicleProperty>，默认取家用小轿车真实值）
@@ -234,6 +235,25 @@ pub struct Vehicle {
     pub right_space_gain: f64,
     pub willing: bool,
     pub mandatory: bool,
+    // ---- M1 车辆实体族状态（全部默认惰性 ⇒ 默认轨迹零影响，共识 §4.1）----
+    /// 本步受控注入的下一步速度（`setSingleVehicleSpeed` / `setSingleVehicleAcceleration`）。
+    ///
+    /// 语义对齐原版 `controlled` + `nextSpeed`：**只影响下一个物理步**，应用后立即清空。
+    /// 生效点见 `update_vehicles` 的速度循环开头（受控车跳过跟驰/自由流/礼让/合流/前视全部分支）。
+    pub inject_next_speed: Option<f64>,
+    /// 目标车道（`setSingleVehicleTargetLane` / `setMultipleVehiclesTargetLane`）。
+    ///
+    /// 对齐原版 `finalTargetLaneId`：**永不清空**（原版全仓只有一处写、无任何 reset 点），
+    /// 跨路段后仍生效。本票只落字段与生命周期，换道钩子由目标车道票接入。
+    pub final_target_lane: Option<i32>,
+    /// 路径覆盖计划 `{边 → 该边上的目标边}`（`setSingleVehicleRoute` 的 `routeMap`）。
+    /// 默认空 = 不覆盖，随车辆移除/`reset()` 消失。
+    pub route_map: BTreeMap<i32, i32>,
+    /// 冻结为原地静止障碍（`moveSingleVehicle` / `moveMultipleVehicles` 的 `moved`）。
+    ///
+    /// **永不复位**（原版 `setMoved(true)` 只在 `moveVehicleToXY` 出现，无任何清除点）：
+    /// 冻结车不参与速度计算与位移，但仍留在车道车表里作为后车的前车（静止障碍）。
+    pub frozen: bool,
 }
 
 impl Vehicle {
@@ -257,18 +277,6 @@ impl Vehicle {
             None => (0.0, 0.0),
         }
     }
-}
-
-/// 车道中心相对路段中心线的横向偏移（与 `interpolate` 同一口径）。
-fn lane_center_offset(road: &Road, lane: i32) -> f64 {
-    if road.lane_widths.is_empty() {
-        return 0.0;
-    }
-    let lane_idx = road.lane_numbers.iter().position(|&l| l == lane).unwrap_or(0);
-    let total: f64 = road.lane_widths.iter().sum();
-    -total / 2.0
-        + road.lane_widths[..lane_idx.min(road.lane_widths.len())].iter().sum::<f64>()
-        + road.lane_widths[lane_idx.min(road.lane_widths.len() - 1)] / 2.0
 }
 
 /// 从路段起点沿首段方向**向后**外推 `back` 米（用于连接器内的车）。
@@ -483,10 +491,53 @@ pub struct SpawnStats {
     pub deferred_peak: u32,
 }
 
+/// 单条边上的统计累加器（原版 `VehicleCountDto` 的逐路段累加器，共识 §4.1/§4.6）。
+///
+/// **为什么用 sum/count 而不是采样列表**：原版 `edgeAverageSpeed` /
+/// `edgeAverageAcceleration` 是对 `List<Float>` 求算术平均（每物理步 `add` 一次）。
+/// `sum / count` 与之**数学等价**，但内存 O(1)——照抄列表在 3700 s 会长到 GB 级。
+#[derive(Debug, Default, Clone)]
+pub struct EdgeStat {
+    /// `edgeEntranceTime`：进入该边的仿真时刻。
+    /// 外部添加车辆的首条边**不写**（原版同，为 `addVehicle` 语义预留）。
+    pub entrance_t: Option<f64>,
+    /// `edgeTravelTime`：离开该边时的通行时间 = 离开时刻 − `entrance_t`。
+    pub travel_t: Option<f64>,
+    /// `edgeAverageSpeed` 的分子（速度采样和）
+    pub speed_sum: f64,
+    /// `edgeAverageSpeed` 的分母（采样次数）
+    pub speed_n: u64,
+    /// `edgeAverageAcceleration` 的分子
+    pub accel_sum: f64,
+    /// `edgeAverageAcceleration` 的分母
+    pub accel_n: u64,
+}
+
+impl EdgeStat {
+    /// 该边的平均速度（无采样时 `None`，对应原版「该边没有样本」）。
+    pub fn average_speed(&self) -> Option<f64> {
+        (self.speed_n > 0).then(|| self.speed_sum / self.speed_n as f64)
+    }
+
+    /// 该边的平均加速度（无采样时 `None`）。
+    pub fn average_acceleration(&self) -> Option<f64> {
+        (self.accel_n > 0).then(|| self.accel_sum / self.accel_n as f64)
+    }
+}
+
+/// 一辆车「曾出现」过的全部逐边统计（`getAllVehiclesStatistics` 的按车记录）。
+#[derive(Debug, Default, Clone)]
+pub struct VehStats {
+    /// 边号 → 该边的累加器（`BTreeMap` ⇒ 输出顺序稳定，与 HashMap 迭代序无关）
+    pub edges: BTreeMap<i32, EdgeStat>,
+}
+
+
 pub struct Simulator {
     pub net: Network,
     /// 当前整秒
     pub time: f64,
+
     /// 步内偏移 timeStep，累积到 >= 1.0 时归零并推进整秒
     pub time_step: f64,
     pub dt: f64,
@@ -610,6 +661,23 @@ pub struct Simulator {
     /// 规则本身**不做安全判定**（只看「那边是加速车道且非空」），安全性交给执行闸门一票否决；
     /// 是否入默认由 `DEV_LOG.md` T-001f 节的前置判据 + 7 项验收决定。
     pub lc_accel_escape: bool,
+    // ---- M1 车辆实体族的三张新表（全部默认空 ⇒ 默认轨迹零影响，共识 §4.1）----
+    /// 本步**出发**的车辆 id 增量（`getDepartedVehicleIdList`）。
+    ///
+    /// 对齐原版 `VehicleContainer.departedVehicleId`：`step()` 开头清空 ⇒ 只有本步内容；
+    /// 追加点 = 正常投放（`try_spawn`）与外部 `addVehicle`/`addVehicleXY`（由命令层追加）。
+    pub departed_tick: Vec<String>,
+    /// 本步**驶出路网**的车辆 id 增量（`getArrivedVehicleIdList`）。
+    ///
+    /// 对齐原版 `UpdateVehicleLocation` 的 `nextConnection == null → arrived` 分支：
+    /// 只有「走到终点边且无下一连接」才追加；`remove_vehicle` 移除的车**不**进本表。
+    pub arrived_tick: Vec<String>,
+    /// 「曾出现过」全部车辆的逐边统计（`getAllVehiclesStatistics` 的数据源）。
+    ///
+    /// 出生即建（`try_spawn`）、移除与驶出都**不删**（原版读 `allVehicleMap`）。
+    pub veh_stats: BTreeMap<String, VehStats>,
+    /// 车型 id → 车型中文名（`vehicleType` 属性）。静态路网数据，构造时建一次。
+    pub type_class_name: HashMap<i32, String>,
 }
 
 /// 一个合流点（多条进口车道汇入同一目标车道）
@@ -927,10 +995,31 @@ impl Simulator {
             lc_reset_gain: std::env::var("LS_LC_RESET_GAIN").is_ok(),
             lc_line_bound: std::env::var("LS_LC_LINE_BOUND").is_ok(),
             lc_accel_escape: std::env::var("LS_LC_ACCEL_ESCAPE").is_ok(),
+            departed_tick: Vec::new(),
+            arrived_tick: Vec::new(),
+            veh_stats: BTreeMap::new(),
+            type_class_name: HashMap::new(),
         };
         sim.rebuild_demands();
         sim.build_vsl_zone();
+        sim.build_type_class_names();
         sim
+    }
+
+    /// 车型 id → 车型中文名（`vehicleType` 属性的唯一来源）。
+    ///
+    /// 源码依据 `VehicleType.className` / `VehicleValueRetrieval.getVehicleType`：原版从
+    /// `getVehicleType().getClassName()` 取名。本表只做 id→名字映射，避免给 `Copy` 的
+    /// `VehicleParams` 加 `String`。数据全来自静态路网，故构造时建一次，`reset()` 不需重建。
+    fn build_type_class_names(&mut self) {
+        self.type_class_name.clear();
+        for inp in &self.net.car_inputs {
+            for t in &inp.vehicle_types {
+                // 同 id 多份声明时取第一份（与 `build_vsl_zone` 的「后者覆盖前者」不同：
+                // 名字是静态属性，不存在「运行期改写」语义，取首份更稳定）
+                self.type_class_name.entry(t.id).or_insert_with(|| t.class_name.clone());
+            }
+        }
     }
 
     /// 推导 VSL 控制区（原版：加速车道所在路段整幅 + 上游 100 m 延伸）。
@@ -993,6 +1082,13 @@ impl Simulator {
         }
     }
 
+    /// 回到初始状态（`simulationRestart`）。
+    ///
+    /// **M1 补全（共识 §4.8）**：此前漏清 `type_max_speed` / `type_base_max_speed` /
+    /// `vsl_latched` / `stats` / `merge_area_occupied`，于是第 1 回合的 RSU 限速会污染
+    /// 第 2 回合起的自由流上限（**既有 bug 的修复**，不是 M1 引入）。现在统一走
+    /// `build_vsl_zone()` 重建车型上限表，并清空 M1 的三张新表。
+    /// `traj_diag` 不调用 `reset()`，故默认轨迹 hash 不受影响。
     pub fn reset(&mut self) {
         self.time = 0.0;
         self.time_step = 0.0;
@@ -1006,7 +1102,16 @@ impl Simulator {
         self.last_broadcast_time = 0.0;
         self.rng = 0x5DEE_CE66_D0F1_1234;
         self.spawn = SpawnStats::default();
+        // M1 新增状态（全部清空）
+        self.departed_tick.clear();
+        self.arrived_tick.clear();
+        self.veh_stats.clear();
+        self.vsl_latched.clear();
+        self.stats = SimStats::default();
+        self.merge_area_occupied = false;
         self.rebuild_demands();
+        // 重建 VSL 区与按车型共享的速度上限（`type_max_speed` / `type_base_max_speed`）
+        self.build_vsl_zone();
     }
 
     /// 当前仿真时刻（对外 getSimulationTime）。
@@ -1022,6 +1127,10 @@ impl Simulator {
 
     /// 推进一个物理步（docs/03 §1）。
     pub fn step(&mut self) {
+        // 两张「本步增量」表每步开头清空（原版 `SimulationScene.simulationStep` 每次清表，
+        // 共识 §4.6）：`getDepartedVehicleIdList` / `getArrivedVehicleIdList` 只看本步。
+        self.departed_tick.clear();
+        self.arrived_tick.clear();
         self.time_step += self.dt;
         let mut whole_second = false;
         if self.time_step >= 1.0 - 1e-9 {
@@ -1102,7 +1211,7 @@ impl Simulator {
         self.next_id += 1;
         let route = self.route_for(road_no);
         self.vehicles.insert(id.clone(), Vehicle {
-            id,
+            id: id.clone(),
             edge: road_no,
             lane,
             pos: 0.0,
@@ -1122,8 +1231,32 @@ impl Simulator {
             right_space_gain: 0.0,
             willing: false,
             mandatory: false,
+            inject_next_speed: None,
+            final_target_lane: None,
+            route_map: BTreeMap::new(),
+            frozen: false,
         });
+        // 本步出发增量 + 「曾出现」统计出生即建（原版 `departVehicle` / `allVehicleMap` 同点）
+        self.departed_tick.push(id.clone());
+        let t = self.current_time();
+        self.veh_stats
+            .entry(id)
+            .or_default()
+            .edges
+            .entry(road_no)
+            .or_default()
+            .entrance_t = Some(t);
         true
+    }
+
+    /// 从路网移除一辆车（原版 `ChangeVehicleState.removeVehicle` 的内核部分）。
+    ///
+    /// 语义（共识 §4.6 / research §2.12）：只把它从在网车辆表摘掉，
+    /// **不写 `arrived_tick`**（`arrived` 只表示「驶出路网」）、**不删 `veh_stats`**
+    /// （原版读 `allVehicleMap`，「曾出现」全量保留）、不动按车型共享的限速表。
+    /// 返回 `false` 表示该 id 本来就不在路网中（调用方据此报 `车辆{id}不在路网中`）。
+    pub fn remove_vehicle(&mut self, id: &str) -> bool {
+        self.vehicles.remove(id).is_some()
     }
 
     /// 入口是否可投放：车道上没有「车中心 - (新车长+旧车长)/2 < seenDistance」的车。
@@ -1292,13 +1425,19 @@ impl Simulator {
     /// `freeSpeed` 的 `min(车道限速, maxSpeed)` 用到它；跟驰分支的上限走
     /// `maxSpeedCopy`（构造时定值，VSL 不改）。且写入是「进区 apply / 出区 clear」的
     /// 共享开关，多车来回切 → 原版实测 40 km/h 限速下区内仍有 80% 样本超过 11.1 m/s。
+    ///
+    /// **M1：删掉末尾的 `.min(params.max_speed)`**（共识 §4.2）。原版
+    /// `setSingleVehicleMaxSpeed` 写的就是这个共享值且**允许调高**，多一道
+    /// `min(XML 常量)` 会让「调高限速」失效。默认构建下 `type_cap` 与
+    /// `params.max_speed` 同源（都来自 XML 的 `maxSpeed`）⇒ 该 `.min` 是恒等，
+    /// 删除由轨迹 hash（G1）+ 单测 `lane_speed_cap_follows_shared_type_cap` 双背书。
     fn lane_speed_cap(&self, edge: i32, lane: i32, params: &VehicleParams) -> f64 {
         let lane_speed = self.net.roads.get(&edge)
             .and_then(|r| r.lane(lane))
             .map(|l| l.speed)
             .unwrap_or(30.0);
         let type_cap = self.type_max_speed.get(&params.type_id).copied().unwrap_or(params.max_speed);
-        lane_speed.min(type_cap).min(params.max_speed)
+        lane_speed.min(type_cap)
     }
 
     /// VSL 控制区：加速车道所在路段整幅 + 上游 100 m 延伸
@@ -1558,6 +1697,21 @@ impl Simulator {
             if v.change.is_some() {
                 stats_delta.dual_occupy += 1;
             }
+            // 冻结车（原版 `moved`）：不参与速度计算、不再位移，但仍在车道表里当静止障碍。
+            // 无 `next_speed` 条目 ⇒ 下面的位移循环直接跳过它（位置/速度都保持不变）。
+            if v.frozen {
+                continue;
+            }
+            // 受控一步（`setSingleVehicleSpeed` / `setSingleVehicleAcceleration`）：
+            // 原版 `controlled` 车的速度直接取注入值并跳过跟驰、自由流、换道礼让、合流、
+            // 跨连接器前视全部分支；本步末清标记（原版 `if(!isMoved) setControlled(false)`）。
+            if let Some(inject) = v.inject_next_speed {
+                next_speed.insert(id.clone(), inject.max(0.0));
+                if let Some(veh) = self.vehicles.get_mut(id) {
+                    veh.inject_next_speed = None;
+                }
+                continue;
+            }
             let cap = self.lane_speed_cap(v.edge, v.lane, &params);
             // 前车：连接器相位与路段相位口径不同
             // * **连接器上**（`conn == Some`）：只跟**同一连接器**的前车（原版 transfer 分支），
@@ -1748,19 +1902,29 @@ impl Simulator {
             if let Some(conn) = v.conn {
                 // ---- 连接器相位 ----
                 let new_progress = Self::conn_progress(v.pos, conn.len) + d;
-                let Some(veh) = self.vehicles.get_mut(id) else { continue };
-                veh.last_speed = veh.speed;
-                veh.speed = speed;
-                veh.accel = (speed - veh.last_speed) / self.dt;
-                veh.distance += d;
-                if new_progress < conn.len {
-                    veh.pos = new_progress - conn.len;
-                } else {
-                    // 驶出连接器，落到下游车道
-                    let overflow = new_progress - conn.len;
-                    veh.pos = overflow;
-                    veh.conn = None;
-                    veh.edge_enter_time = self.time;
+                // 分支条件与旧代码逐字同形（`!(x < len)` 等价于原来的 `else` 支），
+                // 避免 NaN 时的分支选择与原实现不同。
+                let landed = !(new_progress < conn.len);
+                {
+                    let Some(veh) = self.vehicles.get_mut(id) else { continue };
+                    veh.last_speed = veh.speed;
+                    veh.speed = speed;
+                    veh.accel = (speed - veh.last_speed) / self.dt;
+                    veh.distance += d;
+                    if !landed {
+                        veh.pos = new_progress - conn.len;
+                    } else {
+                        // 驶出连接器，落到下游车道
+                        veh.pos = new_progress - conn.len;
+                        veh.conn = None;
+                        veh.edge_enter_time = self.time;
+                    }
+                }
+                if landed {
+                    // 真正「进入新边」是落地下游车道这一刻（不是进连接器那一刻），
+                    // 与 `veh.edge_enter_time` 同一时点。
+                    let now = self.current_time();
+                    self.stat_enter_edge(id, conn.to_edge, now);
                 }
                 continue;
             }
@@ -1779,50 +1943,112 @@ impl Simulator {
             }
             // 跨节点：进入连接器相位
             let Some((to_edge, to_lane, conn_len)) = self.next_hop(v.edge, v.lane, &v.route) else {
+                // 驶出路网（终点边走到头且无下一连接）：入「本步驶离」表后移除。
+                // `remove_vehicle` 移除的车**不**走这支（共识 §4.6 / research §2.12）。
+                let now = self.current_time();
+                self.stat_leave_edge(id, v.edge, now);
+                self.arrived_tick.push(id.clone());
                 exited.push(id.clone());
                 continue;
             };
+            // 离开当前边：写 `edgeTravelTime`（进连接器那一刻，原版同点）
+            let now = self.current_time();
+            self.stat_leave_edge(id, v.edge, now);
             let mut route = v.route.clone();
             if !route.is_empty() {
                 route.remove(0);
             }
             let progress = d - remaining;
-            let Some(veh) = self.vehicles.get_mut(id) else { continue };
-            veh.last_speed = veh.speed;
-            veh.speed = speed;
-            veh.accel = (speed - veh.last_speed) / self.dt;
-            veh.distance += d;
-            veh.conn = Some(Conn {
-                from_edge: v.edge,
-                from_lane: v.lane,
-                to_edge,
-                to_lane,
-                len: conn_len,
-            });
-            veh.conn_t0 = self.time;
-            if progress < conn_len {
-                veh.edge = to_edge;
-                veh.lane = to_lane;
-                veh.pos = progress - conn_len;
-                veh.route = route;
-            } else {
-                // 一步走完整个连接器
-                veh.edge = to_edge;
-                veh.lane = to_lane;
-                veh.pos = progress - conn_len;
-                veh.conn = None;
-                veh.route = route;
-                veh.edge_enter_time = self.time;
+            let mut landed = false;
+            {
+                let Some(veh) = self.vehicles.get_mut(id) else { continue };
+                veh.last_speed = veh.speed;
+                veh.speed = speed;
+                veh.accel = (speed - veh.last_speed) / self.dt;
+                veh.distance += d;
+                veh.conn = Some(Conn {
+                    from_edge: v.edge,
+                    from_lane: v.lane,
+                    to_edge,
+                    to_lane,
+                    len: conn_len,
+                });
+                veh.conn_t0 = self.time;
+                if progress < conn_len {
+                    veh.edge = to_edge;
+                    veh.lane = to_lane;
+                    veh.pos = progress - conn_len;
+                    veh.route = route;
+                } else {
+                    // 一步走完整个连接器
+                    veh.edge = to_edge;
+                    veh.lane = to_lane;
+                    veh.pos = progress - conn_len;
+                    veh.conn = None;
+                    veh.route = route;
+                    veh.edge_enter_time = self.time;
+                    landed = true;
+                }
+                // 跨路段后旧换道状态失效
+                veh.change = None;
             }
-            // 跨路段后旧换道状态失效
-            veh.change = None;
+            // 一步走完连接器 ⇒ 本步就落到新边（进入时刻 = 当前时刻，与 `edge_enter_time` 同点）
+            if landed {
+                self.stat_enter_edge(id, to_edge, now);
+            }
         }
         for id in exited {
             self.vehicles.remove(&id);
         }
 
+        // 4b) 每车每步一次的速度/加速度采样，记到**步后**所在边（原版 `UpdateVehicleLocation`，
+        //     共识 §4.6 的 A4 口径）。
+        //
+        // **口径偏差留痕（A4，中置信）**：原版在「静止分支」与「每段跨过」各自追加一次样本，
+        // 边界步可能**双计**；本实现严格「每车每步一次」。两者只影响 `edgeAverageSpeed` /
+        // `edgeAverageAcceleration` 的均值（样本数差 ≤ 跨界次数），由 T-110 的
+        // `getAllVehiclesStatistics` 对拍（容差 5%）裁定；不影响任何仿真位移。
+        //
+        // 三条实现口径：
+        // - 每车每步**只记一次**（单一遍历，不存在「静止分支 + 跨段分支」双记的可能）；
+        // - 本步驶出路网的车已从 `vehicles` 移除 ⇒ 不给它本步样本（它已不在路网上）；
+        // - 遍历 `ids`（`ids.sort()` 的固定顺序）⇒ 与 `HashMap` 迭代序无关（共识 §7 R1）。
+        for id in &ids {
+            let Some(v) = self.vehicles.get(id) else { continue };
+            let e = self.veh_stats
+                .entry(id.clone())
+                .or_default()
+                .edges
+                .entry(v.edge)
+                .or_default();
+            e.speed_sum += v.speed;
+            e.speed_n += 1;
+            e.accel_sum += v.accel;
+            e.accel_n += 1;
+        }
+
         // 5) 完成横向换道
         self.advance_lane_changes();
+    }
+
+    /// 记一次「进入某条边」：写该车该边的 `edgeEntranceTime`（原版 `setEdgeEntranceTime`）。
+    fn stat_enter_edge(&mut self, id: &str, edge: i32, t: f64) {
+        self.veh_stats
+            .entry(id.to_string())
+            .or_default()
+            .edges
+            .entry(edge)
+            .or_default()
+            .entrance_t = Some(t);
+    }
+
+    /// 记一次「离开某条边」：`edgeTravelTime = 离开时刻 − 进入时刻`。
+    /// 没有进入时刻（外部添加车辆的首条边）时不写，与原版一致。
+    fn stat_leave_edge(&mut self, id: &str, edge: i32, t: f64) {
+        let Some(stat) = self.veh_stats.get_mut(id).and_then(|s| s.edges.get_mut(&edge)) else { return };
+        if let Some(t0) = stat.entrance_t {
+            stat.travel_t = Some(t - t0);
+        }
     }
 
     /// 连接器相位下车辆的已推进里程（0 = 刚进连接器，`len` = 已驶出）。
@@ -2045,6 +2271,12 @@ impl Simulator {
                 }
                 let Some(cur) = self.vehicles.get(id_cur) else { continue };
                 let Some(pred) = self.vehicles.get(id_pred) else { continue };
+                // 受控车与冻结车不接收合流约束（原版 `zipperMergeVehicles` 的
+                // `if (isControlled) continue`）。它们**仍留在队列里当前车**，否则后车
+                // 会凭空失去前车 → 改变默认轨迹（违反 R1）。默认两者都不存在 ⇒ 零影响。
+                if cur.inject_next_speed.is_some() || cur.frozen {
+                    continue;
+                }
                 let spacing = s_cur - s_pred;
                 let gap = spacing - 0.5 * (cur.params.length + pred.params.length) - self.zip_extra_gap;
                 out.insert(id_cur.clone(), (gap, pred.speed, pred.params.max_decel));
@@ -2062,6 +2294,11 @@ impl Simulator {
             let Some(v) = self.vehicles.get(id).cloned() else { continue };
             if v.change.is_some() {
                 continue; // 已在换道执行中
+            }
+            // 受控车与冻结车不参与换道决策（原版 `mainLaneChange` 的 `if (isControlled) continue`；
+            // 冻结车是被外部接管的静止障碍，换道无意义）。默认两者都不存在 ⇒ 零影响。
+            if v.inject_next_speed.is_some() || v.frozen {
+                continue;
             }
             let Some(road) = self.net.roads.get(&v.edge).cloned() else { continue };
             let lane_num = road.lane_num as i32;
@@ -2708,6 +2945,7 @@ fn build_merge_points(net: &Network) -> Vec<MergePoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::{CarInput, Connector};
 
     /// 边 4 的等价几何：起点 (3110.63, 1980.58)，向 +x，两条 3.5 m 车道。
     fn road4() -> Road {
@@ -3118,5 +3356,303 @@ mod tests {
     #[test]
     fn accel_escape_does_not_trigger_without_occupied_acceleration_lane() {
         assert_eq!(accel_escape_side(false, false), None);
+    }
+
+    // ============ M1 状态层（T-102）：4 个车辆字段 + 3 张表 + reset 补全 + 零 RNG ============
+    //
+    // 全部用合成路网（不碰真实路网）。期望值来自共识 §4.1 / §4.6 / §4.8 的语义契约与
+    // 工单 §6 的验收条，不复用实现表达式。
+    //
+    // 注意：投放发生在**整秒边界**（`activate_vehicles`），故「跑 3 步」在 0.1 s 步长下
+    // 不可能有车——下面就绪步数取 1 整秒（10 步）以上。
+
+    /// 合成路：沿 +x 的直线，`lanes` 条 3.5 m 车道；`lanes_info` 为空 ⇒ `lane_speed_cap`
+    /// 走「车道限速缺省 30」的分支（与真实路网 30 m/s 同口径）。
+    fn straight_road_t102(edge: i32, len: f64, lanes: usize) -> Road {
+        Road {
+            edge,
+            length: len,
+            lane_num: lanes,
+            width: 3.5 * lanes as f64,
+            points: vec![(0.0, 0.0), (len, 0.0)],
+            lane_widths: vec![3.5; lanes],
+            lane_numbers: (1..=lanes as i32).collect(),
+            lanes: Vec::new(),
+            speed_limit: 30.0,
+        }
+    }
+
+    /// 合成路网：一条直线路 + 一条投放需求源（`volume` 辆 / 时段 ⇒ λ = volume/11 辆每秒）。
+    fn straight_net(edge: i32, len: f64, lanes: usize, volume: f64) -> Network {
+        let mut net = Network::default();
+        net.roads.insert(edge, straight_road_t102(edge, len, lanes));
+        net.car_inputs.push(CarInput {
+            road_no: edge,
+            start_time: 0.0,
+            end_time: 10.0,
+            volume,
+            cino: 0,
+            vehicle_types: vec![VehicleType::default()],
+        });
+        net.end_time = 10.0;
+        net.edge_order = vec![edge];
+        net
+    }
+
+    /// 跑到路网里出现第一辆车，返回它的 id（赶不上就 panic：说明 fixture 造错了）。
+    fn run_until_vehicle(sim: &mut Simulator, max_steps: usize) -> String {
+        for _ in 0..max_steps {
+            sim.step();
+            let mut ids: Vec<String> = sim.vehicles.keys().cloned().collect();
+            ids.sort();
+            if let Some(id) = ids.first() {
+                return id.clone();
+            }
+        }
+        panic!("{max_steps} 步内没有车被投放");
+    }
+
+    /// 验收 1：新 `Simulator` 的三张表全空；车辆的 4 个新字段取惰性默认值。
+    #[test]
+    fn new_simulator_has_inert_extensions() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        // 0 步：三张表都空
+        assert!(sim.departed_tick.is_empty());
+        assert!(sim.arrived_tick.is_empty());
+        assert!(sim.veh_stats.is_empty());
+        assert!(sim.type_class_name.contains_key(&3), "车型中文名应已就绪");
+        let id = run_until_vehicle(&mut sim, 30);
+        let v = &sim.vehicles[&id];
+        assert_eq!(v.inject_next_speed, None, "未受控");
+        assert_eq!(v.final_target_lane, None, "无目标车道");
+        assert!(v.route_map.is_empty(), "无路径覆盖计划");
+        assert!(!v.frozen, "未冻结");
+    }
+
+    /// 验收 2（含 Falsify ②）：`reset()` 之后所有 M1 状态与两处既有泄漏都回到初始值；
+    /// 连续 `reset()` 两次不 panic 且状态同样干净（`build_vsl_zone()` 可重复调用）。
+    #[test]
+    fn reset_clears_extensions() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        // 手工污染：共享限速、注入速度、两张 tick 表、统计表、VSL latch、诊断计数
+        sim.type_max_speed.insert(3, 5.0);
+        sim.vehicles.get_mut(&id).unwrap().inject_next_speed = Some(7.0);
+        sim.departed_tick.push("x".to_string());
+        sim.arrived_tick.push("y".to_string());
+        sim.vsl_latched.insert(id.clone(), true);
+        sim.stats.veh_steps = 12;
+        sim.merge_area_occupied = true;
+        assert!(!sim.veh_stats.is_empty(), "前置：统计表里有车");
+
+        for round in 0..2 {
+            sim.reset();
+            // 按车型共享的上限回到 XML 原值（`VehicleType::default().max_speed`）
+            assert_eq!(sim.type_max_speed[&3], VehicleType::default().max_speed, "round {round}");
+            assert!(sim.vsl_latched.is_empty(), "round {round}");
+            assert!(sim.veh_stats.is_empty(), "round {round}");
+            assert!(sim.departed_tick.is_empty(), "round {round}");
+            assert!(sim.arrived_tick.is_empty(), "round {round}");
+            assert!(sim.vehicles.is_empty(), "round {round}");
+            assert_eq!(sim.stats.veh_steps, 0, "round {round}");
+            assert!(!sim.merge_area_occupied, "round {round}");
+            // 再污染一次，验证第二轮 reset 依然清得干净（重复调用不得累加/错序）
+            sim.type_max_speed.insert(3, 5.0);
+            sim.vsl_latched.insert("z".to_string(), true);
+            sim.veh_stats.entry("z".to_string()).or_default();
+            sim.departed_tick.push("x".to_string());
+            sim.arrived_tick.push("y".to_string());
+            sim.stats.veh_steps = 3;
+            sim.merge_area_occupied = true;
+        }
+    }
+
+    /// 验收 3：两张 tick 表都是**本步增量**——`step()` 开头清空。
+    #[test]
+    fn step_clears_departed_tick() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 0.0), 0.1);
+        sim.departed_tick.push("x".to_string());
+        sim.arrived_tick.push("y".to_string());
+        sim.step();
+        assert!(sim.departed_tick.is_empty(), "departed 是本步增量");
+        assert!(sim.arrived_tick.is_empty(), "arrived 是本步增量");
+    }
+
+    /// 验收 4：每车每步一次采样，记到**步后**所在边；移除车辆后统计仍保留（「曾出现」）。
+    #[test]
+    fn veh_stats_records_entrance_and_sample() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        for _ in 0..3 {
+            sim.step();
+        }
+        let edge = sim.vehicles[&id].edge;
+        let stat = sim.veh_stats[&id].edges.get(&edge).expect("当前边应有统计");
+        assert!(stat.entrance_t.is_some(), "投放时写 entry 时刻");
+        assert!(stat.speed_n > 0, "应已有速度采样");
+        assert!(stat.average_speed().is_some());
+        // 移除后：车辆表里没有它，统计表里仍保留（原版读 allVehicleMap）
+        assert!(sim.remove_vehicle(&id));
+        assert!(!sim.vehicles.contains_key(&id));
+        assert!(sim.veh_stats.contains_key(&id), "移除不删统计");
+    }
+
+    /// 验收 5：只有「驶出路网」入 `arrived_tick`；`remove_vehicle` 不写该表。
+    #[test]
+    fn arrived_tick_only_on_exit() {
+        // 单路段、无连接器 ⇒ 走到末端即驶出
+        let mut sim = Simulator::new(straight_net(1, 20.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        let mut arrived = false;
+        for _ in 0..200 {
+            sim.step();
+            if sim.arrived_tick.contains(&id) {
+                arrived = true;
+                break;
+            }
+        }
+        assert!(arrived, "走到末端应进 arrived_tick");
+        assert!(!sim.vehicles.contains_key(&id), "驶出后不在车辆表");
+        assert!(sim.veh_stats.contains_key(&id), "驶出后统计仍在");
+        // 反例：内部移除路径不写 arrived_tick（清空后移除，表应保持空）
+        let id2 = run_until_vehicle(&mut sim, 30);
+        sim.arrived_tick.clear();
+        assert!(sim.remove_vehicle(&id2));
+        assert!(sim.arrived_tick.is_empty(), "remove_vehicle 不得写 arrived_tick");
+        assert!(!sim.remove_vehicle("不存在的车"), "不存在的 id 返回 false");
+    }
+
+    /// 验收 6：`sim.rs` 不再有私有的 `lane_center_offset`——`interpolate` 的横向偏移
+    /// 与 `crate::geom::lane_center_offset` 逐位一致（唯一实现点在 geom）。
+    #[test]
+    fn interpolate_uses_geom_lane_center_offset() {
+        let r = road4();
+        for lane in [1, 2] {
+            let (_, y) = interpolate(&r, 10.0, lane);
+            let off = crate::geom::lane_center_offset(&r, lane);
+            // 路段沿 +x ⇒ 法向 = (0, 1)，故 y = 起点 y + 偏移
+            assert!((y - (1980.58 + off)).abs() < 1e-9, "lane={lane} y={y} off={off}");
+        }
+    }
+
+    /// Falsify ①：受控车与目标车道字段**同时置位**时行为必须确定——
+    /// 本步速度 = 注入值（跳过跟驰），不参与换道决策（车道不变），目标车道不清。
+    #[test]
+    fn controlled_vehicle_ignores_target_lane_for_one_step() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        let lane0 = sim.vehicles[&id].lane;
+        {
+            let v = sim.vehicles.get_mut(&id).expect("车在路网");
+            v.inject_next_speed = Some(3.0);
+            v.final_target_lane = Some(if lane0 == 1 { 2 } else { 1 });
+        }
+        sim.step();
+        let v = &sim.vehicles[&id];
+        assert_eq!(v.speed, 3.0, "受控车速度 = 注入值");
+        assert_eq!(v.inject_next_speed, None, "受控只维持一步");
+        assert_eq!(v.lane, lane0, "受控车本步不换道");
+        assert!(v.final_target_lane.is_some(), "目标车道永不清");
+        // 第二步恢复跟驰：速度不再被钉在 3.0（自由流加速）
+        sim.step();
+        assert!(sim.vehicles[&id].speed > 3.0, "第二步入跟驰/自由流");
+    }
+
+    /// 冻结车（`frozen`）不参与速度计算也不再位移，但仍在车辆表里（静止障碍），且永不复位。
+    #[test]
+    fn frozen_vehicle_keeps_position_and_speed() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        let (pos0, speed0) = {
+            let v = &sim.vehicles[&id];
+            (v.pos, v.speed)
+        };
+        sim.vehicles.get_mut(&id).expect("车在路网").frozen = true;
+        for _ in 0..10 {
+            sim.step();
+        }
+        let v = &sim.vehicles[&id];
+        assert_eq!(v.pos, pos0, "冻结车不得位移");
+        assert_eq!(v.speed, speed0, "冻结车不参与速度计算");
+        assert!(v.frozen, "frozen 永不复位");
+    }
+
+    /// Falsify ③：**每车每步只记一次**——路网无出口时，所有边的 `speed_n` 之和必须
+    /// 恰等于诊断计数器 `stats.veh_steps`（双记会让它翻倍）。同时锁住「采样跟着边切换走」：
+    /// 跨边之后新边开始累计、旧边停止。
+    #[test]
+    fn veh_stats_samples_once_per_step() {
+        // (a) 无出口：Σ speed_n == veh_steps
+        let mut sim = Simulator::new(straight_net(1, 1000.0, 2, 20.0), 0.1);
+        for _ in 0..40 {
+            sim.step();
+        }
+        let total: u64 = sim.veh_stats.values()
+            .flat_map(|s| s.edges.values())
+            .map(|e| e.speed_n)
+            .sum();
+        assert!(total > 0, "应有采样");
+        assert_eq!(total, sim.stats.veh_steps, "每车每步恰一次（双记会让它翻倍）");
+        assert!(sim.arrived_tick.is_empty(), "无出口 ⇒ 不应有驶离");
+
+        // (b) 跨边那一步：旧边计数不变、新边恰好 +1
+        let mut net = straight_net(1, 20.0, 2, 20.0);
+        net.roads.insert(2, straight_road_t102(2, 300.0, 2));
+        net.connectors.push(Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 2,
+            to_lane: 1,
+            node_id: 1,
+            speed: 20.0,
+            length: 10.0,
+        });
+        net.edge_order = vec![1, 2];
+        net.car_inputs[0].end_time = 1.0;
+        net.car_inputs[0].volume = 5.0;
+        let mut sim = Simulator::new(net, 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        let before = sim.veh_stats[&id].edges.get(&1).map(|e| e.speed_n).unwrap_or(0);
+        let mut crossed = false;
+        for _ in 0..100 {
+            let old_edge = sim.vehicles.get(&id).map(|v| v.edge);
+            let old_n = old_edge.and_then(|e| sim.veh_stats[&id].edges.get(&e)).map(|e| e.speed_n);
+            sim.step();
+            let Some(v) = sim.vehicles.get(&id) else { continue };
+            if Some(v.edge) != old_edge {
+                let new_n = sim.veh_stats[&id].edges.get(&v.edge).map(|e| e.speed_n).unwrap_or(0);
+                assert_eq!(new_n, 1, "新边在本步只应记 1 次样本");
+                if let (Some(e0), Some(n0)) = (old_edge, old_n) {
+                    let after_n = sim.veh_stats[&id].edges.get(&e0).map(|e| e.speed_n).unwrap_or(0);
+                    assert_eq!(after_n, n0, "跨边那一步旧边不再增加样本");
+                }
+                crossed = true;
+                break;
+            }
+        }
+        assert!(crossed, "20 m 路段应在一个盖内跨到 edge2");
+        assert!(before > 0, "跨边前 edge1 已有样本");
+    }
+
+    /// 删掉 `lane_speed_cap` 末尾 `.min(params.max_speed)` 的验收点：
+    /// 共享上限**可以调高**（旧实现会被 XML 常量夹住，调高无效）。
+    #[test]
+    fn lane_speed_cap_follows_shared_type_cap() {
+        let mut net = straight_net(1, 300.0, 2, 0.0);
+        // 车道限速抬到 100，让「按车型共享的上限」成为约束项
+        for road in net.roads.values_mut() {
+            road.lanes = vec![
+                LaneInfo { no: 1, width: 3.5, speed: 100.0, acceleration: false,
+                           solid_left: Vec::new(), solid_right: Vec::new() },
+                LaneInfo { no: 2, width: 3.5, speed: 100.0, acceleration: false,
+                           solid_left: Vec::new(), solid_right: Vec::new() },
+            ];
+        }
+        let mut sim = Simulator::new(net, 0.1);
+        let params = VehicleParams::default(); // type_id 3, max_speed 33.33（XML 原值）
+        assert!((sim.lane_speed_cap(1, 1, &params) - 33.33).abs() < 1e-9, "默认 = XML 上限");
+        // 调高：共享上限真的生效（旧 `.min(params.max_speed)` 会把它夹回 33.33）
+        sim.type_max_speed.insert(3, 40.0);
+        assert!((sim.lane_speed_cap(1, 1, &params) - 40.0).abs() < 1e-9, "调高必须生效");
     }
 }
