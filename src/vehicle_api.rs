@@ -20,7 +20,10 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
-use crate::geom::{project_to_connector, project_to_lane};
+use crate::geom::{
+    forward_path_points, java_float, lane_boundary_distance, project_to_connector, project_to_lane,
+    LaneBoundary,
+};
 use crate::network::Network;
 use crate::sim::{Landing, Simulator, Vehicle, VehicleParams};
 
@@ -965,12 +968,178 @@ fn remove_vehicle(params: &Value, sim: &mut Simulator) -> String {
     }
 }
 
+// ---------------------------------------------------------------- 读取补充 8 条
+//
+// 源码依据：`VehicleValueRetrieval` 的 `getDepartedVehicleIdList` / `getArrivedVehicleIdList` /
+// `getAllVehiclesStatistics` / `getSingleVehicleDistanceToLane{Left,Right,Center}` /
+// `getSingleVehicleForwardPathPoints`。返回形态分四类（**不可混用**）：
+// JSON（多车属性 / 统计）、Java `List` 文本（出发 / 驶离 / 前推点）、Float 文本（三个距离）。
+
+/// 4 个统计属性名（`VehicleValueRetrieval.getAllVehiclesStatistics` 的 switch case 全集）。
+///
+/// 顺序即装配顺序；键序不影响 JSON 输出（`serde_json::Map` 默认按字母序）。
+pub const VEHICLE_STAT_ATTRS: [&str; 4] = [
+    "edgeTravelTime",
+    "edgeEntranceTime",
+    "edgeAverageSpeed",
+    "edgeAverageAcceleration",
+];
+
+/// Java `List.toString()` 形态的字符串列表：`[a, b]`（逗号 + 空格、**无引号**），空 `[]`。
+///
+/// 训练端 `interface_socket` 用 `strip("[]").split(",")` 解析这类响应，带引号即错
+/// （共识 §1.0 第 3 行 / 工单验收 7）。
+fn java_list(items: &[String]) -> String {
+    format!("[{}]", items.join(", "))
+}
+
+/// `getDepartedVehicleIdList`（#12）：**本步**出发的增量（`step()` 开头清表）。
+///
+/// 源码依据 `VehicleValueRetrieval.getDepartedVehicleIdList` 读 `departed` 表；外部
+/// `addVehicle` 后**未 step** 即可见（实测 `spike §Q1(c)`：`departed=[1_10_1, EXT_A]`）。
+fn get_departed_vehicle_id_list(sim: &Simulator) -> String {
+    java_list(&sim.departed_tick)
+}
+
+/// `getArrivedVehicleIdList`（#13）：**本步**驶出路网的增量。
+///
+/// 只有「终点边走到头且无下一连接」才入表（`update_vehicles` 的 `next_hop == None` 分支）；
+/// `removeVehicle` 移除的车**不在**此表（共识 §4.6 / research §2.12）。
+fn get_arrived_vehicle_id_list(sim: &Simulator) -> String {
+    java_list(&sim.arrived_tick)
+}
+
+/// `getAllVehiclesStatistics`（#14）：`{id: {attr: {edge: value}}}`，覆盖**曾出现过**的全部车辆。
+///
+/// 三个口径（共识 §1.5 + research §2.14）：
+/// 1. 只有 4 个属性，未知键报 `未知车辆统计参数请求: {a}`；`attributes` 非列表报
+///    `attributes不是列表类型`；**空列表 ⇒ 每车空 map**（不是全量）；
+/// 2. 值都是「该车在该边上的**全生命周期**均值/记录值」，**没有 60 s 聚合窗口**；
+/// 3. **缺键 ≠ 0**：`edgeEntranceTime` / `edgeTravelTime` 在没有记录时**该边不出现在 map 里**
+///    —— 外部 `addVehicle` 的车就是这种形态（实测 `edgeEntranceTime: {}` 而
+///    `edgeAverageSpeed: {"4": …}`，`spike §Q1(b)`）；「边条目存在但值是 `None`」与
+///    「压根没有这条边的条目」在输出上等价（都是缺键），因此序列化按 `Option` 过滤。
+fn get_all_vehicles_statistics(params: &Value, sim: &Simulator) -> String {
+    const PREFIX: &str = "获取车辆统计信息失败：";
+    let names = match string_list(params, "attributes") {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    if let Some(bad) = names.iter().find(|n| !VEHICLE_STAT_ATTRS.contains(&n.as_str())) {
+        return format!("{PREFIX}未知车辆统计参数请求: {bad}");
+    }
+    let mut out = Map::new();
+    for (id, stats) in &sim.veh_stats {
+        let mut per_car = Map::new();
+        for key in VEHICLE_STAT_ATTRS {
+            if !names.iter().any(|n| n == key) {
+                continue;
+            }
+            let mut per_edge = Map::new();
+            for (edge, e) in &stats.edges {
+                let value = match key {
+                    "edgeTravelTime" => e.travel_t,
+                    "edgeEntranceTime" => e.entrance_t,
+                    "edgeAverageSpeed" => e.average_speed(),
+                    _ => e.average_acceleration(),
+                };
+                if let Some(value) = value {
+                    per_edge.insert(edge.to_string(), num(value));
+                }
+            }
+            per_car.insert(key.to_string(), Value::Object(per_edge));
+        }
+        out.insert(id.clone(), Value::Object(per_car));
+    }
+    serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// 三条「车辆到某车道边界线垂距」命令的**共用实现**（#15/#16/#17）。
+///
+/// 源码依据 `VehicleValueRetrieval.getSingleVehicleDistanceToLane{Left,Right,Center}` →
+/// `Road.getLeft|Right|CenterSegmentPointsByPosition*` + `Road.distanceToLine`：
+/// 分段位置用**本车**的纵向里程（不是目标车道上某辆车的坐标），三个口径互相独立
+/// （research §2.15–§2.17 的三条连带含义）。
+///
+/// 三条语义：
+/// 1. `laneId` 可以是**本路段任意车道**（不要求是本车道）；
+/// 2. 连接器相位（`isTransfer`）返回 `-1.0`（换道中/路口内不适用）；
+/// 3. 车道不在车辆当前路段 ⇒ `车辆所在路段{edge}中不存在车道{lane}`（**带边号**，
+///    与 `setSingleVehicleTargetLane` 的 `车辆所在路段不存在车道{lane}`（不带边号）不同）。
+fn vehicle_lane_distance(params: &Value, sim: &Simulator, boundary: LaneBoundary) -> String {
+    const PREFIX: &str = "获取失败：";
+    let id = id_param(params);
+    let Some(v) = sim.vehicles.get(&id) else {
+        return format!("{PREFIX}车辆{id}不在路网中");
+    };
+    // 连接器相位先判：此时「当前路段」在协议口径上是上游边，垂距无定义
+    if v.conn.is_some() {
+        return java_float(-1.0);
+    }
+    let lane = match int_param(params, "laneId") {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    let Some(road) = sim.net.roads.get(&v.edge) else {
+        return format!("{PREFIX}车辆所在路段{}中不存在车道{lane}", v.edge);
+    };
+    let (x, y) = v.x_y(&sim.net);
+    match lane_boundary_distance(road, lane, v.pos, x, y, boundary) {
+        Some(d) => java_float(d),
+        None if !road.lane_numbers.contains(&lane) => {
+            format!("{PREFIX}车辆所在路段{}中不存在车道{lane}", v.edge)
+        }
+        // 防御：车道存在但入参非有限（几何上游一律拒绝，这里不 panic）
+        None => format!("{PREFIX}车辆{id}不在车道上"),
+    }
+}
+
+/// `getSingleVehicleForwardPathPoints`（#18）：车辆前方 `distance` 内**既有折线顶点**。
+///
+/// 源码依据 `Road.getSegment3DPointsByPositionInterval`（research §2.18）：只收「段起点 ≥
+/// 车辆位置」的段起点顶点，**不按 distance 重采样、不跨路段、不含车辆自身**。
+///
+/// 校验顺序（工单验收 6 明示）：`distance <= 0` **先于**车辆存在性 —— 用不存在的 id +
+/// `distance=0` 必须命中的是 `前瞻距离必须大于0`。
+/// 连接器相位 ⇒ `[]`（不跨路段）；车的车道不在本路段 ⇒ `车辆{id}不在车道上`。
+///
+/// 返回 Java 嵌套 `ArrayList` 文本 `[[x, y, z], …]`（无引号、每值 4 位小数）。
+fn get_single_vehicle_forward_path_points(params: &Value, sim: &Simulator) -> String {
+    const PREFIX: &str = "获取失败：";
+    let distance = match num_param(params, "distance") {
+        Ok(v) => v,
+        Err(e) => return format!("{PREFIX}{e}"),
+    };
+    if distance <= 0.0 {
+        return format!("{PREFIX}前瞻距离必须大于0");
+    }
+    let id = id_param(params);
+    let Some(v) = sim.vehicles.get(&id) else {
+        return format!("{PREFIX}车辆{id}不在路网中");
+    };
+    if v.conn.is_some() {
+        return "[]".to_string();
+    }
+    let Some(road) = sim.net.roads.get(&v.edge) else {
+        return format!("{PREFIX}车辆{id}不在车道上");
+    };
+    if road.lane(v.lane).is_none() {
+        return format!("{PREFIX}车辆{id}不在车道上");
+    }
+    let points = forward_path_points(road, v.lane, v.pos, distance);
+    let inner: Vec<String> = points
+        .iter()
+        .map(|p| format!("[{}]", p.iter().map(|c| java_float(*c)).collect::<Vec<_>>().join(", ")))
+        .collect();
+    format!("[{}]", inner.join(", "))
+}
+
 /// 车辆实体族命令的**唯一入口**。
 ///
 /// 返回 `None` = 本模块不认这条命令，交回 `server::dispatch` 的既有分支
-/// （最终落到 `请求失败：未实现 <func>`）。认领进度：T-103 的 `getMultipleVehiclesInfo` +
-/// T-104 的 6 条写入 + T-105 的 2 条目标车道 + T-106 的 2 条路径 + T-107 的 5 条增删摆位
-/// = **16 条**；剩下 7 条读取补充由 T-108 在本文件内部登记（`src/server.rs` 不再被逐条命令触碰）。
+/// （最终落到 `请求失败：未实现 <func>`）。**M1 的 23 条已全部认领**：T-103 的多车属性、
+/// T-104 的 6 条写入、T-105 的 2 条目标车道、T-106 的 2 条路径、T-107 的 5 条增删摆位、
+/// T-108 的 7 条读取补充（本票）。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
     match func {
         "getMultipleVehiclesInfo" => Some(get_multiple_vehicles_info(params, sim)),
@@ -987,6 +1156,21 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
         "moveSingleVehicle" => Some(move_single_vehicle(params, sim)),
         "moveMultipleVehicles" => Some(move_multiple_vehicles(params, sim)),
         "removeVehicle" => Some(remove_vehicle(params, sim)),
+        "getDepartedVehicleIdList" => Some(get_departed_vehicle_id_list(sim)),
+        "getArrivedVehicleIdList" => Some(get_arrived_vehicle_id_list(sim)),
+        "getAllVehiclesStatistics" => Some(get_all_vehicles_statistics(params, sim)),
+        "getSingleVehicleDistanceToLaneLeft" => {
+            Some(vehicle_lane_distance(params, sim, LaneBoundary::Left))
+        }
+        "getSingleVehicleDistanceToLaneRight" => {
+            Some(vehicle_lane_distance(params, sim, LaneBoundary::Right))
+        }
+        "getSingleVehicleDistanceToLaneCenter" => {
+            Some(vehicle_lane_distance(params, sim, LaneBoundary::Center))
+        }
+        "getSingleVehicleForwardPathPoints" => {
+            Some(get_single_vehicle_forward_path_points(params, sim))
+        }
         "setSingleVehicleTargetLane" => Some(set_single_vehicle_target_lane(params, sim)),
         "setMultipleVehiclesTargetLane" => Some(set_multiple_vehicles_target_lane(params, sim)),
         _ => None,
@@ -2364,5 +2548,283 @@ mod tests {
         assert_eq!(
             dispatch("removeVehicle", &serde_json::json!({"vehicleId": "R"}), &mut sim).expect("认领"),
             "移除车辆失败：车辆R不在路网中");
+    }
+
+    // ============ T-108 读取补充 8 条 ============
+    //
+    // 期望值来源：共识 §1.2 #11–#18（逐字串与返回形态）+ §1.5（4 个统计属性）+ §4.6（记录点）
+    // + `research-protocol-semantics.md` §2.14/§2.15–§2.18（统计窗口、距离三条连带含义、前推点算法）。
+    // 断言落在协议面：JSON 类解析后用键值断言，文本类断言原始串形态（**不得**经 serde_json）。
+
+    /// 验收 2/3 + Falsify ②③：两张「本步增量」表 —— `addVehicle` 未 step 可见、step 后清空；
+    /// `removeVehicle` 的车**不进** arrived，驶出路网的车才进。
+    #[test]
+    fn tick_lists_are_step_deltas() {
+        let mut sim = Simulator::new(with_vehicle_types(chain4_net(12.0, 1.0), 1), 0.1);
+        // 外部加车 ⇒ 本步出发可见（未 step）
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "EXT", "vehicleTypeId": 3,
+                                         "edgeId": 1, "laneId": 1, "position": 5.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆成功");
+        assert_eq!(
+            dispatch("getDepartedVehicleIdList", &serde_json::json!({}), &mut sim).expect("认领"),
+            "[EXT]",
+            "本步增量：未 step 即含该 id（Java List 文本、无引号）");
+        // step 之后清表（原版 `simulationStep` 开头清）
+        sim.step();
+        assert_eq!(
+            dispatch("getDepartedVehicleIdList", &serde_json::json!({}), &mut sim).expect("认领"),
+            "[]");
+        assert_eq!(
+            dispatch("getArrivedVehicleIdList", &serde_json::json!({}), &mut sim).expect("认领"),
+            "[]",
+            "没有车驶出 ⇒ 空");
+
+        // 驶出路网的车进 arrived：终点边走到头且无下一连接
+        put_vehicle(&mut sim, "TAIL", 4, 1, 11.0);
+        sim.vehicles.get_mut("TAIL").expect("车在网").speed = 30.0;
+        sim.step();
+        assert!(!sim.vehicles.contains_key("TAIL"), "已驶出活动表");
+        assert_eq!(
+            dispatch("getArrivedVehicleIdList", &serde_json::json!({}), &mut sim).expect("认领"),
+            "[TAIL]");
+
+        // `removeVehicle` 的车**不进** arrived（三表分叉）
+        put_vehicle(&mut sim, "GONE", 1, 1, 5.0);
+        assert_eq!(
+            dispatch("removeVehicle", &serde_json::json!({"vehicleId": "GONE"}), &mut sim).expect("认领"),
+            "移除车辆成功");
+        sim.step();
+        let arrived = dispatch("getArrivedVehicleIdList", &serde_json::json!({}), &mut sim).expect("认领");
+        assert_eq!(arrived, "[]", "移除不是驶离");
+    }
+
+    /// 验收 4 + CO4：统计结构 `{id: {attr: {edge: v}}}`；外部车 `edgeEntranceTime` **缺键**
+    /// 而 `edgeAverageSpeed` 有值；被移除的车仍在键集合里（「曾出现」口径）。
+    #[test]
+    fn statistics_cover_every_seen_vehicle() {
+        let mut net = with_vehicle_types(chain4_net(60.0, 1.0), 1);
+        if let Some(ci) = net.car_inputs.last_mut() {
+            ci.volume = 40.0;
+            ci.end_time = 20.0;
+        }
+        let mut sim = Simulator::new(net, 0.1);
+        // 一辆自然车（走 try_spawn：有 entrance_t）+ 一辆外部车（无 entrance_t）
+        let mut natural = None;
+        for _ in 0..40 {
+            sim.step();
+            if let Some(id) = sim.vehicles.keys().min().cloned() {
+                natural = Some(id);
+                break;
+            }
+        }
+        let natural = natural.expect("volume=40 时必然投放出自然车");
+        let natural_edge = sim.vehicles[&natural].edge;
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "EXT", "vehicleTypeId": 3,
+                                         "edgeId": 1, "laneId": 1, "position": 5.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆成功");
+        for _ in 0..5 {
+            sim.step();
+        }
+        let resp = dispatch("getAllVehiclesStatistics",
+                            &serde_json::json!({"attributes": ["edgeTravelTime", "edgeEntranceTime",
+                                                               "edgeAverageSpeed", "edgeAverageAcceleration"]}),
+                            &mut sim).expect("认领");
+        let stats: Value = serde_json::from_str(&resp).expect("必须是 JSON");
+        let obj = stats.as_object().expect("顶层是对象");
+        assert!(obj.contains_key(natural.as_str()), "自然车在键集合里");
+        assert!(obj.contains_key("EXT"), "外部车在键集合里");
+
+        // 自然车：`edgeEntranceTime` 有该边；外部车：该属性**空对象**（缺键，不是 0）
+        let nat = &obj[natural.as_str()];
+        assert!(nat["edgeEntranceTime"].get(natural_edge.to_string()).is_some(),
+                "自然车写了进入时刻：{nat}");
+        let ext = &obj["EXT"];
+        assert_eq!(ext["edgeEntranceTime"], serde_json::json!({}),
+                   "外部车 `edgeEntranceTime` 缺键（CO4 关键区分点）");
+        let speed_map = ext["edgeAverageSpeed"].as_object().expect("边→均值");
+        assert!(speed_map.contains_key("1"), "`edgeAverageSpeed` 有该边的采样：{ext}");
+        let avg = speed_map["1"].as_f64().expect("数值");
+        assert!(avg > 10.0 && avg < 20.0, "均值量级不合理：{avg}");
+        // 四个属性的值都是「边号 → 数」
+        for key in ["edgeTravelTime", "edgeEntranceTime", "edgeAverageSpeed", "edgeAverageAcceleration"] {
+            assert!(ext[key].is_object(), "{key} 必须是 {{edge: v}} 形态：{ext}");
+        }
+
+        // 「曾出现」口径：移除后仍在键集合里
+        assert_eq!(
+            dispatch("removeVehicle", &serde_json::json!({"vehicleId": "EXT"}), &mut sim).expect("认领"),
+            "移除车辆成功");
+        let resp = dispatch("getAllVehiclesStatistics",
+                            &serde_json::json!({"attributes": ["edgeAverageSpeed"]}),
+                            &mut sim).expect("认领");
+        let stats: Value = serde_json::from_str(&resp).expect("JSON");
+        assert!(stats.get("EXT").is_some(), "移除的车仍在统计键集合里");
+
+        // 未知属性 / 非列表 / 空列表（空 ⇒ 每车空 map）
+        assert_eq!(
+            dispatch("getAllVehiclesStatistics",
+                     &serde_json::json!({"attributes": ["foo"]}), &mut sim).expect("认领"),
+            "获取车辆统计信息失败：未知车辆统计参数请求: foo");
+        assert_eq!(
+            dispatch("getAllVehiclesStatistics",
+                     &serde_json::json!({"attributes": "edgeAverageSpeed"}), &mut sim).expect("认领"),
+            "获取车辆统计信息失败：attributes不是列表类型");
+        let resp = dispatch("getAllVehiclesStatistics",
+                            &serde_json::json!({"attributes": []}), &mut sim).expect("认领");
+        let stats: Value = serde_json::from_str(&resp).expect("JSON");
+        assert!(
+            stats.as_object().expect("对象").values().all(|v| v.as_object().is_some_and(|m| m.is_empty())),
+            "空 attributes ⇒ 每车空 map：{resp}");
+    }
+
+    /// 三条车道的直路网（lane 中心 −3.5 / 0.0 / +3.5，半宽 1.75）：距离命令的最小 fixture。
+    fn three_lane_road_net() -> Network {
+        let mut net = Network::default();
+        net.roads.insert(1, road_only(1, 200.0, 3));
+        net.edge_order = vec![1];
+        net
+    }
+
+    /// 验收 5 + Falsify ④：三个距离 —— 三车道上居中车 `Center == 0.0` / `Left == Right == 1.75`；
+    /// 连接器上全 `-1.0`；车道不在车辆当前路段要报**带边号**的串；无车报无车串。
+    #[test]
+    fn lane_boundary_distances_three_flavors() {
+        let mut sim = Simulator::new(with_vehicle_types(three_lane_road_net(), 1), 0.1);
+        put_vehicle(&mut sim, "v", 1, 2, 50.0); // 三车道路的 lane2 居中 ⇒ y = 0
+        let read = |sim: &mut Simulator, cmd: &str, lane: i64| {
+            dispatch(cmd, &serde_json::json!({"vehicleId": "v", "laneId": lane}), sim).expect("认领")
+        };
+        // 车道中心 = lane2 中心 ⇒ 中心距离 0.0；左右各半宽 1.75
+        assert_eq!(read(&mut sim, "getSingleVehicleDistanceToLaneCenter", 2), "0.0");
+        assert_eq!(read(&mut sim, "getSingleVehicleDistanceToLaneLeft", 2), "1.75");
+        assert_eq!(read(&mut sim, "getSingleVehicleDistanceToLaneRight", 2), "1.75");
+        // 查**任意**车道都行（不要求是本车道）：到 lane1 中心 3.5
+        assert_eq!(read(&mut sim, "getSingleVehicleDistanceToLaneCenter", 1), "3.5");
+        // 4 位小数文本（无引号、整数值带 `.0`）
+        assert!(!read(&mut sim, "getSingleVehicleDistanceToLaneCenter", 2).contains('"'));
+        // 连接器相位（isTransfer）⇒ 三条都是 -1.0
+        sim.vehicles.get_mut("v").expect("车在网").conn =
+            Some(Conn { from_edge: 1, from_lane: 2, to_edge: 2, to_lane: 2, len: 10.0 });
+        sim.vehicles.get_mut("v").expect("车在网").pos = -4.0;
+        for cmd in ["getSingleVehicleDistanceToLaneLeft", "getSingleVehicleDistanceToLaneRight",
+                    "getSingleVehicleDistanceToLaneCenter"] {
+            assert_eq!(read(&mut sim, cmd, 2), "-1.0", "{cmd} 在连接器上必须 -1.0");
+        }
+        // 车道不在车辆当前路段 ⇒ **带边号**的串（与 setSingleVehicleTargetLane 的写法不同）
+        // 先回到路段相位（连接器相位一律 -1.0，与车道号无关）
+        sim.vehicles.get_mut("v").expect("车在网").conn = None;
+        sim.vehicles.get_mut("v").expect("车在网").pos = 50.0;
+        assert_eq!(read(&mut sim, "getSingleVehicleDistanceToLaneCenter", 9),
+                   "获取失败：车辆所在路段1中不存在车道9");
+        // 无车
+        assert_eq!(
+            dispatch("getSingleVehicleDistanceToLaneLeft",
+                     &serde_json::json!({"vehicleId": "NOPE", "laneId": 1}), &mut sim).expect("认领"),
+            "获取失败：车辆NOPE不在路网中");
+    }
+
+    /// 两车道单段直路（lane 中心 −1.75 / +1.75）：前推点要断言**横向偏移真的施加了**。
+    fn two_lane_road_net() -> Network {
+        let mut net = Network::default();
+        net.roads.insert(1, road_only(1, 200.0, 2));
+        net.edge_order = vec![1];
+        net
+    }
+
+    /// 验收 6 + Falsify ⑤：前推点 —— `distance <= 0` **先于**车辆存在性；单段路 `pos > 0` ⇒ `[]`；
+    /// `pos <= 0` 且 `distance >= 路段长` ⇒ 恰 1 个点；连接器上 ⇒ `[]`。
+    #[test]
+    fn forward_path_points_semantics() {
+        let mut sim = Simulator::new(with_vehicle_types(two_lane_road_net(), 1), 0.1);
+        // 优先级：不存在的车 + distance=0 ⇒ 报的是距离错误（不是「不在路网中」）
+        assert_eq!(
+            dispatch("getSingleVehicleForwardPathPoints",
+                     &serde_json::json!({"vehicleId": "NOPE", "distance": 0.0}), &mut sim).expect("认领"),
+            "获取失败：前瞻距离必须大于0");
+        assert_eq!(
+            dispatch("getSingleVehicleForwardPathPoints",
+                     &serde_json::json!({"vehicleId": "NOPE", "distance": -5.0}), &mut sim).expect("认领"),
+            "获取失败：前瞻距离必须大于0");
+        // 车辆存在性次之
+        assert_eq!(
+            dispatch("getSingleVehicleForwardPathPoints",
+                     &serde_json::json!({"vehicleId": "NOPE", "distance": 20.0}), &mut sim).expect("认领"),
+            "获取失败：车辆NOPE不在路网中");
+
+        // 单段路 + pos > 0 ⇒ 恒空（假设 A1 的真结论：段起点 0 >= pos 不成立）
+        put_vehicle(&mut sim, "v", 1, 2, 30.0);
+        assert_eq!(
+            dispatch("getSingleVehicleForwardPathPoints",
+                     &serde_json::json!({"vehicleId": "v", "distance": 50.0}), &mut sim).expect("认领"),
+            "[]");
+        // pos = 0 且窗口覆盖整段 ⇒ 恰 1 个顶点 = 车道中心线起点（lane2 偏移 +1.75）
+        sim.vehicles.get_mut("v").expect("车在网").pos = 0.0;
+        let resp = dispatch("getSingleVehicleForwardPathPoints",
+                            &serde_json::json!({"vehicleId": "v", "distance": 200.0}), &mut sim).expect("认领");
+        assert_eq!(resp, "[[0.0, 1.75, 0.0]]", "嵌套 Java List 文本、每值 4 位小数");
+        // 窗口不够长 ⇒ 只有「跨过窗口末端」的那 1 个点（`getSegment3DPointsByPositionInterval`
+        // 的补点分支：段 [0,200] 跨过 end=10 ⇒ 补 10 m 处的点后 break，research §2.18）
+        assert_eq!(
+            dispatch("getSingleVehicleForwardPathPoints",
+                     &serde_json::json!({"vehicleId": "v", "distance": 10.0}), &mut sim).expect("认领"),
+            "[[10.0, 1.75, 0.0]]");
+        // 连接器相位 ⇒ 空（不跨路段、不拼 route）
+        sim.vehicles.get_mut("v").expect("车在网").conn =
+            Some(Conn { from_edge: 1, from_lane: 1, to_edge: 2, to_lane: 1, len: 10.0 });
+        sim.vehicles.get_mut("v").expect("车在网").pos = -4.0;
+        assert_eq!(
+            dispatch("getSingleVehicleForwardPathPoints",
+                     &serde_json::json!({"vehicleId": "v", "distance": 50.0}), &mut sim).expect("认领"),
+            "[]");
+        // 车的车道不在本路段 ⇒ 车辆不在车道上
+        sim.vehicles.get_mut("v").expect("车在网").conn = None;
+        sim.vehicles.get_mut("v").expect("车在网").lane = 9;
+        assert_eq!(
+            dispatch("getSingleVehicleForwardPathPoints",
+                     &serde_json::json!({"vehicleId": "v", "distance": 50.0}), &mut sim).expect("认领"),
+            "获取失败：车辆v不在车道上");
+    }
+
+    /// 验收 7：文本形态契约 —— 三类文本响应 `^\[.*\]$` 且**不含 `"`**，且不是合法 JSON
+    /// （Python 侧 `json.loads` 必须失败，见证据 §4 的冒烟探针）。
+    #[test]
+    fn text_replies_are_java_lists_not_json() {
+        let mut sim = Simulator::new(with_vehicle_types(chain4_net(100.0, 1.0), 1), 0.1);
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "EXT", "vehicleTypeId": 3,
+                                         "edgeId": 1, "laneId": 1, "position": 1.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆成功");
+        let departed = dispatch("getDepartedVehicleIdList", &serde_json::json!({}), &mut sim).expect("认领");
+        assert_eq!(departed, "[EXT]");
+        assert!(departed.starts_with('[') && departed.ends_with(']'), "{departed}");
+        assert!(!departed.contains('"'), "Java List 文本不得带引号：{departed}");
+        assert!(
+            serde_json::from_str::<Value>(&departed).is_err(),
+            "裸 token 不是合法 JSON ⇒ Python 的 json.loads 必须失败：{departed}");
+
+        sim.vehicles.get_mut("EXT").expect("车在网").pos = 0.0;
+        let points = dispatch("getSingleVehicleForwardPathPoints",
+                              &serde_json::json!({"vehicleId": "EXT", "distance": 200.0}),
+                              &mut sim).expect("认领");
+        // 单车道网（chain4 每边 1 条车道）⇒ 车道中心偏移 0 ⇒ 顶点 = (0, 0, 0)
+        assert_eq!(points, "[[0.0, 0.0, 0.0]]");
+        assert!(!points.contains('"'), "前推点不得带引号：{points}");
+        // 注：纯数字的嵌套表**恰好**也是合法 JSON，因此这条命令与 departed 的区别不在
+        // 「JSON 解析失败」，而在**无引号 + 4 位小数文本**（departed 的裸 token 才会让
+        // `json.loads` 失败，见上一条断言）。
+
+        // 距离是 Float 文本（不是 JSON 数字对象）
+        let dist = dispatch("getSingleVehicleDistanceToLaneCenter",
+                            &serde_json::json!({"vehicleId": "EXT", "laneId": 1}), &mut sim).expect("认领");
+        assert_eq!(dist, "0.0");
+        assert!(serde_json::from_str::<Value>(&dist).is_ok(), "单个数字本身也是合法 JSON，这里只锁文本形态");
     }
 }
