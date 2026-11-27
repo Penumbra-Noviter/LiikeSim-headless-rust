@@ -7,16 +7,31 @@
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::network::load_network;
 use crate::vehicle_api;
 use crate::sim::Simulator;
 
 type SharedSim = Arc<Mutex<Simulator>>;
+
+/// 单行请求长度上限（字节，**不含**帧尾换行）。
+///
+/// `BufRead::read_line` 自身无长度限制：一个只发字节、不发换行、也永不断开的客户端
+/// 会让它把内存吃到 OOM。上限取 64 KiB——正常请求（`addVehicle` 带 22 属性、
+/// `moveMultipleVehicles` 带车辆 id 列表）远小于此。
+const LINE_LIMIT: usize = 64 * 1024;
+
+/// 单连接读超时。
+///
+/// 接受循环是**单线程串行**的（`accept_loop` 一次只处理一个连接），因此一个连上却
+/// 长期不发完整一行的客户端会冻结整个仿真端（其他客户端全部连不上）。超时到点即断连，
+/// 服务本身继续监听。
+const READ_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// 落盘请求日志（调试用，默认关闭）。设置环境变量 `LIIKESIM_LOG_REQ=1` 开启。
 fn log_req(req: &str, resp: &str) {
@@ -37,6 +52,15 @@ pub fn serve(net_path: &Path, dt: f64, port: u16) -> Result<(), String> {
     let sim = Arc::new(Mutex::new(Simulator::new(net, dt)));
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind {port}: {e}"))?;
     println!("[liikesim-rs] listening on 127.0.0.1:{port}");
+    accept_loop(&listener, sim).map_err(|e| format!("accept loop: {e}"))?;
+    Ok(())
+}
+
+/// 串行接受循环（一次只服务一个连接，与原版「单仿真端」语义一致）。
+///
+/// 单连接失败（读错误 / 超长行 / 读超时）一律只记日志并**继续接受新连接**——
+/// 服务本身不退出。抽成函数是为了让测试能驱动真实接受循环，而不是复制一份它的逻辑。
+fn accept_loop(listener: &TcpListener, sim: SharedSim) -> std::io::Result<()> {
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
@@ -50,18 +74,39 @@ pub fn serve(net_path: &Path, dt: f64, port: u16) -> Result<(), String> {
     Ok(())
 }
 
-fn handle_client(mut stream: TcpStream, sim: SharedSim) -> std::io::Result<()> {
+/// 处理一个客户端连接，直到 EOF、读超时或请求超限。
+fn handle_client(stream: TcpStream, sim: SharedSim) -> std::io::Result<()> {
+    handle_client_with(stream, sim, READ_TIMEOUT)
+}
+
+/// `handle_client` 的可注入超时版本（超时值作参数，测试才能不真等 300 s）。
+fn handle_client_with(mut stream: TcpStream, sim: SharedSim, read_timeout: Duration) -> std::io::Result<()> {
     // 关键：关闭 Nagle 算法。否则内核会把小响应攒包合并发送，
     // 客户端 `recv()` 可能一次拿到多条响应，与「一请求一响应」假设冲突。
     // 原版 Java 侧每条 flush 即发（OutputStreamWriter + newLine + flush 的默认行为下，
     // 小包通常单独发送），这里显式 set_nodelay 对齐。
     stream.set_nodelay(true)?;
+    // 读超时是 socket 级选项：设在原始 stream 上，`try_clone` 出的句柄同样生效。
+    // 没有它，一个连上却不发完整一行的客户端会永久占住单线程接受循环。
+    stream.set_read_timeout(Some(read_timeout))?;
     let mut reader = BufReader::new(stream.try_clone()?);
-    let mut line = String::new();
+    let mut line: Vec<u8> = Vec::new();
     loop {
         line.clear();
-        let n = match reader.read_line(&mut line) {
+        // 每行读取都套一层 `take` 上限：`read_until` 自身无界，只发字节不发换行的客户端
+        // 会让它把内存吃到 OOM。这里按 `read_until` 的实际行为推一遍，内存上界是 `cap`：
+        // 它在「遇到换行」或「底层 `read` 返回 0」时停——而 `take` 用尽后读即返回 0，
+        // 所以 `cap` 就是单次读入的最大字节数，不存在无界增长。
+        let cap = (LINE_LIMIT + 2) as u64;
+        let n = match (&mut reader).take(cap).read_until(b'\n', &mut line) {
             Ok(n) => n,
+            Err(e) if is_timeout(&e) => {
+                eprintln!(
+                    "[liikesim-rs] 读超时：{} 秒内未收到完整一行，断开该连接",
+                    read_timeout.as_secs()
+                );
+                return Ok(());
+            }
             Err(e) => {
                 eprintln!("[liikesim-rs] read error: {e}");
                 return Err(e);
@@ -70,6 +115,22 @@ fn handle_client(mut stream: TcpStream, sim: SharedSim) -> std::io::Result<()> {
         if n == 0 {
             break; // EOF
         }
+        // 长度判定用「内容字节数」（不含帧尾换行）：恰好 64 KiB 的请求仍算合法。
+        let has_newline = line.ends_with(b"\n");
+        let content_len = if has_newline { line.len() - 1 } else { line.len() };
+        if content_len > LINE_LIMIT {
+            eprintln!("[liikesim-rs] 请求行超过 {LINE_LIMIT} 字节上限，断开连接");
+            return Ok(());
+        }
+        // 走到这里说明「未超限」。未见换行 = 对端在半个请求上断开（或刚好用尽上限而未超），
+        // 保持旧行为照旧处理这半行，下一轮读取会拿到 EOF。
+        let line = match String::from_utf8(std::mem::take(&mut line)) {
+            Ok(s) => s,
+            Err(_) => {
+                eprintln!("[liikesim-rs] read error: 请求行不是合法 UTF-8，断开连接");
+                return Ok(());
+            }
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -86,6 +147,14 @@ fn handle_client(mut stream: TcpStream, sim: SharedSim) -> std::io::Result<()> {
         stream.flush()?;
     }
     Ok(())
+}
+
+/// 读错误是否属于「读超时」。
+///
+/// Windows 上 `set_read_timeout` 到点常报 `TimedOut`，Unix 报 `WouldBlock`（`EAGAIN`），
+/// 两者必须都认，否则超时会被当成普通读错误。
+fn is_timeout(e: &std::io::Error) -> bool {
+    matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut)
 }
 
 /// 把一条响应封成**恰好一行**的帧（内容 + 单个 `\n`）。
@@ -366,6 +435,176 @@ mod tests {
         assert_eq!(lines[1], "0", "第 2 帧必须是车辆数（修复前读到的是 `b不在路网中`）");
         assert_eq!(lines[2], "0.0000", "第 3 帧必须是仿真时刻");
         assert_eq!(lines[3], "", "帧尾空串");
+    }
+
+    /// TD-28：**只发字节不发换行**的客户端必须被断开，且**服务仍在监听**。
+    ///
+    /// 复现：连上去连发 100 KiB 不含 `\n` 的字节。修复前 `read_line` 无上限 ⇒ 该连接无限吃内存，
+    /// 而接受循环是单线程串行 ⇒ 后续客户端全部连不上。
+    /// 断言三件事：① 该连接被服务端关闭；② 新连接仍可建立；③ 新连接上的正常请求照常应答。
+    #[test]
+    fn oversized_request_line_disconnects_and_service_keeps_accepting() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
+        let addr = listener.local_addr().expect("local_addr");
+        let sim = empty_sim();
+        {
+            let sim = sim.clone();
+            std::thread::spawn(move || accept_loop(&listener, sim));
+        }
+
+        // ① 100 KiB 不含换行：服务端应在越过 64 KiB 上限时断开
+        let mut flooder = TcpStream::connect(addr).expect("connect flooder");
+        flooder.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let chunk = vec![b'a'; 1024];
+        let mut sent = 0usize;
+        for _ in 0..100 {
+            if flooder.write_all(&chunk).is_err() {
+                break; // 对端断开 => write 失败，也是「连接被关闭」的证据
+            }
+            sent += chunk.len();
+        }
+        assert!(
+            sent > LINE_LIMIT,
+            "客户端须先越过 {LINE_LIMIT} 字节上限才可能触发防护，实际只发出 {sent} 字节"
+        );
+        let mut sink: Vec<u8> = Vec::new();
+        match flooder.read_to_end(&mut sink) {
+            Ok(n) => assert_eq!(n, 0, "超限请求不得得到任何响应字节，实际读到 {sink:?}"),
+            Err(e) => assert!(
+                e.kind() != std::io::ErrorKind::WouldBlock && e.kind() != std::io::ErrorKind::TimedOut,
+                "连接必须被服务端关闭，而不是让客户端干等：{e}"
+            ),
+        }
+
+        // ②③ 服务仍在线：新连接 + 正常请求照常应答
+        let mut client = TcpStream::connect(addr).expect("超限断连后服务必须仍可接受新连接");
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        client
+            .write_all(b"{\"clientRequestFunction\":\"getSimulationTime\",\"clientRequestParameter\":{}}\n")
+            .expect("write");
+        let mut reply = [0u8; 7];
+        client.read_exact(&mut reply).expect("read_exact");
+        assert_eq!(&reply, b"0.0000\n", "服务仍应对正常请求作答");
+    }
+
+    /// TD-28：**读超时必须断连且不报错上抛**。
+    ///
+    /// 复现：连上后只发 `abc`（无换行）就静默。修复前无 `set_read_timeout` ⇒ `read_line` 永久阻塞，
+    /// 单线程接受循环被冻死。断言：① 服务端在超时后关闭连接（客户端读到 EOF）；
+    /// ② `handle_client` 返回 `Ok(())`——超时属**该连接的正常终结**，不能把错误抛给接受循环
+    /// （工单要求：不要让整个服务退出）。
+    ///
+    /// 超时值经 `handle_client_with` 注入 200 ms，测试不必真等 300 s；
+    /// 走的是与生产同一条读取路径，只换超时参数。
+    #[test]
+    fn idle_client_is_disconnected_by_read_timeout_without_failing_the_server() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
+        let addr = listener.local_addr().expect("local_addr");
+        let sim = empty_sim();
+        let handler = std::thread::spawn(move || {
+            let (stream, _peer) = listener.accept().expect("accept");
+            handle_client_with(stream, sim, Duration::from_millis(200))
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        client.write_all(b"abc").expect("write 半行（无换行）");
+
+        let mut buf = [0u8; 16];
+        match client.read(&mut buf) {
+            Ok(0) => {} // EOF：服务端主动断开，符合预期
+            Ok(n) => panic!("半行请求不得得到任何响应字节，实际读到 {n} 字节: {:?}", &buf[..n]),
+            Err(e) => panic!(
+                "超时后服务端必须关闭连接、让客户端读到 EOF，而不是干等：{e}"
+            ),
+        }
+
+        let result = handler.join().expect("handler 线程不应 panic");
+        assert!(result.is_ok(), "读超时不是连接错误，必须返回 Ok(())，实际 {result:?}");
+    }
+
+    /// TD-28 的正向护栏：加读侧防护**不得**改变正常请求的响应字节。
+    ///
+    /// 断言逐字节相等（含帧尾 `\n`），期望值来自协议契约本身：
+    /// `getSimulationTime` 在 `start` 之前返回 `0.0000`（`Simulator::new` 未推进）。
+    /// 走真实 socket（而非直调 `dispatch`），才能覆盖「读侧防护 + 写帧」的整条链。
+    #[test]
+    fn well_formed_request_still_gets_its_exact_bytes_over_the_socket() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
+        let addr = listener.local_addr().expect("local_addr");
+        let sim = empty_sim();
+        std::thread::spawn(move || {
+            let (stream, _peer) = listener.accept().expect("accept");
+            let _ = handle_client_with(stream, sim, Duration::from_secs(5));
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        client
+            .write_all(b"{\"clientRequestFunction\":\"getSimulationTime\",\"clientRequestParameter\":{}}\n")
+            .expect("write");
+
+        let mut got: Vec<u8> = Vec::new();
+        let mut buf = [0u8; 64];
+        while !got.ends_with(b"\n") {
+            let n = client.read(&mut buf).expect("read");
+            assert!(n > 0, "响应未以换行收尾就断流，已读到 {got:?}");
+            got.extend_from_slice(&buf[..n]);
+        }
+        assert_eq!(got, b"0.0000\n", "正常请求的响应必须逐字节不变");
+    }
+
+    /// 边界的**两侧**都要锁：恰好 64 KiB 的请求行必须仍被接受，多 1 字节才断。
+    ///
+    /// 这条防的是上限比较符的 off-by-one（`>` 写成 `>=`）：症状是「恰好满额的正常请求莫名断连」，
+    /// 而不是超限告警——不会有任何日志提示，排查成本极高。
+    #[test]
+    fn line_limit_boundary_accepts_exactly_at_limit_and_rejects_one_byte_more() {
+        let at_limit = |pad: usize| {
+            // 一条合法 JSON 请求，用空白填充到目标长度（空白在 `trim` 后不影响解析）。
+            let prefix = r#"{"clientRequestFunction":"getSimulationTime","clientRequestParameter":{}}"#;
+            assert!(prefix.len() < LINE_LIMIT);
+            let mut s = String::from(prefix);
+            s.push_str(&" ".repeat(LINE_LIMIT - pad - prefix.len()));
+            assert_eq!(s.len(), LINE_LIMIT - pad, "构造失败：填充长度不对");
+            s
+        };
+
+        let run = |body: &str| -> Vec<u8> {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
+            let addr = listener.local_addr().expect("local_addr");
+            let sim = empty_sim();
+            std::thread::spawn(move || {
+                let (stream, _peer) = listener.accept().expect("accept");
+                let _ = handle_client_with(stream, sim, Duration::from_secs(5));
+            });
+            let mut client = TcpStream::connect(addr).expect("connect");
+            client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let mut payload = body.as_bytes().to_vec();
+            payload.push(b'\n');
+            client.write_all(&payload).expect("write");
+            let mut got: Vec<u8> = Vec::new();
+            let mut buf = [0u8; 64];
+            loop {
+                match client.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        got.extend_from_slice(&buf[..n]);
+                        if got.ends_with(b"\n") {
+                            break;
+                        }
+                    }
+                    Err(_) => break,
+                }
+            }
+            got
+        };
+
+        // 恰好 LINE_LIMIT 字节内容 + 换行 ⇒ 合法，仍得到正常响应
+        assert_eq!(run(&at_limit(0)), b"0.0000\n", "恰好 64 KiB 的请求行必须仍被接受");
+        // 多 1 字节 ⇒ 超限，断连且无任何响应字节
+        let one_over = { let mut s = at_limit(0); s.push(' '); s };
+        assert_eq!(run(&one_over), b"", "超过 64 KiB 1 字节即应断连且不应答");
     }
 
     /// 封帧的两条不变量：一条响应只带**帧尾**一个换行；`\r` 同样被替换；

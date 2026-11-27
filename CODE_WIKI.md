@@ -57,10 +57,10 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/lib.rs` | 7 |
 | `src/main.rs` | 69 |
 | `src/network.rs` | 640 |
-| `src/server.rs` | 385 |
+| `src/server.rs` | 624 |
 | `src/sim.rs` | 4498 |
 | `src/vehicle_api.rs` | 3074 |
-| **合计** | **9607** |
+| **合计** | **9846** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -204,6 +204,13 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 10. **连接器用「下一路段负里程」表示**：`pos ∈ (-conn_len, 0)` 表示车还在连接器上，
     `x_y` 渲染时沿首段方向**向后外推**（早期直接 clamp 到 0，把整条连接器上的车画在路段起点，
     使 9.6% 的样本位置失真）；这样跨节点推进无需单独的 transfer 状态机。
+11. **行协议防御（读侧）**：单行上限 **64 KiB**（`LINE_LIMIT`）+ 读超时 **300 s**（`READ_TIMEOUT`）。
+    超限或超时一律打一行 `eprintln!` 并**只断开该连接**，服务继续 `accept`，永不退出。
+    写侧对称防护见 `frame_response()`（换行消毒 + 一次 `write_all`）。
+    必要性：接受循环是**单线程串行**的，而 `BufRead::read_line` 自身无长度上限、连接也无读超时
+    ⇒ 一个只发字节不发换行（或连上就静默）的客户端可以长期冻结整个仿真端，其他客户端全部连不上。
+    长度判定用「内容字节数」（**不含**帧尾换行），故恰好 64 KiB 的请求仍合法。
+    超时判定必须同时认 `WouldBlock`（Unix）与 `TimedOut`（Windows），见 `is_timeout()`。
 
 ---
 
@@ -525,7 +532,7 @@ sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
 
 ```powershell
 cargo build --release                 # 必须干净（无 error）
-cargo test --release                  # 121/121 通过
+cargo test --release                  # 125/125 通过
 ```
 
 ### 机械标记：测试清单
@@ -556,8 +563,12 @@ cargo test --release                  # 121/121 通过
 | `decodes_base64_and_parses_roads` | `src/network.rs:611` |
 | `pos_within_road_covers_closed_interval_boundaries` | `src/network.rs:623` |
 | `pos_within_road_treats_nan_as_outside` | `src/network.rs:636` |
-| `response_newlines_do_not_break_framing` | `src/server.rs:352` |
-| `frame_response_is_exactly_one_line` | `src/server.rs:373` |
+| `response_newlines_do_not_break_framing` | `src/server.rs:421` |
+| `oversized_request_line_disconnects_and_service_keeps_accepting` | `src/server.rs:445` |
+| `idle_client_is_disconnected_by_read_timeout_without_failing_the_server` | `src/server.rs:499` |
+| `well_formed_request_still_gets_its_exact_bytes_over_the_socket` | `src/server.rs:531` |
+| `line_limit_boundary_accepts_exactly_at_limit_and_rejects_one_byte_more` | `src/server.rs:561` |
+| `frame_response_is_exactly_one_line` | `src/server.rs:612` |
 | `connector_position_extrapolates_upstream` | `src/sim.rs:3335` |
 | `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:3345` |
 | `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:3354` |
@@ -655,7 +666,7 @@ cargo test --release                  # 121/121 通过
 | `other_numeric_entries_do_not_truncate` | `src/vehicle_api.rs:3011` |
 | `round4_overflow_keeps_a_number` | `src/vehicle_api.rs:3041` |
 
-共 **121** 个测试，分布在 `src/geom.rs`, `src/network.rs`, `src/server.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **125** 个测试，分布在 `src/geom.rs`, `src/network.rs`, `src/server.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
