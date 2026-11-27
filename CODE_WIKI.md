@@ -28,10 +28,11 @@
 src/
   network.rs     路网 XML 解析（base64、车道属性/实线区间/加速车道、连接器长度、车型、需求）
   geom.rs        纯几何（无仿真状态）：车道横向偏移、XY → (edge,lane,pos) 反解、连接器反解、
-                 车道边界垂距、前推路径点、Java 浮点/列表文本格式化
+                 车道边界垂距、前推路径点、Java 浮点文本 `java_float`
   sim.rs         仿真内核（Krauss、逐秒泊松需求、LC2013、zipper 合流、VSL 共享开关、BSM）
   vehicle_api.rs M1 车辆实体族 23 条命令装配（参数解析 → Simulator 调用 → 响应串）
                  + 22 属性单一装配 `vehicle_attrs`；协议侧只经 `dispatch` 一个入口
+                 + 协议文本格式化 `java_list`（Java List 文本）/ `java_double`（错误串里的数字文本）
   server.rs      socket 兼容层（13 条既有命令的分派、响应写帧、`vehicle_api::dispatch` 兜底前的一次尝试）
   main.rs        CLI（serve / diag）
   lib.rs         库入口，只做 `pub mod` 声明
@@ -67,9 +68,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | 模块 | 只做 | 不做 |
 |---|---|---|
 | `network.rs` | XML → `Network`/`Road`/`LaneInfo`/`Connector`/`CarInput` 数据类 | 不做任何仿真推进 |
-| `geom.rs` | 无状态几何：反解、边界垂距、前推点、浮点/列表文本格式化 | 不读仿真状态、不掷骰、不写任何字段 |
+| `geom.rs` | 无状态几何：反解、边界垂距、前推点、`java_float` 浮点文本 | 不读仿真状态、不掷骰、不写任何字段、**不做 List/嵌套结构文本**（那在 `vehicle_api.rs`） |
 | `sim.rs` | 单步物理推进、LC2013、zipper、VSL 开关、BSM 生成、需求投放、M1 新增状态字段 | 不做 socket I/O、不解析 XML、不拼协议响应串 |
-| `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、22 属性装配、`dispatch` 唯一入口 | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数） |
+| `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、22 属性装配、`dispatch` 唯一入口、协议文本格式化（`java_list` / `java_double`） | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数） |
 | `server.rs` | 既有 13 条命令的请求分派、响应序列化与写帧；`vehicle_api::dispatch` 返回 `None` 时的兜底 | 不含 M1 命令逻辑（新增能力一律在 `vehicle_api` 加 arm） |
 | `main.rs` | CLI 参数解析、起服务或跑诊断 | 不含业务逻辑 |
 
@@ -335,9 +336,17 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 
 > **M1（车辆实体族）没有新增任何开关，计数仍是 25**：23 条命令的触发面是**协议调用本身**——
 > 不调用即零行为，比"默认关闭的开关"更强，也不需要为每一条维护配置面。
-> 唯一两处偏离源码的决定（`setMultipleVehiclesTargetLane` 修掉原版的 `ClassCastException`、
-> 目标车道钩子沿用确定性概率闸）都是**入默认**的决定，不用开关包。
+> 本批有**两处入默认**的偏离源码决定（`setMultipleVehiclesTargetLane` 修掉原版的
+> `ClassCastException`；目标车道钩子的换道概率用确定性口径、原版走 `calculateLaneChangeProbability`
+> 的 ≥0.5 随机闸），两处都已登记在 `PROJECT_REFERENCE.md` §4 的 #17 / #19。
 > 由命令写入的状态（受控速度、目标车道、路径计划、冻结）全部默认惰性 ⇒ 不调用时默认轨迹逐字节不变。
+>
+> **与 `AGENTS.md` §3.1 的边界澄清（两者不互斥）**：§3.1 的「偏离源码的行为必须给 `LS_*` 开关」
+> 义务适用于**会进入默认路径**的标定补偿——`min_gap_extra`、`entry_gap_extra`、`ZIP_APPROACH_ZONE`、
+> `adjustSpeed` 复刻那一类：不设开关就会改变**每一次**默认运行的机理，所以必须能关掉做对照。
+> M1 的能力面由**命令调用**触发，不调用即零行为，其默认轨迹**逐字节不变**（由 G1 轨迹 hash 背书）
+> ⇒ 不属于 §3.1 的适用范围。**反之仍然适用**：任何**不依赖命令调用**、会改变默认运行行为的新偏离，
+> 一律按 §3.1 给开关 + 实测，不得援引本节绕过。
 
 <!-- doc_sync:begin env_switch_count -->
 源码中出现的 `LS_*` 开关名去重后共 **25** 个，本文件登记 **25** 个。
@@ -430,6 +439,20 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `tools/proto_smoke.py` | **协议冒烟（真 socket，自起自停）**：23 条命令 + 5 条负例共 35 项断言，成功串**逐字相等**、JSON 断键集合、文本断 `^\[.*\]$` 且不含 `"`。子进程**剔除继承的 `LS_*`**（验默认构建）；退出码 `0` 全绿 / `1` 有失败 / `2` 环境错误。默认端口 7033 |
 | `tools/orig_cmd_probe.py` | **原版黄金响应采集**：起 `simapp-socket.jar`（端口 7000）→ warm-up `start` 重试 → 逐 phase 发同一批命令并把 `raw + 解析值 + 哨兵状态` 落 `runs/orig_cmds*`（gitignored）。每步用 `getEdgeIdList` 做哨兵；环境不可用时退出码 `3` + 落 `UNAVAILABLE.log`/`ASSUMPTIONS_PENDING.md`（**不静默跳过**） |
 | `tools/m1_parity_diff.py` | **逐字段 diff**：原版黄金响应 vs 本实现响应，7 桶分类（`一致` / `容差内` / `不一致` / `预期不一致` / `参考（动态量）` / `原版未确认` / `本实现未实现`），浮点容差 1e-3；退出码 `0` 无不一致 / `1` 有 / `3` 环境不可用。**可用「原版 vs 原版」自比做可重复性对照**（M1 实测 177 项：一致 165 / 容差内 3 / 不一致 0），再用「原版 vs 本实现」判平价 |
+
+> **黄金响应基线在主仓库可消费**：落在 `runs/orig_cmds/`（gitignored，**由 `tools/orig_cmd_probe.py` 生成，
+> 需要原版 jar 在 7000 端口**；23 份命令文档 + `_meta.json`，另含 `jar.log`/`probe.log`，共 26 个文件），
+> 本实现侧的采集落 `runs/ours_cmds/`（同构，23 份 + `_meta.json` + `serve.log`，共 25 个文件）。
+> 因此主仓库里可直接跑离线 diff（读两份目录，不启动任何服务）：
+>
+> ```powershell
+> python tools/m1_parity_diff.py --orig runs/orig_cmds --ours-dir runs/ours_cmds
+> ```
+>
+> 注意 `runs/ours_cmds/` 是**某次采集的快照**：源码修复后若未重新采集，diff 仍会报修复前的不一致项
+> （M1 收尾实测即如此：`addVehicle.unstep.acceleration` 两条是 T-110-fix 已修但快照未刷新，
+> 另两条 `getArrivedVehicleIdList.first_step_*` 是已登记已知差异）。**要看最新代码的平价，
+> 去掉 `--ours-dir` 让它自己起服务采集**。
 
 > 两条工具都依赖原版 jar 的**起停规程**（第一次 `start` 必失败、换道 NPE 会重置整场景、
 > 两个调用会断连接）——规程见 `AGENTS.md` §6，别在别处另抄一份。

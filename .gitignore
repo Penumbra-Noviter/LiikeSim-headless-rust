@@ -1,5 +1,8 @@
 /target
 /runs
+# 原版 jar 在 CWD 的副作用（communication_log/ 与 conf/），见 AGENTS.md §6
+/communication_log/
+/conf/
 /.scratch
 /.worktrees
 __pycache__/

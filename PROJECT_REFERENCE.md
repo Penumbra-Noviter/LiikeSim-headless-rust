@@ -244,8 +244,9 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
     ⇒ **会破默认轨迹 hash**，故明确不修。依据：波末审核（`T-108.md` §7.5 第 2 条）。
 17. **`setMultipleVehiclesTargetLane` 按意图实现（原版恒崩）**。原版因
     `(Integer) targetLanes.get(i)` 强转 Gson 的 `Double` 恒抛 `ClassCastException`（单元素也崩），
-    本实现正常返回 `设置车辆目标车道成功`。这是本批**唯一一处「明知原版如此、仍故意不照抄」**的决定
-    （复刻一个功能性为 0 的崩溃没有收益，也没有客户端依赖它）。
+    本实现正常返回 `设置车辆目标车道成功`。这是本批**两处「明知原版如此、仍故意不照抄」的入默认决定
+    之一**（另一处是 #19 目标车道钩子的确定性概率闸；两处都不加 `LS_*` 开关，理由与 §3.1 的适用边界
+    见 `CODE_WIKI.md` §6）：复刻一个功能性为 0 的崩溃没有收益，也没有客户端依赖它。
     依据：`.scratch/parity-m1/spike-orig-online.md` §Q4(f)、对拍 `setMultipleVehiclesTargetLane.text`（预期不一致）。
 18. **原版换道 NPE 导致的「整场景重置」不复刻**。原版 `LaneChange.mainLaneChange` 在外部加车后
     进入换道评估时会抛 NPE（`KraussModelImpl.maxNextSpeed` 拿到 null leader），随后**整个场景被清空**
@@ -253,6 +254,15 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
     影响面：这是**能力差异不是缺陷**；但它曾造成两次误判（「addVehicle 加完就消失」、
     「addVehicleXY 在本路网不可用」），对拍时必须用 `getEdgeIdList` 做哨兵，见 `AGENTS.md` §6。
     依据：`.scratch/parity-m1/spike-orig-online.md` §0.2 + 修正表第 1/2/13 条。
+19. **目标车道钩子的换道概率用确定性口径（原版是 ≥0.5 的随机闸）**。原版对 `finalTargetLaneId`
+    触发的换道**也**走 `randomNumber <= calculateLaneChangeProbability`（该式恒 ≥ 0.5，即原版是
+    "大概率但不是必然"）；本实现把 mandatory 的概率闸固定为 **1.0**（确定性），因此
+    「设了目标车道的车是否真的发起换道」在两侧不完全同分布。
+    依据：`.scratch/parity-m1/CONSENSUS.md` §4.3（钩子语义）与附录 B 第 2 条（本批三份已知偏差之一）。
+    **为什么保留**：本项目的基线口径是 **sd = 0**（逐位可复现），引入随机闸会让默认构建失去确定性；
+    且该分支只在**设过目标车道**的车上生效（默认运行无一辆车设过），不触及默认轨迹与验收指标。
+    这是本批**两处入默认的偏离**之一（另一处见 #17），按 `AGENTS.md` §3.1 在此登记；
+    不加开关的理由见 `CODE_WIKI.md` §6 的边界澄清。
 
 ## 5. 基准数据
 
