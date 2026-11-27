@@ -1073,6 +1073,60 @@ fn classify_forced_lc(
     }
 }
 
+/// 一步换道决策的共用只读输入：车辆快照 / 所在路段 / 当前车道 / 车道索引。
+///
+/// 四个步骤方法（`lc_forced_intent` / `lc_pick_target` / `lc_safety_gate` /
+/// `lc_probability_gate`）共享这批输入。打包传递只是签名层面的整理：**不引入任何中间状态**，
+/// 各步骤仍按原顺序读取同一批快照（`v` / `road` / `cur_lane` 都是循环开头 `cloned()` 的克隆）。
+struct LcStepCtx<'a> {
+    /// 车辆 id（`self.vehicles` 的键）
+    id: &'a str,
+    /// 本步决策的车辆快照
+    v: &'a Vehicle,
+    /// 车辆所在路段快照
+    road: &'a Road,
+    /// 车辆当前所在车道（`road.lane(v.lane)` 的快照）
+    cur_lane: &'a LaneInfo,
+    /// 路段车道数
+    lane_num: i32,
+    /// 路由上的下一路段
+    next_edge: Option<i32>,
+    /// 确定性车道索引
+    index: &'a LaneIndex,
+}
+
+/// `lc_forced_intent` 的本步结论——后续三步的全部输入。
+///
+/// 字段与拆分前的同名局部变量一一对应，取值时机不变。
+#[derive(Debug, Clone, Copy)]
+struct LcIntent {
+    /// 本步是否走强制分支
+    mandatory: bool,
+    /// 目标车道钩子的本步结论
+    forced: Option<ForcedLc>,
+    /// 逃逸规则选定的方向（`+1` 右邻 / `-1` 左邻 / `None` 不触发）
+    escape_side: Option<i32>,
+    /// 左方向可用性（S3 判定结果）
+    left_ok: bool,
+    /// 右方向可用性（S3 判定结果）
+    right_ok: bool,
+    /// 左侧增益累积器收益
+    left_benefit: f64,
+    /// 右侧增益累积器收益
+    right_benefit: f64,
+    /// 本步是否有换道意愿（非强制分支里由增益/逃逸点亮）
+    willing: bool,
+}
+
+/// `lc_pick_target` 的本步结论——目标车道与它的来源归因。
+#[derive(Debug, Clone, Copy)]
+struct LcTarget {
+    /// 选定的目标车道号
+    target: i32,
+    /// 该目标是否由加速车道逃逸规则选定（决定 `lc_esc_*` 的归因）
+    from_escape: bool,
+}
+
 /// 布尔 `LS_*` 开关取值（默认关）。
 ///
 /// 语义：未设 ⇒ false；设且值 ∈ {"1","true","TRUE"} ⇒ true；
@@ -2670,6 +2724,18 @@ impl Simulator {
 
     // ------------------------------------------------------------ LC2013 换道
 
+    /// 换道决策主循环——**只做编排**：对每台车依次调用四个语义步骤。
+    ///
+    /// TD-07 把原来 274 行的单函数按既有自然段切成四步（段内语句一行未改、判定顺序未动、
+    /// 计数器归属未动）：
+    ///
+    /// 1. `lc_forced_intent` —— 强制意愿 + 目标车道钩子 + 加速车道逃逸 + 意愿（增益累积器）
+    /// 2. `lc_pick_target`   —— 目标车道选择（`lc_try_*` / `lc_nt_*` / 逃逸方向归因）
+    /// 3. `lc_safety_gate`   —— 安全闸门一票否决（`lc_left_unsafe` / `lc_right_unsafe` / `lc_esc_unsafe`）
+    /// 4. `lc_probability_gate` —— 概率闸门 + 发起换道（`lc_start_*` / `lc_esc_start` / `lc_esc_prob_drop`）
+    ///
+    /// 循环头的取车/过滤条件留在本函数：它们是「这台车是否进入本次决策」的门槛，
+    /// 不属于任何一步的语义。
     fn lane_change_decisions(&mut self, ids: &[String], index: &LaneIndex) -> SimStats {
         let dt = self.dt;
         let mut stats_delta = SimStats::default();
@@ -2690,259 +2756,343 @@ impl Simulator {
             }
             let Some(cur_lane) = road.lane(v.lane).cloned() else { continue };
             let next_edge = v.route.first().copied();
-
-            // --- 强制换出条件 ---
-            let mut mandatory = false;
-            if cur_lane.acceleration {
-                mandatory = true;
-            } else if let Some(ne) = next_edge {
-                if !self.lane_reaches(v.edge, v.lane, ne) {
-                    mandatory = true;
-                }
-            }
-
-            let left_id = v.lane - 1;
-            let right_id = v.lane + 1;
-            // 方向可用性只由 S3 一处判定，**一次求值同时给出两套判定**（TD-11）：
-            // `solid_*` 是「只看实线」的基线，`*_ok` 是接上路段长度上界后的最终结论。
-            // 位置边界只在 `LS_LC_LINE_BOUND=1` 时接上（开关关时传 `None`，整条判定不参与）。
-            let allow = lane_change_allowance(
-                v.lane,
+            let ctx = LcStepCtx {
+                id,
+                v: &v,
+                road: &road,
+                cur_lane: &cur_lane,
                 lane_num,
-                &cur_lane,
-                v.pos,
-                self.lc_line_bound.then_some(road.length),
-            );
-            // 命中量**只在这里记**一次（礼让减速与安全目标探测处不计数）。
-            // 口径：位置边界否决了**至少一个原本被实线判定放行**的方向才记一次
-            // ——该条件已由 `blocked_by_road_bound` 承载，此处不重算。
-            if allow.blocked_by_road_bound {
-                stats_delta.lc_line_bound_hit += 1;
-            }
-            let left_ok = allow.left_ok;
-            let right_ok = allow.right_ok;
-
-            // --- 目标车道钩子（`setSingleVehicleTargetLane` 写的 `final_target_lane`）---
-            //
-            // 源码依据 `LC2013ModelImpl.isWillingToChangeLane:156-164`（本步结论的唯一实现点是
-            // 纯函数 `classify_forced_lc`）：有目标且未到位 ⇒ 点亮强制意愿；已到位 ⇒ 本步
-            // `willing = false` 并**提前 return**（绕过全部战略换道），即该车此后失去自然换道意愿。
-            //
-            // **R5 守卫（`lane_changes` 验收余量 0.013%）**：只有 `is_some()` 才进入任何新分支，
-            // 无目标的车一个字段都不多写、一条判定都不多走 ⇒ 默认路径与钩子加入前逐位一致
-            // （由 G1 轨迹 hash 仲裁 + `no_final_target_leaves_mandatory_decision_untouched` 单测背书）。
-            let forced = classify_forced_lc(v.final_target_lane, v.lane, left_ok, right_ok);
-            match forced {
-                Some(ForcedLc::Arrived) => {
-                    // 原版该分支只 `setWillingToChangeLane(false)` 后 return：本步不做任何换道决策
-                    if let Some(veh) = self.vehicles.get_mut(id) {
-                        veh.willing = false;
-                    }
-                    continue;
-                }
-                Some(_) => mandatory = true,
-                None => {}
-            }
-
-            // --- 逃离被占用加速车道（源码 `getTargetLane:564-574` / `isWillingToChangeLane:187-191`）---
-            // 相邻车道是加速车道且有车 → 无条件想换到该加速车道的另一侧，**不做安全判定**。
-            //
-            // **规则位置**：源码里这条分支位于「受阻/加速车道」（→ 本实现的 `mandatory`）之后，
-            // 故强制换道优先于逃逸。`(edge3, lane3)` 自身是加速车道（mandatory）、它右侧也没有
-            // 邻车道，因此不会走逃逸路径；本路网命中的是 `(edge3, lane2)`：右邻 lane3 是加速
-            // 车道且有车 → 目标 lane1。插错顺序会让 `(edge3, lane3)` 也走逃逸路径。
-            //
-            // 两侧「是加速车道且有车」的判定与判定顺序都委托纯函数 `accel_escape_side`
-            // （源码条件 `lane != null && lane.isAcceleration() && !getVehicleDtos().isEmpty()`，
-            // 确定性占用口径复用 `count_lane`）。
-            let escape_side: Option<i32> = if self.lc_accel_escape && !mandatory {
-                let occupied_accel =
-                    |adj: i32| road.lane(adj).is_some_and(|l| l.acceleration) && self.count_lane(v.edge, adj, index) > 0;
-                accel_escape_side(occupied_accel(v.lane - 1), occupied_accel(v.lane + 1))
-            } else {
-                None
+                next_edge,
+                index,
             };
 
-            // --- 意愿（LC2013 增益累积器）---
-            let mut willing = mandatory;
-            let mut left_benefit = 0.0;
-            let mut right_benefit = 0.0;
-            if !mandatory {
-                let (mut ls, mut lsp) = (0.0, 0.0);
-                let (mut rs, mut rsp) = (0.0, 0.0);
-                let cur_speed_next = self.anticipate_speed(&v, v.lane, index);
-                let road_len = road.length.max(1.0);
-                let cur_density = self.count_lane(v.edge, v.lane, index) as f64 / road_len;
-                if left_ok {
-                    let left_speed_next = self.anticipate_speed(&v, left_id, index);
-                    let speed_benefit = (left_speed_next - cur_speed_next) / v.params.max_speed.max(1e-9);
-                    let d = self.count_lane(v.edge, left_id, index) as f64 / road_len;
-                    ls = speed_benefit;
-                    lsp = (cur_density - d) / cur_density.max(0.2);
-                }
-                if right_ok {
-                    let right_speed_next = self.anticipate_speed(&v, right_id, index);
-                    let speed_benefit = (right_speed_next - cur_speed_next) / v.params.max_speed.max(1e-9);
-                    let d = self.count_lane(v.edge, right_id, index) as f64 / road_len;
-                    rs = speed_benefit;
-                    rsp = (cur_density - d) / cur_density.max(0.2);
-                }
-                let mut rng = self.rng ^ (v.pos.to_bits() ^ (v.lane as u64).wrapping_mul(0x9E37_79B9));
-                let r1 = lcg(&mut rng);
-                let r2 = lcg(&mut rng);
-                let r3 = lcg(&mut rng);
-                let r4 = lcg(&mut rng);
-                if let Some(veh) = self.vehicles.get_mut(id) {
-                    veh.left_speed_gain += r1 * dt * ls;
-                    veh.left_space_gain += r2 * dt * lsp;
-                    veh.right_speed_gain += r3 * dt * rs;
-                    veh.right_space_gain += r4 * dt * rsp;
-                    left_benefit = veh.left_speed_gain + veh.left_space_gain;
-                    right_benefit = veh.right_speed_gain + veh.right_space_gain;
-                }
-                if left_benefit > LC_CHANGE_LEFT_THRESHOLD || right_benefit > LC_CHANGE_RIGHT_THRESHOLD {
-                    willing = true;
-                }
-                if left_benefit > LC_CHANGE_LEFT_THRESHOLD {
-                    stats_delta.lc_will_left += 1;
-                }
-                if right_benefit > LC_CHANGE_RIGHT_THRESHOLD {
-                    stats_delta.lc_will_right += 1;
-                }
-                // 源码 `isWillingToChangeLane:187-191`：相邻加速车道有车 → 无条件 willing
-                // （并置 `mandatory = false`，本处已在非强制分支内）。这条触发在源码里属于
-                // **意愿判定**而不属于目标车道选择，必须在这里复刻——否则逃逸规则永远不会被触发。
-                if escape_side.is_some() && !willing {
-                    willing = true;
-                    stats_delta.lc_esc_will += 1;
-                }
-            }
-            if let Some(veh) = self.vehicles.get_mut(id) {
-                veh.willing = willing;
-                veh.mandatory = mandatory;
-            }
-            if !willing {
-                continue;
-            }
-            if v.pos < LC_TRAVEL_START_CHANGE {
-                continue;
-            }
+            // 第 1 步：意愿与方向可用性。`None` = 本车本步决策到此结束。
+            let Some(intent) = self.lc_forced_intent(&ctx, dt, &mut stats_delta) else { continue };
 
-            // --- 目标车道选择（源码两段式的第一段：只回答「想去哪」）---
-            // 拆分计数器与会话口径：`lc_try_*` 是「进入目标选择」的车辆步数，
-            // `lc_nt_*` 是其中返回「无目标」的车辆步数；`lc_no_target` 保持原口径
-            // （= 两类无目标之和），两者恒等由 `DEV_LOG` 的实测恒等式核对。
-            //
-            // **T-001c 记账纠正**：两条分支都**不在选目标层做安全过滤**——
-            // 源码 `getTargetLane` 返回车道后，由 `changeLane:87` 的闸门一票否决。
-            // 于是「候选不安全」不再被错记为「无目标」，而是落到下方安全性段的
-            // `lc_left_unsafe` / `lc_right_unsafe`。
-            // 逃逸规则选定的目标车道标记：下方执行闸门与发起处据此归因 `lc_esc_*`。
-            let mut from_escape = false;
-            let target: Option<i32> = if mandatory {
-                stats_delta.lc_try_mand += 1;
-                let picked = match forced {
-                    // 钩子接管目标选择：`Target` 就是本步唯一候选（逐条邻车道）；
-                    // `Blocked` = 目标方向不可用 ⇒ 本步无目标（**不得**回落到通用强制选道，
-                    // 否则会朝反方向换道）。`None` = 该车没有目标车道字段 ⇒ 走既有逻辑。
-                    Some(ForcedLc::Target(t)) => Some(t),
-                    Some(ForcedLc::Blocked) => None,
-                    _ => self.pick_mandatory_target(&v, left_ok, right_ok, index),
-                };
-                if picked.is_none() {
-                    // 选目标层已无安全过滤（T-001c），故 None 只剩「两侧方向都不可用」一种原因。
-                    stats_delta.lc_nt_mand += 1;
-                }
-                picked
-            } else {
-                stats_delta.lc_try_gain += 1;
-                match escape_side {
-                    // 源码 `getTargetLane:564-574`：逃逸分支位于「受阻/加速车道」之后、
-                    // 增益比较之前。条件里只保留「逃往的那一侧方向可用」
-                    // （源码 `isAllow*LaneChange && !is*LaneObstructed && isVehicleTypeAllowed* && is*LaneRight`；
-                    // 本路网后三项恒真 → 退化为 S3 给出的方向可用性），**不做安全判定**。
-                    Some(side) => {
-                        let dir_ok = if side < 0 { left_ok } else { right_ok };
-                        if dir_ok {
-                            from_escape = true;
-                            Some(v.lane + side)
-                        } else {
-                            // 与增益分支同样记账，保持公开恒等式 `lc_no_target == lc_nt_mand + lc_nt_gain`：
-                            // 「逃往的那一侧方向不可用」归 `DirNotAllowed`（本路网不可达，见 DEV_LOG）。
-                            stats_delta.lc_nt_gain += 1;
-                            stats_delta.lc_nt_dir_not_allowed += 1;
-                            None
-                        }
-                    }
-                    None => match self.pick_gain_target(&v, left_ok, right_ok, left_benefit, right_benefit, index) {
-                        GainChoice::Side(offset) => Some(v.lane + offset),
-                        GainChoice::NoTarget(reason) => {
-                            stats_delta.lc_nt_gain += 1;
-                            match reason {
-                                GainNoTargetReason::BothBlocked => stats_delta.lc_nt_both_blocked += 1,
-                                GainNoTargetReason::DirNotAllowed => {
-                                    stats_delta.lc_nt_dir_not_allowed += 1;
-                                }
-                            }
-                            None
-                        }
-                    },
-                }
-            };
-            let Some(target) = target else {
-                if willing {
+            // 第 2 步：目标车道选择。`None` = 本步无目标。
+            let Some(picked) = self.lc_pick_target(&ctx, &intent, &mut stats_delta) else {
+                if intent.willing {
                     stats_delta.lc_no_target += 1;
                 }
                 continue;
             };
 
-            // --- 安全性（源码两段式的第二段：执行闸门一票否决）---
-            // `LC2013ModelImpl.changeLane:87` 拿到 `getTargetLane` 返回的车道后，才用
-            // `isSafeToChangeLane` 决定是否真的换。**这是唯一的安全判定点**：
-            // 强制分支也不再在 `pick_mandatory_target` 里预筛（T-001c），
-            // 于是「强制换道但目标车道间隙不够」计为不安全，而不是无目标。
-            if !self.is_safe_to_change(&v, v.edge, target, index) {
-                if from_escape {
-                    stats_delta.lc_esc_unsafe += 1;
-                }
-                if target < v.lane {
-                    stats_delta.lc_left_unsafe += 1;
-                } else {
-                    stats_delta.lc_right_unsafe += 1;
-                }
+            // 第 3 步：安全闸门（唯一的安全判定点）。
+            if !self.lc_safety_gate(&ctx, &picked, &mut stats_delta) {
                 continue;
             }
-            // --- 概率 ---
-            let prob = if mandatory {
-                1.0
-            } else if self.lc_prob_source {
-                self.lane_change_probability_source(&v, &road, target, index)
-            } else {
-                let gap_leader = self.leader_of(index, &v).map(|(g, _, _)| g).unwrap_or(1000.0);
-                (0.5 * (gap_leader.max(0.0) / 20.0).min(1.0)).max(0.5)
-            };
-            let mut rng = self.rng ^ (v.pos.to_bits() >> 3);
-            if lcg(&mut rng) > prob {
-                // 概率闸门丢弃：逃逸来源的这一次尝试既没发起也没被安全否决，
-                // 单记进 `lc_esc_prob_drop`，让空转比的分母完整。
-                if from_escape {
-                    stats_delta.lc_esc_prob_drop += 1;
-                }
-                continue;
-            }
-            if let Some(veh) = self.vehicles.get_mut(id) {
-                veh.change = Some(LaneChange { target, exec_time: 0.0, offset: 0.0 });
-            }
-            if target < v.lane {
-                stats_delta.lc_start_left += 1;
-            } else {
-                stats_delta.lc_start_right += 1;
-            }
-            if from_escape {
-                stats_delta.lc_esc_start += 1;
-            }
+
+            // 第 4 步：概率闸门 + 发起换道。
+            self.lc_probability_gate(&ctx, &intent, &picked, &mut stats_delta);
         }
         stats_delta
+    }
+
+    /// 换道决策第 1 步：**强制意愿 + 目标车道钩子 + 加速车道逃逸 + 意愿（LC2013 增益累积器）**。
+    ///
+    /// 返回 `None` 表示本车本步的换道决策到此结束——对应拆分前函数体里的三处 `continue`：
+    /// 目标车道钩子报「已到位」、无换道意愿、或位置尚未越过 `LC_TRAVEL_START_CHANGE`。
+    ///
+    /// 计数器归属（本步）：`lc_line_bound_hit` / `lc_will_left` / `lc_will_right` / `lc_esc_will`。
+    fn lc_forced_intent(&mut self, ctx: &LcStepCtx<'_>, dt: f64, stats_delta: &mut SimStats) -> Option<LcIntent> {
+        let LcStepCtx { id, v, road, cur_lane, lane_num, next_edge, index } = *ctx;
+
+        // --- 强制换出条件 ---
+        let mut mandatory = false;
+        if cur_lane.acceleration {
+            mandatory = true;
+        } else if let Some(ne) = next_edge {
+            if !self.lane_reaches(v.edge, v.lane, ne) {
+                mandatory = true;
+            }
+        }
+
+        let left_id = v.lane - 1;
+        let right_id = v.lane + 1;
+        // 方向可用性只由 S3 一处判定，**一次求值同时给出两套判定**（TD-11）：
+        // `solid_*` 是「只看实线」的基线，`*_ok` 是接上路段长度上界后的最终结论。
+        // 位置边界只在 `LS_LC_LINE_BOUND=1` 时接上（开关关时传 `None`，整条判定不参与）。
+        let allow = lane_change_allowance(
+            v.lane,
+            lane_num,
+            cur_lane,
+            v.pos,
+            self.lc_line_bound.then_some(road.length),
+        );
+        // 命中量**只在这里记**一次（礼让减速与安全目标探测处不计数）。
+        // 口径：位置边界否决了**至少一个原本被实线判定放行**的方向才记一次
+        // ——该条件已由 `blocked_by_road_bound` 承载，此处不重算。
+        if allow.blocked_by_road_bound {
+            stats_delta.lc_line_bound_hit += 1;
+        }
+        let left_ok = allow.left_ok;
+        let right_ok = allow.right_ok;
+
+        // --- 目标车道钩子（`setSingleVehicleTargetLane` 写的 `final_target_lane`）---
+        //
+        // 源码依据 `LC2013ModelImpl.isWillingToChangeLane:156-164`（本步结论的唯一实现点是
+        // 纯函数 `classify_forced_lc`）：有目标且未到位 ⇒ 点亮强制意愿；已到位 ⇒ 本步
+        // `willing = false` 并**提前 return**（绕过全部战略换道），即该车此后失去自然换道意愿。
+        //
+        // **R5 守卫（`lane_changes` 验收余量 0.013%）**：只有 `is_some()` 才进入任何新分支，
+        // 无目标的车一个字段都不多写、一条判定都不多走 ⇒ 默认路径与钩子加入前逐位一致
+        // （由 G1 轨迹 hash 仲裁 + `no_final_target_leaves_mandatory_decision_untouched` 单测背书）。
+        let forced = classify_forced_lc(v.final_target_lane, v.lane, left_ok, right_ok);
+        match forced {
+            Some(ForcedLc::Arrived) => {
+                // 原版该分支只 `setWillingToChangeLane(false)` 后 return：本步不做任何换道决策
+                if let Some(veh) = self.vehicles.get_mut(id) {
+                    veh.willing = false;
+                }
+                return None;
+            }
+            Some(_) => mandatory = true,
+            None => {}
+        }
+
+        // --- 逃离被占用加速车道（源码 `getTargetLane:564-574` / `isWillingToChangeLane:187-191`）---
+        // 相邻车道是加速车道且有车 → 无条件想换到该加速车道的另一侧，**不做安全判定**。
+        //
+        // **规则位置**：源码里这条分支位于「受阻/加速车道」（→ 本实现的 `mandatory`）之后，
+        // 故强制换道优先于逃逸。`(edge3, lane3)` 自身是加速车道（mandatory）、它右侧也没有
+        // 邻车道，因此不会走逃逸路径；本路网命中的是 `(edge3, lane2)`：右邻 lane3 是加速
+        // 车道且有车 → 目标 lane1。插错顺序会让 `(edge3, lane3)` 也走逃逸路径。
+        //
+        // 两侧「是加速车道且有车」的判定与判定顺序都委托纯函数 `accel_escape_side`
+        // （源码条件 `lane != null && lane.isAcceleration() && !getVehicleDtos().isEmpty()`，
+        // 确定性占用口径复用 `count_lane`）。
+        let escape_side: Option<i32> = if self.lc_accel_escape && !mandatory {
+            let occupied_accel =
+                |adj: i32| road.lane(adj).is_some_and(|l| l.acceleration) && self.count_lane(v.edge, adj, index) > 0;
+            accel_escape_side(occupied_accel(v.lane - 1), occupied_accel(v.lane + 1))
+        } else {
+            None
+        };
+
+        // --- 意愿（LC2013 增益累积器）---
+        let mut willing = mandatory;
+        let mut left_benefit = 0.0;
+        let mut right_benefit = 0.0;
+        if !mandatory {
+            let (mut ls, mut lsp) = (0.0, 0.0);
+            let (mut rs, mut rsp) = (0.0, 0.0);
+            let cur_speed_next = self.anticipate_speed(v, v.lane, index);
+            let road_len = road.length.max(1.0);
+            let cur_density = self.count_lane(v.edge, v.lane, index) as f64 / road_len;
+            if left_ok {
+                let left_speed_next = self.anticipate_speed(v, left_id, index);
+                let speed_benefit = (left_speed_next - cur_speed_next) / v.params.max_speed.max(1e-9);
+                let d = self.count_lane(v.edge, left_id, index) as f64 / road_len;
+                ls = speed_benefit;
+                lsp = (cur_density - d) / cur_density.max(0.2);
+            }
+            if right_ok {
+                let right_speed_next = self.anticipate_speed(v, right_id, index);
+                let speed_benefit = (right_speed_next - cur_speed_next) / v.params.max_speed.max(1e-9);
+                let d = self.count_lane(v.edge, right_id, index) as f64 / road_len;
+                rs = speed_benefit;
+                rsp = (cur_density - d) / cur_density.max(0.2);
+            }
+            let mut rng = self.rng ^ (v.pos.to_bits() ^ (v.lane as u64).wrapping_mul(0x9E37_79B9));
+            let r1 = lcg(&mut rng);
+            let r2 = lcg(&mut rng);
+            let r3 = lcg(&mut rng);
+            let r4 = lcg(&mut rng);
+            if let Some(veh) = self.vehicles.get_mut(id) {
+                veh.left_speed_gain += r1 * dt * ls;
+                veh.left_space_gain += r2 * dt * lsp;
+                veh.right_speed_gain += r3 * dt * rs;
+                veh.right_space_gain += r4 * dt * rsp;
+                left_benefit = veh.left_speed_gain + veh.left_space_gain;
+                right_benefit = veh.right_speed_gain + veh.right_space_gain;
+            }
+            if left_benefit > LC_CHANGE_LEFT_THRESHOLD || right_benefit > LC_CHANGE_RIGHT_THRESHOLD {
+                willing = true;
+            }
+            if left_benefit > LC_CHANGE_LEFT_THRESHOLD {
+                stats_delta.lc_will_left += 1;
+            }
+            if right_benefit > LC_CHANGE_RIGHT_THRESHOLD {
+                stats_delta.lc_will_right += 1;
+            }
+            // 源码 `isWillingToChangeLane:187-191`：相邻加速车道有车 → 无条件 willing
+            // （并置 `mandatory = false`，本处已在非强制分支内）。这条触发在源码里属于
+            // **意愿判定**而不属于目标车道选择，必须在这里复刻——否则逃逸规则永远不会被触发。
+            if escape_side.is_some() && !willing {
+                willing = true;
+                stats_delta.lc_esc_will += 1;
+            }
+        }
+        if let Some(veh) = self.vehicles.get_mut(id) {
+            veh.willing = willing;
+            veh.mandatory = mandatory;
+        }
+        if !willing {
+            return None;
+        }
+        if v.pos < LC_TRAVEL_START_CHANGE {
+            return None;
+        }
+
+        Some(LcIntent {
+            mandatory,
+            forced,
+            escape_side,
+            left_ok,
+            right_ok,
+            left_benefit,
+            right_benefit,
+            willing,
+        })
+    }
+
+    /// 换道决策第 2 步：**目标车道选择**（源码两段式的第一段：只回答「想去哪」）。
+    ///
+    /// 返回 `None` 表示本步无目标；`lc_no_target` 由调用方按原口径累加。
+    ///
+    /// 计数器归属（本步）：`lc_try_mand` / `lc_try_gain` / `lc_nt_mand` / `lc_nt_gain` /
+    /// `lc_nt_both_blocked` / `lc_nt_dir_not_allowed`。
+    fn lc_pick_target(&mut self, ctx: &LcStepCtx<'_>, intent: &LcIntent, stats_delta: &mut SimStats) -> Option<LcTarget> {
+        let LcStepCtx { v, index, .. } = *ctx;
+        let LcIntent { mandatory, forced, escape_side, left_ok, right_ok, left_benefit, right_benefit, .. } = *intent;
+
+        // --- 目标车道选择（源码两段式的第一段：只回答「想去哪」）---
+        // 拆分计数器与会话口径：`lc_try_*` 是「进入目标选择」的车辆步数，
+        // `lc_nt_*` 是其中返回「无目标」的车辆步数；`lc_no_target` 保持原口径
+        // （= 两类无目标之和），两者恒等由 `DEV_LOG` 的实测恒等式核对。
+        //
+        // **T-001c 记账纠正**：两条分支都**不在选目标层做安全过滤**——
+        // 源码 `getTargetLane` 返回车道后，由 `changeLane:87` 的闸门一票否决。
+        // 于是「候选不安全」不再被错记为「无目标」，而是落到下方安全性段的
+        // `lc_left_unsafe` / `lc_right_unsafe`。
+        // 逃逸规则选定的目标车道标记：下方执行闸门与发起处据此归因 `lc_esc_*`。
+        let mut from_escape = false;
+        let target: Option<i32> = if mandatory {
+            stats_delta.lc_try_mand += 1;
+            let picked = match forced {
+                // 钩子接管目标选择：`Target` 就是本步唯一候选（逐条邻车道）；
+                // `Blocked` = 目标方向不可用 ⇒ 本步无目标（**不得**回落到通用强制选道，
+                // 否则会朝反方向换道）。`None` = 该车没有目标车道字段 ⇒ 走既有逻辑。
+                Some(ForcedLc::Target(t)) => Some(t),
+                Some(ForcedLc::Blocked) => None,
+                _ => self.pick_mandatory_target(v, left_ok, right_ok, index),
+            };
+            if picked.is_none() {
+                // 选目标层已无安全过滤（T-001c），故 None 只剩「两侧方向都不可用」一种原因。
+                stats_delta.lc_nt_mand += 1;
+            }
+            picked
+        } else {
+            stats_delta.lc_try_gain += 1;
+            match escape_side {
+                // 源码 `getTargetLane:564-574`：逃逸分支位于「受阻/加速车道」之后、
+                // 增益比较之前。条件里只保留「逃往的那一侧方向可用」
+                // （源码 `isAllow*LaneChange && !is*LaneObstructed && isVehicleTypeAllowed* && is*LaneRight`；
+                // 本路网后三项恒真 → 退化为 S3 给出的方向可用性），**不做安全判定**。
+                Some(side) => {
+                    let dir_ok = if side < 0 { left_ok } else { right_ok };
+                    if dir_ok {
+                        from_escape = true;
+                        Some(v.lane + side)
+                    } else {
+                        // 与增益分支同样记账，保持公开恒等式 `lc_no_target == lc_nt_mand + lc_nt_gain`：
+                        // 「逃往的那一侧方向不可用」归 `DirNotAllowed`（本路网不可达，见 DEV_LOG）。
+                        stats_delta.lc_nt_gain += 1;
+                        stats_delta.lc_nt_dir_not_allowed += 1;
+                        None
+                    }
+                }
+                None => match self.pick_gain_target(v, left_ok, right_ok, left_benefit, right_benefit, index) {
+                    GainChoice::Side(offset) => Some(v.lane + offset),
+                    GainChoice::NoTarget(reason) => {
+                        stats_delta.lc_nt_gain += 1;
+                        match reason {
+                            GainNoTargetReason::BothBlocked => stats_delta.lc_nt_both_blocked += 1,
+                            GainNoTargetReason::DirNotAllowed => {
+                                stats_delta.lc_nt_dir_not_allowed += 1;
+                            }
+                        }
+                        None
+                    }
+                },
+            }
+        };
+        target.map(|target| LcTarget { target, from_escape })
+    }
+
+    /// 换道决策第 3 步：**安全闸门**（源码两段式的第二段：执行闸门一票否决）。
+    ///
+    /// 返回 `false` 表示本步不换道。计数器归属（本步）：`lc_left_unsafe` /
+    /// `lc_right_unsafe` / `lc_esc_unsafe`。
+    fn lc_safety_gate(&self, ctx: &LcStepCtx<'_>, picked: &LcTarget, stats_delta: &mut SimStats) -> bool {
+        let LcStepCtx { v, index, .. } = *ctx;
+        let target = picked.target;
+        let from_escape = picked.from_escape;
+
+        // --- 安全性（源码两段式的第二段：执行闸门一票否决）---
+        // `LC2013ModelImpl.changeLane:87` 拿到 `getTargetLane` 返回的车道后，才用
+        // `isSafeToChangeLane` 决定是否真的换。**这是唯一的安全判定点**：
+        // 强制分支也不再在 `pick_mandatory_target` 里预筛（T-001c），
+        // 于是「强制换道但目标车道间隙不够」计为不安全，而不是无目标。
+        if !self.is_safe_to_change(v, v.edge, target, index) {
+            if from_escape {
+                stats_delta.lc_esc_unsafe += 1;
+            }
+            if target < v.lane {
+                stats_delta.lc_left_unsafe += 1;
+            } else {
+                stats_delta.lc_right_unsafe += 1;
+            }
+            return false;
+        }
+        true
+    }
+
+    /// 换道决策第 4 步：**概率闸门 + 发起换道**。
+    ///
+    /// 计数器归属（本步）：`lc_start_left` / `lc_start_right` / `lc_esc_start` /
+    /// `lc_esc_prob_drop`。
+    fn lc_probability_gate(
+        &mut self,
+        ctx: &LcStepCtx<'_>,
+        intent: &LcIntent,
+        picked: &LcTarget,
+        stats_delta: &mut SimStats,
+    ) {
+        let LcStepCtx { id, v, road, index, .. } = *ctx;
+        let mandatory = intent.mandatory;
+        let target = picked.target;
+        let from_escape = picked.from_escape;
+
+        // --- 概率 ---
+        let prob = if mandatory {
+            1.0
+        } else if self.lc_prob_source {
+            self.lane_change_probability_source(v, road, target, index)
+        } else {
+            let gap_leader = self.leader_of(index, v).map(|(g, _, _)| g).unwrap_or(1000.0);
+            (0.5 * (gap_leader.max(0.0) / 20.0).min(1.0)).max(0.5)
+        };
+        let mut rng = self.rng ^ (v.pos.to_bits() >> 3);
+        if lcg(&mut rng) > prob {
+            // 概率闸门丢弃：逃逸来源的这一次尝试既没发起也没被安全否决，
+            // 单记进 `lc_esc_prob_drop`，让空转比的分母完整。
+            if from_escape {
+                stats_delta.lc_esc_prob_drop += 1;
+            }
+            return;
+        }
+        if let Some(veh) = self.vehicles.get_mut(id) {
+            veh.change = Some(LaneChange { target, exec_time: 0.0, offset: 0.0 });
+        }
+        if target < v.lane {
+            stats_delta.lc_start_left += 1;
+        } else {
+            stats_delta.lc_start_right += 1;
+        }
+        if from_escape {
+            stats_delta.lc_esc_start += 1;
+        }
     }
 
     /// 强制换道**想去哪**：方向可用的相邻车道里，委托纯函数 `pick_lane_candidate`
