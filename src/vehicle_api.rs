@@ -25,7 +25,7 @@ use crate::geom::{
     LaneBoundary,
 };
 use crate::network::Network;
-use crate::sim::{Landing, Simulator, Vehicle, VehicleParams};
+use crate::sim::{Landing, RouteEdge, Simulator, Vehicle, VehicleParams};
 
 /// 22 个车辆属性的键名，**名称照抄**原版（共识 §1.4 / research §2.11 的 switch case 全集）。
 ///
@@ -143,14 +143,21 @@ fn num(x: f64) -> Value {
 ///
 /// 第 1 级不能省：跨到「计划里没有 key 的边」时 `route` 仍带着自然续行（车辆照常继续行驶），
 /// 此时只有字段能表达实测的 `-1`。
+///
+/// 三态映射（`RouteEdge`，TD-27）：`Planned(e)` ⇒ `e`；`Exhausted` ⇒ `-1`（协议出口，与旧口径
+/// `Some(-1)` 逐值相同）；`Unset` ⇒ 继续第 2/3 级。注意 `Planned(-1)` 与 `Exhausted` 在这里
+/// **都输出 `-1`**——枚举的区分只服务状态层可读性，不改协议数值。
 fn route_edge_id(v: &Vehicle) -> i32 {
-    if let Some(t) = v.route_edge {
-        return t;
+    match v.route_edge {
+        RouteEdge::Planned(e) => e,
+        RouteEdge::Exhausted => -1,
+        RouteEdge::Unset => v
+            .route_map
+            .get(&v.edge)
+            .copied()
+            .or_else(|| v.route.last().copied())
+            .unwrap_or(-1),
     }
-    if let Some(t) = v.route_map.get(&v.edge) {
-        return *t;
-    }
-    v.route.last().copied().unwrap_or(-1)
 }
 
 /// `nextEdgeId` 属性（原版 `getNextEdgeId`）：下一跳，无则 `-1`。
@@ -1280,7 +1287,7 @@ mod tests {
             inject_next_speed: None,
             final_target_lane: None,
             route_map: BTreeMap::new(),
-            route_edge: None,
+            route_edge: RouteEdge::Unset,
             frozen: false,
         };
         sim.vehicles.insert(id.to_string(), v.clone());
@@ -2100,6 +2107,42 @@ mod tests {
         assert_eq!(sim.vehicles["v"].route_map, BTreeMap::from([(9, 4)]), "边号照抄进表");
         assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "未命中当前边 ⇒ 路径不变");
         assert_eq!(attr_i(&sim, "v", "routeEdgeId"), 4, "未命中 ⇒ 仍是行程终点边");
+    }
+
+    /// Falsify（T-709 ①）：`route_map` **有**当前边的 key 但目标边不存在（`"1 9"`）。
+    ///
+    /// 这是 `Planned(不存在的边)` 分支的协议面锚：原版不校验边存在性，字段照抄表值，
+    /// `routeEdgeId` **原样输出 9**（不是 −1、也不是回落到自然终点边 4）。与上一条 Falsify
+    /// 的区别是本条 **key 命中当前边**（`"9 4"` 是 key 不命中），走的是 `refresh_route` 的写字段
+    /// 分支，因此必须观察「字段值被计划污染后协议如何出口」。`route` 不展开（目标不可达），
+    /// 车照常沿自然链行驶 —— 计划不能让车提前消失。
+    #[test]
+    fn route_hit_with_unknown_target_echoes_the_planned_edge() {
+        let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
+        put_vehicle(&mut sim, "v", 1, 1, 10.0);
+        assert_eq!(
+            dispatch("setSingleVehicleRoute",
+                     &serde_json::json!({"vehicleId": "v", "route": "1 9"}), &mut sim).expect("认领"),
+            "设置车辆路径成功");
+        assert_eq!(sim.vehicles["v"].route_edge, RouteEdge::Planned(9), "字段 = 表里的目标边 9");
+        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "目标不可达 ⇒ 路径保持自然链");
+        assert_eq!(attr_i(&sim, "v", "routeEdgeId"), 9, "协议原样输出该边号（不校验存在性）");
+        assert_eq!(attr_i(&sim, "v", "nextEdgeId"), 2, "nextEdgeId 不受不可达计划影响");
+
+        // 跨到 edge2：`route_map` 里没有 edge2 这条 ⇒ 计划耗尽（旧口径 Some(−1)）
+        for _ in 0..400 {
+            sim.step();
+            let Some(cur) = sim.vehicles.get("v") else { break };
+            if cur.edge == 2 {
+                break;
+            }
+        }
+        assert_eq!(
+            sim.vehicles["v"].route_edge,
+            RouteEdge::Exhausted,
+            "边 2 无 key ⇒ 计划耗尽，不是 Planned(9) 延续"
+        );
+        assert_eq!(attr_i(&sim, "v", "routeEdgeId"), -1, "耗尽 ⇒ 协议出口 −1");
     }
 
     /// 验收 2：**提前登记语义** —— 计划 `"3 4"` 在 edge1 上不生效（`route` 不变），
