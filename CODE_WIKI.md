@@ -177,8 +177,12 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 
 ## 3. 关键实现约束（踩过的坑）
 
-1. **响应必须「内容 + 换行」一次 `write_all`**。分两次写会与客户端裸
-   `recv(MAX_BYTE=1024)` 竞争，客户端读到无换行的半条响应，后续请求全部错位。
+1. **响应必须「内容 + 换行」一次 `write_all`，且封帧时把内容里的裸 `\r`/`\n` 换成空格**。
+   分两次写会与客户端裸 `recv(MAX_BYTE=1024)` 竞争，客户端读到无换行的半条响应，后续请求全部错位。
+   消毒的必要性：失败串会**原样回显**客户端给的 id，而客户端可以发含换行的 id
+   （`removeVehicle{vehicleId:"a\nb"}`）⇒ 不消毒就会在响应中间插进一个裸换行，客户端的逐行读
+   直接错位（修复前后对照与两条不变量测试见 `src/server.rs` 的封帧测试）。放在**写帧层一处**覆盖全部
+   handler，不必每个命令各自消毒；`serde_json` 已把 JSON 里的换行转义成 `\\n` 两个字符，不受影响。
 2. **`getSimulationTime` 返回 `time + timeStep`**（4 位小数），`start` 后为 `0`；
    用「已推进步数 × dt」精确计算，避免两段浮点累加产生 0.1 级漂移。
 3. **BSM 的 `nextSequence` 必须等于最后一条 `messages.sequence`**且序号连续；
@@ -518,7 +522,7 @@ sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
 
 ```powershell
 cargo build --release                 # 必须干净（无 error）
-cargo test --release                  # 117/117 通过
+cargo test --release                  # 121/121 通过
 ```
 
 ### 机械标记：测试清单
@@ -651,21 +655,22 @@ cargo test --release                  # 117/117 通过
 共 **121** 个测试，分布在 `src/geom.rs`, `src/network.rs`, `src/server.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
-现有 29 个测试全部是**纯函数**测试，无一构造仿真状态：`network.rs` 3 个（base64 解包解析 +
-位置边界 `pos_within_road` 的闭区间四点与 `NaN` 各 1 个），`sim.rs` 26 个——几何/解析 3 个、
-换道增益分支的目标分类器 `classify_gain_target` 5 个（输入布尔量/增益 → 期望的侧向或
-「无目标原因」枚举）、相邻车道候选选择器 `pick_lane_candidate` 5 个（候选的「能否直达」/
+**M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
+`network.rs` 3 个（base64 解包解析 + 位置边界 `pos_within_road` 的闭区间四点与 `NaN` 各 1 个），
+`sim.rs` 26 个——几何/解析 3 个、换道增益分支的目标分类器 `classify_gain_target` 5 个（输入布尔量/增益 →
+期望的侧向或「无目标原因」枚举）、相邻车道候选选择器 `pick_lane_candidate` 5 个（候选的「能否直达」/
 车辆数 + 次级比较键 → 期望的车道号）、左右方向允许判定 `lane_change_allowance` 9 个
 （邻车道存在 / 实线区间 / 前视窗口 / 可选路段长度上界；后 2 个锁的是 `Some(..)` 分支语义，
 `LS_LC_LINE_BOUND=1` 打开时才由调用点传上界）、逃逸方向谓词 `accel_escape_side` 4 个
 （只吃「左/右邻是有车的加速车道」两个布尔量 → 逃往哪一侧；1 个锁「两侧都占时左邻优先」）。
-**物理内核（跟驰/zipper/需求/换道执行）仍无单元测试**——它依赖车道占用索引与步骤时序，
-无法在不构造仿真的前提下断言，其正确性靠「默认构建逐字节可复现 + 两侧轨迹对拍」保障，
+**现状以上方机械标记为准**（按文件分布、含 M1 新增的构造仿真状态用例）；
+仍未覆盖的是**跟驰/zipper/需求/换道执行的数值口径**——它们依赖车道占用索引与步骤时序，
+无法在不构造仿真的前提下断言，正确性靠「默认构建逐字节可复现 + 两侧轨迹对拍」保障，
 见 PROJECT_REFERENCE「验收基线」。补测试的候选方向登记在 `TECH_DEBT.md` TD-03。
 
 ### M1 新增测试的组织与 fixture 手册（改这些测试前必读）
 
-M1 把 29 → **117** 个测试，新增的 88 个分三类：
+M1 把 29 → **121** 个测试（净增 **92**：八票内 +83、波末审核 +3、T-110 回派 +2、期末修复 +4）分三类：
 `src/geom.rs`（纯几何/格式化，表驱动 + 退化输入）、`src/vehicle_api.rs`（23 条命令的响应串 + 状态回读，
 走 `dispatch` 这一个 seam）、`src/sim.rs`（新字段生命周期：受控一步、冻结、`route_map`/`route_edge`、
 `reset()` 完整性、统计累加）。

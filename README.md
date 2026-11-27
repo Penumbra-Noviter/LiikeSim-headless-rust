@@ -10,7 +10,8 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 
 - **验收 5/8**（8 项硬指标见 `PROJECT_REFERENCE.md` §2）。落在带外的 3 项是
   `rsu_mean_halting`（0.037 vs 目标 0.10–0.13）、`mean_vehicle_count`（44.0 vs 48.7 ± 3）
-  与端到端 `mean_reward`（−2.677 vs [−2.5, −1.5]；后者在原版分布内）。
+  与端到端 `mean_reward`（−2.6912 vs [−2.5, −1.5]；前者在原版分布内）。
+  数值唯一权威处：`PROJECT_REFERENCE.md` §2.2。
 - 默认构建**确定性**（sd = 0），基线轨迹 `runs/r5/final.csv`（SHA256 `FE8A93B2…DD58E19`）。
 - 主线未解问题：**换道瓶颈在合流走廊的间隙/安全判定，不在目标车道选择**——
   早前记的「98.5% 卡在目标选择」是计数器归属错误造成的度量谎言（详见 `DEV_LOG.md`
@@ -21,7 +22,7 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 ```powershell
 # 1) 编译 + 测试
 cargo build --release
-cargo test --release          # 29/29
+cargo test --release          # 必须全绿（数量以 CODE_WIKI.md §9 为准）
 
 # 2) 启动 socket 服务（对应原版 startup - socket.bat）
 .\target\release\liikesim-rs.exe serve `
@@ -74,7 +75,9 @@ cd tools; python r5_accept.py ..\runs\smoke.csv:smoke
 ## 目录
 
 ```text
-src/          network.rs 路网解析 / sim.rs 仿真内核 / server.rs socket 层 / main.rs CLI
+src/          network.rs 路网解析 / geom.rs 纯几何（反解·边界垂距·前推点）/
+              sim.rs 仿真内核 / vehicle_api.rs 车辆实体族 23 条命令装配 + 22 属性 /
+              server.rs socket 层 / main.rs CLI
 src/bin/      parse_diag 解析诊断 / sim_diag 车辆数曲线 / traj_diag 轨迹导出
 tools/        诊断与两侧对照工具（全表见 CODE_WIKI.md §7）
 scripts/      doc_sync.py 文档机械校验
