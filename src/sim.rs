@@ -1566,7 +1566,7 @@ impl Simulator {
     /// 「最少跳 + 同层边号最小」是项目 sd=0 方向的既有取舍（工单 §4 #1 已登记为偏差）。
     ///
     /// 边号**存在性不校验**：连接器表写什么就走什么（原版同，`"9 4"` 也成功）。
-    pub fn route_between(&self, from: i32, to: i32) -> Option<Vec<i32>> {
+    fn route_between(&self, from: i32, to: i32) -> Option<Vec<i32>> {
         if from == to {
             return Some(Vec::new());
         }
@@ -3261,12 +3261,13 @@ impl Simulator {
     }
 
     /// 写按车型共享的速度上限（`setSingleVehicleMaxSpeed` / `setMultipleVehiclesMaxSpeed`
-    /// 的**唯一写入口**，对应原版 `VehicleType.setMaxSpeed`）。返回旧值。
+    /// 的**唯一写入口**，对应原版 `VehicleType.setMaxSpeed`）。**不返回旧值**：生产两处调用
+    /// 均丢弃返回值（TD-25），需要旧值时用 [`Self::type_max_speed`] 先读。
     ///
     /// 副作用与原版一致：该车型**所有**车一起变；下一次 VSL「出区 clear」会用
     /// `type_base_max_speed` 覆盖回 XML 原值。只做表读写，不改动力学路径。
-    pub fn set_type_max_speed(&mut self, type_id: i32, v: f64) -> Option<f64> {
-        self.type_max_speed.insert(type_id, v)
+    pub fn set_type_max_speed(&mut self, type_id: i32, v: f64) {
+        self.type_max_speed.insert(type_id, v);
     }
 
     /// 调试：待补发队列长度（入口受阻积压量）
