@@ -31,7 +31,7 @@ use crate::sim::{Landing, Simulator, Vehicle, VehicleParams};
 ///
 /// 顺序即装配时逐键判定的顺序；输出 map 用 `BTreeMap`（serde_json 默认）⇒ 键序字母序，
 /// 与收敛前 `getAllVehiclesInfo` 的键序一致。
-pub const VEHICLE_ATTRS: [&str; 22] = [
+const VEHICLE_ATTRS: [&str; 22] = [
     "speed",
     "lastSpeed",
     "acceleration",
@@ -849,16 +849,19 @@ fn add_precheck(sim: &Simulator, id: &str, type_id: i32) -> Option<String> {
     None
 }
 
-/// `addVehicle` / `addVehicleXY` 共用的**落位后内核**：车型校验 → 写入活动表。
+/// `addVehicle` / `addVehicleXY` 共用的**落位后内核**：写入活动表。
 ///
 /// 定序由调用方逐级把关（两条命令都是 **车型 → 重复 id → 边/车道（或坐标反解）**，
 /// 见共识 §1.3 #19 与工单验收 2，前两级由 [`add_precheck`] 统一实现）；本函数只复算
 /// 车型参数并写入，避免两个入口各写一份构造逻辑。
+///
+/// **车型已由 `add_precheck` 校验过**，故此处 `.expect(...)` 是不可达断言而非校验：
+/// 「未识别车辆类型：{type_id}」这条错误串**只在 `add_precheck` 一处产出**
+/// （TD-26：两处同义判断日后易漂移，删重复保留单点）。
 fn add_vehicle_core(sim: &mut Simulator, id: &str, type_id: i32, landing: Landing) -> String {
-    const PREFIX: &str = "添加车辆失败：";
-    let Some(vt) = sim.vehicle_type(type_id) else {
-        return format!("{PREFIX}未识别车辆类型：{type_id}");
-    };
+    let vt = sim
+        .vehicle_type(type_id)
+        .expect("add_precheck 已校验车型存在，内核不可达");
     let params = VehicleParams::from_type(&vt);
     sim.insert_external_vehicle(id, &params, landing);
     "添加车辆成功".to_string()
@@ -1017,7 +1020,7 @@ fn remove_vehicle(params: &Value, sim: &mut Simulator) -> String {
 /// 4 个统计属性名（`VehicleValueRetrieval.getAllVehiclesStatistics` 的 switch case 全集）。
 ///
 /// 顺序即装配顺序；键序不影响 JSON 输出（`serde_json::Map` 默认按字母序）。
-pub const VEHICLE_STAT_ATTRS: [&str; 4] = [
+const VEHICLE_STAT_ATTRS: [&str; 4] = [
     "edgeTravelTime",
     "edgeEntranceTime",
     "edgeAverageSpeed",
@@ -1354,12 +1357,16 @@ mod tests {
         let base = attrs(&sim, &a, &["maxSpeed"])["maxSpeed"].as_f64().expect("数字");
         assert!((base - 33.33).abs() < 1e-9, "默认 = XML maxSpeed，实际 {base}");
         // 共享写入（T-104 的唯一写入口）：同型两辆车一起变
-        assert_eq!(sim.set_type_max_speed(3, 5.0), Some(base));
+        // TD-25：`set_type_max_speed` 不再返回旧值，写前写后各读一次表来锁定语义
+        assert_eq!(sim.type_max_speed(3), Some(base), "写前表值 = XML maxSpeed");
+        sim.set_type_max_speed(3, 5.0);
+        assert_eq!(sim.type_max_speed(3), Some(5.0), "写后表值 = 新值");
         for v in [&a, &b] {
             assert_eq!(attrs(&sim, v, &["maxSpeed"])["maxSpeed"], Value::from(5.0));
         }
         // 复原
         sim.set_type_max_speed(3, base);
+        assert_eq!(sim.type_max_speed(3), Some(base), "复原后表值 = XML maxSpeed");
         assert_eq!(attrs(&sim, &a, &["maxSpeed"])["maxSpeed"], Value::from(base));
     }
 
