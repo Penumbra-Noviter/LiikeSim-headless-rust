@@ -453,10 +453,13 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 > python tools/m1_parity_diff.py --orig runs/orig_cmds --ours-dir runs/ours_cmds
 > ```
 >
-> 注意 `runs/ours_cmds/` 是**某次采集的快照**：源码修复后若未重新采集，diff 仍会报修复前的不一致项
-> （M1 收尾实测即如此：`addVehicle.unstep.acceleration` 两条是 T-110-fix 已修但快照未刷新，
-> 另两条 `getArrivedVehicleIdList.first_step_*` 是已登记已知差异）。**要看最新代码的平价，
-> 去掉 `--ours-dir` 让它自己起服务采集**。
+> 注意 `runs/ours_cmds/` 是**某次采集的快照**：源码改动后若未重新采集，diff 仍会报改动前的不一致项。
+> **要看最新代码的平价，去掉 `--ours-dir` 让它自己起服务采集**（`python tools/m1_parity_diff.py --orig runs/orig_cmds`）。
+>
+> 两份快照的时点：`ours_cmds` 采于 `acceleration` 读取侧现算修复之后，故当前离线跑的结果是
+> **退出码 0 / 不一致 0**（177 检查项：一致 158 / 容差内 2 / 预期不一致 5 / 参考 10 / 原版未确认 2）。
+> 「预期不一致」白名单在 `m1_parity_diff.py` 的 `EXPECTED_DIFF_OVERRIDES`（目前仅 TD-16 的两项），
+> 新增条目必须同时在 `PROJECT_REFERENCE.md` §4 或 `TECH_DEBT.md` 登记，不得用它给未定论差异放行。
 
 > 两条工具都依赖原版 jar 的**起停规程**（第一次 `start` 必失败、换道 NPE 会重置整场景、
 > 两个调用会断连接）——规程见 `AGENTS.md` §6，别在别处另抄一份。
