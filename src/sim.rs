@@ -2207,9 +2207,25 @@ impl Simulator {
             if v.change.is_some() {
                 stats_delta.dual_occupy += 1;
             }
-            // 冻结车（原版 `moved`）：不参与速度计算、不再位移，但仍在车道表里当静止障碍。
-            // 无 `next_speed` 条目 ⇒ 下面的位移循环直接跳过它（位置/速度都保持不变）。
+            // 冻结车（原版 `moved`）：**不参与**速度计算/换道/合流，也不再位移——但**接受写入**：
+            // 原版 `VehicleFollower.mainVehicleFollower` 的落地段（`lastSpeed = speed;
+            // acceleration = (nextSpeed − lastSpeed)/dt; speed = nextSpeed`）对**所有** active 车
+            // 执行，moved 车跳过的只有「算 nextSpeed」与「推进位移」两件事。
+            // 在线实测（`.scratch/td-burndown/evidence/T-719-probe.md` §1/§4/§6，原始响应）：
+            //   moved + setSingleVehicleSpeed(5.0) ⇒ step1 speed=5.0、acceleration=(5−30)/0.1=−250.0、
+            //   **position 一字不动**；其后无新写入时 speed 黏在 5.0、acceleration 恒 0.0；
+            //   不写任何值时 speed/lastSpeed 保持、acceleration 恒 0.0（`lastSpeed` 每步被刷成 speed）。
+            // `nextSpeed` 黏在最后一次写入值（从未写过 ⇒ 黏住冻结前的速度），故无注入时等价于
+            // 「速度保持、acceleration 归零」。默认构建无冻结车（只有 `moveSingleVehicle` 会置位）
+            // ⇒ 本分支不进入（G1 逐字节护栏）。
             if v.frozen {
+                let next = v.inject_next_speed.map_or(v.speed, |s| s.max(0.0));
+                if let Some(veh) = self.vehicles.get_mut(id) {
+                    veh.last_speed = veh.speed;
+                    veh.speed = next;
+                    veh.accel = (next - veh.last_speed) / self.dt;
+                    veh.inject_next_speed = None;
+                }
                 continue;
             }
             // 受控一步（`setSingleVehicleSpeed` / `setSingleVehicleAcceleration`）：
@@ -4453,6 +4469,62 @@ mod tests {
         assert_eq!(v.pos, pos0, "冻结车不得位移");
         assert_eq!(v.speed, speed0, "冻结车不参与速度计算");
         assert!(v.frozen, "frozen 永不复位");
+    }
+
+    /// T-719（TD-22 重开）：冻结车**接受注入速度**（原版在线实测），但位置不动。
+    ///
+    /// 期望值来自 `.scratch/td-burndown/evidence/T-719-probe.md` §1/§4 的原始响应：
+    /// 冻结车跳过的是「算下一步速度」与「推进位移」，`lastSpeed/speed/acceleration`
+    /// 落地段照跑 ⇒ 注入值生效、`acceleration = (注入值 − 原速度)/dt`、`pos` 不变；
+    /// 无新注入时速度黏住、`last_speed` 每步刷成 `speed`、`acceleration` 归零（§6）。
+    #[test]
+    fn frozen_vehicle_applies_injected_speed_without_moving() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        let (pos0, speed0) = {
+            let v = &sim.vehicles[&id];
+            (v.pos, v.speed)
+        };
+        {
+            let v = sim.vehicles.get_mut(&id).expect("车在路网");
+            v.frozen = true;
+            v.inject_next_speed = Some(3.0);
+        }
+        sim.step();
+        let v = &sim.vehicles[&id];
+        assert_eq!(v.speed, 3.0, "注入速度生效");
+        assert_eq!(v.last_speed, speed0, "`last_speed` = 注入前的速度");
+        assert!((v.accel - (3.0 - speed0) / 0.1).abs() < 1e-9, "accel = (3 − speed0)/dt，实际 {}", v.accel);
+        assert_eq!(v.pos, pos0, "冻结车不得位移");
+        assert_eq!(v.inject_next_speed, None, "注入消费后清空");
+
+        // 无新注入：速度黏住、lastSpeed 刷成 speed、accel 归零（探针 §6 的形态）
+        for _ in 0..4 {
+            sim.step();
+            let v = &sim.vehicles[&id];
+            assert_eq!(v.speed, 3.0, "速度保持（不衰减不加速）");
+            assert_eq!(v.last_speed, 3.0, "lastSpeed 每步刷成当前速度");
+            assert_eq!(v.accel, 0.0, "acceleration 恒 0");
+            assert_eq!(v.pos, pos0, "仍不位移");
+        }
+        assert!(sim.vehicles[&id].frozen, "frozen 永不复位");
+    }
+
+    /// T-719 反泄漏护栏：**未冻结**的自然车收到同一注入时，速度与位移**都**照旧生效。
+    ///
+    /// 冻结分支的改动只能影响 `frozen == true` 的车；默认构建（无 `moveSingleVehicle`）
+    /// 一辆冻结车都没有，本断言是「G1 逐字节不变」之外的行为级守卫。
+    #[test]
+    fn unfrozen_vehicle_with_injection_still_moves() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+        let pos0 = sim.vehicles[&id].pos;
+        sim.vehicles.get_mut(&id).expect("车在路网").inject_next_speed = Some(3.0);
+        sim.step();
+        let v = &sim.vehicles[&id];
+        assert_eq!(v.speed, 3.0, "受控一步：速度 = 注入值");
+        assert!((v.pos - (pos0 + 3.0 * sim.dt)).abs() < 1e-9,
+                "未冻结车按注入速度位移，实际 Δpos = {}", v.pos - pos0);
     }
 
     /// Falsify ③：**每车每步只记一次**——路网无出口时，所有边的 `speed_n` 之和必须
