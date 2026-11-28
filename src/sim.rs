@@ -934,8 +934,11 @@ struct LaneCandidate {
     lane: i32,
     /// 该车道能否直达下一路段（`LC2013ModelImpl.isRightLane` 的退化形态）
     reaches_next: bool,
-    /// 该车道当前车辆数（`LaneInfo` 口径，含换道执行期的双占位）
-    vehicle_count: usize,
+    /// 该车道当前车辆数（`LaneInfo` 口径，含换道执行期的双占位）。
+    ///
+    /// `None` = **占用数未知/未计算**，不是 0 辆。只有 `LaneTieBreak::FewerVehicles`
+    /// 读它，`FirstSeen` 分支的候选集一律 `None`（TD-12 用类型消除「假值 0 占位」）。
+    vehicle_count: Option<usize>,
 }
 
 /// 候选优先级相同时的次级比较键。
@@ -962,12 +965,37 @@ fn pick_lane_candidate(candidates: &[LaneCandidate], tie_break: LaneTieBreak) ->
     let key = |c: &LaneCandidate| {
         let priority = u8::from(!c.reaches_next);
         let secondary = match tie_break {
-            LaneTieBreak::FewerVehicles => c.vehicle_count,
+            // 占用未知（`None`）按「最多」处理：未知不得因「看起来少」而胜出。
+            LaneTieBreak::FewerVehicles => c.vehicle_count.unwrap_or(usize::MAX),
             LaneTieBreak::FirstSeen => 0,
         };
         (priority, secondary)
     };
     candidates.iter().min_by_key(|c| key(c)).map(|c| c.lane)
+}
+
+/// `LaneTieBreak::FirstSeen` 语义的候选集构造（`preferred_change_lane` 的唯一构造点）。
+///
+/// 该分支不比较车辆数，故占用数在类型上标注为未知（`None`）。`reaches_next` 由调用方
+/// 以闭包给出——它需要路网状态，而判定逻辑留在 `pick_lane_candidate`，本函数只摆放候选。
+fn first_seen_candidates(
+    lane: i32,
+    left_ok: bool,
+    right_ok: bool,
+    mut reaches_next: impl FnMut(i32) -> bool,
+) -> Vec<LaneCandidate> {
+    let mut candidates: Vec<LaneCandidate> = Vec::new();
+    for (cand, allowed) in [(lane - 1, left_ok), (lane + 1, right_ok)] {
+        if !allowed {
+            continue;
+        }
+        candidates.push(LaneCandidate {
+            lane: cand,
+            reaches_next: reaches_next(cand),
+            vehicle_count: None,
+        });
+    }
+    candidates
 }
 
 // ---- 左右方向允许判定（S3：`left_ok` / `right_ok` 的唯一实现点）---------------
@@ -1903,18 +1931,9 @@ impl Simulator {
         // 方向可用性只由 S3 一处判定；位置边界只在 `LS_LC_LINE_BOUND=1` 时传入路段长度
         let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, self.lc_line_bound.then_some(road.length));
         let next_edge = v.route.first().copied();
-        let mut candidates: Vec<LaneCandidate> = Vec::new();
-        for (cand, allowed) in [(v.lane - 1, allow.left_ok), (v.lane + 1, allow.right_ok)] {
-            if !allowed {
-                continue;
-            }
-            candidates.push(LaneCandidate {
-                lane: cand,
-                reaches_next: next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true),
-                // `FirstSeen` 不读车辆数：此处没有车道索引，填 0 只占位
-                vehicle_count: 0,
-            });
-        }
+        let candidates = first_seen_candidates(v.lane, allow.left_ok, allow.right_ok, |cand| {
+            next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true)
+        });
         pick_lane_candidate(&candidates, LaneTieBreak::FirstSeen)
     }
 
@@ -3187,7 +3206,7 @@ impl Simulator {
             cands.push(LaneCandidate {
                 lane: cand,
                 reaches_next: next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true),
-                vehicle_count: self.count_lane(v.edge, cand, index),
+                vehicle_count: Some(self.count_lane(v.edge, cand, index)),
             });
         }
         pick_lane_candidate(&cands, LaneTieBreak::FewerVehicles)
@@ -3800,8 +3819,8 @@ mod tests {
         // lane 3 能直达但 9 辆；lane 2 不能直达但 1 辆。
         let picked = pick_lane_candidate(
             &[
-                LaneCandidate { lane: 2, reaches_next: false, vehicle_count: 1 },
-                LaneCandidate { lane: 3, reaches_next: true, vehicle_count: 9 },
+                LaneCandidate { lane: 2, reaches_next: false, vehicle_count: Some(1) },
+                LaneCandidate { lane: 3, reaches_next: true, vehicle_count: Some(9) },
             ],
             LaneTieBreak::FewerVehicles,
         );
@@ -3813,8 +3832,8 @@ mod tests {
     fn pick_lane_candidate_picks_fewer_vehicles_when_priority_ties() {
         let picked = pick_lane_candidate(
             &[
-                LaneCandidate { lane: 1, reaches_next: false, vehicle_count: 7 },
-                LaneCandidate { lane: 2, reaches_next: false, vehicle_count: 2 },
+                LaneCandidate { lane: 1, reaches_next: false, vehicle_count: Some(7) },
+                LaneCandidate { lane: 2, reaches_next: false, vehicle_count: Some(2) },
             ],
             LaneTieBreak::FewerVehicles,
         );
@@ -3826,8 +3845,8 @@ mod tests {
     #[test]
     fn pick_lane_candidate_keeps_first_seen_on_full_tie() {
         let candidates = [
-            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: 4 },
-            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: 4 },
+            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: Some(4) },
+            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: Some(4) },
         ];
         assert_eq!(pick_lane_candidate(&candidates, LaneTieBreak::FirstSeen), Some(2));
         assert_eq!(pick_lane_candidate(&candidates, LaneTieBreak::FewerVehicles), Some(2));
@@ -3838,8 +3857,8 @@ mod tests {
     #[test]
     fn pick_lane_candidate_tie_break_semantics_stay_distinct() {
         let candidates = [
-            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: 5 },
-            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: 1 },
+            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: Some(5) },
+            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: Some(1) },
         ];
         assert_eq!(pick_lane_candidate(&candidates, LaneTieBreak::FirstSeen), Some(2));
         assert_eq!(pick_lane_candidate(&candidates, LaneTieBreak::FewerVehicles), Some(3));
@@ -3850,6 +3869,75 @@ mod tests {
     fn pick_lane_candidate_returns_none_for_empty_candidates() {
         assert_eq!(pick_lane_candidate(&[], LaneTieBreak::FewerVehicles), None);
         assert_eq!(pick_lane_candidate(&[], LaneTieBreak::FirstSeen), None);
+    }
+
+    /// TD-12：`FirstSeen` 候选集的 `vehicle_count` 必须是 `None`（不是假值 0）。
+    ///
+    /// `FirstSeen` 语义根本不比较车辆数，故该分支的候选集在类型上标注「占用未知」。
+    /// 若这里退回 `Some(0)`，读代码的人又会看到「0 是真值还是占位」的歧义。
+    #[test]
+    fn first_seen_candidates_carry_no_vehicle_count() {
+        let cands = first_seen_candidates(2, true, true, |_| true);
+        assert_eq!(
+            cands.iter().map(|c| c.lane).collect::<Vec<_>>(),
+            vec![1, 3],
+            "左右两侧都可用时应按 [左邻, 右邻] 顺序给出候选"
+        );
+        assert!(
+            cands.iter().all(|c| c.vehicle_count.is_none()),
+            "FirstSeen 候选的占用数必须是 None（未知），实际 {:?}",
+            cands
+        );
+
+        // 失败路径：两侧都不可用 ⇒ 空候选集（不 panic，交由 `pick_lane_candidate` 返回 None）。
+        let blocked = first_seen_candidates(1, false, false, |_| true);
+        assert!(blocked.is_empty(), "两侧都不可用时不得构造候选，实际 {:?}", blocked);
+        assert_eq!(pick_lane_candidate(&blocked, LaneTieBreak::FirstSeen), None);
+    }
+
+    /// TD-12：`FewerVehicles` 分支遇到 `None` 时按「占用最多」处理，不因未知而胜出。
+    ///
+    /// 期望值出自 `FewerVehicles` 的语义定义（同优先级取车少者）：「未知」不能冒充「0 辆」
+    /// 骗走比较，只能排在所有已知占用之后；全都未知时退化到「先出现的候选」。
+    #[test]
+    fn fewer_vehicles_treats_unknown_count_as_most_crowded() {
+        // ① 混合：lane 2 已知 1 辆、lane 3 未知 ⇒ 已知 1 辆胜出。
+        let mixed = [
+            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: Some(1) },
+            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: None },
+        ];
+        assert_eq!(
+            pick_lane_candidate(&mixed, LaneTieBreak::FewerVehicles),
+            Some(2),
+            "未知占用不得优于已知 1 辆"
+        );
+
+        // ② 顺序反过来（未知在前）⇒ 结果不变：不是「先出现者胜」，而是已知占用者胜。
+        let unknown_first = [
+            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: None },
+            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: Some(1) },
+        ];
+        assert_eq!(
+            pick_lane_candidate(&unknown_first, LaneTieBreak::FewerVehicles),
+            Some(2),
+            "未知占用在前也不得胜出（说明比较真的用到了「最多」而非出现顺序）"
+        );
+
+        // ③ 全部未知 ⇒ 次级键全部相等，退化为「先出现的候选」，不 panic、不随机。
+        let all_unknown = [
+            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: None },
+            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: None },
+        ];
+        assert_eq!(
+            pick_lane_candidate(&all_unknown, LaneTieBreak::FewerVehicles),
+            Some(2),
+            "全部未知时应退化为先出现的候选（lane 2）"
+        );
+        assert_eq!(
+            pick_lane_candidate(&all_unknown, LaneTieBreak::FirstSeen),
+            Some(2),
+            "全部未知时两种语义都应给出同一个先出现的候选"
+        );
     }
 
     // ---------------- 左右方向允许判定（S3：left_ok / right_ok 的唯一实现点） ----------------
