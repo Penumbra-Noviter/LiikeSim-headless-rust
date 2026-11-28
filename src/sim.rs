@@ -2354,7 +2354,11 @@ impl Simulator {
                 }
             };
             // 前方道路将尽：看下一路段的车（findPredVehicle 的跨连接器前车）
-            if own_leader.is_none() && v.conn.is_none() {
+            //
+            // `LS_NO_LOOKAHEAD=1` 关闭这一段（实验对照开关）。未接线前该开关**零行为**
+            // （期末四轴 C1 实测：`=1` 与默认的 G1 哈希相同），已在此接上真实门控；
+            // 默认 `enable_lookahead = true` ⇒ 默认路径逐字节不变。
+            if self.enable_lookahead && own_leader.is_none() && v.conn.is_none() {
                 if let Some((to_edge, to_lane, conn_len)) = self.next_hop(v.edge, v.lane, &v.route) {
                     if let Some((gap, pred_speed, pred_decel)) =
                         self.lookahead_leader(&index, &v, &road, to_edge, to_lane, conn_len)
@@ -2662,6 +2666,15 @@ impl Simulator {
     /// （`pos = progress - len`），所以 `-pos` 是「距连接器末端还有多远」，
     /// 不是进度本身。`x_y` / `zipper_constraints` 里的 `-pos` 用的正是后者那个含义。
     fn conn_progress(pos: f64, len: f64) -> f64 {
+        // `f64::clamp` 的 std 前置条件是 `min <= max` 且两者均非 NaN，否则 **panic**。
+        // 畸形路网可给出 `len < 0` 或 `len = NaN`（`network.rs` 的 connector 分支只校验
+        // `from_edge > 0`，未校验 `length` 的符号/有限性）⇒ 直接 clamp 会让**整个服务进程**
+        // 退出 101（期末四轴 C2 实测：`length="-5"` 的连接器 + `addVehicleXY` + 一步 = panic）。
+        // 因此这里显式兜底：非法 `len` 视为「进度 0」——畸形输入不该能杀死服务。
+        // 默认路网（真网 26 个 length 均 ≥ 0）不触发该分支 ⇒ 默认轨迹逐字节不变。
+        if !len.is_finite() || len <= 0.0 {
+            return 0.0;
+        }
         (pos + len).clamp(0.0, len)
     }
 
@@ -2907,6 +2920,14 @@ impl Simulator {
     fn lane_change_decisions(&mut self, ids: &[String], index: &LaneIndex) -> SimStats {
         let dt = self.dt;
         let mut stats_delta = SimStats::default();
+        // `LS_NO_LC=1` 关闭整个换道模块（实验对照开关）。
+        //
+        // 未接线前该开关**零行为**（期末四轴 C1 实测：`=1` 与默认的 G1 哈希相同、
+        // `lc_start_left/right` 仍为 1493/488），已在此接上真实门控；
+        // 默认 `enable_lc = true` ⇒ 默认路径逐字节不变，全部 `lc_*` 计数器不变。
+        if !self.enable_lc {
+            return stats_delta;
+        }
         for id in ids {
             let Some(v) = self.vehicles.get(id).cloned() else { continue };
             if v.change.is_some() {
@@ -5653,6 +5674,64 @@ mod tests {
                 "{name}: 构造后必须已恢复为「未设」——残留值会污染并行的其他测试"
             );
         }
+
+        // ===== 行为断言（期末四轴 C1）=====
+        //
+        // 上面只验「字段接对了」。C1 实测证明：`enable_lc` / `enable_lookahead` 曾**零生产
+        // 读取点**（`=1` 跑出来的轨迹哈希与默认完全相同）—— 字段接对 ≠ 开关有行为。
+        //
+        // 这里**不经环境变量**构造：直接改 `pub` 字段，把窗口缩到零。
+        // 原因：`sim_with_env` 的「设置→构造→恢复」窗口虽小，但非 env 测试在窗口内构造
+        // `Simulator` 就会读到污染值（本测试首版即因此把 `no_final_target_*` 打红）。
+        // 「环境变量 → 字段」的映射已由上面的三态断言覆盖，本段只验「字段 → 行为」。
+        {
+            // 用**强制换道钩子**造一个必然发生的换道：设 `final_target_lane = Some(3)`，
+            // 车道 1 的车会走 `lc_forced_intent` → `lc_try_mand`，不依赖增益累积到阈值
+            // （增益路径需要长时车流才越过 `LC_CHANGE_*_THRESHOLD`，短跑会得到「无换道」
+            // 的假前提——本测试首版即栽在这里）。
+            let mut on = Simulator::new(three_lane_net(), 0.1);
+            put_car(&mut on, "v1", 1, 1, 100.0);
+            on.vehicles.get_mut("v1").expect("车在网").final_target_lane = Some(3);
+            for _ in 0..5 {
+                on.step();
+            }
+            assert!(
+                on.stats.lc_try_mand > 0,
+                "前提失败：强制换道钩子应触发 lc_try_mand，否则本断言不具证伪力"
+            );
+            // 关闭换道模块：同一构造，`lc_*` 全为 0 且车**不会**换道。
+            let mut off = Simulator::new(three_lane_net(), 0.1);
+            put_car(&mut off, "v1", 1, 1, 100.0);
+            off.vehicles.get_mut("v1").expect("车在网").final_target_lane = Some(3);
+            off.enable_lc = false;
+            for _ in 0..5 {
+                off.step();
+            }
+            assert_eq!(
+                off.stats.lc_will_left + off.stats.lc_will_right
+                    + off.stats.lc_try_mand + off.stats.lc_try_gain
+                    + off.stats.lc_start_left + off.stats.lc_start_right
+                    + off.stats.lc_no_target,
+                0,
+                "enable_lc=false ⇒ 换道模块整体停用，全部 lc_* 意愿/尝试/启动计数应为 0"
+            );
+            assert_eq!(off.vehicles["v1"].lane, 1, "enable_lc=false ⇒ 车不得换道（仍在 lane1）");
+            // 对照：默认那辆车确实动了（离开 lane1 或至少发起了换道）
+            assert!(
+                on.vehicles["v1"].lane != 1 || on.vehicles["v1"].change.is_some(),
+                "前提失败：默认路径的车应已发起/完成换道"
+            );
+            // 关闭跨连接器前视：`lookahead_lead` 归 0（用有车流的双车道网触发前视）。
+            let mut la_off = Simulator::new(straight_net(1, 300.0, 2, 60.0), 0.1);
+            la_off.enable_lookahead = false;
+            for _ in 0..600 {
+                la_off.step();
+            }
+            assert_eq!(
+                la_off.stats.lookahead_lead, 0,
+                "enable_lookahead=false ⇒ 跨连接器前视停用，lookahead_lead 应为 0"
+            );
+        }
     }
 
     // ============ TD-16（T-717）：注入车前 4 步保持初速 ============
@@ -6438,6 +6517,27 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         assert_eq!(Simulator::conn_progress(5.0, 30.0), 30.0, "正 pos 必须夹到 len");
         // 退化长度：零长连接器不得除零/NaN（clamp(0, 0)）
         assert_eq!(Simulator::conn_progress(0.0, 0.0), 0.0);
+    }
+
+    /// 畸形连接器长度不得让进程 panic（期末四轴 C2 的回归锁）。
+    ///
+    /// `f64::clamp` 的 std 前置条件是 `min <= max` 且两者均非 NaN，**违反即 panic**
+    /// （`panicked at f64.rs: min > max, or either was NaN`）。而 `network.rs` 的 connector
+    /// 分支只校验 `from_edge > 0`，**不校验 `length` 的符号/有限性** ⇒ 畸形路网（实测
+    /// `length="-5"`）+ `addVehicleXY` 落走廊 + 一步 ⇒ 整个 socket 服务进程退出 101。
+    ///
+    /// 上面那条测试只覆盖了 `len == 0`（恰好是 `min == max` 的安全点），所以挡不住这个洞——
+    /// 这就是本测试单独存在的原因。畸形输入的下限是「不能杀死服务」，不是「算得对」。
+    #[test]
+    fn conn_progress_survives_malformed_connector_length() {
+        for bad in [-5.0_f64, -0.001, -1e9, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            // 不得 panic（本测试通过即证）；返回值只需有限且非负。
+            let got = Simulator::conn_progress(-1.0, bad);
+            assert!(
+                got.is_finite() && got >= 0.0,
+                "畸形 len={bad} 下 conn_progress 必须给有限非负值，实际 {got}"
+            );
+        }
     }
 
     /// 往返闭合：`进度 → pos = 进度 − len → 进度` 必须回到原值（这是 `pos = 进度 − len`

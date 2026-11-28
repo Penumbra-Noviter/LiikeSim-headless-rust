@@ -186,21 +186,23 @@ def _runs_refs_in(line: str) -> list[str]:
     return out
 
 
-def measure(path: Path) -> tuple[int, int, int]:
+def measure(path: Path) -> tuple[int, int, int, list[str]]:
     """量一个条目的体积。
 
     Args:
         path: 文件或目录。
 
     Returns:
-        `(文件数, 字节数, 空目录数)`；文件条目返回 `(1, 字节数, 0)`。
+        `(文件数, 字节数, 空目录数, 无法 stat 的路径)`；文件条目返回 `(1, 字节数, 0, [])`。
     """
     if path.is_file():
         try:
-            return 1, path.stat().st_size, 0
-        except OSError:
-            return 0, 0, 0
+            return 1, path.stat().st_size, 0, []
+        except OSError as e:
+            print(f"[warn] 无法 stat: {path}: {e}", file=sys.stderr)
+            return 1, 0, 0, [str(path)]
     n_files = n_bytes = n_empty = 0
+    unknown: list[str] = []
     for dirpath, _dirnames, filenames in os.walk(path):
         here = Path(dirpath)
         if not filenames and here != path and not any(here.iterdir()):
@@ -209,9 +211,15 @@ def measure(path: Path) -> tuple[int, int, int]:
             n_files += 1
             try:
                 n_bytes += (here / fn).stat().st_size
-            except OSError:
-                pass
-    return n_files, n_bytes, n_empty
+            except OSError as e:
+                # 体积统计是**删除决策的依据**（按体积排序列出候选），所以不能静默把
+                # 「stat 失败」当成 0 字节——那会让一个大目录排到队尾而被忽略。
+                # 全局 AGENTS 明令禁止 `except: pass`（至少打日志）；这里按「未知体积」
+                # 显式标记而非伪造 0，并在 stderr 留下可追溯的一行。
+                unknown.append(str(here / fn))
+                print(f"[warn] 无法 stat，体积按「未知」计（不计入 total）: {here / fn}: {e}",
+                      file=sys.stderr)
+    return n_files, n_bytes, n_empty, unknown
 
 
 def _is_protected(rel: str, refs: dict[str, DocRef]) -> bool:
@@ -247,7 +255,7 @@ def scan_runs(root: Path) -> list[RunEntry]:
     entries: list[RunEntry] = []
     for child in sorted(runs.iterdir()):
         rel = child.relative_to(root).as_posix()
-        n_files, n_bytes, n_empty = measure(child)
+        n_files, n_bytes, n_empty, _unknown = measure(child)
         hits = _ancestor_refs(rel, refs)
         if child.is_dir():
             children = list(child.iterdir())
@@ -288,7 +296,7 @@ def collect_entries(root: Path) -> tuple[list[RunEntry], list[RunEntry]]:
                 if _is_protected(sub_rel, refs):
                     continue
                 if sub.is_file():
-                    n_files, n_bytes, _ = measure(sub)
+                    n_files, n_bytes, _n_empty, _unknown = measure(sub)
                     candidates.append(RunEntry(sub_rel, sub, n_files, n_bytes, 0, False,
                                                False, False))
                 elif sub.is_dir() and not any(sub.iterdir()):
