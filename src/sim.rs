@@ -395,34 +395,25 @@ fn extrapolate_back(road: &Road, back: f64, lane: i32) -> (f64, f64) {
     (ax - ux * back + nx * offset, ay - uy * back + ny * offset)
 }
 
-/// 在道路几何折线上插值车道中心点坐标
+/// 在道路几何折线上插值车道中心点坐标——[`crate::geom::lane_point_at`] 的**薄封装**。
+///
+/// T-713 / TD-31：本函数原先自带一份「里程 → 车道中心点」实现（逐段累计里程 + `is_last`
+/// 强制末段命中 + 自带法向计算），与 `geom::lane_point_at` 并行维护。现统一到 `geom`
+/// （全库唯一实现点），本函数只保留**退化几何兜底**（无几何点 / 无可用段）。
+///
+/// 记录在案的唯一口径差异：旧实现的 `is_last` 判据是「段终点 == 折线末点」的**值相等**，
+/// 末点坐标中途重现时（`(0,0),(10,0),(20,0),(10,0)` 这类回折）会提前命中，超长 `pos`
+/// 于是沿**早段**外推——与真末段方向可能相反（T-713 诊断实测差 20 m、法向反号）。现按
+/// 真末段外推。真实路网 5 条路全是单段折线 ⇒ 该差异不出现（G1 逐字节不变）。
+///
+/// 退化：几何点 < 2 或无可用段（全零长）→ 路段首点（无点则 `(0, 0)`）。
 fn interpolate(road: &Road, pos: f64, lane: i32) -> (f64, f64) {
-    let points = &road.points;
-    if points.len() < 2 {
-        return (points.first().map(|p| p.0).unwrap_or(0.0), points.first().map(|p| p.1).unwrap_or(0.0));
-    }
-    let lane_offset = lane_center_offset(road, lane);
-    let mut remaining = pos.max(0.0);
-    let last = points.last().copied().unwrap_or(points[0]);
-    for pair in points.windows(2) {
-        let (ax, ay) = pair[0];
-        let (bx, by) = pair[1];
-        let dx = bx - ax;
-        let dy = by - ay;
-        let seg_len = (dx * dx + dy * dy).sqrt();
-        if seg_len <= 1e-9 {
-            continue;
-        }
-        let is_last = pair[1] == last;
-        if remaining <= seg_len || is_last {
-            let t = if seg_len > 0.0 { remaining / seg_len } else { 0.0 };
-            let nx = -dy / seg_len;
-            let ny = dx / seg_len;
-            return (ax + dx * t + nx * lane_offset, ay + dy * t + ny * lane_offset);
-        }
-        remaining -= seg_len;
-    }
-    (points[0].0, points[0].1)
+    crate::geom::lane_point_at(road, lane, pos).unwrap_or_else(|| {
+        (
+            road.points.first().map(|p| p.0).unwrap_or(0.0),
+            road.points.first().map(|p| p.1).unwrap_or(0.0),
+        )
+    })
 }
 
 /// RSU 收到的 BSM
@@ -3661,6 +3652,90 @@ mod tests {
         r.points = vec![(1.0, 2.0), (1.0, 2.0)];
         assert_eq!(extrapolate_back(&r, 5.0, 1), (1.0, 2.0));
         assert_eq!(interpolate(&r, 5.0, 1), (1.0, 2.0));
+    }
+
+    /// 折线 L 形（两段直角）的 `Road`：`(0,0) → (10,0) → (10,10)`，两车道各 3.5 m。
+    ///
+    /// 车道中心偏移按 [`crate::geom::lane_center_offset`] 手算：总宽 7 ⇒ 车道 1 = −1.75、
+    /// 车道 2 = +1.75。
+    fn l_road() -> Road {
+        Road {
+            edge: 9,
+            length: 20.0,
+            lane_num: 2,
+            width: 7.0,
+            points: vec![(0.0, 0.0), (10.0, 0.0), (10.0, 10.0)],
+            lane_widths: vec![3.5, 3.5],
+            lane_numbers: vec![1, 2],
+            lanes: Vec::new(),
+            speed_limit: 30.0,
+        }
+    }
+
+    /// T-713 / TD-31：`interpolate` 已统一为 `geom::lane_point_at` 的薄封装 ⇒ 多段折线上的
+    /// 里程插值必须仍按**该段自身法向**施加横向偏移。
+    ///
+    /// 期望值全部手算自「逐段累计里程 + 段法向 `n = (−dy, dx)/len`」：
+    /// - `pos = 5` 落在首段中点，法向 `(0, 1)` ⇒ `(5, ±1.75)`；
+    /// - `pos = 15` 落在次段中点（首段 10 m 之后），法向 `(−1, 0)` ⇒ `(10 ∓ 1.75, 5)`；
+    /// - `pos = 25` 超出总长 20 m ⇒ 沿末段外推 `t = 15/10 = 1.5` ⇒ `(10 ∓ 1.75, 15)`；
+    /// - `pos = −3` 夹到 0 ⇒ 路段起点 `(0, ±1.75)`。
+    #[test]
+    fn interpolate_follows_per_segment_normal_on_multi_segment_road() {
+        let r = l_road();
+        // (pos, 车道 1 期望, 车道 2 期望)
+        let cases = [
+            (5.0, (5.0, -1.75), (5.0, 1.75)),
+            (15.0, (11.75, 5.0), (8.25, 5.0)),
+            (25.0, (11.75, 15.0), (8.25, 15.0)),
+            (-3.0, (0.0, -1.75), (0.0, 1.75)),
+        ];
+        for (pos, want1, want2) in cases {
+            assert_eq!(interpolate(&r, pos, 1), want1, "pos={pos} lane=1");
+            assert_eq!(interpolate(&r, pos, 2), want2, "pos={pos} lane=2");
+            // 与唯一实现点逐位一致（防止再有第二份副本写回来）
+            assert_eq!(
+                interpolate(&r, pos, 2),
+                crate::geom::lane_point_at(&r, 2, pos).expect("多段正常折线必有解"),
+                "pos={pos}: interpolate 必须就是 geom::lane_point_at"
+            );
+        }
+    }
+
+    /// T-713 / TD-31 统一带来的**唯一**口径变化：折线末点坐标在中途重现（回折折线）时，
+    /// 旧 `interpolate` 的 `is_last`（值相等判据）提前命中，超长 `pos` 沿**早段**外推——
+    /// 方向与真末段相反。统一后按真末段外推。本路网 5 条路全是单段 ⇒ 不出现。
+    ///
+    /// 手算：折线 `(0,0) → (10,0) → (20,0) → (10,0)`（末点 `(10,0)` 与首段终点同值），
+    /// `pos = 30` 恰为总长 ⇒ 落在末段 `t = 1`（`(10,0)`），末段方向 `(−1,0)` ⇒ 法向
+    /// `n = (0,−1)`，车道 2（偏移 +1.75）⇒ `(10, −1.75)`；车道 1（偏移 −1.75）⇒ `(10, 1.75)`。
+    /// 旧实现在首段就命中，给出 `(30, ±1.75)`（差 20 m、法向反号）。
+    #[test]
+    fn interpolate_uses_true_last_segment_when_tail_vertex_reappears_mid_polyline() {
+        let mut r = l_road();
+        r.points = vec![(0.0, 0.0), (10.0, 0.0), (20.0, 0.0), (10.0, 0.0)];
+        r.length = 30.0;
+        assert_eq!(interpolate(&r, 30.0, 1), (10.0, 1.75));
+        assert_eq!(interpolate(&r, 30.0, 2), (10.0, -1.75));
+        // 段内里程（20 m 处 = 第二段终点）不受影响
+        assert_eq!(interpolate(&r, 20.0, 2), (20.0, 1.75));
+    }
+
+    /// 零长段的跳过语义 + 空几何兜底（退化输入不得 panic / 除零）。
+    #[test]
+    fn interpolate_skips_zero_length_segments_and_handles_empty_geometry() {
+        let mut r = l_road();
+        r.points = vec![(0.0, 0.0), (10.0, 0.0), (10.0, 0.0)];
+        // 末段零长被跳过 ⇒ 沿首段外推 t = 25/10 = 2.5 ⇒ x = 25；车道 2 偏移 +1.75 保留
+        assert_eq!(interpolate(&r, 25.0, 2), (25.0, 1.75));
+        // 段内正常里程不受影响
+        assert_eq!(interpolate(&r, 5.0, 2), (5.0, 1.75));
+        // 全零长折线仍退化为路段首点
+        r.points = vec![(3.0, 4.0), (3.0, 4.0)];
+        assert_eq!(interpolate(&r, 25.0, 2), (3.0, 4.0));
+        // 空几何（无任何点）落到原点，不 panic
+        r.points = Vec::new();
+        assert_eq!(interpolate(&r, 25.0, 2), (0.0, 0.0));
     }
 
     // ---------------- 增益分支目标选择（S1：选哪一侧 / 无目标原因分类） ----------------
