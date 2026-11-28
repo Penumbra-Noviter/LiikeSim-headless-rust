@@ -5583,4 +5583,423 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         assert!(s.lc_esc_start <= s.lc_esc_start + s.lc_esc_prob_drop);
         assert!(s.lc_esc_prob_drop <= s.lc_esc_start + s.lc_esc_prob_drop);
     }
+
+    // ============ T-712 / TD-03：四组数值口径单元测试 ============
+    //
+    // 本节的三条口径原则：
+    // 1. **期望值全部独立推导**，不来自「跑一遍再把输出抄进断言」——那样等于把当前实现
+    //    当规范，测试失去证伪能力。公式来源写在每条测试头上，手算过程逐项列出。
+    // 2. 只测**纯函数**或**只读位置与拓扑的小状态**；依赖真实车道占用与步骤时序的整步行为
+    //    不在本节范围（造假 fixture 会编码「想象的状态分布」，比不测更糟）。
+    // 3. 断言用「物理量 + 闭式解」表达，不用与实现同形的表达式重算期望值（恒真测试）。
+
+    /// Krauss 停车速度的**已知解**：`gap = 10 m` ⇒ 3.2665 m/s（文档记作 3.27）。
+    ///
+    /// 公式来源：`CarFollowingImpl.maximumSafeStopSpeed`（SUMO Krauss 1997 的闭式解；
+    /// 本项目 `CODE_WIKI.md` §3.6 第 6 条 + `maximum_safe_stop_speed` 的 docstring）：
+    ///
+    /// ```text
+    /// b = decel · dt                                  # accel2speed：每步可减掉的速度
+    /// n = floor(0.5 − (t + sqrt(s² + 4·(s·(2g/b − t) + t²))·(−0.5)) / s)
+    /// h = 0.5·n·(n−1)·b·s + n·b·t
+    /// v = n·b + (g − h)/(n·s + t)
+    /// ```
+    ///
+    /// 手算（`decel = normDecel = 1.47`、`t = tau = 2`、`dt = 0.1` ⇒ `b = 0.147`、`g = 10`）：
+    /// `2g/b = 136.0544`；根号内 `0.01 + 4·(0.1·134.0544 + 4) = 69.6318`；`sqrt = 8.34457`；
+    /// `n = floor(0.5 + 21.72285) = 22`；`h = 0.5·22·21·0.0147 + 22·0.147·2 = 3.39570 + 6.46800 = 9.86370`；
+    /// `r = (10 − 9.86370)/(2.2 + 2) = 0.032452`；`v = 22·0.147 + 0.032452 = 3.266452`。
+    ///
+    /// 与 `CODE_WIKI.md` §3.6 记的「gap = 10 m 的正解 3.27」是同一个数（四舍五入）。
+    /// **反事实**：若把 `b` 误当减速度本身（历史笔记的错法），同一条闭式解会给出 **4.731**——
+    /// 文档里的 4.73 正是这么来的，所以这条测试同时锁住「`b = decel·dt`」这条源码口径。
+    #[test]
+    fn krauss_stop_speed_reproduces_documented_gap10_solution() {
+        let sim = Simulator::new(Network::default(), 0.1);
+        let v = sim.maximum_safe_stop_speed(10.0, 1.47, 2.0);
+        assert!((v - 3.2664523807142856).abs() < 1e-9, "v={v}，手算正解 3.2664524（文档 3.27）");
+        // 口径反例：b 若写成 decel（1.47）而不是 decel·dt（0.147），结果会抬到 ≈ 4.731。
+        assert!((v - 4.731304347391304).abs() > 1.0, "b=decel 的错误口径会给出 4.73，差 1.4 m/s，必须区分得出");
+    }
+
+    /// `maximum_safe_follow_speed` 在**闭式解生效**时的已知解：静止车看到 10 m 前方静止前车。
+    ///
+    /// 公式来源：`KraussModelImpl.maximumSafeFollowSpeed`（docstring + `CODE_WIKI.md` §3.6）：
+    ///
+    /// ```text
+    /// gap_brake = gap + v_pred²/(2·max(maxDecel, predMaxDecel)) − (minGap + gap_extra)
+    /// target    = maximumSafeStopSpeed(gap_brake, maxDecel, tau)
+    /// ```
+    ///
+    /// 手算（默认车型：`maxDecel = 9`、`minGap = 2.5`、`tau = 2`、`dt = 0.1`；`v_pred = 0`）：
+    /// * `gap_extra = 0` ⇒ `gap_brake = 10 − 2.5 = 7.5` ⇒ 闭式解 `n = 3`、`h = 5.67`、
+    ///   `r = (7.5 − 5.67)/2.3 = 0.795652`、`v = 3·0.9 + 0.795652 = 3.495652`
+    /// * `gap_extra = 5` ⇒ `gap_brake = 10 − 7.5 = 2.5` ⇒ 闭式解 `n = 1`、`h = 1.8`、
+    ///   `r = (2.5 − 1.8)/2.1 = 1/3`、`v = 0.9 + 1/3 = **37/30**`（精确有理数）
+    ///
+    /// 两条一起锁住「`min_gap + gap_extra` 从制动可用距离里扣除」这条口径：`gap_extra` 少扣
+    /// 5 m 会让静止跟驰速度从 1.23 抬到 3.50。
+    #[test]
+    fn krauss_follow_speed_at_rest_uses_closed_form_over_gap_minus_min_gap() {
+        let sim = Simulator::new(Network::default(), 0.1);
+        let params = VehicleParams::default();
+
+        let no_extra = sim.maximum_safe_follow_speed(10.0, 0.0, 0.0, params.max_decel, &params, 0.0);
+        assert!((no_extra - 3.495652173478261).abs() < 1e-9, "v={no_extra}，手算 3.4956522");
+        // 与停工速度函数同一口径（gap_brake = 10 − minGap = 7.5）
+        let stop = sim.maximum_safe_stop_speed(7.5, params.max_decel, params.tau);
+        assert!((no_extra - stop).abs() < 1e-12, "闭式解生效时应与 stop(gap_brake) 逐位相同");
+
+        let extra5 = sim.maximum_safe_follow_speed(10.0, 0.0, 0.0, params.max_decel, &params, 5.0);
+        assert!((extra5 - 37.0 / 30.0).abs() < 1e-8, "v={extra5}，手算 37/30 = 1.2333…（gap_extra 多扣 5 m）");
+    }
+
+    /// 闭式解要求「刹得比 `maxDecel` 更狠」时，走**紧急制动兜底**分支：
+    /// 目标速度被夹到 `v_ego − maxDecel·dt`，`gap ≤ 0` 时改用 `emergencyDecel`。
+    ///
+    /// 公式来源：`maximumSafeFollowSpeed` 后半段 + `KraussModelImpl.calculateEmergencyDeceleration`：
+    ///
+    /// ```text
+    /// orig_safe_decel = (v_ego − target)/dt
+    /// 若 orig_safe_decel > maxDecel:
+    ///     safe_decel = clamp(1.2·emergencyDecel(gap, v_ego, v_pred, predMaxDecel), [maxDecel, orig])
+    ///     target = v_ego − safe_decel·dt
+    /// ```
+    ///
+    /// 手算（`v_ego = v_pred = 20`，默认车型）：
+    /// * `gap = 10`：`gap_brake = 10 + 20²/18 − 2.5 = 29.7222` ⇒ 闭式解 `11.481944`；
+    ///   `orig = (20 − 11.481944)/0.1 = 85.18 > 9` ⇒
+    ///   `pred_brake = 0.5·400/9 = 22.2222`；`d1 = 0.5·400/(10 + 22.2222) = 6.2069 ≤ 9` ⇒
+    ///   `safe_decel = max(1.2·6.2069, 9).min(85.18) = 9`（1.2·6.2069 = 7.448 被 `maxDecel` 抬到 9）
+    ///   ⇒ `target = 20 − 0.9 = **19.1**`
+    /// * `gap = 0`：`emergencyDecel` 的 `gap ≤ 0` 分支直接返回车型 `emergencyDecel = 8` ⇒
+    ///   `safe_decel = max(1.2·8, 9) = 9.6` ⇒ `target = 20 − 0.96 = **19.04**`
+    ///
+    /// 两条一起锁住「1.2 倍紧急减速 + 下界 maxDecel + gap≤0 回落到车型紧急减速」三步：
+    /// 去掉 `gap ≤ 0` 判定会让 19.04 变成 19.1，去掉 1.2 系数会让 19.04 变成 19.1 之外的别的值。
+    #[test]
+    fn krauss_follow_speed_emergency_branch_clamps_to_max_decel() {
+        let sim = Simulator::new(Network::default(), 0.1);
+        let params = VehicleParams::default();
+
+        // gap = 10：闭式解要求 85.18 m/s² 的减速度，被夹到 maxDecel = 9
+        let g10 = sim.maximum_safe_follow_speed(10.0, 20.0, 20.0, params.max_decel, &params, 0.0);
+        assert!((g10 - 19.1).abs() < 1e-9, "v={g10}，手算 20 − 9·0.1 = 19.1");
+        // 闭式解本身（11.48）确实低于该值 ⇒ 这条断言真的在测「夹紧」而不是恰好相同
+        let stop = sim.maximum_safe_stop_speed(10.0 + 400.0 / 18.0 - 2.5, params.max_decel, params.tau);
+        assert!((stop - 11.481944444131944).abs() < 1e-9, "闭式解 {stop} 应远低于 19.1");
+
+        // gap = 0：车型紧急减速 8 → 1.2·8 = 9.6 生效（这是 gap≤0 分支的唯一痕迹）
+        let g0 = sim.maximum_safe_follow_speed(0.0, 20.0, 20.0, params.max_decel, &params, 0.0);
+        assert!((g0 - 19.04).abs() < 1e-9, "v={g0}，手算 20 − 1.2·8·0.1 = 19.04");
+    }
+
+    /// 边界输入（`gap = 0` / 负 `gap` / `pred_max_decel = 0` / 极大 `gap`）不得产出
+    /// `NaN` / `inf` / 负速度，且各自落在可推导的口径上。
+    ///
+    /// 手算：
+    /// * `gap = 0, v = 0`：`gap_brake = −2.5 < 0` ⇒ 闭式解短路返回 0 ⇒ `target = **0**`
+    ///   （车贴车静止，安全速度为 0——这与「起始速度算不出来变成 NaN」是两回事）
+    /// * `pred_max_decel = 0`：`emergencyDecel` 里 `0.5·v_pred²/max(0, 1e-9)` 是**除零保护**的
+    ///   现场；`v_ego = v_pred = 20` ⇒ `d1 = 400/2/(10 + 2e11) ≈ 1e-9 ≤ 0` 为假 ⇒ 走
+    ///   `0.5·(400 − 400)/10 = 0` ⇒ `safe_decel = max(0, 9) = 9` ⇒ `target = **19.1**`
+    /// * `gap = −5`（车体重叠的退化态）：`emergencyDecel` 走 `gap ≤ 0` 分支 ⇒ 同 gap=0 的 19.04
+    /// * `gap = 1e6`：闭式解无溢出，给出有限大值（> 1000 m/s 属物理荒谬但数值必须有限）
+    #[test]
+    fn krauss_follow_speed_boundaries_stay_finite_and_non_negative() {
+        let sim = Simulator::new(Network::default(), 0.1);
+        let params = VehicleParams::default();
+
+        let rest = sim.maximum_safe_follow_speed(0.0, 0.0, 0.0, params.max_decel, &params, 0.0);
+        assert_eq!(rest, 0.0, "贴车静止的安全速度必须是 0");
+
+        let pmd0 = sim.maximum_safe_follow_speed(10.0, 20.0, 20.0, 0.0, &params, 0.0);
+        assert!(pmd0.is_finite(), "pred_max_decel = 0 不得产出 inf/NaN：{pmd0}");
+        assert!((pmd0 - 19.1).abs() < 1e-9, "v={pmd0}，手算 19.1（除零保护后回落 maxDecel）");
+
+        let neg = sim.maximum_safe_follow_speed(-5.0, 20.0, 20.0, params.max_decel, &params, 0.0);
+        assert!(neg.is_finite() && neg >= 0.0, "负 gap 不得产出 inf/NaN/负速度：{neg}");
+        assert!((neg - 19.04).abs() < 1e-9, "v={neg}，手算 19.04（gap≤0 走车型紧急减速）");
+
+        let huge = sim.maximum_safe_follow_speed(1.0e6, 20.0, 0.0, params.max_decel, &params, 0.0);
+        assert!(huge.is_finite() && huge > 1000.0, "极大 gap 必须是有限大值（闭式解不溢出）：{huge}");
+    }
+
+    /// 换道概率的**正常分支**：闭式解 `p = (1−f)·exp(safeDistance − followerSpeed) + f·leaderGap/gap2pred`
+    /// （`LC2013ModelImpl.calculateLaneChangeProbability:771-801`，见 `lane_change_probability_source` 的
+    /// docstring；`f = factorDrivingStyle = 0.8`）。
+    ///
+    /// 布置（默认车型 `length = 5`，故半车长之和 = 5；`leaderGap`/`gap2pred` 都是**车心距 − 5**）：
+    /// * 本车 ego：edge1 lane2 pos=100
+    /// * 本车道前车：lane2 pos=115 ⇒ `gap2pred = 15 − 5 = 10`
+    /// * 目标 lane1 后车 `fol`：pos=90、速度 5 ⇒ `safeDistance = 10 − 5 = 5`、`followerSpeed = 5`
+    /// * 目标 lane1 前车：pos=130 ⇒ `leaderGap = 30 − 5 = 25`
+    ///
+    /// 手算：`p = 0.2·exp(5 − 5) + 0.8·25/10 = 0.2·1 + 2.0 = **2.2**`。
+    /// 注意 `p` **没有上界**（`exp(safeDistance − followerSpeed)` 是米减 m/s 的量纲混用，
+    /// TD-05 已登记），故本组的值域断言只能是 `p ≥ LC_PROB_FLOOR(0.5)`，不能断言 `p ≤ 1`。
+    #[test]
+    fn lc_probability_normal_branch_matches_source_closed_form() {
+        let mut sim = Simulator::new(three_lane_net(), 0.1);
+        put_car(&mut sim, "ego", 1, 2, 100.0);
+        put_car(&mut sim, "lead", 1, 2, 115.0);
+        put_car(&mut sim, "fol", 1, 1, 90.0);
+        put_car(&mut sim, "tlead", 1, 1, 130.0);
+        sim.vehicles.get_mut("fol").unwrap().speed = 5.0;
+
+        let ego = sim.vehicles["ego"].clone();
+        let road = sim.net.roads[&1].clone();
+        let index = sim.build_lane_index();
+        let p = sim.lane_change_probability_source(&ego, &road, 1, &index);
+
+        assert!((p - 2.2).abs() < 1e-12, "p={p}，手算 0.2·e⁰ + 0.8·25/10 = 2.2");
+        assert!(p >= LC_PROB_FLOOR, "有前车时概率不得低于下限 {LC_PROB_FLOOR}：{p}");
+    }
+
+    /// `gap2pred ≈ 0`（车头顶车尾）**不得除零**：走「只用速度项」分支，结果有限且等于手算值。
+    ///
+    /// 源码此处是 `f·leaderGap/gap2pred` 的 0 分母（AGENTS.md §4.3 Falsify 已列的坑）。
+    /// 本实现在 `|gap2pred| < 1e-9` 时跳过除法（见 `lane_change_probability_source`）。
+    ///
+    /// 布置：ego lane2 pos=100、前车 lane2 pos=105 ⇒ `gap2pred = 5 − 5 = 0`；
+    /// 目标 lane1 后车 pos=90 且**速度 0** ⇒ `safeDistance = 5`、`followerSpeed = 0`。
+    /// 手算（跳过除法）：`p = 0.2·exp(5 − 0) = 0.2·148.413159 = **29.6826318**`。
+    /// 若除零，`0.8·leaderGap/0` 会让结果变成 `inf` 或 `NaN`（`inf + (−inf)`），断言立即失败。
+    #[test]
+    fn lc_probability_with_zero_gap2pred_skips_division_and_stays_finite() {
+        let mut sim = Simulator::new(three_lane_net(), 0.1);
+        put_car(&mut sim, "ego", 1, 2, 100.0);
+        put_car(&mut sim, "lead", 1, 2, 105.0);
+        put_car(&mut sim, "fol", 1, 1, 90.0);
+        put_car(&mut sim, "tlead", 1, 1, 200.0);
+        sim.vehicles.get_mut("fol").unwrap().speed = 0.0;
+
+        let ego = sim.vehicles["ego"].clone();
+        let road = sim.net.roads[&1].clone();
+        let index = sim.build_lane_index();
+        let p = sim.lane_change_probability_source(&ego, &road, 1, &index);
+
+        assert!(!p.is_nan(), "gap2pred = 0 不得产出 NaN");
+        assert!(p.is_finite(), "gap2pred = 0 不得产出 inf（除零未兜住）：{p}");
+        assert!(
+            (p - 0.2 * 5.0_f64.exp()).abs() < 1e-9,
+            "p={p}，手算 0.2·e⁵ = 29.6826318（只保留速度项，不含 leaderGap/gap2pred 项）"
+        );
+    }
+
+    /// `exp` 溢出（`safeDistance − followerSpeed` 极大）**不产生 NaN**，且概率闸门的判定仍然良定义。
+    ///
+    /// **口径诚实说明**：本实现**不**给概率设上界（源码逐字复刻，TD-05），所以溢出时 `p = +inf`，
+    /// 不是「被夹到 1.0」。这与「不得 inf/NaN 泄漏」的字面要求有出入，但**消费者是**
+    /// `if lcg(&mut rng) > prob { return }`（`lcg` 值域 `[0, 1)`），`x > inf` 恒假 ⇒ 行为等价于
+    /// 「概率 1、必然换道」，判定链上没有 NaN 传播。故此处锁的是**行为口径**：
+    /// `p ≥ 1`（闸门必放行）且 `!p.is_nan()`，而不是「p 有限」。
+    ///
+    /// 布置：ego 在 1000 m 路段的 pos=900、本车道前车 pos=915（`gap2pred = 10`）；
+    /// 目标 lane1 空 ⇒ 无后车 ⇒ `safeDistance = v.pos = 900`、`followerSpeed = 1`，
+    /// `leaderGap = 1000 − 900 = 100`。手算：`exp(900 − 1) = exp(899) = +inf`（> e⁷⁰⁹ 上溢），
+    /// `p = inf + 0.8·10 = **+inf**`。
+    ///
+    /// 同一条测试顺带锁定「本车道无前车 ⇒ 返回 0.0」这条**低于下限**的分支
+    /// （值域断言必须分分支，否则会得出「概率恒 ≥ 0.5」的错误结论）。
+    #[test]
+    fn lc_probability_exp_overflow_saturates_without_nan() {
+        let mut sim = Simulator::new(three_lane_net(), 0.1);
+        put_car(&mut sim, "ego", 1, 2, 900.0);
+        put_car(&mut sim, "lead", 1, 2, 915.0);
+
+        let ego = sim.vehicles["ego"].clone();
+        let road = sim.net.roads[&1].clone();
+        let index = sim.build_lane_index();
+        let p = sim.lane_change_probability_source(&ego, &road, 1, &index);
+
+        assert!(!p.is_nan(), "exp 溢出不得产出 NaN");
+        assert!(p >= 1.0, "溢出后概率应饱和到「必然换道」（p ≥ 1）：{p}");
+        // 概率闸门（`lc_probability_gate` 的比较式）必须仍然良定义：任何 [0,1) 的随机数都不过限
+        let mut rng = 0x5DEE_CE66_D0F1_1234u64;
+        for _ in 0..64 {
+            let draw = lcg(&mut rng);
+            assert!(draw <= p, "p 饱和后概率闸门必须恒放行（draw={draw} 必须 ≤ p={p}）");
+        }
+
+        // 反例分支：本车道无前车 ⇒ 源码 `getPredVehicle() == null` 直接 return 0.0（低于下限）
+        let mut alone = Simulator::new(three_lane_net(), 0.1);
+        put_car(&mut alone, "ego", 1, 2, 900.0);
+        let ego2 = alone.vehicles["ego"].clone();
+        let road2 = alone.net.roads[&1].clone();
+        let idx2 = alone.build_lane_index();
+        assert_eq!(
+            alone.lane_change_probability_source(&ego2, &road2, 1, &idx2),
+            0.0,
+            "无前车分支必须返回 0.0（此分支不受 LC_PROB_FLOOR 抬升）"
+        );
+    }
+
+    /// 概率**下限夹紧**：`p < 0.5` 时必须被 `max(LC_PROB_FLOOR, p)` 抬到 0.5。
+    ///
+    /// 这条补的是「值域下界」的证伪能力：上面三条测试的 `p` 都远大于 0.5（或走的是不做夹紧的
+    /// 无前车分支），去掉 `p.max(LC_PROB_FLOOR)` 它们全会保持绿色 ⇒ 下限口径无测试锁定。
+    ///
+    /// 布置：ego lane2 pos=100、前车 lane2 pos=115（`gap2pred = 10`）；
+    /// 目标 lane1 后车 pos=90、**速度 10**（`safeDistance = 5`、`followerSpeed = 10`）；
+    /// 目标 lane1 前车 pos=105（`leaderGap = 0`）。
+    /// 手算闭式解：`p_raw = 0.2·exp(5 − 10) + 0.8·0/10 = 0.2·e⁻⁵ = 0.00134759 < 0.5`
+    /// ⇒ 夹紧后返回 **0.5**（源码 `return max(0.5, p)`）。
+    #[test]
+    fn lc_probability_floor_clamps_small_probability_to_half() {
+        let mut sim = Simulator::new(three_lane_net(), 0.1);
+        put_car(&mut sim, "ego", 1, 2, 100.0);
+        put_car(&mut sim, "lead", 1, 2, 115.0);
+        put_car(&mut sim, "fol", 1, 1, 90.0);
+        put_car(&mut sim, "tlead", 1, 1, 105.0);
+        sim.vehicles.get_mut("fol").unwrap().speed = 10.0;
+
+        let ego = sim.vehicles["ego"].clone();
+        let road = sim.net.roads[&1].clone();
+        let index = sim.build_lane_index();
+        let p = sim.lane_change_probability_source(&ego, &road, 1, &index);
+
+        let raw = 0.2 * (5.0_f64 - 10.0).exp();
+        assert!((raw - 0.0013475894).abs() < 1e-9, "闭式解原始值应约 0.00135：{raw}");
+        assert_eq!(p, LC_PROB_FLOOR, "p_raw 远小于下限时必须夹到 {LC_PROB_FLOOR}，实得 {p}");
+    }
+
+    /// 连接器进度会计：`pos` 存的是「到下游路段起点的**负**里程」，故 `进度 = pos + len`，
+    /// 并夹到 `[0, len]`（`conn_progress`，`CODE_WIKI.md` §3 第 10 条 / `AGENTS.md` §3.4）。
+    ///
+    /// 本测试用**真实连接器长度 30.29 m**（本路网 3→4 的连接器，见 `zipper_constraints` 注释）
+    /// 与整数 30 m 两个长度，逐点核对换算关系（每个期望值都是 `pos + len` 的直接推算）：
+    ///
+    /// | pos | len | 语义 | 期望进度 |
+    /// |---|---|---|---|
+    /// | −30.29 | 30.29 | 刚进连接器（进度 0） | 0 |
+    /// | −15 | 30 | 走到一半 | 15 |
+    /// | 0 | 30 | 已到末端（进度满） | 30 |
+    /// | −35.29 | 30.29 | 越界 5 m（夹到 0） | 0 |
+    /// | 5 | 30 | 正 pos 在连接器相位无意义，必须夹到 len | 30 |
+    #[test]
+    fn conn_progress_maps_negative_position_to_clamped_progress() {
+        let len = 30.29_f64;
+        assert_eq!(Simulator::conn_progress(-len, len), 0.0, "pos = −len ⇒ 进度 0（刚进连接器）");
+        assert_eq!(Simulator::conn_progress(0.0, len), len, "pos = 0 ⇒ 进度 len（已驶出）");
+        assert_eq!(Simulator::conn_progress(-15.0, 30.0), 15.0, "中点：−15 + 30 = 15");
+        assert_eq!(
+            Simulator::conn_progress(-len - 5.0, len),
+            0.0,
+            "pos = −len − 5（越界 5 m）必须夹到 0，不得为负"
+        );
+        assert_eq!(Simulator::conn_progress(5.0, 30.0), 30.0, "正 pos 必须夹到 len");
+        // 退化长度：零长连接器不得除零/NaN（clamp(0, 0)）
+        assert_eq!(Simulator::conn_progress(0.0, 0.0), 0.0);
+    }
+
+    /// 往返闭合：`进度 → pos = 进度 − len → 进度` 必须回到原值（这是 `pos = 进度 − len`
+    /// 这条表示法唯一的正确性要求；生产里进/出连接器正是这两步，见 `conn_progress` 的两个调用点）。
+    #[test]
+    fn conn_progress_round_trips_within_connector() {
+        for len in [30.0_f64, 30.29, 5.0, 0.5] {
+            for frac in [0.0_f64, 0.25, 0.5, 0.75, 1.0] {
+                let progress = frac * len;
+                let pos = progress - len; // 生产写回：`veh.pos = new_progress - conn.len`
+                let back = Simulator::conn_progress(pos, len);
+                assert!(
+                    (back - progress).abs() < 1e-9,
+                    "len={len} 进度 {progress} 往返后变成 {back}（pos={pos}）"
+                );
+            }
+        }
+    }
+
+    /// 合流点合成路网：两条进口车道（edge1 lane1 / edge2 lane1）经同一节点汇入 edge3 lane1。
+    ///
+    /// 这三条连接器的 `(node_id, to_edge, to_lane)` 相同而 `(from_edge, from_lane)` 不同 ⇒
+    /// `build_merge_points` 判定出**一个**合流点，`approaches = [(1,1), (2,1)]`。
+    fn zipper_net() -> Network {
+        let mut net = Network::default();
+        for edge in [1, 2, 3] {
+            net.roads.insert(edge, lc_road(edge, 300.0, 1));
+        }
+        for from_edge in [1, 2] {
+            net.connectors.push(Connector {
+                from_edge,
+                from_lane: 1,
+                to_edge: 3,
+                to_lane: 1,
+                node_id: 7,
+                speed: 20.0,
+                length: 10.0,
+            });
+        }
+        net.edge_order = vec![1, 2, 3];
+        net
+    }
+
+    /// 给车设一条「接下来去 edge3」的路径（`zipper_constraints` 用 `next_hop` 判断去向）。
+    fn route_to_3(sim: &mut Simulator, id: &str) {
+        sim.vehicles.get_mut(id).expect("车在网").route = vec![3];
+    }
+
+    /// `zipper_constraints` **按「到合流点剩余距离」升序排队**：距合流点近的车是前车（pred），
+    /// 远的车拿到一条约束 `(gap, pred.speed, pred.maxDecel)`。
+    ///
+    /// 距离口径（`VehicleFollower.zipperMergeVehicles`，见函数注释）：进口车
+    /// `s = (路段长 − pos) + 连接器长`，作用区为 `s ≤ 30`（或到路段末端 ≤ 30 的标定进口区）。
+    ///
+    /// 布置（路段长 300、连接器长 10、默认车长 5）：
+    /// * `ahead`  pos=295 ⇒ `s = 5 + 10 = 15`
+    /// * `behind` pos=275 ⇒ `s = 25 + 10 = 35`（`s > 30`，但到路段末端 25 ≤ 30 进标定进口区）
+    /// * `far`    pos=250 ⇒ `s = 60`，到路段末端 50 > 30 ⇒ **不进队**
+    ///
+    /// 手算约束：`gap = s_behind − s_ahead − 半车长之和 − zip_extra_gap = 20 − 5 − 5 = **10**`
+    /// （`zip_extra_gap` 默认 5 m；断言用字段而非常量，避免 `LS_ZIP_GAP` 环境变量造成假红）。
+    /// 若排序方向反转，`s_behind − s_ahead` 会变成 −20 ⇒ gap = −25，断言立即失败。
+    #[test]
+    fn zipper_constraints_order_by_remaining_distance_to_merge_point() {
+        let mut sim = Simulator::new(zipper_net(), 0.1);
+        put_car(&mut sim, "ahead", 1, 1, 295.0);
+        put_car(&mut sim, "behind", 1, 1, 275.0);
+        put_car(&mut sim, "far", 1, 1, 250.0);
+        for id in ["ahead", "behind", "far"] {
+            route_to_3(&mut sim, id);
+        }
+
+        let out = sim.zipper_constraints();
+        assert_eq!(out.len(), 1, "只有 behind 应拿到约束（ahead 是队首、far 在作用区外）：{out:?}");
+        let (gap, speed, decel) = out["behind"];
+        let expected_gap = 20.0 - 0.5 * (5.0 + 5.0) - sim.zip_extra_gap;
+        assert!((gap - expected_gap).abs() < 1e-9, "gap={gap}，手算 s差20 − 半车长5 − zip_extra={}", sim.zip_extra_gap);
+        assert_eq!(speed, 20.0, "前车速度取 pred 的（put_car 默认 20）");
+        assert!((decel - 9.0).abs() < 1e-12, "前车 maxDecel 取 pred 的（默认车型 9.0）：{decel}");
+        assert!(!out.contains_key("ahead"), "队首车不应有约束");
+        assert!(!out.contains_key("far"), "作用区外的车不得进队");
+    }
+
+    /// 同距离时的**稳定序**：不得依赖 `HashMap` 迭代顺序（本项目 `vehicles` 是 `HashMap`，
+    /// 迭代序逐进程随机），必须由显式的 id 二级键决定。
+    ///
+    /// 布置：`alpha`（edge1 lane1 pos=290）与 `beta`（edge2 lane1 pos=290）到合流点距离都是
+    /// `10 + 10 = 20`，完全相同。手算：id 升序 ⇒ `alpha` 是 pred、`beta` 拿约束，
+    /// `gap = 0 − 5 − zip_extra_gap = **−10**`（默认 extra 5）。
+    ///
+    /// 反复构造 32 个**新** `Simulator`（每个都是新 HashMap ⇒ 新迭代序）：若二级键丢失，
+    /// 排序会随迭代序在两台车之间随机翻转，单次通过概率约 1/2，32 次全过的概率 ≈ 2⁻³²。
+    #[test]
+    fn zipper_constraints_tie_breaks_by_id_not_hashmap_order() {
+        for round in 0..32 {
+            let mut sim = Simulator::new(zipper_net(), 0.1);
+            put_car(&mut sim, "alpha", 1, 1, 290.0);
+            put_car(&mut sim, "beta", 2, 1, 290.0);
+            route_to_3(&mut sim, "alpha");
+            route_to_3(&mut sim, "beta");
+
+            let out = sim.zipper_constraints();
+            assert_eq!(out.len(), 1, "round {round}：两车等距，只有后者拿约束：{out:?}");
+            let (gap, ..) = out["beta"];
+            let expected = -0.5 * (5.0 + 5.0) - sim.zip_extra_gap;
+            assert!(
+                (gap - expected).abs() < 1e-9,
+                "round {round}：等距时 id 小者（alpha）必须是 pred ⇒ beta 的 gap = {expected}，实得 {gap}"
+            );
+        }
+    }
 }

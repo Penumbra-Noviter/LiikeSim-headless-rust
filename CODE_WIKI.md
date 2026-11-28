@@ -58,9 +58,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/main.rs` | 69 |
 | `src/network.rs` | 646 |
 | `src/server.rs` | 624 |
-| `src/sim.rs` | 5586 |
+| `src/sim.rs` | 6005 |
 | `src/vehicle_api.rs` | 3468 |
-| **合计** | **11334** |
+| **合计** | **11753** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -658,6 +658,18 @@ cargo test --release                  # 124/124 通过
 | `esc_prob_drop_ignores_non_escape_probability_drops` | `src/sim.rs:5523` |
 | `esc_prob_drop_counts_escape_attempts_discarded_by_probability_gate` | `src/sim.rs:5546` |
 | `esc_start_and_prob_drop_are_disjoint` | `src/sim.rs:5571` |
+| `krauss_stop_speed_reproduces_documented_gap10_solution` | `src/sim.rs:5616` |
+| `krauss_follow_speed_at_rest_uses_closed_form_over_gap_minus_min_gap` | `src/sim.rs:5642` |
+| `krauss_follow_speed_emergency_branch_clamps_to_max_decel` | `src/sim.rs:5680` |
+| `krauss_follow_speed_boundaries_stay_finite_and_non_negative` | `src/sim.rs:5708` |
+| `lc_probability_normal_branch_matches_source_closed_form` | `src/sim.rs:5741` |
+| `lc_probability_with_zero_gap2pred_skips_division_and_stays_finite` | `src/sim.rs:5768` |
+| `lc_probability_exp_overflow_saturates_without_nan` | `src/sim.rs:5805` |
+| `lc_probability_floor_clamps_small_probability_to_half` | `src/sim.rs:5848` |
+| `conn_progress_maps_negative_position_to_clamped_progress` | `src/sim.rs:5880` |
+| `conn_progress_round_trips_within_connector` | `src/sim.rs:5898` |
+| `zipper_constraints_order_by_remaining_distance_to_merge_point` | `src/sim.rs:5956` |
+| `zipper_constraints_tie_breaks_by_id_not_hashmap_order` | `src/sim.rs:5986` |
 | `all_22_attributes_present` | `src/vehicle_api.rs:1372` |
 | `is_transfer_is_integer` | `src/vehicle_api.rs:1387` |
 | `transfer_edge_is_upstream` | `src/vehicle_api.rs:1402` |
@@ -717,7 +729,7 @@ cargo test --release                  # 124/124 通过
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3416` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3436` |
 
-共 **153** 个测试，分布在 `src/geom.rs`, `src/network.rs`, `src/server.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **165** 个测试，分布在 `src/geom.rs`, `src/network.rs`, `src/server.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
