@@ -511,7 +511,7 @@ fn set_single_vehicle_speed(params: &Value, sim: &mut Simulator) -> String {
     let Some(v) = sim.vehicles.get_mut(&id) else {
         return fail_with(prefix::SET_SPEED, format_args!("车辆{id}不在路网中"));
     };
-    v.inject_next_speed = Some(speed);
+    v.set_inject_speed(speed);
     "设置车辆速度成功".to_string()
 }
 
@@ -529,7 +529,7 @@ fn set_single_vehicle_acceleration(params: &Value, sim: &mut Simulator) -> Strin
     let Some(v) = sim.vehicles.get_mut(&id) else {
         return fail_with(prefix::SET_ACCEL, format_args!("车辆{id}不在路网中"));
     };
-    v.inject_next_speed = Some((v.speed + accel * dt).max(0.0));
+    v.set_inject_speed((v.speed + accel * dt).max(0.0));
     "设置车辆加速度成功".to_string()
 }
 
@@ -565,7 +565,7 @@ fn set_multiple_vehicles_speed(params: &Value, sim: &mut Simulator) -> String {
         },
         |sim, id, value| {
             if let Some(v) = sim.vehicles.get_mut(id) {
-                v.inject_next_speed = Some(value);
+                v.set_inject_speed(value);
             }
         },
     )
@@ -586,7 +586,7 @@ fn set_multiple_vehicles_acceleration(params: &Value, sim: &mut Simulator) -> St
         },
         |sim, id, value| {
             if let Some(v) = sim.vehicles.get_mut(id) {
-                v.inject_next_speed = Some((v.speed + value * dt).max(0.0));
+                v.set_inject_speed((v.speed + value * dt).max(0.0));
             }
         },
     )
@@ -684,7 +684,7 @@ fn set_single_vehicle_target_lane(params: &Value, sim: &mut Simulator) -> String
         return fail_with(prefix::SET_TARGET_LANE, format_args!("车辆所在路段不存在车道{lane}"));
     }
     if let Some(v) = sim.vehicles.get_mut(&id) {
-        v.final_target_lane = Some(lane);
+        v.set_final_target_lane(Some(lane));
     }
     "设置车辆目标车道成功".to_string()
 }
@@ -727,7 +727,7 @@ fn set_multiple_vehicles_target_lane(params: &Value, sim: &mut Simulator) -> Str
     }
     for (id, lane) in ids.iter().zip(lanes.iter()) {
         if let Some(v) = sim.vehicles.get_mut(id) {
-            v.final_target_lane = Some(*lane);
+            v.set_final_target_lane(Some(*lane));
         }
     }
     "设置车辆目标车道成功".to_string()
@@ -802,7 +802,7 @@ fn set_single_vehicle_route(params: &Value, sim: &mut Simulator) -> String {
         return "设置车辆路径成功".to_string();
     };
     if let Some(v) = sim.vehicles.get_mut(&id) {
-        v.route_map = plan;
+        v.set_route_plan(plan);
     }
     sim.refresh_route(&id);
     "设置车辆路径成功".to_string()
@@ -843,7 +843,7 @@ fn set_multiple_vehicles_route(params: &Value, sim: &mut Simulator) -> String {
             Err(e) => return fail(e),
         };
         if let Some(v) = sim.vehicles.get_mut(id.as_str()) {
-            v.route_map = plan;
+            v.set_route_plan(plan);
         }
         sim.refresh_route(id);
     }
@@ -1456,7 +1456,7 @@ mod tests {
         hit.id = "h".to_string();
         hit.edge = 2;
         hit.route = vec![3, 4];
-        hit.route_map = BTreeMap::from([(2, 3)]);
+        hit.set_route_plan(BTreeMap::from([(2, 3)]));
         let m = attrs(&sim, &hit, &["routeEdgeId", "nextEdgeId"]);
         assert_eq!(m["routeEdgeId"], Value::from(3), "map 命中走 map 值");
         assert_eq!(m["nextEdgeId"], Value::from(3));
@@ -1466,7 +1466,7 @@ mod tests {
         miss.id = "m".to_string();
         miss.edge = 1;
         miss.route = vec![2, 3, 4];
-        miss.route_map = BTreeMap::from([(2, 3)]);
+        miss.set_route_plan(BTreeMap::from([(2, 3)]));
         assert_eq!(attrs(&sim, &miss, &["routeEdgeId"])["routeEdgeId"], Value::from(4));
 
         // (d) 路径已走完 → -1（spike：跨到 map 无 key 的边后为 −1）
@@ -1474,7 +1474,7 @@ mod tests {
         done.id = "d".to_string();
         done.edge = 3;
         done.route = Vec::new();
-        done.route_map = BTreeMap::from([(2, 3)]);
+        done.set_route_plan(BTreeMap::from([(2, 3)]));
         let m = attrs(&sim, &done, &["routeEdgeId", "nextEdgeId"]);
         assert_eq!(m["routeEdgeId"], Value::from(-1));
         assert_eq!(m["nextEdgeId"], Value::from(-1));
@@ -1991,7 +1991,7 @@ mod tests {
         let run = |controlled: bool| {
             let (mut sim, _) = hot_sim(false);
             if controlled {
-                sim.vehicles.get_mut("subj").expect("车在网").inject_next_speed = Some(30.0);
+                sim.vehicles.get_mut("subj").expect("车在网").set_inject_speed(30.0);
             }
             sim.step();
             (sim.stats.lc_try_mand, sim.vehicles["subj"].mandatory)
@@ -2010,7 +2010,7 @@ mod tests {
         let run = |controlled: bool| {
             let mut sim = merge_sim();
             if controlled {
-                sim.vehicles.get_mut("subj").expect("车在网").inject_next_speed = Some(30.0);
+                sim.vehicles.get_mut("subj").expect("车在网").set_inject_speed(30.0);
             }
             sim.step();
             (sim.vehicles["subj"].speed, sim.stats.zip_slow)
