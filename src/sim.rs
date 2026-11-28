@@ -96,6 +96,13 @@ const LC_PROB_FLOOR: f64 = 0.5;
 const REACTION_TIME: f64 = 0.5;
 /// 新车投放前视距离（`VehicleBuilder` 里 `new VehicleDto(..., 10.0)`）
 const SEEN_DISTANCE: f64 = 10.0;
+/// 外部注入车（`addVehicle` / `addVehicleXY`）保持初速的步数 —— **复刻原版行为，不是标定项**。
+///
+/// 原版实测前 4 步 `speed` 恒等于注入初速、第 5 步才加速，且「恒为 4 步」（跨 4 个落位 ×
+/// 6 个车型 × 3 个 `dt` 全成立，见 `.scratch/td-burndown/evidence/probe-orig.md` §TD-16）。
+/// 因此它既不是时长也不是距离、更不是可调标定量，故**不提供** `LS_*` 开关。
+/// 字段语义与生效点见 `Vehicle::inject_spawn_steps`。
+const INJECT_SPAWN_HOLD_STEPS: u8 = 4;
 /// zipper merge 的额外间距（`zipperMergeVehicles` 里 `gap - 5.0`）
 /// zipper merge 的额外间距（`zipperMergeVehicles` 里 `gap - 5.0`）。
 /// **默认值 = 源码字面 5 m**；`LS_ZIP_GAP=<m>` 可覆盖（标定扫描用，见 README）。
@@ -317,6 +324,26 @@ pub struct Vehicle {
     /// 自然续行（原版车辆照常继续行驶，实测 edge3 `nextEdgeId=4` 而 `routeEdgeId=−1`）。
     /// `Unset` = 从未被路径计划改写 ⇒ 属性口径沿用既有实现（`route.last()`，自然车 = 行程终点边）。
     pub route_edge: RouteEdge,
+    /// `None` = 从未被路径计划改写 ⇒ 属性口径沿用既有实现（`route.last()`，自然车 = 行程终点边）。
+    /// 外部注入车的「保持初速」剩余步数（**复刻原版行为，不是标定项**）。
+    ///
+    /// 原版对它 `addVehicle` / `addVehicleXY` 注入的车，**前 4 步 `speed` 恒等于注入初速**
+    /// （`acceleration` 恒 `0.0`、`lastSpeed` 恒 `初速`），第 5 步才起加速；位置**照常**按当前速度
+    /// 推进（不是停住）。`addVehicle` 后 8 步实测序列（`.scratch/td-burndown/evidence/probe-orig.md`
+    /// §TD-16）：
+    ///
+    /// ```text
+    /// step1..4: {"acceleration":0.0,"lastSpeed":16.67,"position":81.667→86.668,"speed":16.67}
+    /// step5   : {"acceleration":7.0,"lastSpeed":16.67,"position":88.405,"speed":17.37}
+    /// ```
+    ///
+    /// **恒为 4 步**：跨 4 个落位（pos 30/80/100/120）× 6 个车型 × 3 个 `dt`（0.05/0.1/0.2）
+    /// 实测全部成立、都恰在第 5 步起步 ⇒ 是**步数**常数，不是时长/距离/标定参数，
+    /// 故按源码事实入默认、不开 `LS_*` 开关。
+    ///
+    /// 生效点：`update_vehicles` 的速度循环（受控一步分支之后）。自然投放（`try_spawn`）初值 **0**
+    /// ⇒ 默认路径零行为（G1 逐字节护栏）。
+    pub inject_spawn_steps: u8,
     /// 冻结为原地静止障碍（`moveSingleVehicle` / `moveMultipleVehicles` 的 `moved`）。
     ///
     /// **永不复位**（原版 `setMoved(true)` 只在 `moveVehicleToXY` 出现，无任何清除点）：
@@ -1501,6 +1528,9 @@ impl Simulator {
             final_target_lane: None,
             route_map: BTreeMap::new(),
             route_edge: RouteEdge::Unset,
+            // 自然投放**不**延迟加速（原版 `departVehicle` 无保持期；TD-16 只针对外部注入车）。
+            // 此初值是 G1 逐字节护栏：默认路径一辆注入车都没有 ⇒ 该字段全程为 0。
+            inject_spawn_steps: 0,
             frozen: false,
         });
         // 本步出发增量 + 「曾出现」统计出生即建（原版 `departVehicle` / `allVehicleMap` 同点）
@@ -1582,6 +1612,8 @@ impl Simulator {
             final_target_lane: None,
             route_map: BTreeMap::new(),
             route_edge: RouteEdge::Unset,
+            // 外部注入车起算保持期（TD-16：原版前 4 步保持初速、第 5 步才加速）。
+            inject_spawn_steps: INJECT_SPAWN_HOLD_STEPS,
             frozen: false,
         };
         self.vehicles.insert(id.to_string(), vehicle);
@@ -2177,6 +2209,17 @@ impl Simulator {
                 next_speed.insert(id.clone(), inject.max(0.0));
                 if let Some(veh) = self.vehicles.get_mut(id) {
                     veh.inject_next_speed = None;
+                }
+                continue;
+            }
+            // 外部注入车的启动保持期（TD-16）：原版前 4 步 `speed` 恒等于当前速度、`acceleration`
+            // 恒 0，第 5 步才起加速。**位置照常按当前速度推进**——位移循环读的是 `next_speed`
+            // 里的这一项，所以这里只写「不加速」的那个速度，不动位移口径。
+            // 自然投放车该字段恒 0 ⇒ 本分支不进入（G1 逐字节护栏）。
+            if v.inject_spawn_steps > 0 {
+                next_speed.insert(id.clone(), v.speed.max(0.0));
+                if let Some(veh) = self.vehicles.get_mut(id) {
+                    veh.inject_spawn_steps -= 1;
                 }
                 continue;
             }
@@ -4385,6 +4428,8 @@ mod tests {
             final_target_lane: None,
             route_map: BTreeMap::new(),
             route_edge: RouteEdge::Unset,
+            // 测试用「直接摆车」等价自然车：不延迟加速。
+            inject_spawn_steps: 0,
             frozen: false,
         };
         sim.vehicles.insert(id.to_string(), v);
@@ -5061,6 +5106,189 @@ mod tests {
                 "{name}: 构造后必须已恢复为「未设」——残留值会污染并行的其他测试"
             );
         }
+    }
+
+    // ============ TD-16（T-717）：注入车前 4 步保持初速 ============
+    //
+    // 期望值来源：原版在线探针 `.scratch/td-burndown/evidence/probe-orig.md` §TD-16 的逐字响应
+    // （`addVehicle` 注入 type3 车，前 4 步 `speed` 恒 16.67、第 5 步 17.37；`position`
+    // 81.667 → 83.334 → 85.001 → 86.668 → 88.405）。下文断言里的 16.67 / 17.37 / 1.667 / 1.737
+    // 都取自该文件，**不**复用实现表达式。
+
+    /// 无需求源的直路（`volume = 0` ⇒ 不会自然投放，只有注入车）。
+    ///
+    /// 长 1000 m、单车道，保证注入车全程自由流（200 m 内无前车 ⇒ 走 `free_speed` 分支），
+    /// 使「加不加速」成为唯一变量。
+    fn empty_road_net() -> Network {
+        straight_net(1, 1000.0, 1, 0.0)
+    }
+
+    /// 通过命令层注入一辆车（`addVehicle` 是外部注入入口，seam = `vehicle_api::dispatch`）。
+    fn inject(sim: &mut Simulator, id: &str, pos: f64) {
+        let resp = crate::vehicle_api::dispatch(
+            "addVehicle",
+            &serde_json::json!({"vehicleId": id, "vehicleTypeId": 3,
+                                "edgeId": 1, "laneId": 1, "position": pos}),
+            sim,
+        )
+        .expect("addVehicle 应被认领");
+        assert_eq!(resp, "添加车辆成功", "注入前提：命令成功");
+    }
+
+    /// 读一辆车的 `speed` / `position`（协议面口径，与原版 `getSingleVehicleInfo` 同源）。
+    fn read_speed_pos(sim: &Simulator, id: &str) -> (f64, f64) {
+        let v = sim.vehicles.get(id).expect("车在网");
+        let names = vec!["speed".to_string(), "position".to_string()];
+        let m = crate::vehicle_api::vehicle_attrs(sim, v, &names, crate::vehicle_api::AttrMode::Strict)
+            .expect("已知键不应报错");
+        (
+            m["speed"].as_f64().expect("speed 数值"),
+            m["position"].as_f64().expect("position 数值"),
+        )
+    }
+
+    /// 探针实测（TD-16）：`addVehicle` 注入的车前 4 步保持初速，第 5 步才加速。
+    ///
+    /// 原版 8 步实测前 5 步：`speed` = 16.67/16.67/16.67/16.67/17.37，
+    /// `position` = 81.667/83.334/85.001/86.668/88.405（每步位移 1.667 × 4，第 5 步 1.737）。
+    #[test]
+    fn injected_vehicle_keeps_initial_speed_for_four_steps() {
+        let mut sim = Simulator::new(empty_road_net(), 0.1);
+        inject(&mut sim, "EXT", 80.0);
+
+        let mut speeds = Vec::new();
+        let mut positions = Vec::new();
+        for _ in 0..5 {
+            sim.step();
+            let (sp, pos) = read_speed_pos(&sim, "EXT");
+            speeds.push(sp);
+            positions.push(pos);
+        }
+
+        // 前 4 步保持初速（16.67 = 车型 3 的 normSpeed，探针原值）
+        for (i, sp) in speeds.iter().take(4).enumerate() {
+            assert_eq!(*sp, 16.67, "第 {} 步应保持初速 16.67，实际 {sp}", i + 1);
+        }
+        // 第 5 步才加速（探针值 17.37 = 16.67 + 7.0 × 0.1）
+        assert!(speeds[4] > 16.67, "第 5 步应加速，实际 {}", speeds[4]);
+        assert_eq!(speeds[4], 17.37, "第 5 步 speed 应为探针值 17.37");
+
+        // 保持期内位置照常推进（不是停住）：起点 80.0，每步 +1.667
+        assert!(positions[0] > 80.0, "第 1 步 position 必须推进，实际 {}", positions[0]);
+        for i in 1..4 {
+            assert!(
+                positions[i] > positions[i - 1],
+                "前 4 步 position 应逐步递增：{positions:?}"
+            );
+        }
+        assert_eq!(positions[0], 81.667, "第 1 步 position（探针值）");
+        assert_eq!(positions[3], 86.668, "第 4 步 position（探针值）");
+        assert_eq!(positions[4], 88.405, "第 5 步 position（探针值）");
+    }
+
+    /// 自然投放的车**不受**启动延迟影响（守卫：别把延迟泄漏到默认路径）。
+    ///
+    /// 自然车在**投放当步**就该按跟驰/自由流规则推进速度：原版保持期只针对 `addVehicle` /
+    /// `addVehicleXY` 注入的车，`departVehicle` 没有任何保持期（TD-16 探针只覆盖注入车）。
+    /// `run_until_vehicle` 返回时该车已跑完「投放 + 第 1 步物理推进」，因此
+    /// `last_speed` = 投放初速、`speed` = 第 1 步之后的速度。
+    #[test]
+    fn naturally_spawned_vehicle_accelerates_from_step_one() {
+        // 需求源 20 辆 / 11 s ⇒ 每秒必有投放（整秒边界，0.1 s 步长 ⇒ 10 步一整秒）
+        let mut sim = Simulator::new(straight_net(1, 1000.0, 1, 20.0), 0.1);
+        let id = run_until_vehicle(&mut sim, 30);
+
+        let v = sim.vehicles.get(&id).expect("车在网");
+        assert_eq!(
+            v.inject_spawn_steps, 0,
+            "自然投放车不得带保持期（初值必须为 0）"
+        );
+        // 第 1 步就已加速：自由流下 speed 必须严格大于投放初速（保持期会让两者相等）
+        assert!(
+            v.speed > v.last_speed,
+            "自然车第 1 步即应加速：初速 {} → 第 1 步后 {}",
+            v.last_speed,
+            v.speed
+        );
+
+        // 后续每步继续变化，且全程保持期字段恒为 0
+        let mut prev = sim.vehicles[&id].speed;
+        for _ in 0..5 {
+            sim.step();
+            let Some(v) = sim.vehicles.get(&id) else { break };
+            assert_eq!(v.inject_spawn_steps, 0, "自然车全程不得带保持期");
+            assert!(v.speed > prev, "自然车应持续加速：{prev} → {}", v.speed);
+            prev = v.speed;
+        }
+    }
+
+    /// Falsify ①（TD-16）：**连续注入两辆车（不同时刻），各自独立计 4 步**——不能共用一个计数器。
+    ///
+    /// 第 2 辆车在第 1 辆已消耗 2 步后注入，因此「共同的步数」在第 3、4 步就会让第 2 辆车提前加速；
+    /// 这里断言第 2 辆车也恰好保持 4 步（第 5 步才加速），且两车在重叠窗口内**都**保持初速。
+    #[test]
+    fn injected_vehicles_hold_speed_independently() {
+        // 单车道、3000 m、无需求源：两车相距 1100 m ⇒ 全程互不为前车（纯自由流，
+        // 排除「第 2 辆车被第 1 辆挡住而减速」这一干扰因素）。
+        let mut sim = Simulator::new(straight_net(1, 3000.0, 1, 0.0), 0.1);
+        inject(&mut sim, "A", 100.0);
+        // A 先跑 2 步（保持期剩 2）
+        for _ in 0..2 {
+            sim.step();
+        }
+        inject(&mut sim, "B", 1200.0);
+
+        // 再连跑 4 步：B 这 4 步必须全程保持初速（若共享计数器，B 会在第 3 步就加速）
+        for i in 1..=4 {
+            sim.step();
+            let (sp_b, _) = read_speed_pos(&sim, "B");
+            assert_eq!(sp_b, 16.67, "第 2 辆车第 {i} 步应保持初速（独立计数），实际 {sp_b}");
+        }
+        // A 在同一时刻已过保持期 ⇒ 已在加速（证明两车不同步）
+        let (sp_a, _) = read_speed_pos(&sim, "A");
+        assert!(sp_a > 16.67, "第 1 辆车已过保持期应加速，实际 {sp_a}");
+
+        // B 的第 5 步才加速
+        sim.step();
+        let (sp_b5, _) = read_speed_pos(&sim, "B");
+        assert!(sp_b5 > 16.67, "第 2 辆车第 5 步应加速，实际 {sp_b5}");
+    }
+
+    /// Falsify ②（TD-16）：注入后立即 `removeVehicle` → 再注入同 id ⇒ 计数器重置为 4
+    /// （不是沿用旧状态）。
+    ///
+    /// 若保持期状态被错误地存成「按 id 的全局表」，重新注入就会继承旧计数（此处还剩 1 步），
+    /// 第 2 次注入的车便会提前加速。断言第 2 次注入的车同样恰好保持 4 步。
+    #[test]
+    fn reinjected_vehicle_restarts_hold_counter() {
+        let mut sim = Simulator::new(straight_net(1, 2000.0, 1, 0.0), 0.1);
+        inject(&mut sim, "R", 100.0);
+        // 消耗 3 步（若状态按 id 存活，重注入后只剩 1 步）
+        for _ in 0..3 {
+            sim.step();
+        }
+        let resp = crate::vehicle_api::dispatch(
+            "removeVehicle",
+            &serde_json::json!({"vehicleId": "R"}),
+            &mut sim,
+        )
+        .expect("removeVehicle 应被认领");
+        assert_eq!(resp, "移除车辆成功", "前提：移除成功");
+        assert!(!sim.vehicles.contains_key("R"), "前提：车已离开活动表");
+
+        inject(&mut sim, "R", 100.0);
+        assert_eq!(
+            sim.vehicles["R"].inject_spawn_steps, INJECT_SPAWN_HOLD_STEPS,
+            "重注入同 id 必须重置为完整保持期（4 步），不得沿用旧计数"
+        );
+        for i in 1..=4 {
+            sim.step();
+            let (sp, _) = read_speed_pos(&sim, "R");
+            assert_eq!(sp, 16.67, "重注入后第 {i} 步应保持初速，实际 {sp}");
+        }
+        sim.step();
+        let (sp5, _) = read_speed_pos(&sim, "R");
+        assert!(sp5 > 16.67, "重注入后第 5 步应加速，实际 {sp5}");
     }
 
     /// 开关名 → `Simulator` 上对应字段的当前值（接线测试的唯一映射点）。
