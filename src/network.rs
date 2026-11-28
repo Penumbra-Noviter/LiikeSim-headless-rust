@@ -113,6 +113,19 @@ impl Road {
     }
 }
 
+/// 连接器类别：决定它是否参与信号判定。
+///
+/// 逆向事实（`VehicleDto:302` / `:419`）：原版只在连接器 `type == "Connection"` 时找停车线，
+/// `<rdConnector>`（`RdConnection`）一律跳过。本枚举把这个区别落到类型上，
+/// 避免下游靠 `to_edge`/`length` 之类间接特征猜类别。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ConnKind {
+    /// `<connector>`：交叉口内部连接，带灯位号，参与信号判定
+    Connection,
+    /// `<rdConnector>`：路段间衔接，带灯位号但**不参与**信号判定
+    RdConnector,
+}
+
 /// 车道连接（connector）：fromEdge:fromLane -> toEdge:toLane
 #[derive(Debug, Clone)]
 pub struct Connector {
@@ -124,6 +137,13 @@ pub struct Connector {
     pub speed: f64,
     /// 连接器长度（原版车辆在连接器上按 transfer 状态推进，长度参与间距计算）
     pub length: f64,
+    /// 信号灯位号（XML `linkIndex`，1 基；缺省/坏值 = 0，语义为「无灯位」）。
+    ///
+    /// **不参与任何排序键**（R3）：`sim.rs` 的 zipper 排序按「到合流点剩余距离 + id」，
+    /// 加本字段只为让信号层能按 `(node_id, link_index)` 反查灯色。
+    pub link_index: i32,
+    /// 连接器类别（见 [`ConnKind`]）；同样**不参与排序键**。
+    pub kind: ConnKind,
 }
 
 /// 车辆输入（需求源）：某条路按时间分段输入车辆。
@@ -218,7 +238,12 @@ pub struct SignalPhase {
     pub phase_name: String,
     pub phase_state: String,
     pub next_phase: i32,
-    pub duration: f64,
+    /// 相位时长（秒）。原版 `SignalTiming.getPhaseDuration()` 是 `int`，故收为 `i32`；
+    /// 非整数/缺失的 XML 值回落 0（解析路径见 `handle_element` 的 `"signalTiming"` 分支）。
+    pub duration: i32,
+    /// 相位偏移（秒，XML `offset`）。本路网全 0；字段必须解析并存住，
+    /// 否则将来路网出现非 0 偏移时会静默错相位（行为侧暂不对齐，见 M2 共识 §2）。
+    pub offset: i32,
 }
 
 /// RSU 节点（只保留主 RSU，训练只用一个）
@@ -369,9 +394,13 @@ fn handle_element(
             let node = attr_i32(&attrs, "nodeId").unwrap_or(0);
             let speed = attr_f64(&attrs, "speed").unwrap_or(30.0);
             let length = attr_f64(&attrs, "length").unwrap_or(0.0);
+            // `linkIndex` 缺省或非整数 ⇒ 0（= 无灯位），信号层对 `<= 0` 一律不解析灯色。
+            let link_index = attr_i32(&attrs, "linkIndex").unwrap_or(0);
+            let kind = if name == "rdConnector" { ConnKind::RdConnector } else { ConnKind::Connection };
             if from_edge > 0 {
                 net.connectors.push(Connector {
                     from_edge, from_lane, to_edge, to_lane, node_id: node, speed, length,
+                    link_index, kind,
                 });
             }
         }
@@ -451,7 +480,9 @@ fn handle_element(
         "signalTiming" => {
             let node_id = attr_i32(&attrs, "nodeId").unwrap_or(0);
             let phase_no = attr_i32(&attrs, "phaseNo").unwrap_or(0);
-            let duration = attr_f64(&attrs, "phaseDuration").unwrap_or(0.0);
+            // `phaseDuration` 在原版是 `int`：用 `attr_i32` 而非 `attr_f64`，
+            // 非整数 XML 值（如 `"20.5"`）按坏类型回落 0，不静默截断成 20。
+            let duration = attr_i32(&attrs, "phaseDuration").unwrap_or(0);
             if node_id > 0 && phase_no > 0 {
                 net.signal_phases.push(SignalPhase {
                     node_id,
@@ -460,6 +491,7 @@ fn handle_element(
                     phase_state: attr_val(&attrs, "phaseState").unwrap_or_default(),
                     next_phase: attr_i32(&attrs, "nxtPhaseState").unwrap_or(0),
                     duration,
+                    offset: attr_i32(&attrs, "offset").unwrap_or(0),
                 });
             }
         }
@@ -642,5 +674,184 @@ mod tests {
     #[test]
     fn pos_within_road_treats_nan_as_outside() {
         assert!(!pos_within_road(f64::NAN, 300.0));
+    }
+
+    // ---------------- 信号族前置事实（T-201） ----------------
+    //
+    // 三条事实的来源各不相同，测试也分开写，避免「合成 fixture 冒充真实分布」：
+    // 1. 标签名 → 类别、`linkIndex` 属性 → 灯位号：合成最小 XML（只验证解析路径本身）。
+    // 2. 本路网真实连接器/配时：**逐字**取自 `runs/highM_decoded.xml` 的
+    //    `<connectors>` / `<rdConnectors>` / `<signalTimings>` 三段（属性顺序、数值一字不改），
+    //    故断言里的 `(nodeId, linkIndex)` 集合是**抄自数据文件的事实**，不是实现表达式的复算。
+    // 3. 真实文件整盘解析：`NET_REAL_XML=<路网.xml>` 时执行（与 `geom.rs` 的
+    //    `GEOM_REAL_NET` 同构，非仿真开关故不用 `LS_` 前缀），防止第 2 条被「我们截取时的想象」污染。
+
+    /// 本路网三段原文（`runs/highM_decoded.xml` 逐字摘录，未改任何属性）。
+    const HIGHM_SIGNAL_FACTS: &str = r#"<root>
+  <connectors>
+    <connector nodeId="2" num="0" contpos="0.0" fromEdge="3" fromLane="1" indirect="false" keepClear="false" length="30.07" isLeft="false" leftlength="0.0" pass="false" speed="30.0" toEdge="4" toLane="1" uncontrolled="false" visibility="0.0" linkIndex="1" shape="[3080.562,1977.18][3080.561,1980.68][3110.63,1977.08][3110.63,1980.58]"/>
+    <connector nodeId="2" num="0" contpos="0.0" fromEdge="3" fromLane="2" indirect="false" keepClear="false" length="30.07" isLeft="false" leftlength="0.0" pass="false" speed="30.0" toEdge="4" toLane="2" uncontrolled="false" visibility="0.0" linkIndex="2" shape="[3080.561,1980.68][3080.559,1984.18][3110.63,1980.58][3110.63,1984.08]"/>
+    <connector nodeId="2" num="0" contpos="0.0" fromEdge="3" fromLane="3" indirect="false" keepClear="false" length="30.29" isLeft="false" leftlength="0.0" pass="false" speed="30.0" toEdge="4" toLane="2" uncontrolled="false" visibility="0.0" linkIndex="3" shape="[3080.559,1984.18][3080.558,1987.68][3110.63,1980.58][3110.63,1984.08]"/>
+    <connector nodeId="1" num="0" contpos="0.0" fromEdge="5" fromLane="1" indirect="false" keepClear="false" length="40.27" isLeft="false" leftlength="0.0" pass="false" speed="30.0" toEdge="2" toLane="3" uncontrolled="false" visibility="0.0" linkIndex="1" shape="[2802.617,1992.756][2804.063,1995.944][2841.681,1984.32][2841.683,1987.82]"/>
+    <connector nodeId="1" num="0" contpos="0.0" fromEdge="1" fromLane="1" indirect="false" keepClear="false" length="20.33" isLeft="false" leftlength="0.0" pass="false" speed="30.0" toEdge="2" toLane="1" uncontrolled="false" visibility="0.0" linkIndex="2" shape="[2821.343,1977.28][2821.36,1980.78][2841.677,1977.32][2841.679,1980.82]"/>
+    <connector nodeId="1" num="0" contpos="0.0" fromEdge="1" fromLane="2" indirect="false" keepClear="false" length="20.32" isLeft="false" leftlength="0.0" pass="false" speed="30.0" toEdge="2" toLane="2" uncontrolled="false" visibility="0.0" linkIndex="3" shape="[2821.36,1980.78][2821.377,1984.28][2841.679,1980.82][2841.681,1984.32]"/>
+  </connectors>
+  <rdConnectors>
+    <rdConnector nodeId="2" fromEdge="2" fromLane="1" length="14.01" speed="30.0" toEdge="3" toLane="1" linkIndex="1" shape="[2954.217,1977.25][2954.219,1980.75][2968.222,1977.14][2968.221,1980.64]"/>
+    <rdConnector nodeId="2" fromEdge="2" fromLane="2" length="14.0" speed="30.0" toEdge="3" toLane="2" linkIndex="2" shape="[2954.219,1980.75][2954.221,1984.25][2968.221,1980.64][2968.219,1984.14]"/>
+    <rdConnector nodeId="2" fromEdge="2" fromLane="3" length="14.0" speed="30.0" toEdge="3" toLane="3" linkIndex="3" shape="[2954.221,1984.25][2954.223,1987.75][2968.219,1984.14][2968.218,1987.64]"/>
+  </rdConnectors>
+  <signalTimings>
+    <signalTiming nodeId="1" phaseNo="1" phaseName="东西" phaseState="GGG" pedPhaseState="" nxtPhaseState="2" phaseDuration="20" offset="0"/>
+    <signalTiming nodeId="1" phaseNo="2" phaseName="东西" phaseState="GGG" pedPhaseState="" nxtPhaseState="1" phaseDuration="20" offset="0"/>
+    <signalTiming nodeId="2" phaseNo="1" phaseName="东西" phaseState="GGG" pedPhaseState="" nxtPhaseState="2" phaseDuration="20" offset="0"/>
+    <signalTiming nodeId="2" phaseNo="2" phaseName="东西" phaseState="GGG" pedPhaseState="" nxtPhaseState="1" phaseDuration="20" offset="0"/>
+  </signalTimings>
+</root>"#;
+
+    /// 标签名决定类别、`linkIndex` 属性决定灯位号：两条信息必须同时落下且互不串味。
+    ///
+    /// 期望值来自测试内 XML 字面量（`linkIndex="2"` / `linkIndex="3"`），不重算实现表达式。
+    #[test]
+    fn parse_connector_records_link_index_and_kind() {
+        let xml = r#"<root>
+  <connectors>
+    <connector nodeId="7" num="0" fromEdge="1" fromLane="1" toEdge="2" toLane="1" length="20.5" speed="30.0" linkIndex="2"/>
+  </connectors>
+  <rdConnectors>
+    <rdConnector nodeId="8" fromEdge="2" fromLane="1" toEdge="3" toLane="1" length="14.0" speed="30.0" linkIndex="3"/>
+  </rdConnectors>
+</root>"#;
+        let net = parse_xml(xml).expect("合成 XML 应能解析");
+        assert_eq!(net.connectors.len(), 2, "两个连接器都该入表：{:?}", net.connectors);
+
+        let c = net.connectors.iter().find(|c| c.from_edge == 1).expect("普通连接器");
+        assert_eq!(c.node_id, 7);
+        assert_eq!(c.link_index, 2, "<connector linkIndex=\"2\"> 的灯位号");
+        assert_eq!(c.kind, ConnKind::Connection, "<connector> ⇒ ConnKind::Connection");
+
+        let r = net.connectors.iter().find(|c| c.from_edge == 2).expect("匝道连接器");
+        assert_eq!(r.node_id, 8);
+        assert_eq!(r.link_index, 3, "<rdConnector linkIndex=\"3\"> 的灯位号");
+        assert_eq!(r.kind, ConnKind::RdConnector, "<rdConnector> ⇒ ConnKind::RdConnector");
+    }
+
+    /// 本路网事实：6 条 `Connection` 的 `(node_id, link_index)` 是上面 `<connectors>` 段
+    /// 逐条读出的六个坐标；3 条 `RdConnector`（`from_edge=2 → to_edge=3`）自成一类。
+    #[test]
+    fn highm_connectors_expose_link_index_and_kind() {
+        let net = parse_xml(HIGHM_SIGNAL_FACTS).expect("本路网三段原文应能解析");
+
+        let mut connections: Vec<(i32, i32)> = net.connectors.iter()
+            .filter(|c| c.kind == ConnKind::Connection)
+            .map(|c| (c.node_id, c.link_index))
+            .collect();
+        connections.sort_unstable();
+        // 期望值 = 逐字抄自 `<connectors>` 段的六个 (nodeId, linkIndex) 属性对
+        assert_eq!(
+            connections,
+            vec![(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)],
+            "<connectors> 六条的 (nodeId, linkIndex)"
+        );
+
+        let rd: Vec<&Connector> = net.connectors.iter()
+            .filter(|c| c.kind == ConnKind::RdConnector)
+            .collect();
+        assert_eq!(rd.len(), 3, "<rdConnectors> 三条");
+        for c in &rd {
+            assert_eq!((c.from_edge, c.to_edge), (2, 3), "匝道连接器 2→3：{c:?}");
+        }
+        let mut rd_links: Vec<i32> = rd.iter().map(|c| c.link_index).collect();
+        rd_links.sort_unstable();
+        assert_eq!(rd_links, vec![1, 2, 3], "<rdConnector> 的 linkIndex 1..3");
+        assert_eq!(net.connectors.len(), 9, "6 + 3 全部入表");
+    }
+
+    /// 4 条 `<signalTiming>` 的配时：`offset` 全 0、`phaseDuration` 全 20 且是**整数**。
+    ///
+    /// `20` 是 `i32` 而非 `20.0`：`let d: i32 = p.duration` 由类型系统强制，
+    /// 值则取自 `<signalTiming phaseDuration="20">` 字面量。
+    #[test]
+    fn signal_phase_records_offset_and_int_duration() {
+        let net = parse_xml(HIGHM_SIGNAL_FACTS).expect("本路网三段原文应能解析");
+        assert_eq!(net.signal_phases.len(), 4, "<signalTimings> 四条");
+        for p in &net.signal_phases {
+            let duration: i32 = p.duration;
+            assert_eq!(duration, 20, "phaseDuration=\"20\" → 20 秒，相位 {p:?}");
+            assert_eq!(p.offset, 0, "offset=\"0\" → 0，相位 {p:?}");
+            assert_eq!(p.phase_state, "GGG");
+        }
+        let mut keys: Vec<(i32, i32)> = net.signal_phases.iter()
+            .map(|p| (p.node_id, p.phase_no)).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![(1, 1), (1, 2), (2, 1), (2, 2)]);
+    }
+
+    /// 证伪：缺 `linkIndex` / 值不可转整数 / 配时字段坏值 ⇒ 回落默认值，不 panic、不误判类别。
+    ///
+    /// 默认值的语义是「无灯位」（`link_index = 0`），由信号层对 `<= 0` 一律不解析灯色兜住。
+    #[test]
+    fn connector_and_signal_timing_fall_back_on_missing_or_malformed_values() {
+        let xml = r#"<root>
+  <connectors>
+    <connector nodeId="1" fromEdge="1" fromLane="1" toEdge="2" toLane="1" length="10.0" speed="30.0"/>
+    <connector nodeId="1" fromEdge="2" fromLane="1" toEdge="2" toLane="1" length="10.0" speed="30.0" linkIndex="abc"/>
+    <connector nodeId="1" fromEdge="3" fromLane="1" toEdge="2" toLane="1" length="10.0" speed="30.0" linkIndex="-4"/>
+    <rdConnector nodeId="1" fromEdge="4" fromLane="1" toEdge="2" toLane="1" length="10.0" speed="30.0"/>
+  </connectors>
+  <signalTimings>
+    <signalTiming nodeId="1" phaseNo="1" phaseState="GGG" nxtPhaseState="2" phaseDuration="20.5"/>
+    <signalTiming nodeId="1" phaseNo="2" phaseState="GGG" nxtPhaseState="1" phaseDuration="7" offset="3"/>
+  </signalTimings>
+</root>"#;
+        let net = parse_xml(xml).expect("坏值不应导致解析失败");
+        assert_eq!(net.connectors.len(), 4);
+
+        let by_edge = |e: i32| net.connectors.iter().find(|c| c.from_edge == e).expect("该边有连接器");
+        assert_eq!(by_edge(1).link_index, 0, "缺 linkIndex ⇒ 0（无灯位）");
+        assert_eq!(by_edge(1).kind, ConnKind::Connection);
+        assert_eq!(by_edge(2).link_index, 0, "linkIndex=\"abc\" ⇒ 0");
+        assert_eq!(by_edge(3).link_index, -4, "非正灯位号原样保留，交由信号层按 <=0 忽略");
+        assert_eq!(by_edge(4).link_index, 0, "<rdConnector> 缺 linkIndex ⇒ 0");
+        assert_eq!(by_edge(4).kind, ConnKind::RdConnector);
+
+        let p1 = net.signal_phases.iter().find(|p| p.phase_no == 1).expect("相位 1");
+        assert_eq!(p1.duration, 0, "phaseDuration=\"20.5\" 非整数 ⇒ 回落 0");
+        assert_eq!(p1.offset, 0, "缺 offset ⇒ 0");
+        let p2 = net.signal_phases.iter().find(|p| p.phase_no == 2).expect("相位 2");
+        assert_eq!(p2.duration, 7);
+        assert_eq!(p2.offset, 3);
+    }
+
+    /// 真实文件整盘解析（**默认跳过**）：`NET_REAL_XML=<路网.xml>` 时执行。
+    /// 上面那条用的是我们摘录的片段，这条用原始 base64 包装文件走完整 `load_network` 路径，
+    /// 保证「片段摘录」没有替真实数据说话。
+    #[test]
+    fn real_network_connector_signal_facts_match_sample() {
+        let Ok(path) = std::env::var("NET_REAL_XML") else { return };
+        let net = load_network(std::path::Path::new(&path)).expect("路网可解析");
+
+        let connections: Vec<(i32, i32)> = {
+            let mut v: Vec<(i32, i32)> = net.connectors.iter()
+                .filter(|c| c.kind == ConnKind::Connection)
+                .map(|c| (c.node_id, c.link_index))
+                .collect();
+            v.sort_unstable();
+            v
+        };
+        assert_eq!(connections, vec![(1, 1), (1, 2), (1, 3), (2, 1), (2, 2), (2, 3)]);
+
+        let rd: Vec<&Connector> = net.connectors.iter()
+            .filter(|c| c.kind == ConnKind::RdConnector)
+            .collect();
+        assert_eq!(rd.len(), 3, "真实路网 3 条 rdConnector");
+        assert!(rd.iter().all(|c| (c.from_edge, c.to_edge) == (2, 3)));
+
+        assert_eq!(net.signal_phases.len(), 4);
+        assert!(net.signal_phases.iter().all(|p| p.duration == 20 && p.offset == 0));
+        eprintln!(
+            "[network] 真实路网信号前置事实：{} Connection + {} RdConnector，{} 条配时",
+            connections.len(), rd.len(), net.signal_phases.len()
+        );
     }
 }

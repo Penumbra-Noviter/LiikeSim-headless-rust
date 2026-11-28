@@ -3720,7 +3720,7 @@ fn build_merge_points(net: &Network) -> Vec<MergePoint> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::{CarInput, Connector};
+    use crate::network::{CarInput, ConnKind, Connector};
     use std::env;
     use std::ffi::OsString;
     use std::sync::{Mutex, MutexGuard};
@@ -4889,6 +4889,8 @@ mod tests {
             node_id: 1,
             speed: 20.0,
             length: 10.0,
+            link_index: 0,
+            kind: ConnKind::Connection,
         });
         net.edge_order = vec![1, 2];
         net.car_inputs[0].end_time = 1.0;
@@ -5025,6 +5027,8 @@ mod tests {
             node_id: 1,
             speed: 20.0,
             length: 10.0,
+            link_index: 0,
+            kind: ConnKind::Connection,
         });
         net.edge_order = vec![1, 2];
         let mut sim_net = net.clone();
@@ -5174,6 +5178,8 @@ mod tests {
             node_id: from,
             speed: 20.0,
             length: len,
+            link_index: 0,
+            kind: ConnKind::Connection,
         });
     }
 
@@ -6608,6 +6614,8 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
                 node_id: 7,
                 speed: 20.0,
                 length: 10.0,
+                link_index: 0,
+                kind: ConnKind::Connection,
             });
         }
         net.edge_order = vec![1, 2, 3];

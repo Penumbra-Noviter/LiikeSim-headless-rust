@@ -389,7 +389,7 @@ pub fn forward_path_points(road: &Road, lane: i32, pos: f64, distance: f64) -> V
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::{Connector, Road};
+    use crate::network::{ConnKind, Connector, Road};
 
     /// 合成路：沿 +x 的两点直线，`lanes` 条 `width` 米宽车道（车道号 1..=lanes，
     /// 1 = 最左），声明长度 `length`（可与几何长度不等）。
@@ -427,6 +427,8 @@ mod tests {
             node_id: 1,
             speed: 20.0,
             length,
+            link_index: 0,
+            kind: ConnKind::Connection,
         }
     }
 

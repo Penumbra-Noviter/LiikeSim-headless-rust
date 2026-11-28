@@ -1293,7 +1293,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::network::{CarInput, Connector, Road, VehicleType};
+    use crate::network::{CarInput, ConnKind, Connector, Road, VehicleType};
     use crate::sim::{Conn, LaneChange, VehicleParams};
 
     /// 合成路网：一条沿 +x 的直线路（`lanes` 条 3.5 m 车道）+ 一条投放需求源。
@@ -1791,6 +1791,8 @@ mod tests {
             node_id: 1,
             speed: 20.0,
             length: 10.0,
+            link_index: 0,
+            kind: ConnKind::Connection,
         });
         net.edge_order = vec![1, 2];
         net.car_inputs.push(CarInput {
@@ -1828,6 +1830,8 @@ mod tests {
                 node_id: 1,
                 speed: 20.0,
                 length: 10.0,
+                link_index: 0,
+                kind: ConnKind::Connection,
             });
         }
         net.edge_order = vec![1, 2];
@@ -2157,6 +2161,8 @@ mod tests {
                 node_id: e,
                 speed: 20.0,
                 length: conn_len,
+                link_index: 0,
+                kind: ConnKind::Connection,
             });
         }
         net.edge_order = vec![1, 2, 3, 4];
@@ -2183,6 +2189,8 @@ mod tests {
             node_id: 9,
             speed: 20.0,
             length: conn_len,
+            link_index: 0,
+            kind: ConnKind::Connection,
         });
         net
     }
@@ -2666,6 +2674,8 @@ mod tests {
                 node_id: 1,
                 speed: 20.0,
                 length: 10.0,
+                link_index: 0,
+                kind: ConnKind::Connection,
             });
         }
         net.edge_order = vec![1, 2];
