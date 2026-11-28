@@ -200,9 +200,13 @@ fn segment_at(points: &[(f64, f64)], pos: f64) -> Option<(usize, f64)> {
     last
 }
 
-/// 车道中心折线上里程 `pos` 处的点（横向偏移按该段自身法向施加，与 `sim.rs::interpolate`
-/// 同口径）。单点退化几何返回该点本身；没有任何可用段时返回 `None`。
-fn lane_point_at(road: &Road, lane: i32, pos: f64) -> Option<(f64, f64)> {
+/// 车道中心折线上里程 `pos` 处的点（横向偏移按该段自身法向施加）。
+///
+/// **本函数是全库唯一实现**：`sim.rs::interpolate` 自 T-713（TD-31）起改为本函数的薄封装，
+/// 「里程 → 车道中心点」只在 `geom` 维护一处，不再有两份并行副本。
+///
+/// 退化：单点几何返回该点本身；没有任何可用段（全零长）时返回 `None`，由调用方兜底。
+pub(crate) fn lane_point_at(road: &Road, lane: i32, pos: f64) -> Option<(f64, f64)> {
     if road.points.len() < 2 {
         return road.points.first().copied();
     }
