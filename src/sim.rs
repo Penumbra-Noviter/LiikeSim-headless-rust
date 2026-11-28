@@ -5721,10 +5721,43 @@ mod tests {
                 on.vehicles["v1"].lane != 1 || on.vehicles["v1"].change.is_some(),
                 "前提失败：默认路径的车应已发起/完成换道"
             );
-            // 关闭跨连接器前视：`lookahead_lead` 归 0（用有车流的双车道网触发前视）。
-            let mut la_off = Simulator::new(straight_net(1, 300.0, 2, 60.0), 0.1);
+            // 关闭跨连接器前视：`lookahead_lead` 归 0。
+            //
+            // **fixture 必须含 connector**：前视走 `next_hop` → `self.net.connectors`，
+            // 单 road 的 `straight_net` 没有 connector ⇒ `next_hop` 恒 `None` ⇒ ON 时也恒 0，
+            // 断言就成了同义反复（复审实测：撤掉门控该断言照样绿）。
+            // 这里造两条首尾相接的 road + 一条连接器，并**先断言 ON 侧前提**
+            // `lookahead_lead > 0`，确保这把锁真能证伪。
+            let la_net = || {
+                let mut net = Network::default();
+                for e in [1, 2] {
+                    net.roads.insert(e, straight_road_t102(e, 300.0, 2));
+                }
+                net.car_inputs.push(CarInput {
+                    road_no: 1,
+                    start_time: 0.0,
+                    end_time: 10.0,
+                    volume: 60.0,
+                    cino: 0,
+                    vehicle_types: vec![VehicleType::default()],
+                });
+                net.end_time = 10.0;
+                net.edge_order = vec![1, 2];
+                link(&mut net, 1, 2, 0.0);
+                net
+            };
+            let mut la_on = Simulator::new(la_net(), 0.1);
+            for _ in 0..900 {
+                la_on.step();
+            }
+            assert!(
+                la_on.stats.lookahead_lead > 0,
+                "前提失败：含 connector 的双 edge 网在默认下应触发跨连接器前视，实际 lookahead_lead=0 \
+                 —— 前提不成立时下面的「关闭后为 0」不具证伪力"
+            );
+            let mut la_off = Simulator::new(la_net(), 0.1);
             la_off.enable_lookahead = false;
-            for _ in 0..600 {
+            for _ in 0..900 {
                 la_off.step();
             }
             assert_eq!(
