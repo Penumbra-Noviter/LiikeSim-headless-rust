@@ -2826,6 +2826,127 @@ mod tests {
         assert!(sim.vehicles["M"].frozen, "失败不得解冻");
     }
 
+    /// T-719（TD-22 重开）：**moved 车接受速度写入，但位置不动**。
+    ///
+    /// 期望值全部来自原版在线探针的原始响应（`.scratch/td-burndown/evidence/T-719-probe.md`
+    /// §1/§6），不是用实现式子重算：
+    /// - 写入后未步进时 `speed` 仍是旧值（写的是 `nextSpeed`，探针 `after_set` 同形）；
+    /// - `step1`：`speed` 变成注入值、`lastSpeed` = 写入前速度、`acceleration` = 两者差/dt
+    ///   （探针 30.0→5.0 给 `-250.0`；本 fixture 7.0→5.0 应为 `-20.0`）、**`position` 一字不动**；
+    /// - 之后 4 步：`speed` 黏在 5.0（不衰减不加速）、`acceleration` 恒 `0.0`、`position` 仍不动；
+    /// - 再写 8.0 仍生效（探针 `step6`：`acceleration = (8.0−5.0)/0.1 = 30.0`）。
+    ///
+    /// 改前红：冻结分支在消费 `inject_next_speed` 之前 `continue` ⇒ `step1` 的 `speed` 停在 7.0。
+    #[test]
+    fn moved_vehicle_accepts_speed_write_without_displacing() {
+        let mut sim = Simulator::new(gap_net(), 0.1);
+        put_vehicle(&mut sim, "M", 1, 1, 20.0); // speed 7.0 / lastSpeed 6.5
+        assert_eq!(
+            dispatch("moveSingleVehicle",
+                     &serde_json::json!({"vehicleId": "M", "x": 70.0, "y": 1.75, "z": 0.0, "angle": 0.0}),
+                     &mut sim).expect("认领"),
+            "移动车辆成功");
+        let pos0 = sim.vehicles["M"].pos;
+        let xy0 = sim.vehicles["M"].x_y(&sim.net);
+        assert!((pos0 - 70.0).abs() < 1e-6, "前提：落位 = 指定坐标，实际 {pos0}");
+
+        assert_eq!(
+            dispatch("setSingleVehicleSpeed",
+                     &serde_json::json!({"vehicleId": "M", "speed": 5.0}), &mut sim).expect("认领"),
+            "设置车辆速度成功");
+        assert_eq!(car_attrs(&sim, "M", &["speed"])["speed"], Value::from(7.0),
+                   "写入只落 `nextSpeed`，未步进时 `speed` 不变");
+
+        sim.step();
+        let m = car_attrs(&sim, "M", &["speed", "lastSpeed", "acceleration", "position"]);
+        assert_eq!(m["speed"], Value::from(5.0), "step1 起注入值生效");
+        assert_eq!(m["lastSpeed"], Value::from(7.0), "`lastSpeed` = 写入前速度");
+        assert_eq!(m["acceleration"], Value::from(-20.0), "acceleration = (5.0 − 7.0)/0.1");
+        assert_eq!(m["position"], Value::from(70.0), "冻结车不得位移");
+        assert_eq!(sim.vehicles["M"].pos, pos0, "`pos` 不变");
+        assert_eq!(sim.vehicles["M"].x_y(&sim.net), xy0, "坐标不变");
+
+        for k in 2..=5 {
+            sim.step();
+            let m = car_attrs(&sim, "M", &["speed", "lastSpeed", "acceleration", "position"]);
+            assert_eq!(m["speed"], Value::from(5.0), "第 {k} 步 speed 保持（不衰减不加速）");
+            assert_eq!(m["lastSpeed"], Value::from(5.0), "第 {k} 步 lastSpeed 刷成当前速度");
+            assert_eq!(m["acceleration"], Value::from(0.0), "第 {k} 步 accel 恒 0");
+            assert_eq!(m["position"], Value::from(70.0), "第 {k} 步仍不位移");
+        }
+
+        // 再写一次：已冻结、已消费过一次注入的车，写入仍然生效（探针 §1 step6）
+        assert_eq!(
+            dispatch("setSingleVehicleSpeed",
+                     &serde_json::json!({"vehicleId": "M", "speed": 8.0}), &mut sim).expect("认领"),
+            "设置车辆速度成功");
+        sim.step();
+        let m = car_attrs(&sim, "M", &["speed", "lastSpeed", "acceleration", "position"]);
+        assert_eq!(m["speed"], Value::from(8.0), "第二次写入同样生效");
+        assert_eq!(m["lastSpeed"], Value::from(5.0));
+        assert_eq!(m["acceleration"], Value::from(30.0), "acceleration = (8.0 − 5.0)/0.1");
+        assert_eq!(m["position"], Value::from(70.0), "仍不位移");
+        assert_eq!(sim.vehicles["M"].inject_next_speed, None, "注入消费后清空");
+    }
+
+    /// T-719 Falsify：moved 车的**极端写入**。
+    ///
+    /// 三组期望值各有独立来源，不重算实现式子：
+    /// - 负值：原版探针 §3 原始响应 `speed:-1.0` ⇒ `step1 speed = 0.0`（`max(0,·)` 夹）；
+    /// - `1e308`：字段保留原值，**读取侧**按 TD-30/T-716 的钳制口径给 `9.223372036854776e14`；
+    /// - 非有限值：走 `num_param` 的「不是数字类型」拒绝（既有契约），**状态一个字节都不变**。
+    /// 三组共同的硬不变量：`position` 全程不动（冻结的本质）。
+    #[test]
+    fn moved_vehicle_extreme_speed_writes_stay_pinned() {
+        let mut sim = Simulator::new(gap_net(), 0.1);
+        put_vehicle(&mut sim, "M", 1, 1, 20.0); // speed 7.0
+        assert_eq!(
+            dispatch("moveSingleVehicle",
+                     &serde_json::json!({"vehicleId": "M", "x": 70.0, "y": 1.75, "z": 0.0, "angle": 0.0}),
+                     &mut sim).expect("认领"),
+            "移动车辆成功");
+        let pos0 = sim.vehicles["M"].pos;
+
+        // (a) 负值 ⇒ 夹成 0.0（探针 §3）
+        assert_eq!(
+            dispatch("setSingleVehicleSpeed",
+                     &serde_json::json!({"vehicleId": "M", "speed": -1.0}), &mut sim).expect("认领"),
+            "设置车辆速度成功");
+        sim.step();
+        let m = car_attrs(&sim, "M", &["speed", "lastSpeed", "acceleration", "position"]);
+        assert_eq!(m["speed"], Value::from(0.0), "负速度被夹成 0.0");
+        assert_eq!(m["lastSpeed"], Value::from(7.0));
+        assert_eq!(m["acceleration"], Value::from(-70.0), "acceleration = (0.0 − 7.0)/0.1");
+        assert_eq!(m["position"], Value::from(70.0), "负值写入同样不位移");
+
+        // (b) 1e308 ⇒ 字段原值（内核无钳制），读取侧钳到 Java `Math.round` 上界
+        assert_eq!(
+            dispatch("setSingleVehicleSpeed",
+                     &serde_json::json!({"vehicleId": "M", "speed": 1e308}), &mut sim).expect("认领"),
+            "设置车辆速度成功");
+        sim.step();
+        assert_eq!(sim.vehicles["M"].speed, 1e308, "内核字段保留原值");
+        let m = car_attrs(&sim, "M", &["speed", "acceleration", "position"]);
+        assert_eq!(m["speed"].as_f64().expect("数值"), 9.223_372_036_854_776e14,
+                   "读取侧钳制（T-716 口径）");
+        assert_eq!(m["acceleration"].as_f64().expect("数值"), 9.223_372_036_854_776e14,
+                   "(1e308 − 0.0)/0.1 = +∞ ⇒ 正向钳制");
+        assert_eq!(m["position"], Value::from(70.0), "1e308 也不位移（这是冻结的核心）");
+        assert_eq!(sim.vehicles["M"].pos, pos0);
+
+        // (c) 非有限值 ⇒ 拒绝，不写中间态、不解冻、不改速度
+        let speed_before = sim.vehicles["M"].speed;
+        assert_eq!(
+            dispatch("setSingleVehicleSpeed",
+                     &serde_json::json!({"vehicleId": "M", "speed": f64::NAN}), &mut sim).expect("认领"),
+            "设置车辆速度失败：speed不是数字类型");
+        assert_eq!(sim.vehicles["M"].inject_next_speed, None, "拒绝时不写中间态");
+        sim.step();
+        assert_eq!(sim.vehicles["M"].speed, speed_before, "拒绝后状态不变");
+        assert!(sim.vehicles["M"].frozen, "拒绝不得解冻");
+        assert_eq!(sim.vehicles["M"].pos, pos0, "位置不动");
+    }
+
     /// 验收 6：`moveMultipleVehicles` 校验**全部 5 个列表**（原版漏检 `zList` 是缺陷，不复刻）。
     #[test]
     fn move_multiple_vehicles_validates_all_lists() {

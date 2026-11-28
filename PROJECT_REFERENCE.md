@@ -222,9 +222,10 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
     原版 `moveVehicleToXY` 只改位置与 `moved`，属性里的 x/y 仍是被移动前的值；本实现不存 x/y，
     属性由 `(edge, lane, pos)` 反算 ⇒ 读到的是**移动后**的坐标。
     依据：`.scratch/parity-m1/spike-orig-online.md` 修正表第 5 条（`position` 变、`x/y` 属性不变）。
-    影响面：只影响冻结车的坐标读数（其 `position`/`speed`/`distance` 两侧都不再变）；
-    要逐位一致就得加 `xy_override` 字段，代价大于收益，不做。
-14. **~~注入车的「加速启动延迟」未对齐~~（T-717 已对齐；冻结车的「speed 保持原值不强零」本就对齐）**。
+    影响面：只影响冻结车的坐标读数（其 `position`/`distance` 两侧都不再变；**`speed` 两侧都接受
+    写入并生效** —— T-719 实测，见下方「已对齐」段）；要逐位一致就得加 `xy_override` 字段，
+    代价大于收益，不做。
+14. **~~注入车的「加速启动延迟」未对齐~~（T-717 已对齐；冻结车的速度写入见下方「已对齐」段 #TD-22）**。
     原版对一个 `addVehicle` / `addVehicleXY` 注入的车，前 **4 步**保持初速、第 5 步才加速
     （实测 speed 序列 `[16.67, 16.67, 16.67, 16.67, 17.37]`）。机理曾记为「未明」，**已由在线探针定案**：
     保持期是**步数常数 4**，跨 4 个落位（pos 30/80/100/120）× 6 个车型 × 3 个 `dt`（0.05/0.1/0.2）
@@ -297,6 +298,27 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 >   及所有数值属性同走 `num()`，`position` 等同一 `roundDouble` 家族量一并一致。
 > - **因此本项不再是已知差异**（协议序列化层已与原版逐字对齐）；`G1` 轨迹哈希不变
 >   （`round4` 只作用于序列化，不入轨迹 CSV）。
+
+> **已对齐（原已知差异，T-719 关闭 TD-22）：冻结车（原版 `moved`）**接受**速度写入，但**不位移**。
+> 原记载（`TECH_DEBT.md` TD-22）称「冻结车接受写入返回成功、内核拒绝生效 ⇒ 响应与状态不一致，
+> 规格未定义」。该票曾被按「原版 `setMoved` 后速度循环同样跳过 ⇒ 两侧形态一致」CLOSE ——
+> **该关闭理由被在线实测推翻**：
+>
+> - **原版实测**（`.scratch/td-burndown/evidence/T-719-probe.md` §1，整行逐字）：
+>   moved + `setSingleVehicleSpeed(5.0)` ⇒ `step1 {"acceleration":-250.0,"lastSpeed":30.0,`
+>   `"position":73.4443,"speed":5.0}` —— 速度**生效**（`(5−30)/0.1 = −250.0`），`position`
+>   **一字不动**；其后 5 步 `speed` 黏在 5.0、`acceleration` 恒 0.0；再写 8.0 仍生效。
+>   `setSingleVehicleAcceleration(2.0)` ⇒ `step1 speed = 30.2`（§4）；`setSingleVehicleMaxSpeed(10.0)`
+>   ⇒ `maxSpeed` 属性即时可读且 `speed` 不被回溯钳制（§5）。
+> - **机理**：moved 车跳过的是「算 `nextSpeed`」与「推进位移」两件事；
+>   `VehicleFollower.mainVehicleFollower` 的落地段（`lastSpeed/speed/acceleration`）对**所有**
+>   active 车照跑，`nextSpeed` 因此黏在最后一次写入值（从未写过 ⇒ 黏住冻结前速度）。
+> - **本实现**：`src/sim.rs::update_vehicles` 的冻结分支改为「消费 `inject_next_speed` 并刷新
+>   `last_speed/speed/accel`，但不插入 `next_speed` ⇒ 位移循环跳过」，与实测同构。
+>   **这是源码事实，不开 `LS_*` 开关**；默认构建无冻结车（只有 `moveSingleVehicle` 会置位）
+>   ⇒ `G1` 轨迹逐字节不变。
+> - **对照组**（同探针 §7）：**未 moved** 的自然车同样写入后，`speed` 生效**且**按速度位移
+>   （`step1` 位移 +0.5 m）⇒ moved / 未 moved 的唯一分叉点就是「是否位移」。
 
 ## 5. 基准数据
 
