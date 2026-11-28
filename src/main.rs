@@ -12,6 +12,7 @@ use std::path::Path;
 mod geom;
 mod network;
 mod server;
+mod signal;
 mod sim;
 mod vehicle_api;
 

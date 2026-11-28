@@ -3,5 +3,6 @@
 pub mod geom;
 pub mod network;
 pub mod server;
+pub mod signal;
 pub mod sim;
 pub mod vehicle_api;
