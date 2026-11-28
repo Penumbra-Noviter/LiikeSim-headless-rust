@@ -554,9 +554,12 @@ sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
 
 ```powershell
 cargo build --release                 # 必须干净（无 error）
-cargo test --release                  # 125/125 通过
-cargo test --release                  # 124/124 通过
+cargo test --release                  # 全绿；**以下方机械标记区的数字为准**（不在此处手写）
 ```
+
+> **为什么不写死数字**：这里是叙述区，`doc_sync` 只守护 `<!-- doc_sync:begin/end -->` 标记区。
+> 历史上这两行曾同时留着 `124`/`125` 两个过期数字，而 `--check` 一直是绿的（技术债 TD-36）。
+> 测试数唯一可信来源 = 下方 `test_list` 机械标记区。
 
 ### 机械标记：测试清单
 
