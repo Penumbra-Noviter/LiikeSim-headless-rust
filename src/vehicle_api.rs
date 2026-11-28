@@ -1281,6 +1281,8 @@ mod tests {
             final_target_lane: None,
             route_map: BTreeMap::new(),
             route_edge: None,
+            // 测试用「直接摆车」等价自然车：不延迟加速（注入保持期见 TD-16）。
+            inject_spawn_steps: 0,
             frozen: false,
         };
         sim.vehicles.insert(id.to_string(), v.clone());

@@ -227,13 +227,16 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
     依据：`.scratch/parity-m1/spike-orig-online.md` 修正表第 5 条（`position` 变、`x/y` 属性不变）。
     影响面：只影响冻结车的坐标读数（其 `position`/`speed`/`distance` 两侧都不再变）；
     要逐位一致就得加 `xy_override` 字段，代价大于收益，不做。
-14. **注入车的「加速启动延迟」未对齐（冻结车的「speed 保持原值不强零」已对齐）**。
-    原版对一个 `addVehicle` 注入的车，前 **4 步**保持初速（实测 speed 序列
-    `[16.67, 16.67, 16.67, 16.67, 17.37]`）；本实现第 1 步就开始加速（`[17.37, 18.07, …]`）。
-    位移口径两侧一致（都用步后速度，原版第 5 步位置 298.405 可复算），差异**只**在「第 1 步要不要加速」。
-    机理未明（`lastSpeed=0` / `isMoved` 是否抑制前 N 步加速需新探针），故**不修、登记技术债**。
-    影响面：外部注入车的 0.4 s / ~3 m 启动偏差，不触及自然车与训练链路。
-    依据：T-110 对拍 `getArrivedVehicleIdList.speed_trace` + `T-110-fix` 的「不修的项」。
+14. **~~注入车的「加速启动延迟」未对齐~~（T-717 已对齐；冻结车的「speed 保持原值不强零」本就对齐）**。
+    原版对一个 `addVehicle` / `addVehicleXY` 注入的车，前 **4 步**保持初速、第 5 步才加速
+    （实测 speed 序列 `[16.67, 16.67, 16.67, 16.67, 17.37]`）。机理曾记为「未明」，**已由在线探针定案**：
+    保持期是**步数常数 4**，跨 4 个落位（pos 30/80/100/120）× 6 个车型 × 3 个 `dt`（0.05/0.1/0.2）
+    全部恰在第 5 步起步 ⇒ 不是时长、不是距离、也不是标定参数。本实现因此按**源码事实**复刻
+    （`Vehicle::inject_spawn_steps` 初值 4、`update_vehicles` 速度循环内只锁速度不锁位移），
+    **不开 `LS_*` 开关**；自然投放（`try_spawn`）初值恒 0，故默认轨迹不受影响。
+    复刻后本实现 8 步实测与原版逐位相同（`81.667 → 83.334 → 85.001 → 86.668 → 88.405 → 90.212 → 92.089 → 94.036`）。
+    依据：`.scratch/td-burndown/evidence/probe-orig.md` §TD-16（在线实测）+ 本票
+    `.scratch/td-burndown/evidence/T-717.md`；对拍项 `getArrivedVehicleIdList.speed_trace` 已转为一致。
 15. **`java_double` 与 Java `Double.toString` 在 |x| ≥ 1e7 分叉**。本实现的浮点文本走 Rust 最短往返
     （`1e7` 风格），Java 给 `1.0E7`。只影响 `addVehicleXY`/`moveSingleVehicle` **错误串里的数字文本**，
     无客户端依赖；4 位四舍五入的硬契约不受影响（真正 4 位内的数字两侧一致）。
