@@ -14,7 +14,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::signal::Intersection;
+use crate::signal::{Intersection, RejectReason};
 use crate::sim::Simulator;
 
 /// 信号族命令的**唯一入口**。
@@ -27,6 +27,8 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
         "getSingleTrafficLightInfo" => Some(get_single_traffic_light_info(params, sim)),
         "getMultipleTrafficLightsInfo" => Some(get_multiple_traffic_lights_info(params, sim)),
         "getAllTrafficLightsInfo" => Some(get_all_traffic_lights_info(params, sim)),
+        "setCurrentPhaseId" => Some(set_current_phase_id(params, sim)),
+        "setPhaseState" => Some(set_phase_state(params, sim)),
         _ => None,
     }
 }
@@ -561,6 +563,404 @@ mod tests {
             "空 attributes 不是「全量」（与车辆族 Legacy 口径相反）"
         );
     }
+
+    // ============ T-207：写入 2 条 setCurrentPhaseId + setPhaseState ============
+    //
+    // 全部期望串逐字取自在线实测 `.scratch/m2-signals/evidence/probe-signals.json`：
+    // set.id.2 / set.id.back1 / set.state.RRR / set.state.GGG / after_setid.1 / after_setstate.phases
+    // / err.setid.tl99 / err.setid.phase99 / err.state.tl99 / err.state.phase99
+    // / err.state_len / err.state_char。
+
+    /// 验收 4（**冒号不对称，逐字**）：两条命令的「交叉口不存在」串**必须不同** ——
+    ///
+    /// - `setCurrentPhaseId(99, 1)` ⇒ `设置信号灯相位失败：交叉口99不存在`（**无冒号**）
+    /// - `setPhaseState(99, 1, "GGG")` ⇒ `设置信号灯相位状态失败：交叉口:99不存在`（**有冒号**）
+    ///
+    /// 这是原版自身缺陷（`ChangeTrafficLightsState.java:25` vs `:49`），把两条写成同一个
+    /// 格式化函数就是 bug。本测试的三组断言分别锁：① 两条各自逐字；② 二者**不相等**；
+    /// ③ 无冒号那条确实**不含** `交叉口:` 子串（防止「统一加冒号」的实现蒙混）。
+    #[test]
+    fn err_message_colon_asymmetry_matches_original() {
+        let mut s = sim_with(signal_net());
+
+        assert_eq!(
+            dispatch("setCurrentPhaseId", &json!({"trafficLightId": 99, "phaseId": 1}), &mut s),
+            Some("设置信号灯相位失败：交叉口99不存在".to_string()),
+            "probe: err.setid.tl99 —— 本命令**无冒号**"
+        );
+        assert_eq!(
+            dispatch("setPhaseState",
+                     &json!({"trafficLightId": 99, "phaseId": 1, "state": "GGG"}), &mut s),
+            Some("设置信号灯相位状态失败：交叉口:99不存在".to_string()),
+            "probe: err.state.tl99 —— 本命令**有冒号**"
+        );
+
+        // 两条串在结构上必须不同（同一格式化函数会在这里露馅）
+        let a = "设置信号灯相位失败：交叉口99不存在";
+        let b = "设置信号灯相位状态失败：交叉口:99不存在";
+        assert_ne!(a, b);
+        assert!(!a.contains("交叉口:"), "setCurrentPhaseId 的串不得含 `交叉口:`（原版无冒号）");
+        assert!(b.contains("交叉口:"), "setPhaseState 的串必须含 `交叉口:`（原版有冒号）");
+    }
+
+    /// 验收 5：两条命令的「相位不存在」串同形、各带自己的前缀（**无冒号**，两条都不带）。
+    #[test]
+    fn phase_not_found_messages() {
+        let mut s = sim_with(signal_net());
+        assert_eq!(
+            dispatch("setCurrentPhaseId", &json!({"trafficLightId": 1, "phaseId": 99}), &mut s),
+            Some("设置信号灯相位失败：相位99不存在".to_string()),
+            "probe: err.setid.phase99"
+        );
+        assert_eq!(
+            dispatch("setPhaseState",
+                     &json!({"trafficLightId": 1, "phaseId": 99, "state": "GGG"}), &mut s),
+            Some("设置信号灯相位状态失败：相位99不存在".to_string()),
+            "probe: err.state.phase99"
+        );
+        // 两条都不带冒号（与「交叉口」串相反 —— 原版只有交叉口那处不对称）
+        for resp in ["设置信号灯相位失败：相位99不存在", "设置信号灯相位状态失败：相位99不存在"] {
+            assert!(!resp.contains("相位:"), "{resp} 不得含 `相位:`");
+        }
+    }
+
+    /// 验收 2（协议层）：长度/字符两条失败串逐字，且**长度先于字符**。
+    ///
+    /// 顺序反例：`"XX"`（长度 2，含非法字符 X）必须报**长度**。
+    #[test]
+    fn set_phase_state_validates_length_then_chars() {
+        let mut s = sim_with(signal_net());
+        assert_eq!(
+            dispatch("setPhaseState",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "state": "RR"}), &mut s),
+            Some("设置信号灯相位状态失败：相位状态长度不匹配".to_string()),
+            "probe: err.state_len"
+        );
+        assert_eq!(
+            dispatch("setPhaseState",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "state": "XXX"}), &mut s),
+            Some("设置信号灯相位状态失败：相位状态包含G、R、Y以外的字符".to_string()),
+            "probe: err.state_char（含中文顿号 U+3001，逐字）"
+        );
+        // 反例：长度错**且**字符也错 ⇒ 必须先报长度
+        for bad in ["XX", "", "RRRR", "1", "?G"] {
+            assert_eq!(
+                dispatch("setPhaseState",
+                         &json!({"trafficLightId": 1, "phaseId": 1, "state": bad}), &mut s),
+                Some("设置信号灯相位状态失败：相位状态长度不匹配".to_string()),
+                "state={bad:?}：长度 != 3 且字符非法 ⇒ 必须报长度（顺序断言）"
+            );
+        }
+    }
+
+    /// 两条写入命令的成功串逐字（各一条）。
+    #[test]
+    fn write_commands_return_success_strings_verbatim() {
+        let mut s = sim_with(signal_net());
+        assert_eq!(
+            dispatch("setCurrentPhaseId", &json!({"trafficLightId": 1, "phaseId": 2}), &mut s),
+            Some("设置信号灯相位成功".to_string()),
+            "probe: set.id.2"
+        );
+        assert_eq!(
+            dispatch("setPhaseState",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "state": "RRR"}), &mut s),
+            Some("设置信号灯相位状态成功".to_string()),
+            "probe: set.state.RRR"
+        );
+    }
+
+    /// 验收 1（协议层）：`setCurrentPhaseId` 立刻改 `currentPhaseId` 读面（实测 after_setid.1）。
+    ///
+    /// 本测试只锁「读面立刻反映」，时钟起点与灯色刷新由 `signal.rs` 的内核测试锁
+    /// （`apply_phase_moves_clock_to_exact_phase_start`）。
+    #[test]
+    fn set_current_phase_updates_read_surface_immediately() {
+        let mut s = sim_with(signal_net());
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 1, "attributes": ["currentPhaseId"]}), &mut s),
+            Some(r#"{"currentPhaseId":1}"#.to_string()),
+            "前置"
+        );
+        assert_eq!(
+            dispatch("setCurrentPhaseId", &json!({"trafficLightId": 1, "phaseId": 2}), &mut s),
+            Some("设置信号灯相位成功".to_string())
+        );
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 1, "attributes": ["currentPhaseId"]}), &mut s),
+            Some(r#"{"currentPhaseId":2}"#.to_string()),
+            "probe: after_setid.1 —— currentPhaseId 立刻变 2"
+        );
+        // 切回相位 1（probe: set.id.back1）
+        assert_eq!(
+            dispatch("setCurrentPhaseId", &json!({"trafficLightId": 1, "phaseId": 1}), &mut s),
+            Some("设置信号灯相位成功".to_string())
+        );
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 1, "attributes": ["currentPhaseId"]}), &mut s),
+            Some(r#"{"currentPhaseId":1}"#.to_string())
+        );
+    }
+
+    /// 验收 3（协议层，**可失败断言**）：`setPhaseState` 后 `now_light` 不变，
+    /// 跑满 1 次整秒 tick（10 步 dt=0.1）后才变。
+    ///
+    /// 用 `Simulator` 的既有 step() seam（spec §4 S3），不新造测试驱动器。
+    /// 反例：若实现顺手刷了 `now_light`，第一组断言即红 —— 这正是「不照抄原版」的可观测代价。
+    #[test]
+    fn set_phase_state_takes_effect_on_next_tick() {
+        let mut s = sim_with(signal_net());
+        let green = crate::signal::Light::Green;
+        let red = crate::signal::Light::Red;
+        let link1 = Connector {
+            from_edge: 1, from_lane: 1, to_edge: 2, to_lane: 1,
+            node_id: 1, speed: 30.0, length: 20.0, link_index: 1, kind: ConnKind::Connection,
+        };
+        assert_eq!(s.signals.light_of(&link1), Some(green), "前置：相位 1 全绿");
+        assert_eq!(s.signals.intersection(1).expect("交叉口").now_phase, 1, "前置：相位 1 生效");
+
+        // 改写**当前生效相位**的灯串
+        assert_eq!(
+            dispatch("setPhaseState",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "state": "RRR"}), &mut s),
+            Some("设置信号灯相位状态成功".to_string())
+        );
+
+        // ① 命令返回后，车辆看到的灯**仍是绿的**
+        assert_eq!(
+            s.signals.light_of(&link1),
+            Some(green),
+            "命令返回后 now_light 必须不变（原版不调 connectionSignalChange）"
+        );
+
+        // ② 跑 10 步 = 1 次整秒 tick
+        for _ in 0..10 {
+            s.step();
+        }
+        assert_eq!(s.time, 1.0, "10 步 × dt=0.1 = 1 次整秒 tick");
+        assert_eq!(
+            s.signals.light_of(&link1),
+            Some(red),
+            "下一次 phaseChange 后必须变红（≤1 s 后生效）"
+        );
+    }
+
+    /// 验收 7：两条写入命令成功后，**车辆的 id 集合与每车 `pos`/`speed` 逐车相等**
+    /// （写入只动相位表，不动车辆）。
+    ///
+    /// 这是「写入命令不得碰车辆」的**可失败**断言：任何把写入顺手接到车辆状态上的实现
+    /// （例如误调 `update_vehicles`）都会在此红。
+    #[test]
+    fn write_commands_do_not_touch_vehicles() {
+        let mut s = sim_with(signal_net());
+        // 直接摆两辆车（复用 sim.rs 测试的 put_car 口径：速度 20.0、无连接器）
+        for (id, pos) in [("a", 50.0_f64), ("b", 120.0)] {
+            let v = crate::sim::Vehicle {
+                id: id.to_string(),
+                edge: 1,
+                lane: 1,
+                pos,
+                conn: None,
+                conn_t0: 0.0,
+                speed: 20.0,
+                accel: 0.0,
+                last_speed: 20.0,
+                distance: 0.0,
+                edge_enter_time: 0.0,
+                route: Vec::new(),
+                params: crate::sim::VehicleParams::default(),
+                change: None,
+                left_speed_gain: 0.0,
+                left_space_gain: 0.0,
+                right_speed_gain: 0.0,
+                right_space_gain: 0.0,
+                willing: false,
+                mandatory: false,
+                inject_next_speed: None,
+                final_target_lane: None,
+                route_map: Default::default(),
+                route_edge: Default::default(),
+                // 与 sim.rs 的 put_car 同口径：直接摆车等价自然车，不延迟加速。
+                inject_spawn_steps: 0,
+                frozen: false,
+            };
+            s.vehicles.insert(id.to_string(), v);
+        }
+
+        let snapshot = |sim: &Simulator| -> Vec<(String, i32, i32, f64, f64)> {
+            let mut out: Vec<(String, i32, i32, f64, f64)> = sim
+                .vehicles
+                .values()
+                .map(|v| (v.id.clone(), v.edge, v.lane, v.pos, v.speed))
+                .collect();
+            out.sort_by(|a, b| a.0.cmp(&b.0));
+            out
+        };
+        let before = snapshot(&s);
+        assert_eq!(before.len(), 2, "前置：两辆车在网");
+        assert_eq!(before[0], ("a".to_string(), 1, 1, 50.0, 20.0));
+        assert_eq!(before[1], ("b".to_string(), 1, 1, 120.0, 20.0));
+
+        assert_eq!(
+            dispatch("setCurrentPhaseId", &json!({"trafficLightId": 1, "phaseId": 2}), &mut s),
+            Some("设置信号灯相位成功".to_string())
+        );
+        assert_eq!(snapshot(&s), before, "setCurrentPhaseId 后车辆逐车不变");
+
+        assert_eq!(
+            dispatch("setPhaseState",
+                     &json!({"trafficLightId": 1, "phaseId": 2, "state": "RRR"}), &mut s),
+            Some("设置信号灯相位状态成功".to_string())
+        );
+        assert_eq!(snapshot(&s), before, "setPhaseState 后车辆逐车不变");
+
+        // 反向断言：相位表确实被改了（否则上两条是「什么都没做」的恒真断言）
+        assert_eq!(s.signals.intersection(1).expect("交叉口").now_phase, 2);
+        assert_eq!(s.signals.intersection(1).expect("交叉口").phases[&2].state, "RRR");
+    }
+
+    /// 验收 6（**安全红线**，共识 §13.3 / 用户裁决 D3+D4）：坏参数 ⇒ 一律错误串，
+    /// **不 panic、不越界索引、不改变任何状态**。
+    ///
+    /// D4 口径（用户裁决，优先级高于票面自拟验收）：**缺必填键 ⇒ 立即返回
+    /// `请求失败：<键名>不是数字类型`，优先于其它一切形态校验** —— 故这里逐条断言
+    /// 「坏 id 时即便相位号也坏，也只报 id」。
+    ///
+    /// 覆盖矩阵：`trafficLightId` / `phaseId` × {字符串, `2.0`, `2^32+3`, 越界负数, 缺键, null,
+    /// 布尔, 数组, 对象}；`state` × {数字, 缺键, null, 数组, 对象, 布尔, 1e5 超长串}。
+    #[test]
+    fn write_commands_survive_hostile_params() {
+        let mut s = sim_with(signal_net());
+        // 快照：任何被拒的命令都不得改变相位表/时钟/灯映射
+        let before = s.signals.intersection(1).expect("交叉口").clone();
+
+        // ---- trafficLightId 坏形态 ----
+        for bad in [json!("x"), json!("1"), json!(1.5), json!(4294967299i64),
+                    json!(-4294967299i64), json!(null), json!(true), json!([1]), json!({})] {
+            assert_eq!(
+                dispatch("setCurrentPhaseId", &json!({"trafficLightId": bad, "phaseId": 1}), &mut s),
+                Some("请求失败：trafficLightId不是数字类型".to_string()),
+                "setCurrentPhaseId trafficLightId={bad}"
+            );
+            assert_eq!(
+                dispatch("setPhaseState",
+                         &json!({"trafficLightId": bad, "phaseId": 1, "state": "GGG"}), &mut s),
+                Some("请求失败：trafficLightId不是数字类型".to_string()),
+                "setPhaseState trafficLightId={bad}"
+            );
+        }
+        // 缺键 ⇒ 同串（D4：优先于交叉口/相位/attributes 一切校验）
+        assert_eq!(
+            dispatch("setCurrentPhaseId", &json!({"phaseId": 1}), &mut s),
+            Some("请求失败：trafficLightId不是数字类型".to_string()),
+            "缺 trafficLightId"
+        );
+        assert_eq!(
+            dispatch("setPhaseState", &json!({"phaseId": 1, "state": "GGG"}), &mut s),
+            Some("请求失败：trafficLightId不是数字类型".to_string())
+        );
+        assert_eq!(
+            dispatch("setCurrentPhaseId", &json!({}), &mut s),
+            Some("请求失败：trafficLightId不是数字类型".to_string()),
+            "空对象：先报 id（不是相位、不是 attributes）"
+        );
+        assert_eq!(
+            dispatch("setCurrentPhaseId", &json!(null), &mut s),
+            Some("请求失败：trafficLightId不是数字类型".to_string())
+        );
+
+        // ---- phaseId 坏形态（id 合法，故落到 phase 层）----
+        for bad in [json!("x"), json!(1.5), json!(4294967299i64), json!(null), json!(true),
+                    json!([1]), json!({})] {
+            assert_eq!(
+                dispatch("setCurrentPhaseId", &json!({"trafficLightId": 1, "phaseId": bad}), &mut s),
+                Some("请求失败：phaseId不是数字类型".to_string()),
+                "setCurrentPhaseId phaseId={bad}"
+            );
+            assert_eq!(
+                dispatch("setPhaseState",
+                         &json!({"trafficLightId": 1, "phaseId": bad, "state": "GGG"}), &mut s),
+                Some("请求失败：phaseId不是数字类型".to_string()),
+                "setPhaseState phaseId={bad}"
+            );
+        }
+        assert_eq!(
+            dispatch("setCurrentPhaseId", &json!({"trafficLightId": 1}), &mut s),
+            Some("请求失败：phaseId不是数字类型".to_string()),
+            "缺 phaseId"
+        );
+
+        // ---- state 坏形态（文本类，本实现自定串）----
+        for bad in [json!(1), json!(1.5), json!(null), json!([1, 2, 3]), json!({"a": 1}),
+                    json!(true)] {
+            assert_eq!(
+                dispatch("setPhaseState",
+                         &json!({"trafficLightId": 1, "phaseId": 1, "state": bad}), &mut s),
+                Some("请求失败：state不是字符串类型".to_string()),
+                "state={bad}"
+            );
+        }
+        assert_eq!(
+            dispatch("setPhaseState", &json!({"trafficLightId": 1, "phaseId": 1}), &mut s),
+            Some("请求失败：state不是字符串类型".to_string()),
+            "缺 state"
+        );
+
+        // ---- state 1e5 超长串：长度必然不匹配，不得越界索引/不得 panic ----
+        let huge = "G".repeat(100_000);
+        assert_eq!(
+            dispatch("setPhaseState",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "state": huge}), &mut s),
+            Some("设置信号灯相位状态失败：相位状态长度不匹配".to_string()),
+            "1e5 字符超长串必须报长度不匹配"
+        );
+        // 1e5 非法字符（长度也不对）
+        let huge_bad = "X".repeat(100_000);
+        assert_eq!(
+            dispatch("setPhaseState",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "state": huge_bad}), &mut s),
+            Some("设置信号灯相位状态失败：相位状态长度不匹配".to_string())
+        );
+        // 1e5 个非 ASCII 字符（多字节：若实现用字节索引或 len() 而非 chars().count() 会分叉）
+        let huge_wide = "东".repeat(100_000);
+        assert_eq!(
+            dispatch("setPhaseState",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "state": huge_wide}), &mut s),
+            Some("设置信号灯相位状态失败：相位状态长度不匹配".to_string()),
+            "多字节超长串：长度按**字符**数算"
+        );
+
+        // ---- 全部被拒 ⇒ 状态一位不变 ----
+        let after = s.signals.intersection(1).expect("交叉口");
+        assert_eq!(after.phases, before.phases, "被拒的命令不得改相位表");
+        assert_eq!(after.phase_light, before.phase_light, "不得改灯映射");
+        assert_eq!(after.now_light, before.now_light, "不得改当前灯");
+        assert_eq!((after.now_phase, after.now_cycle_time), (before.now_phase, before.now_cycle_time),
+                   "不得改时钟");
+    }
+
+    /// `2.0` / `1.0` 形态必须可用（原版 `replaceAll("\\.0*$", "")` 吃掉 `.0` 尾巴）。
+    ///
+    /// 这是「坏类型一律拒」的**反例守卫**：若为了安全把浮点一律拒掉，本条即红；实测
+    /// `ClientRequest:1097-1098` 明确接受 `1.0`。
+    #[test]
+    fn write_commands_accept_integral_floats() {
+        let mut s = sim_with(signal_net());
+        assert_eq!(
+            dispatch("setCurrentPhaseId", &json!({"trafficLightId": 1.0, "phaseId": 2.0}), &mut s),
+            Some("设置信号灯相位成功".to_string()),
+            "1.0 / 2.0 等价于 1 / 2"
+        );
+        assert_eq!(s.signals.intersection(1).expect("交叉口").now_phase, 2);
+        assert_eq!(
+            dispatch("setPhaseState",
+                     &json!({"trafficLightId": 1.0, "phaseId": 2.0, "state": "GGG"}), &mut s),
+            Some("设置信号灯相位状态成功".to_string())
+        );
+    }
 }
 
 /// `getMultipleTrafficLightsInfo`：一次查多个交叉口，`{id: {attrs}}`。
@@ -757,6 +1157,112 @@ fn int_param(params: &Value, key: &str) -> Result<i32, String> {
         }
     }
     Err(err())
+}
+
+/// `setCurrentPhaseId`：把某交叉口切到指定相位，**立刻**改变车辆看到的灯。
+///
+/// 源码依据 `ClientRequest.setCurrentPhaseId:1096-1119`（参数解析 + 失败前缀 + 成功串）
+/// 与 `ChangeTrafficLightsState.setCurrentPhaseId:22-43`（三处写入 + 立刻 `connectionSignalChange`）。
+///
+/// 校验顺序**即语义**（顺序写错会回错的串）：
+/// ① `trafficLightId` 解析（数字类）→ ② `phaseId` 解析（数字类）→ ③ 交叉口存在
+///    ⇒ `设置信号灯相位失败：交叉口{id}不存在`（**无冒号**，见 [`RejectReason`] 注释）
+///    → ④ 相位存在 ⇒ `设置信号灯相位失败：相位{id}不存在`
+///    → ⑤ 写 `now_phase` + `now_cycle_time` → ⑥ 刷 `now_light`。
+///
+/// 缺必填键 ⇒ `请求失败：<键名>不是数字类型`（用户裁决 D3/D4：**不断连接、不 panic**；
+/// 原版此处是 `NullPointerException` 直接关 socket，无串可抄，见 `CONSENSUS.md` §8 #7）。
+///
+/// 成功串 `设置信号灯相位成功`（实测 `probe-signals.json` 的 `set.id.2`）。
+fn set_current_phase_id(params: &Value, sim: &mut Simulator) -> String {
+    // ① ② 参数解析**先于**一切形态校验（D4：缺键优先落到参数解析层）
+    let id = match int_param(params, "trafficLightId") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    let phase_id = match int_param(params, "phaseId") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    // ③④⑤⑥ 交给内核 seam；拒因在这里装配成串
+    match sim.signals.apply_phase(id, phase_id) {
+        Ok(()) => "设置信号灯相位成功".to_string(),
+        // ⚠ **无冒号**：原版 `ChangeTrafficLightsState:25` 是 `"交叉口" + trafficLightId + "不存在"`，
+        // 而 setPhaseState 那条（`:49`）是 `"交叉口:" + …`。这条不对称是原版缺陷，必须逐字复刻。
+        Err(RejectReason::NoIntersection) => {
+            format!("设置信号灯相位失败：交叉口{id}不存在")
+        }
+        Err(RejectReason::NoPhase) => {
+            format!("设置信号灯相位失败：相位{phase_id}不存在")
+        }
+        // setCurrentPhaseId 不调 `setPhaseState` 的两条长度/字符校验，这两支不可达；
+        // 仍如实装配（不 panic），防止将来内核侧改动造成静默吞错。
+        Err(RejectReason::LengthMismatch) => {
+            "设置信号灯相位失败：相位状态长度不匹配".to_string()
+        }
+        Err(RejectReason::BadChar) => {
+            "设置信号灯相位失败：相位状态包含G、R、Y以外的字符".to_string()
+        }
+    }
+}
+
+/// `setPhaseState`：改写某相位的红绿灯字符串，**不立刻**改变车辆看到的灯。
+///
+/// 源码依据 `ClientRequest.setPhaseState:1121-1145`（参数解析 + 失败前缀 + 成功串）
+/// 与 `ChangeTrafficLightsState.setPhaseState:46-81`（校验顺序 + 重建映射，
+/// **不调** `connectionSignalChange`）。
+///
+/// 校验顺序**即语义**：
+/// ① `trafficLightId` 解析 → ② `phaseId` 解析 → ③ `state` 解析（**文本类**）
+///    → ④ 交叉口存在 ⇒ `…失败：交叉口:{id}不存在`（**有冒号**）
+///    → ⑤ 相位存在 ⇒ `…失败：相位{id}不存在`
+///    → ⑥ 长度相等 ⇒ `…失败：相位状态长度不匹配`
+///    → ⑦ 逐字符 ∈ `{G,R,Y}` ⇒ `…失败：相位状态包含G、R、Y以外的字符`
+///    → ⑧ 写 `phase.state` + 重建该相位映射 → ⑨ **不**刷 `now_light`。
+///
+/// ⑥ 必须在 ⑦ 之前（票面验收 2 的反例：长度错且字符也错时报告长度）。
+///
+/// 成功串 `设置信号灯相位状态成功`（实测 `set.state.RRR` / `set.state.GGG`）。
+fn set_phase_state(params: &Value, sim: &mut Simulator) -> String {
+    // ①② 数字类参数
+    let id = match int_param(params, "trafficLightId") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    let phase_id = match int_param(params, "phaseId") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    // ③ 文本类参数。
+    //
+    // **本实现自定口径，原版无串可抄**：原版 `ClientRequest:1124` 直接
+    // `clientRequestParameter.get("state").toString()`，缺键即 NPE **关闭 socket 连接**
+    //（`AGENTS.md` §6 已列为坑，故无法实测该错误响应）。本实现按用户裁决 D3 改为回错误串，
+    // 句式沿用数字类的 D3 风格：`请求失败：state不是字符串类型`。
+    // 非字符串形态（数字 / null / 数组 / 对象 / 布尔）一律同一串 —— 原版对非字符串会走
+    // `toString()` 得到 `"1"`/`"[a, b]"` 这类脏串再落到长度校验，本实现不复刻那条路径。
+    let state = match params.get("state") {
+        Some(Value::String(s)) => s.as_str(),
+        _ => return "请求失败：state不是字符串类型".to_string(),
+    };
+    // ④~⑨ 交给内核 seam
+    match sim.signals.apply_state(id, phase_id, state) {
+        Ok(()) => "设置信号灯相位状态成功".to_string(),
+        // ⚠ **有冒号**：原版 `ChangeTrafficLightsState:49` 是 `"交叉口:" + …`（与本文件
+        // `set_current_phase_id` 的无冒号版本**必须不同**，这是原版缺陷的逐字复刻）。
+        Err(RejectReason::NoIntersection) => {
+            format!("设置信号灯相位状态失败：交叉口:{id}不存在")
+        }
+        Err(RejectReason::NoPhase) => {
+            format!("设置信号灯相位状态失败：相位{phase_id}不存在")
+        }
+        Err(RejectReason::LengthMismatch) => {
+            "设置信号灯相位状态失败：相位状态长度不匹配".to_string()
+        }
+        Err(RejectReason::BadChar) => {
+            "设置信号灯相位状态失败：相位状态包含G、R、Y以外的字符".to_string()
+        }
+    }
 }
 
 /// `getTrafficLightIdList`：返回**所有 `num > 0` 节点**的 id 列表，Java `List.toString()` 形态。
