@@ -1,0 +1,1056 @@
+#!/usr/bin/env python
+"""m2_parity_diff.py —— M2 信号族 7 条命令的**黄金响应对拍**（T-212 硬验收）。
+
+工作原理
+--------
+`tools/golden/m2_signals.json` 是从 `.scratch/m2-signals/evidence/probe-signals.json`
+**机械搬运**来的黄金语料（原版在线实测的全部成功串 / 错误串 / JSON 结构，未新增任何未测值）。
+本工具起本实现的 `serve`（独立端口 7034，剔除继承的 `LS_*` 以验默认构建），按每个 case
+的 `setup` + 复位序列重放同一命令序列，再逐项比对：
+
+| 分类 | 含义 | 是否失败 |
+|---|---|---|
+| `一致` | 取值按该项 `mode` 判定相等 | 否 |
+| `容差内` | 浮点差在容差内（本族**全是整数**，该桶恒 0，保留仅为对齐 M1 契约） | 否 |
+| `不一致` | 逐字/结构/集合不符 | **是（退出码 1）** |
+| `预期不一致` | 白名单项（本批只有 D2/D3 两处刻意偏离，原版无对应黄金值） | 否（逐条列出） |
+| `本实现未实现` | 该命令返回 `请求失败：未实现 …` 或连接断开 | 否（列入未覆盖） |
+| `未覆盖` | 黄金 case 无法在协议层触发（如 D2 需环断裂路网）或前置 setup 失败 | 否（列入未覆盖） |
+
+比对口径由每个 case 的 `mode` 决定（**写死在语料里，不只靠肉眼**）：
+
+- `exact` —— 逐字相等（3 条写入命令的成功串 + 全部错误串）；
+- `json_semantic` —— 解析成 JSON 后**键集合 + 值**相等：**键序无关**，键多一个/少一个、
+  值类型 `1`→`1.0` 均判 `不一致`（Java 侧全是 `Integer`，浮点化就是契约漂移）；
+- `set_text` —— Java `List.toString()` 文本：先验**形态**（`^\\[.*\\]$`、逗号+空格、**无引号**），
+  再**按集合**比（原版顺序是 `HashMap.keySet()`，不可依赖）。
+
+**白名单纪律**：`EXPECTED_DIFFS` 只含 D2/D3 两键，且 D3 只放行「`请求失败：`前缀」这一条自定契约
+（原版 NPE 关连接、无串可抄）；D2 在默认路网不可触发，标 `untriggerable` 归「未覆盖」。
+**不得**用白名单给未定论差异放行 —— 验收 3 的可失败性自检就是为此而设。
+
+用法
+----
+    python tools/m2_parity_diff.py                     # 自检 → 起服务(7034) → 对拍 → 退出码
+    python tools/m2_parity_diff.py --self-test         # 只跑工具内自检（不起服务）
+    python tools/m2_parity_diff.py --port 7035 --net <其它路网.xml>
+    python tools/m2_parity_diff.py --attach            # 连一个已在跑的本实现（不负责起停）
+    python tools/m2_parity_diff.py --golden <语料>      # 换一份黄金语料（默认 tools/golden/m2_signals.json）
+
+退出码
+------
+0  全部一致（结尾打印 `ALL GREEN`）
+1  存在 `不一致`
+2  环境/启动失败（exe 不在、端口被占、服务未就绪、连接断开、黄金语料不可读）
+
+日志：`runs/m2_parity_diff.log`（`runs/` 在 `.gitignore`）；服务端子进程输出写同目录
+`m2_parity_diff_server.log`（不用管道：`println!` 遇 EPIPE 会 panic）。
+
+口径说明
+--------
+- **动态量处置**：`currentPhaseId` 随仿真推进、`isCyclePoint` 恒 0（共识 §4.4）。
+  每个 case 前显式重放 `meta.reset`（相位 1 / `GGG` / 20 s）再跑 `setup`，**不跑 tick**。
+- `setPhaseState` / `setPhaseDuration` 的灯色对车辆生效延迟到下一次 `phaseChange()`
+  （原版不调 `connectionSignalChange`），故`读面`只断协议字段，不断车辆行为。
+- **不碰** `runs/` 下的任何基准数据（G1 纪律），也不跑 `traj_diag`。
+- 黄金语料默认路径是 `tools/golden/`（**版本控制 + 可 diff**），不是共识 §6 G5 写的
+  `runs/orig_cmds/signals.json` —— 后者在 `.gitignore` 里，会被清理且 CI 不可复现。
+  相关字符串仅出现在本段注释与 `--orig-dir` 可选参数中，**默认路径不读 `runs/`**。
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable, TextIO
+
+__all__ = [
+    "CAT_CONSISTENT",
+    "CAT_TOLERANCE",
+    "CAT_MISMATCH",
+    "CAT_EXPECTED",
+    "CAT_SOFT",
+    "CAT_OURS_MISSING",
+    "CAT_UNCOVERED",
+    "EXPECTED_DIFFS",
+    "DEFAULT_PORT",
+    "Case",
+    "Row",
+    "ProtoSocket",
+    "compare_case",
+    "load_golden",
+    "main",
+    "run_self_test",
+]
+
+# --------------------------------------------------------------------------- 常量
+DEFAULT_PORT = 7034
+
+#: **预期不一致白名单**（`expected_diff` 标签 → 理由）。
+#: 只放本批两处**刻意偏离**（原版无对应黄金值，已由用户裁决登记）：
+#:   D2 = `setPhaseDuration` 环断裂的错误串（原版挂死/NPE，无串可抄）
+#:   D3 = 缺必填键的错误串（原版 NPE 关连接，无串可抄）
+#: **不允许**把未定论差异塞进来当门禁放行 —— 新增条目必须同时有文档登记。
+EXPECTED_DIFFS: dict[str, str] = {
+    "D2": "共识 §10-D2：`setPhaseDuration` 相位环断裂时原版死循环/NPE，无串可抄；"
+          "本实现返回 `设置信号灯相位持续时间失败：相位配置错误：相位{id}的下一相位不存在`",
+    "D3": "共识 §10-D3：缺必填键时原版 NPE 直接关闭 socket 连接，无串可抄；"
+          "本实现返回 `请求失败：<键名>不是数字类型`（不 panic、不断连接）",
+}
+
+CAT_CONSISTENT = "一致"
+CAT_TOLERANCE = "容差内"
+CAT_MISMATCH = "不一致"
+CAT_EXPECTED = "预期不一致"
+CAT_SOFT = "本实现未实现"
+CAT_UNCOVERED = "未覆盖"
+
+CATEGORY_ORDER: tuple[str, ...] = (
+    CAT_CONSISTENT, CAT_TOLERANCE, CAT_MISMATCH, CAT_EXPECTED, CAT_SOFT, CAT_UNCOVERED,
+)
+
+#: 判失败的分类。**只有** `预期不一致`（白名单）与 `未覆盖`（语料显式标 `untriggerable`）
+#: 不算失败；`本实现未实现` 也算失败 —— 本批 7 条命令已全部落地，
+#: 运行期突然变成「未实现」就是回归，绝不能靠「未覆盖」静默放行。
+FAIL_CATEGORIES: tuple[str, ...] = (CAT_MISMATCH, CAT_SOFT)
+
+#: Java `List.toString()` 形态：`[a, b]` / `[]`（逗号**后跟一个空格**）。
+JAVA_LIST_RE = re.compile(r"^\[(?:[^,\[\]]+(?:, [^,\[\]]+)*)?\]$")
+
+#: `getSingleTrafficLightInfo` 的三个合法属性（共识 §3.1，与 `src/signal_api.rs::LIGHT_ATTRS` 同源）。
+LIGHT_ATTRS: tuple[str, ...] = ("currentPhaseId", "isCyclePoint", "phases")
+
+#: 7 条信号族命令（票面：读取 4 + 写入 3）。
+SIGNAL_COMMANDS: tuple[str, ...] = (
+    "getTrafficLightIdList",
+    "getSingleTrafficLightInfo",
+    "getMultipleTrafficLightsInfo",
+    "getAllTrafficLightsInfo",
+    "setCurrentPhaseId",
+    "setPhaseState",
+    "setPhaseDuration",
+)
+
+#: 验收 1 要求的负例覆盖标签（缺一条即黄金语料不完整）。
+REQUIRED_COVERS: tuple[str, ...] = (
+    "colon_asymmetry",        # 两条冒号不对称错误串
+    "attributes_not_list",    # attributes 三态
+    "attributes_non_string",
+    "attributes_unknown",
+    "idlist_not_list",        # trafficLightIdList 两态
+    "idlist_non_number",
+    "state_len_mismatch",     # state 两态
+    "state_bad_char",
+    "dur_zero",               # duration<=0 两态
+    "dur_negative",
+)
+
+EXIT_OK, EXIT_FAILED, EXIT_ENV = 0, 1, 2
+
+
+# --------------------------------------------------------------------------- 数据类
+@dataclass
+class Case:
+    """黄金语料里的一条比对项（与 `tools/golden/m2_signals.json` 的 `cases[i]` 同构）。"""
+
+    id: str
+    cmd: str
+    params: dict[str, Any]
+    mode: str
+    kind: str
+    expected: Any
+    setup: list[dict[str, Any]] = field(default_factory=list)
+    expected_diff: str = ""
+    untriggerable: bool = False
+    covers: list[str] = field(default_factory=list)
+    expect_prefix: str = ""
+    note: str = ""
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> Case:
+        """从 JSON 字典构造（缺字段给安全默认，不抛 `KeyError`）。"""
+        return cls(
+            id=str(raw.get("id", "")),
+            cmd=str(raw.get("cmd", "")),
+            params=raw.get("params") or {},
+            mode=str(raw.get("mode", "exact")),
+            kind=str(raw.get("kind", "success")),
+            expected=raw.get("expected"),
+            setup=list(raw.get("setup") or []),
+            expected_diff=str(raw.get("expected_diff") or ""),
+            untriggerable=bool(raw.get("untriggerable") or False),
+            covers=list(raw.get("covers") or []),
+            expect_prefix=str(raw.get("expect_prefix") or ""),
+            note=str(raw.get("note") or ""),
+        )
+
+
+@dataclass
+class Row:
+    """一条对拍结果：黄金值 vs 本实现实际值 + 分类。"""
+
+    case_id: str
+    cmd: str
+    mode: str
+    expected: Any
+    actual: Any
+    category: str
+    note: str = ""
+
+    @property
+    def ok(self) -> bool:
+        """是否属于「不算失败」的分类（一致 / 容差内 / 预期不一致）。"""
+        return self.category not in FAIL_CATEGORIES
+
+
+@dataclass
+class Golden:
+    """整份黄金语料：`meta`（复位序列 + 路网）与 `cases`。"""
+
+    meta: dict[str, Any]
+    cases: list[Case]
+
+    @property
+    def reset(self) -> list[dict[str, Any]]:
+        """每个 case 之前要重放的复位序列（回到 XML 构型，消除时序抖动）。"""
+        return list(self.meta.get("reset") or [])
+
+
+# --------------------------------------------------------------------------- 比较原语
+def _strip_text(value: Any) -> str:
+    """把黄金/实际值归一成可比文本（非字符串用 JSON 序列化，便于诊断）。"""
+    if isinstance(value, str):
+        return value.strip()
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def compare_exact(expected: Any, actual: Any) -> tuple[bool, str]:
+    """`exact` 口径：两端文本**逐字相等**（只去行尾空白，不做子串包含）。
+
+    >>> compare_exact("设置信号灯相位成功", "设置信号灯相位成功")
+    (True, '')
+    >>> compare_exact("设置信号灯相位成功", "设置信号灯相位成功2")[0]
+    False
+    """
+    e, a = _strip_text(expected), _strip_text(actual)
+    if e == a:
+        return True, ""
+    return False, f"逐字不符（期望 {e!r}，实际 {a!r}）"
+
+
+def _json_type_name(value: Any) -> str:
+    """JSON 值的类型名（**严格区分** `int` 与 `float`，且 `bool` 不算数字）。"""
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, int):
+        return "int"
+    if isinstance(value, float):
+        return "float"
+    if isinstance(value, str):
+        return "str"
+    if value is None:
+        return "null"
+    if isinstance(value, list):
+        return "array"
+    if isinstance(value, dict):
+        return "object"
+    return type(value).__name__
+
+
+def _json_diff(expected: Any, actual: Any, path: str = "$") -> list[str]:
+    """递归列出两棵 JSON 树的差异（键集合 + 类型 + 值），返回人类可读的差异列表。
+
+    类型**严格**：`1` 与 `1.0` 视为不同（Java 侧全是 `Integer`，浮点化即契约漂移）。
+    键序不参与比较（`dict` 迭代按 `sorted`，与原版 `HashMap` 序无关）。
+    """
+    te, ta = _json_type_name(expected), _json_type_name(actual)
+    if type(expected) is not type(actual):
+        return [f"{path}: 类型 {te} → {ta}（{expected!r} vs {actual!r}）"]
+    if isinstance(expected, dict):
+        missing = sorted(set(expected) - set(actual))
+        extra = sorted(set(actual) - set(expected))
+        out: list[str] = []
+        if missing:
+            out.append(f"{path}: 缺键 {missing}")
+        if extra:
+            out.append(f"{path}: 多键 {extra}")
+        for key in sorted(set(expected) & set(actual)):
+            out.extend(_json_diff(expected[key], actual[key], f"{path}.{key}"))
+        return out
+    if isinstance(expected, list):
+        if len(expected) != len(actual):
+            return [f"{path}: 长度 {len(expected)} → {len(actual)}"]
+        out = []
+        for i, (e, a) in enumerate(zip(expected, actual)):
+            out.extend(_json_diff(e, a, f"{path}[{i}]"))
+        return out
+    if expected != actual:
+        return [f"{path}: 值 {expected!r} → {actual!r}"]
+    return []
+
+
+def compare_json_semantic(expected: Any, actual: Any) -> tuple[bool, str]:
+    """`json_semantic` 口径：解析成 JSON 后比**键集合 + 值**（键序无关，类型严格）。
+
+    >>> compare_json_semantic('{"a":1,"b":2}', '{"b":2,"a":1}')
+    (True, '')
+    >>> compare_json_semantic('{"a":1}', '{"a":1.0}')[0]   # int → float 判不一致
+    False
+    """
+    def parse(value: Any, side: str) -> tuple[Any, str]:
+        """把一侧取值解析成 JSON 树；已是 dict/list 则原样返回，解析失败给原因。"""
+        if isinstance(value, (dict, list)):
+            return value, ""
+        text = value.strip()
+        try:
+            return json.loads(text), ""
+        except (json.JSONDecodeError, TypeError) as exc:
+            return None, f"{side}不是合法 JSON（{exc}）：{text[:80]!r}"
+
+    exp, err_e = parse(expected, "黄金值")
+    if err_e:
+        return False, err_e
+    act, err_a = parse(actual, "实际值")
+    if err_a:
+        return False, err_a
+    diffs = _json_diff(exp, act)
+    if diffs:
+        return False, "；".join(diffs[:6]) + ("…" if len(diffs) > 6 else "")
+    return True, ""
+
+
+def parse_java_list(text: str) -> tuple[list[str] | None, str]:
+    """把 Java `List.toString()` 文本解析成元素列表；形态不符返回 `(None, 原因)`。
+
+    形态要求（原版 `ArrayList.toString()`）：`[a, b]`——方括号包裹、`", "` 分隔、
+    元素**无引号**、空表 `[]`。训练侧按 `strip("[]").split(",")` 消费，多一个引号即脏数据。
+
+    >>> parse_java_list("[1, 2]")
+    (['1', '2'], '')
+    >>> parse_java_list('["1", "2"]')[0] is None
+    True
+    """
+    body = text.strip()
+    if '"' in body or "'" in body:
+        return None, "出现引号（Java List 文本的元素应为裸 token）"
+    if not JAVA_LIST_RE.match(body):
+        return None, "形态不是 Java List 文本（期望 `[a, b]`，逗号后跟一个空格）"
+    inner = body[1:-1]
+    if not inner:
+        return [], ""
+    return [token for token in inner.split(", ")], ""
+
+
+def compare_set_text(expected: Any, actual: Any) -> tuple[bool, str]:
+    """`set_text` 口径：验 Java List **形态** + **按集合**比（顺序不可依赖）。
+
+    原版 `getTrafficLightIdList` 的顺序来自 `HashMap.keySet()` ⇒ `[2, 1]` 仍判一致；
+    但形态必须是 Java List 文本（含引号即判不一致）。
+
+    >>> compare_set_text("[1, 2]", "[2, 1]")
+    (True, '')
+    >>> compare_set_text("[1, 2]", '["1", "2"]')[0]   # 含引号
+    False
+    """
+    exp_text = _strip_text(expected)
+    act_text = _strip_text(actual)
+    tokens, why = parse_java_list(act_text)
+    if tokens is None:
+        return False, f"形态不符：{why}（实际 {act_text!r}）"
+    exp_tokens, why_exp = parse_java_list(exp_text)
+    if exp_tokens is None:
+        return False, f"黄金值形态异常（语料缺陷）：{why_exp}（{exp_text!r}）"
+    if sorted(tokens) != sorted(exp_tokens):
+        return False, f"集合不符（期望 {sorted(exp_tokens)}，实际 {sorted(tokens)}）"
+    return True, ""
+
+
+def compare_case(case: Case, actual: str) -> Row:
+    """按 `case.mode` 选择口径比一条，返回分类后的 [`Row`]。
+
+    白名单只在**真的不符**时才生效，且 D3 还额外要求实际串以 `expect_prefix` 开头 ——
+    这样白名单只能放行「已登记的那一处偏离」，吞不掉任何普通差异。
+    """
+    if case.untriggerable:
+        return Row(case.id, case.cmd, case.mode, case.expected, actual, CAT_UNCOVERED,
+                   case.note or "协议层不可触发")
+
+    if case.expected_diff:
+        # 用 `dict.get` 而不是 `[...]`：语料若写了未登记的标签，这里必须给一条
+        # `不一致` 报告，而不是抛 `KeyError` 让整轮对拍崩掉（白名单不得被走私）。
+        reason = EXPECTED_DIFFS.get(case.expected_diff)
+        if reason is None:
+            return Row(case.id, case.cmd, case.mode, case.expected, actual, CAT_MISMATCH,
+                       f"白名单标签 {case.expected_diff!r} 未在 EXPECTED_DIFFS 登记")
+        prefix_ok = not case.expect_prefix or actual.strip().startswith(case.expect_prefix)
+        if prefix_ok:
+            return Row(case.id, case.cmd, case.mode, case.expected, actual, CAT_EXPECTED, reason)
+        return Row(case.id, case.cmd, case.mode, case.expected, actual, CAT_MISMATCH,
+                   f"{case.expected_diff} 前缀不符（期望以 {case.expect_prefix!r} 开头）")
+
+    if actual.strip().startswith("请求失败：未实现"):
+        return Row(case.id, case.cmd, case.mode, case.expected, actual, CAT_SOFT,
+                   "该命令在本实现未注册（`请求失败：未实现 …`）")
+
+    comparator = {
+        "exact": compare_exact,
+        "json_semantic": compare_json_semantic,
+        "set_text": compare_set_text,
+    }.get(case.mode)
+    if comparator is None:
+        return Row(case.id, case.cmd, case.mode, case.expected, actual, CAT_MISMATCH,
+                   f"未知 mode {case.mode!r}（语料缺陷）")
+    ok, why = comparator(case.expected, actual)
+    return Row(case.id, case.cmd, case.mode, case.expected, actual,
+               CAT_CONSISTENT if ok else CAT_MISMATCH, "" if ok else why)
+
+
+# --------------------------------------------------------------------------- 黄金语料
+def _repo_root() -> Path:
+    """仓库根（`tools/` 的上一级）：默认 exe / 语料 / 日志都相对它解析。"""
+    return Path(__file__).resolve().parents[1]
+
+
+def default_golden_path() -> Path:
+    """默认黄金语料路径：`<repo>/tools/golden/m2_signals.json`（版本控制内，不读 `runs/`）。"""
+    return _repo_root() / "tools" / "golden" / "m2_signals.json"
+
+
+def load_golden(path: Path) -> Golden:
+    """读黄金语料；结构异常抛 `RuntimeError`（由 `main` 折成退出码 2）。"""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise RuntimeError(f"读不到黄金语料 {path}：{exc}") from exc
+    except json.JSONDecodeError as exc:
+        raise RuntimeError(f"黄金语料不是合法 JSON：{path}（{exc}）") from exc
+    if not isinstance(raw, dict) or not isinstance(raw.get("cases"), list):
+        raise RuntimeError(f"黄金语料结构异常（缺 cases 数组）：{path}")
+    cases = [Case.from_dict(c) for c in raw["cases"]]
+    if not cases:
+        raise RuntimeError(f"黄金语料为空：{path}")
+    return Golden(meta=raw.get("meta") or {}, cases=cases)
+
+
+def validate_golden(golden: Golden) -> list[str]:
+    """验收 1 的机器校验：7 条命令各 ≥1 成功项 + 负例 ≥11 + 必备覆盖标签 + mode 合法。
+
+    返回问题清单（空 = 通过）。**纯静态检查**，不起服务也能跑。
+    """
+    problems: list[str] = []
+    modes = {"exact", "json_semantic", "set_text"}
+    kkinds = {"success", "negative"}
+
+    for case in golden.cases:
+        if not case.id:
+            problems.append("存在无 id 的 case")
+        if case.mode not in modes:
+            problems.append(f"{case.id}: mode={case.mode!r} 不合法（应为 {sorted(modes)}）")
+        if case.kind not in kkinds:
+            problems.append(f"{case.id}: kind={case.kind!r} 不合法（应为 {sorted(kkinds)}）")
+        if case.expected_diff and case.expected_diff not in EXPECTED_DIFFS:
+            problems.append(f"{case.id}: expected_diff={case.expected_diff!r} 未在 EXPECTED_DIFFS 登记")
+        if not case.expected_diff and not case.untriggerable and case.expected is None:
+            problems.append(f"{case.id}: 无 expected 且非白名单项（黄金值缺失）")
+
+    for cmd in SIGNAL_COMMANDS:
+        n = sum(1 for c in golden.cases if c.cmd == cmd and c.kind == "success")
+        if n < 1:
+            problems.append(f"命令 {cmd} 缺成功路径黄金项（验收 1：7 条各 ≥1）")
+
+    negatives = [c for c in golden.cases if c.kind == "negative"]
+    if len(negatives) < 11:
+        problems.append(f"负例仅 {len(negatives)} 项 < 11（验收 1）")
+
+    covered = {tag for c in golden.cases for tag in c.covers}
+    for tag in REQUIRED_COVERS:
+        if tag not in covered:
+            problems.append(f"负例覆盖缺 {tag!r}（验收 1 必备项）")
+
+    unknown = sorted({c.cmd for c in golden.cases} - set(SIGNAL_COMMANDS))
+    if unknown:
+        problems.append(f"语料含非本族命令：{unknown}")
+
+    return problems
+
+
+# --------------------------------------------------------------------------- 自检
+def run_self_test(golden: Golden | None = None, log: Any = print) -> int:
+    """工具内自检：比对原语的可失败性 + 黄金语料完整性（验收 1/4/5 的工具内锚点）。
+
+    每条自检都是一个**会失败**的断言（不是恒真式）：期望值来自共识原文的串形态与
+    Java `List.toString()` 语义，不是「拿实现重算一遍」。
+
+    返回 0 = 全通过；1 = 有自检失败。
+    """
+    checks: list[tuple[str, bool, str]] = []
+
+    def check(name: str, ok: bool, detail: str = "") -> None:
+        """登记一条自检结果（`detail` 仅在该条失败时打印，便于定位）。"""
+        checks.append((name, bool(ok), detail))
+
+    # --- 验收 3 的镜像：成功串被改即判不一致 ---
+    ok, _ = compare_exact("设置信号灯相位成功", "设置信号灯相位成功")
+    check("exact/成功串逐字相等判一致", ok)
+    ok, _ = compare_exact("设置信号灯相位成功", "设置信号灯相位成功2")
+    check("exact/成功串尾加 2 判不一致（可失败性）", not ok)
+    ok, _ = compare_exact("设置信号灯相位成功2", "设置信号灯相位成功", )
+    check("exact/包含关系不算相等（不用子串代替）", not ok)
+
+    # --- 验收 4：set_text 集合比 + 形态校验 ---
+    ok, _ = compare_set_text("[1, 2]", "[2, 1]")
+    check("set_text/顺序 [2, 1] 仍判一致（验收 4）", ok)
+    ok, _ = compare_set_text("[1, 2]", "[1, 2]")
+    check("set_text/同序判一致", ok)
+    ok, why = compare_set_text("[1, 2]", '["1", "2"]')
+    check("set_text/含引号判不一致（验收 4 形态）", not ok and "引号" in why, why)
+    ok, _ = compare_set_text("[1, 2]", "[1,2]")
+    check("set_text/缺空格判不一致（形态）", not ok)
+    ok, _ = compare_set_text("[1, 2]", "1, 2")
+    check("set_text/缺方括号判不一致（形态）", not ok)
+    ok, _ = compare_set_text("[1, 2]", "[1, 2, 3]")
+    check("set_text/多一个元素判不一致（集合）", not ok)
+    ok, _ = compare_set_text("[1, 2]", "[]")
+    check("set_text/空表判不一致（集合）", not ok)
+
+    # --- 验收 5：json_semantic 键序/键集合/类型 ---
+    ok, _ = compare_json_semantic('{"a":1,"b":2}', '{"b":2,"a":1}')
+    check("json_semantic/键序打乱仍判一致（验收 5）", ok)
+    ok, why = compare_json_semantic('{"a":1}', '{"a":1.0}')
+    check("json_semantic/值 1→1.0 判不一致（验收 5）", not ok and "float" in why, why)
+    ok, why = compare_json_semantic('{"a":1,"b":2}', '{"a":1}')
+    check("json_semantic/少一个键判不一致（验收 5）", not ok and "缺键" in why, why)
+    ok, why = compare_json_semantic('{"a":1}', '{"a":1,"b":2}')
+    check("json_semantic/多一个键判不一致（验收 5）", not ok and "多键" in why, why)
+    ok, _ = compare_json_semantic('{"a":{"b":[1,2]}}', '{"a": {"b": [1, 2]}}')
+    check("json_semantic/嵌套数组键序无关判一致", ok)
+    ok, _ = compare_json_semantic('{"a":[1,2]}', '{"a":[2,1]}')
+    check("json_semantic/数组顺序有意义（换序判不一致）", not ok)
+    ok, _ = compare_json_semantic('{"a":true}', '{"a":1}')
+    check("json_semantic/bool 与 int 不混同", not ok)
+    ok, why = compare_json_semantic('{"a":1}', "不是 JSON")
+    check("json_semantic/非 JSON 判不一致", not ok and "不是合法 JSON" in why, why)
+
+    # --- 白名单纪律：只有 D2/D3，未登记的标签走私即不一致 ---
+    check("白名单只含 D2/D3 两键", set(EXPECTED_DIFFS) == {"D2", "D3"},
+          f"实际 {sorted(EXPECTED_DIFFS)}")
+    smuggled = Case(id="x", cmd="setPhaseState", params={}, mode="exact", kind="negative",
+                    expected="甲", expected_diff="D9")
+    row = compare_case(smuggled, "乙")
+    check("白名单未登记标签按不一致处理（不得吞差异）", row.category == CAT_MISMATCH,
+          row.category)
+    d3_case = Case(id="d3", cmd="setPhaseState", params={}, mode="exact", kind="negative",
+                   expected=None, expected_diff="D3", expect_prefix="请求失败：")
+    check("D3 前缀命中判预期不一致",
+          compare_case(d3_case, "请求失败：state不是字符串类型").category == CAT_EXPECTED)
+    check("D3 前缀不符仍判不一致（白名单不吞普通差异）",
+          compare_case(d3_case, "设置信号灯相位状态成功2").category == CAT_MISMATCH)
+
+    # --- 回归断言：前置复位失败必须是 `不一致`，不得降级成「未覆盖」 ---
+    # （防复发：本工具首版把复位失败归 `未覆盖`，于是「成功串被改」只让 37 项全变
+    #   `未覆盖` 而退出码仍是 0 —— 验收 3 的可失败性自检当场抓出，此处锁定。）
+    class _FakeSocket:
+        """替身客户端：复位命令返回被篡改的串，观测命令返回任意值。"""
+
+        def call(self, function: str, params: dict[str, Any] | None = None) -> str:
+            """复位命令返回被篡改的串，其余命令返回任意观测量。"""
+            if function == "setCurrentPhaseId":
+                return "设置信号灯相位成功2"     # 篡改后的复位串
+            return "任意观测值"
+
+        def close(self) -> None:
+            """替身无连接可关。"""
+
+    probe_run = ParityRun(_FakeSocket(),  # type: ignore[arg-type]
+                          Golden(meta={"reset": [
+                              {"cmd": "setCurrentPhaseId",
+                               "params": {"trafficLightId": 1, "phaseId": 1},
+                               "expected": "设置信号灯相位成功"},
+                          ]}, cases=[]),
+                          Path(os.devnull), quiet=True)
+    probe_run.run_case(Case(id="probe", cmd="getTrafficLightIdList", params={},
+                            mode="set_text", kind="success", expected="[1, 2]"))
+    probe_run.lines.clear()
+    reset_rows = [r for r in probe_run.rows if r.case_id == "<reset>"]
+    check("复位失败登记为不一致（不是未覆盖，防静默放行）",
+          bool(reset_rows) and reset_rows[0].category == CAT_MISMATCH,
+          f"{[(r.case_id, r.category) for r in probe_run.rows]}")
+    check("复位失败使整轮判失败（退出码将非 0）",
+          any(not r.ok for r in probe_run.rows),
+          f"{[(r.case_id, r.category) for r in probe_run.rows]}")
+    check("`本实现未实现` 计入失败分类（不容忍命令回归）", CAT_SOFT in FAIL_CATEGORIES,
+          str(FAIL_CATEGORIES))
+
+    # --- 黄金语料完整性（验收 1） ---
+    if golden is not None:
+        problems = validate_golden(golden)
+        check("黄金语料完整性校验通过（验收 1）", not problems, "；".join(problems[:4]))
+
+    failed = [c for c in checks if not c[1]]
+    log("【工具内自检】")
+    for name, ok_, detail in checks:
+        flag = "PASS" if ok_ else "FAIL"
+        log(f"  {flag}  {name}" + (f"  ← {detail}" if detail and not ok_ else ""))
+    log(f"  自检 {len(checks) - len(failed)}/{len(checks)} 通过")
+    return EXIT_OK if not failed else EXIT_FAILED
+
+
+# --------------------------------------------------------------------------- 服务端
+class ProtoSocket:
+    """一请求一响应文本客户端（单行 JSON + `\\n` 分帧，按需累积到换行）。
+
+    自带实现（不依赖其它工具的内部实现），也不假设一次 `recv` 能拿到整条响应。
+    """
+
+    def __init__(self, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
+                 timeout: float = 60.0) -> None:
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        self._buf = b""
+
+    def call(self, function: str, params: dict[str, Any] | None = None) -> str:
+        """发一条命令并返回响应文本（已去掉行尾换行）。"""
+        msg = json.dumps({
+            "clientRequestFunction": function,
+            "clientRequestParameter": params or {},
+        }, ensure_ascii=False) + "\n"
+        self._sock.sendall(msg.encode("utf-8"))
+        while b"\n" not in self._buf:
+            chunk = self._sock.recv(65536)
+            if not chunk:
+                raise ConnectionError(f"服务端关闭连接（等待 {function} 的响应时）")
+            self._buf += chunk
+        line, self._buf = self._buf.split(b"\n", 1)
+        return line.decode("utf-8", "replace").strip()
+
+    def close(self) -> None:
+        """关闭连接。"""
+        self._sock.close()
+
+
+def _clean_env() -> dict[str, str]:
+    """剔除全部 `LS_*` 的环境变量副本（验的是默认构建行为）。"""
+    return {k: v for k, v in os.environ.items() if not k.startswith("LS_")}
+
+
+def _port_report(port: int) -> list[str]:
+    """`netstat -ano` 里「本端口仍在本地地址列被占用」的行（`TIME_WAIT` 不计占用）。"""
+    try:
+        out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True,
+                             timeout=60).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [f"netstat 执行失败: {exc}"]
+    hits: list[str] = []
+    any_re = re.compile(rf":{port}(?:\s|$)")
+    for raw in out.splitlines():
+        line = raw.strip()
+        if not any_re.search(line):
+            continue
+        fields = line.split()
+        if len(fields) >= 2 and fields[1].endswith(f":{port}") and "TIME_WAIT" not in line:
+            hits.append(line)
+    return hits
+
+
+def _wait_port_free(port: int, timeout: float = 10.0) -> tuple[bool, list[str]]:
+    """轮询直到本端口不再被占用（返回 `(是否释放, 占用行)`）。"""
+    deadline = time.time() + timeout
+    hits: list[str] = []
+    while True:
+        hits = _port_report(port)
+        if not hits:
+            return True, []
+        if time.time() >= deadline:
+            return False, hits
+        time.sleep(0.25)
+
+
+def _kill_tree(pid: int) -> None:
+    """按 PID 树强制结束服务进程（`taskkill /F /T /PID`）。"""
+    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, text=True)
+
+
+def _start_server(exe: Path, net: Path, port: int, dt: float,
+                  sink: TextIO) -> subprocess.Popen[str]:
+    """起 `liikesim-rs serve`，输出写到 `sink`（文件句柄），并剔除继承的 `LS_*`。"""
+    cmd = [str(exe), "serve", "--net", str(net), "--dt", str(dt), "--port", str(port)]
+    return subprocess.Popen(cmd, stdout=sink, stderr=subprocess.STDOUT, env=_clean_env())
+
+
+def _connect(port: int, timeout: float = 25.0) -> ProtoSocket:
+    """等服务起来并连上。"""
+    deadline = time.time() + timeout
+    last: Exception | None = None
+    while time.time() < deadline:
+        try:
+            return ProtoSocket(port=port)
+        except OSError as exc:
+            last = exc
+            time.sleep(0.2)
+    raise RuntimeError(f"连不上 127.0.0.1:{port}（{last}）")
+
+
+# --------------------------------------------------------------------------- 执行器
+class ParityRun:
+    """逐 case 重放命令序列并记账（复位 → setup → 观测 → 比对）。"""
+
+    def __init__(self, client: ProtoSocket, golden: Golden, log_path: Path,
+                 quiet: bool = False) -> None:
+        self._c = client
+        self._golden = golden
+        self.log_path = log_path
+        self.rows: list[Row] = []
+        self.lines: list[str] = []
+        #: 复位失败只登记一行（否则 37 个 case 各报一遍会淹没真正的问题）
+        self._reset_reported = False
+        #: 自检用的替身 run 不打印（否则探针行会混进真实报告，读起来像真的 FAIL）
+        self._quiet = quiet
+
+    def note(self, line: str = "") -> None:
+        """打印并缓存一行输出（缓存用于一次性落日志；`quiet` 模式只缓存不打印）。"""
+        if not self._quiet:
+            print(line, flush=True)
+        self.lines.append(line)
+
+    def call(self, function: str, params: dict[str, Any] | None = None) -> str:
+        """发一条命令（不记账）。"""
+        return self._c.call(function, params or {})
+
+    def prepare(self) -> str:
+        """起仿真并做就绪探测（`开始仿真失败：null` 是原版首启缺陷，本实现不应出现）。"""
+        t = self.call("getSimulationTime")
+        try:
+            float(t)
+        except ValueError:
+            raise RuntimeError(f"服务未就绪：getSimulationTime 返回 {t!r}（应为 Float 文本）")
+        self.note(f"[fixture] getSimulationTime -> {t}（就绪）")
+        resp = self.call("start")
+        self.note(f"[fixture] start -> {resp}")
+        if "成功" not in resp:
+            raise RuntimeError(f"start 未成功：{resp!r}")
+        return resp
+
+    def reset_state(self) -> list[str]:
+        """重放 `meta.reset`（回到 XML 构型），返回失败描述列表（空 = 全部成功）。
+
+        **复位失败是硬失败，不是「未覆盖」**：复位串本身也是黄金值（实测），
+        复位不成功意味着后续每一项观测都不可信 —— 若把它降级成「未覆盖」，
+        就等于用「无法验证」静默放行（验收 3 的可失败性自检专门抓这一类）。
+        """
+        failures: list[str] = []
+        for step in self._golden.reset:
+            got = self.call(step["cmd"], step.get("params") or {})
+            want = step.get("expected")
+            if want is not None and got.strip() != str(want).strip():
+                failures.append(f"{step['cmd']}: 期望 {want!r} 实际 {got!r}")
+        return failures
+
+    def run_case(self, case: Case) -> Row:
+        """复位 → setup → 发观测命令 → 比对（复位消除 `currentPhaseId` 的时序抖动）。
+
+        前置（复位/setup）失败时**仍继续发观测命令**：这样除了前置失败本身，
+        还能拿到该 case 的直接观测，报告里两条证据都在。
+        """
+        if case.untriggerable:
+            row = compare_case(case, "")
+            self.rows.append(row)
+            self.note(f"  UNCOV {case.id:<34} {case.cmd:<32} 协议层不可触发")
+            return row
+
+        reset_failures = self.reset_state()
+        if reset_failures:
+            # 每次 run 只登记一条（37 个 case 各报一遍会淹没真正的问题）
+            if not self._reset_reported:
+                self._reset_reported = True
+                detail = "；".join(reset_failures[:3])
+                self.rows.append(Row(
+                    "<reset>", "meta.reset", "exact", "（复位序列）", detail, CAT_MISMATCH,
+                    f"前置复位失败，后续观测不可信：{detail}",
+                ))
+                self.note(f"  FAIL  <reset>                            meta.reset                      {detail}")
+
+        for step in case.setup:
+            got = self.call(step["cmd"], step.get("params") or {})
+            if "成功" not in got:
+                self.note(f"    [setup!] {step['cmd']} -> {got!r}")
+
+        try:
+            actual = self.call(case.cmd, case.params)
+        except ConnectionError as exc:
+            # 本实现的契约是**永不主动关连接**（共识 §10-D3 明令「不 panic、不断连接」），
+            # 故连接断开一律计 `不一致`（黄金值那边永远是一条文本，不是 EOF）。
+            row = Row(case.id, case.cmd, case.mode, case.expected, "",
+                      CAT_MISMATCH, f"服务端关闭了连接（本实现契约要求不断连接）：{exc}")
+            self.rows.append(row)
+            self.note(f"  FAIL  {case.id:<34} {case.cmd:<32} 连接断开：{exc}")
+            return row
+
+        row = compare_case(case, actual)
+        self.rows.append(row)
+        flag = {CAT_CONSISTENT: "PASS", CAT_EXPECTED: "EXPD", CAT_TOLERANCE: "TOL",
+                CAT_MISMATCH: "FAIL", CAT_SOFT: "SOFT", CAT_UNCOVERED: "UNCOV"}[row.category]
+        self.note(f"  {flag}  {case.id:<34} {case.cmd:<32} {_clip(actual)}")
+        if row.category == CAT_MISMATCH and row.note:
+            self.note(f"        ← {row.note}")
+        return row
+
+    def run_all(self) -> None:
+        """跑全部 case（按语料顺序；顺序本身不影响结果，因为每项都先复位）。"""
+        for case in self._golden.cases:
+            self.run_case(case)
+
+    # ----------------------------------------------------------------- 报告
+    @staticmethod
+    def summary(rows: Iterable[Row]) -> dict[str, int]:
+        """按分类统计条数（6 桶全给，缺项记 0）。"""
+        out = {cat: 0 for cat in CATEGORY_ORDER}
+        for row in rows:
+            out[row.category] = out.get(row.category, 0) + 1
+        return out
+
+    def report(self) -> int:
+        """打印逐条表与结论、落日志，返回退出码（0 全绿 / 1 有不一致）。"""
+        counts = self.summary(self.rows)
+        self.note()
+        self.note("【按命令统计】")
+        for cmd in SIGNAL_COMMANDS:
+            sub = [r for r in self.rows if r.cmd == cmd]
+            c = self.summary(sub)
+            self.note(
+                f"  {cmd:<32} 一致={c[CAT_CONSISTENT]:<3} 不一致={c[CAT_MISMATCH]:<3}"
+                f" 预期不一致={c[CAT_EXPECTED]:<3} 本实现未实现={c[CAT_SOFT]:<3}"
+                f" 未覆盖={c[CAT_UNCOVERED]:<3}"
+            )
+        loud = [r for r in self.rows if not r.ok]
+        self.note()
+        self.note("【判失败明细（不一致 / 本实现未实现）】")
+        mismatched = loud
+        if not mismatched:
+            self.note("  （无）")
+        for row in mismatched:
+            self.note(f"  [{row.category}] {row.case_id} ({row.cmd} / {row.mode})")
+            self.note(f"      黄金值={_clip(_fmt(row.expected))}")
+            self.note(f"      实际值={_clip(_fmt(row.actual))}")
+            if row.note:
+                self.note(f"      原因：{row.note}")
+        uncovered = [r for r in self.rows if r.category == CAT_UNCOVERED]
+        if uncovered:
+            self.note()
+            self.note("【未覆盖项（语料显式标 untriggerable，不计失败）】")
+            for row in uncovered:
+                self.note(f"  [{row.category}] {row.case_id}：{row.note or '—'}")
+        self.note()
+        self.note("【总计】")
+        for cat in CATEGORY_ORDER:
+            self.note(f"  {cat}: {counts[cat]}")
+        self.note(f"  比对项合计: {len(self.rows)}")
+        if counts[CAT_TOLERANCE]:
+            self.note(f"  注：本族全为整数，`{CAT_TOLERANCE}` 桶按设计恒 0")
+        self.note("ALL GREEN" if not mismatched else f"FAILED {len(mismatched)}")
+        self.write_log()
+        return EXIT_OK if not mismatched else EXIT_FAILED
+
+    def write_log(self) -> None:
+        """把整段输出落日志（失败也落，便于定位）。"""
+        self.log_path.parent.mkdir(parents=True, exist_ok=True)
+        self.log_path.write_text("\n".join(self.lines) + "\n", encoding="utf-8")
+
+
+def _clip(text: str, limit: int = 88) -> str:
+    """把过长的文本压成一行，便于表格对齐。"""
+    flat = text.replace("\n", "\\n")
+    return flat if len(flat) <= limit else flat[: limit - 3] + "..."
+
+
+def _fmt(value: Any) -> str:
+    """把黄金/实际值渲染成一行文本（字符串原样，其它用 JSON）。"""
+    if value is None:
+        return "（无黄金值，白名单项）"
+    if isinstance(value, str):
+        return value
+    return json.dumps(value, ensure_ascii=False, sort_keys=True)
+
+
+def _tail(path: Path, count: int = 8) -> list[str]:
+    """读文件尾部若干行（服务端输出留证用；文件不存在时返回一行说明）。"""
+    try:
+        return path.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-count:]
+    except OSError as exc:
+        return [f"读取 {path} 失败: {exc}"]
+
+
+# --------------------------------------------------------------------------- CLI
+def _port_arg(text: str) -> int:
+    """`--port` 校验：必须是 1..65535 的整数（超范围由 argparse 以退出码 2 拒绝）。"""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"端口必须是整数：{text!r}")
+    if not 1 <= value <= 65535:
+        raise argparse.ArgumentTypeError(f"端口必须在 1..65535：{value}")
+    return value
+
+
+def _parse_args(argv: list[str] | None) -> argparse.Namespace:
+    """命令行参数（默认值指向真实语料与 release exe，但都不是唯一选项）。"""
+    ap = argparse.ArgumentParser(
+        description="M2 信号族 7 条命令的黄金响应对拍（真 socket，自起自停）。",
+        epilog="退出码：0 全一致 / 1 有不一致 / 2 环境或启动失败。",
+    )
+    ap.add_argument("--golden", default="",
+                    help="黄金语料路径（默认 <repo>/tools/golden/m2_signals.json）")
+    ap.add_argument(
+        "--orig-dir", default="",
+        help="（可选，M1 遗留口径）原版黄金响应目录，例如 runs/orig_cmds；"
+             "**默认不使用**，本族黄金值在 --golden 指向的版本控制文件里",
+    )
+    ap.add_argument("--net", default="",
+                    help="路网 XML（默认取黄金语料 meta.net，保证两侧同一份）")
+    ap.add_argument("--port", type=_port_arg, default=DEFAULT_PORT,
+                    help=f"服务端口（默认 {DEFAULT_PORT}；避开 proto_smoke 的 7033 等）")
+    ap.add_argument("--dt", type=float, default=0.0,
+                    help="仿真步长（默认取黄金语料 meta.step，缺省 0.1）")
+    ap.add_argument("--exe", default="",
+                    help="服务端可执行文件（默认 <repo>/target/release/liikesim-rs.exe）")
+    ap.add_argument("--log", default="", help="日志路径（默认 <repo>/runs/m2_parity_diff.log）")
+    ap.add_argument("--attach", action="store_true",
+                    help="连一个已在跑的本实现（不负责起停、不复核端口释放）")
+    ap.add_argument("--self-test", action="store_true",
+                    help="只跑工具内自检（不起服务、不依赖 exe）")
+    ap.add_argument("--keep-port", action="store_true",
+                    help="调试用：结束时**不**杀服务进程（打印 PID）")
+    return ap.parse_args(argv)
+
+
+def main(argv: list[str] | None = None) -> int:
+    """入口：自检 → 读语料 → 起服务 → 逐 case 对拍 → 收尾（杀进程 + 端口复核）→ 退出码。"""
+    args = _parse_args(argv)
+    root = _repo_root()
+    golden_path = Path(args.golden) if args.golden else default_golden_path()
+
+    print("=" * 78)
+    print("T-212 黄金响应对拍：M2 信号族 7 条命令（真 socket）")
+    print(f"golden={golden_path}")
+    print("=" * 78)
+
+    try:
+        golden = load_golden(golden_path)
+    except RuntimeError as exc:
+        print(f"[env] {exc}", file=sys.stderr)
+        return EXIT_ENV
+
+    # 自检默认执行（验收 4/5 的「工具内自检」落点），亦可 --self-test 单独跑
+    self_rc = run_self_test(golden)
+    if self_rc != EXIT_OK:
+        print("[env] 工具内自检失败，放弃对拍（避免用坏口径判平价）", file=sys.stderr)
+        return EXIT_ENV
+    if args.self_test:
+        print("[exit] 0（仅自检）")
+        return EXIT_OK
+
+    problems = validate_golden(golden)
+    if problems:
+        print("[env] 黄金语料不完整（验收 1）：", file=sys.stderr)
+        for p in problems:
+            print(f"      {p}", file=sys.stderr)
+        return EXIT_ENV
+
+    exe = Path(args.exe) if args.exe else root / "target" / "release" / "liikesim-rs.exe"
+    net = Path(args.net) if args.net else Path(str(golden.meta.get("net") or ""))
+    dt = args.dt if args.dt > 0 else float(golden.meta.get("step") or 0.1)
+    log_path = Path(args.log) if args.log else root / "runs" / "m2_parity_diff.log"
+    server_log = log_path.with_name(f"{log_path.stem}_server{log_path.suffix}")
+
+    if not args.attach:
+        if not exe.exists():
+            print(f"[env] 找不到服务端可执行文件：{exe}\n"
+                  f"      先 cargo build --release，或用 --exe 指定。", file=sys.stderr)
+            return EXIT_ENV
+        if not net or not str(net) or not net.exists():
+            print(f"[env] 找不到路网文件：{net}（可用 --net 指定）", file=sys.stderr)
+            return EXIT_ENV
+        busy = _port_report(args.port)
+        if busy:
+            print(f"[env] 端口 {args.port} 已被占用（换 --port，或先停掉占用进程）：", file=sys.stderr)
+            for line in busy:
+                print(f"      {line}", file=sys.stderr)
+            return EXIT_ENV
+
+    print(f"net={net}")
+    print(f"exe={exe}")
+    print(f"port={args.port}  dt={dt}  log={log_path}")
+    dropped = sorted(k for k in os.environ if k.startswith("LS_"))
+    if dropped and not args.attach:
+        print(f"[env] 已剔除继承的开关环境变量：{dropped}（验默认构建行为）")
+
+    client: ProtoSocket | None = None
+    run: ParityRun | None = None
+    proc: subprocess.Popen[str] | None = None
+    sink: TextIO | None = None
+    exit_code = EXIT_ENV
+    try:
+        server_log.parent.mkdir(parents=True, exist_ok=True)
+        if args.attach:
+            client = _connect(args.port)
+        else:
+            sink = open(server_log, "w", encoding="utf-8")  # noqa: SIM115 - 跨整个 run 生命周期
+            proc = _start_server(exe, net, args.port, dt, sink)
+            client = _connect(args.port)
+        run = ParityRun(client, golden, log_path)
+        run.prepare()
+        run.run_all()
+        exit_code = run.report()
+    except (RuntimeError, ConnectionError, OSError) as exc:
+        print(f"[env] 对拍中止：{exc}", file=sys.stderr)
+        if run is not None:
+            run.note(f"[env] 对拍中止：{exc}")
+            run.write_log()
+        exit_code = EXIT_ENV
+    finally:
+        if args.attach or args.keep_port:
+            if client is not None:
+                client.close()
+            if args.keep_port and proc is not None:
+                print(f"[cleanup] --keep-port：保留服务进程 PID={proc.pid}（端口未复核）")
+        else:
+            # 先杀进程再关客户端：进程被 /F 结束会让连接直接 RST，客户端侧不留 TIME_WAIT
+            if proc is not None:
+                _kill_tree(proc.pid)
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+            if client is not None:
+                client.close()
+            released, busy_lines = _wait_port_free(args.port)
+            print(f"[cleanup] taskkill /F /T /PID {proc.pid if proc else '?'} 已执行；"
+                  f"netstat 复核本地端口 {args.port}：{'已释放' if released else '仍被占用'}")
+            if not released:
+                for line in busy_lines:
+                    print(f"          {line}")
+                if exit_code == EXIT_OK:
+                    exit_code = EXIT_FAILED
+        if sink is not None:
+            sink.close()
+
+    if not args.attach:
+        tail = _tail(server_log)
+        if tail:
+            print(f"[server] 输出尾部（{server_log.name}）：")
+            for line in tail:
+                print(f"          {line}")
+
+    print(f"[exit] {exit_code}")
+    return exit_code
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

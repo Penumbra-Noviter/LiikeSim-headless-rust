@@ -1,0 +1,782 @@
+{
+ "meta": {
+  "feature": "M2 信号族 7 条命令的黄金响应语料",
+  "ticket": "T-212",
+  "source_of_truth": "probe-signals.json（.scratch/m2-signals/evidence/；7 条命令的成功串、错误串与 JSON 结构全部为原版在线实测）",
+  "generated_from": "probe-signals.json（机械搬运，未新增任何未实测值；D2/D3 两项 expected 刻意留空）",
+  "path_deviation": "共识 §6 G5 写 runs/orig_cmds/signals.json，但 /runs 在 .gitignore ⇒ 改放 tools/golden/m2_signals.json（版本控制 + 可 diff + CI 可复现）；偏离说明见 .scratch/m2-signals/evidence/T-212.md",
+  "net": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+  "step": 0.1,
+  "modes": {
+   "exact": "逐字相等（3 条写入命令的成功串 + 全部错误串）",
+   "json_semantic": "JSON 键集合 + 值（4 条读取命令；键序无关，int/float 类型严格区分）",
+   "set_text": "Java List 文本：形态校验（^\\[.*\\]$、逗号+空格、无引号）+ 按集合比"
+  },
+  "reset": [
+   {
+    "cmd": "setCurrentPhaseId",
+    "params": {
+     "trafficLightId": 1,
+     "phaseId": 1
+    },
+    "expected": "设置信号灯相位成功"
+   },
+   {
+    "cmd": "setPhaseState",
+    "params": {
+     "trafficLightId": 1,
+     "phaseId": 1,
+     "state": "GGG"
+    },
+    "expected": "设置信号灯相位状态成功"
+   },
+   {
+    "cmd": "setPhaseDuration",
+    "params": {
+     "trafficLightId": 1,
+     "phaseId": 1,
+     "duration": 20
+    },
+    "expected": "设置信号灯相位持续时间成功"
+   }
+  ],
+  "reset_note": "每个 case 前复位到 XML 构型（相位 1 / GGG / 20 s）再跑 setup，消除 currentPhaseId 与相位状态的时序抖动；不跑 tick（isCyclePoint 恒 0，共识 §4.4）"
+ },
+ "cases": [
+  {
+   "id": "id_list",
+   "cmd": "getTrafficLightIdList",
+   "params": {},
+   "mode": "set_text",
+   "kind": "success",
+   "setup": [],
+   "expected": "[1, 2]",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "Java List 文本；原版顺序 = HashMap.keySet() 序，不可依赖 ⇒ 按集合比",
+   "source": "probe-signals.json#idlist"
+  },
+  {
+   "id": "single_all",
+   "cmd": "getSingleTrafficLightInfo",
+   "params": {
+    "trafficLightId": 1,
+    "attributes": [
+     "currentPhaseId",
+     "isCyclePoint",
+     "phases"
+    ]
+   },
+   "mode": "json_semantic",
+   "kind": "success",
+   "setup": [],
+   "expected": "{\"isCyclePoint\":0,\"currentPhaseId\":1,\"phases\":{\"1\":{\"phaseNo\":1,\"phaseState\":\"GGG\",\"nextPhaseNo\":2,\"phaseDuration\":20,\"phaseName\":\"东西\"},\"2\":{\"phaseNo\":2,\"phaseState\":\"GGG\",\"nextPhaseNo\":1,\"phaseDuration\":20,\"phaseName\":\"东西\"}}}",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "",
+   "source": "probe-signals.json#single1.all"
+  },
+  {
+   "id": "single_cpid_only",
+   "cmd": "getSingleTrafficLightInfo",
+   "params": {
+    "trafficLightId": 1,
+    "attributes": [
+     "currentPhaseId"
+    ]
+   },
+   "mode": "json_semantic",
+   "kind": "success",
+   "setup": [],
+   "expected": "{\"currentPhaseId\":1}",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "",
+   "source": "probe-signals.json#single1.cpid"
+  },
+  {
+   "id": "single_cycle_only",
+   "cmd": "getSingleTrafficLightInfo",
+   "params": {
+    "trafficLightId": 1,
+    "attributes": [
+     "isCyclePoint"
+    ]
+   },
+   "mode": "json_semantic",
+   "kind": "success",
+   "setup": [],
+   "expected": "{\"isCyclePoint\":0}",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "",
+   "source": "probe-signals.json#single1.cycle"
+  },
+  {
+   "id": "single_phases_only",
+   "cmd": "getSingleTrafficLightInfo",
+   "params": {
+    "trafficLightId": 1,
+    "attributes": [
+     "phases"
+    ]
+   },
+   "mode": "json_semantic",
+   "kind": "success",
+   "setup": [],
+   "expected": "{\"phases\":{\"1\":{\"phaseNo\":1,\"phaseState\":\"GGG\",\"nextPhaseNo\":2,\"phaseDuration\":20,\"phaseName\":\"东西\"},\"2\":{\"phaseNo\":2,\"phaseState\":\"GGG\",\"nextPhaseNo\":1,\"phaseDuration\":20,\"phaseName\":\"东西\"}}}",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "",
+   "source": "probe-signals.json#single1.phases"
+  },
+  {
+   "id": "single2_all",
+   "cmd": "getSingleTrafficLightInfo",
+   "params": {
+    "trafficLightId": 2,
+    "attributes": [
+     "currentPhaseId",
+     "isCyclePoint",
+     "phases"
+    ]
+   },
+   "mode": "json_semantic",
+   "kind": "success",
+   "setup": [],
+   "expected": "{\"isCyclePoint\":0,\"currentPhaseId\":1,\"phases\":{\"1\":{\"phaseNo\":1,\"phaseState\":\"GGG\",\"nextPhaseNo\":2,\"phaseDuration\":20,\"phaseName\":\"东西\"},\"2\":{\"phaseNo\":2,\"phaseState\":\"GGG\",\"nextPhaseNo\":1,\"phaseDuration\":20,\"phaseName\":\"东西\"}}}",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "",
+   "source": "probe-signals.json#single2.all"
+  },
+  {
+   "id": "multi_12",
+   "cmd": "getMultipleTrafficLightsInfo",
+   "params": {
+    "trafficLightIdList": [
+     1,
+     2
+    ],
+    "attributes": [
+     "currentPhaseId",
+     "phases"
+    ]
+   },
+   "mode": "json_semantic",
+   "kind": "success",
+   "setup": [],
+   "expected": "{\"1\":{\"currentPhaseId\":1,\"phases\":{\"1\":{\"phaseNo\":1,\"phaseState\":\"GGG\",\"nextPhaseNo\":2,\"phaseDuration\":20,\"phaseName\":\"东西\"},\"2\":{\"phaseNo\":2,\"phaseState\":\"GGG\",\"nextPhaseNo\":1,\"phaseDuration\":20,\"phaseName\":\"东西\"}}},\"2\":{\"currentPhaseId\":1,\"phases\":{\"1\":{\"phaseNo\":1,\"phaseState\":\"GGG\",\"nextPhaseNo\":2,\"phaseDuration\":20,\"phaseName\":\"东西\"},\"2\":{\"phaseNo\":2,\"phaseState\":\"GGG\",\"nextPhaseNo\":1,\"phaseDuration\":20,\"phaseName\":\"东西\"}}}}",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "",
+   "source": "probe-signals.json#multi.12"
+  },
+  {
+   "id": "multi_1_99",
+   "cmd": "getMultipleTrafficLightsInfo",
+   "params": {
+    "trafficLightIdList": [
+     1,
+     99
+    ],
+    "attributes": [
+     "currentPhaseId"
+    ]
+   },
+   "mode": "json_semantic",
+   "kind": "success",
+   "setup": [],
+   "expected": "{\"1\":{\"currentPhaseId\":1}}",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "不存在的 id 99 静默丢弃（部分成功，不报错）",
+   "source": "probe-signals.json#multi.1_99"
+  },
+  {
+   "id": "all_lights",
+   "cmd": "getAllTrafficLightsInfo",
+   "params": {
+    "attributes": [
+     "currentPhaseId",
+     "isCyclePoint",
+     "phases"
+    ]
+   },
+   "mode": "json_semantic",
+   "kind": "success",
+   "setup": [],
+   "expected": "{\"1\":{\"isCyclePoint\":0,\"currentPhaseId\":1,\"phases\":{\"1\":{\"phaseNo\":1,\"phaseState\":\"GGG\",\"nextPhaseNo\":2,\"phaseDuration\":20,\"phaseName\":\"东西\"},\"2\":{\"phaseNo\":2,\"phaseState\":\"GGG\",\"nextPhaseNo\":1,\"phaseDuration\":20,\"phaseName\":\"东西\"}}},\"2\":{\"isCyclePoint\":0,\"currentPhaseId\":1,\"phases\":{\"1\":{\"phaseNo\":1,\"phaseState\":\"GGG\",\"nextPhaseNo\":2,\"phaseDuration\":20,\"phaseName\":\"东西\"},\"2\":{\"phaseNo\":2,\"phaseState\":\"GGG\",\"nextPhaseNo\":1,\"phaseDuration\":20,\"phaseName\":\"东西\"}}}}",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "",
+   "source": "probe-signals.json#all"
+  },
+  {
+   "id": "set_current_phase_id",
+   "cmd": "setCurrentPhaseId",
+   "params": {
+    "trafficLightId": 1,
+    "phaseId": 2
+   },
+   "mode": "exact",
+   "kind": "success",
+   "setup": [],
+   "expected": "设置信号灯相位成功",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "",
+   "source": "probe-signals.json#set.id.2"
+  },
+  {
+   "id": "set_phase_state",
+   "cmd": "setPhaseState",
+   "params": {
+    "trafficLightId": 1,
+    "phaseId": 1,
+    "state": "RRR"
+   },
+   "mode": "exact",
+   "kind": "success",
+   "setup": [],
+   "expected": "设置信号灯相位状态成功",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "",
+   "source": "probe-signals.json#set.state.RRR"
+  },
+  {
+   "id": "set_phase_duration",
+   "cmd": "setPhaseDuration",
+   "params": {
+    "trafficLightId": 1,
+    "phaseId": 1,
+    "duration": 30
+   },
+   "mode": "exact",
+   "kind": "success",
+   "setup": [],
+   "expected": "设置信号灯相位持续时间成功",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "",
+   "source": "probe-signals.json#set.dur.30"
+  },
+  {
+   "id": "after_set_current_phase_id",
+   "cmd": "getSingleTrafficLightInfo",
+   "params": {
+    "trafficLightId": 1,
+    "attributes": [
+     "currentPhaseId",
+     "isCyclePoint"
+    ]
+   },
+   "mode": "json_semantic",
+   "kind": "success",
+   "setup": [
+    {
+     "cmd": "setCurrentPhaseId",
+     "params": {
+      "trafficLightId": 1,
+      "phaseId": 2
+     }
+    }
+   ],
+   "expected": "{\"isCyclePoint\":0,\"currentPhaseId\":2}",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "setCurrentPhaseId 立刻生效（原版调 connectionSignalChange）",
+   "source": "probe-signals.json#after_setid.1"
+  },
+  {
+   "id": "after_set_phase_state",
+   "cmd": "getSingleTrafficLightInfo",
+   "params": {
+    "trafficLightId": 1,
+    "attributes": [
+     "phases"
+    ]
+   },
+   "mode": "json_semantic",
+   "kind": "success",
+   "setup": [
+    {
+     "cmd": "setPhaseState",
+     "params": {
+      "trafficLightId": 1,
+      "phaseId": 1,
+      "state": "RRR"
+     }
+    }
+   ],
+   "expected": "{\"phases\":{\"1\":{\"phaseNo\":1,\"phaseState\":\"RRR\",\"nextPhaseNo\":2,\"phaseDuration\":20,\"phaseName\":\"东西\"},\"2\":{\"phaseNo\":2,\"phaseState\":\"GGG\",\"nextPhaseNo\":1,\"phaseDuration\":20,\"phaseName\":\"东西\"}}}",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "setPhaseState 写 phase.state，读面立刻可见",
+   "source": "probe-signals.json#after_setstate.phases"
+  },
+  {
+   "id": "after_set_phase_duration",
+   "cmd": "getSingleTrafficLightInfo",
+   "params": {
+    "trafficLightId": 1,
+    "attributes": [
+     "phases"
+    ]
+   },
+   "mode": "json_semantic",
+   "kind": "success",
+   "setup": [
+    {
+     "cmd": "setPhaseDuration",
+     "params": {
+      "trafficLightId": 1,
+      "phaseId": 1,
+      "duration": 30
+     }
+    }
+   ],
+   "expected": "{\"phases\":{\"1\":{\"phaseNo\":1,\"phaseState\":\"GGG\",\"nextPhaseNo\":2,\"phaseDuration\":30,\"phaseName\":\"东西\"},\"2\":{\"phaseNo\":2,\"phaseState\":\"GGG\",\"nextPhaseNo\":1,\"phaseDuration\":20,\"phaseName\":\"东西\"}}}",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "setPhaseDuration 写 phase.duration，读面立刻可见",
+   "source": "probe-signals.json#after_setdur.phases"
+  },
+  {
+   "id": "err_single_tl99",
+   "cmd": "getSingleTrafficLightInfo",
+   "params": {
+    "trafficLightId": 99,
+    "attributes": [
+     "currentPhaseId",
+     "isCyclePoint",
+     "phases"
+    ]
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "获取信号灯信息失败：交叉口99不存在",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "交叉口不存在（无冒号）",
+   "source": "probe-signals.json#err.single99"
+  },
+  {
+   "id": "err_attrs_not_list",
+   "cmd": "getSingleTrafficLightInfo",
+   "params": {
+    "trafficLightId": 1,
+    "attributes": "x"
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "获取信号灯信息失败：attributes不是列表类型",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [
+    "attributes_not_list"
+   ],
+   "note": "attributes 三态之一：非列表",
+   "source": "probe-signals.json#err.attrs_str"
+  },
+  {
+   "id": "err_attrs_non_string",
+   "cmd": "getSingleTrafficLightInfo",
+   "params": {
+    "trafficLightId": 1,
+    "attributes": [
+     1
+    ]
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "获取信号灯信息失败：attributes中包含非字符串类型",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [
+    "attributes_non_string"
+   ],
+   "note": "attributes 三态之二：含非字符串",
+   "source": "probe-signals.json#err.attrs_num"
+  },
+  {
+   "id": "err_attrs_unknown",
+   "cmd": "getSingleTrafficLightInfo",
+   "params": {
+    "trafficLightId": 1,
+    "attributes": [
+     "foo"
+    ]
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "获取信号灯信息失败：未知交叉口交通信号灯参数请求: foo",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [
+    "attributes_unknown"
+   ],
+   "note": "attributes 三态之三：未知属性（末尾冒号+空格）",
+   "source": "probe-signals.json#err.attrs_unknown"
+  },
+  {
+   "id": "err_idlist_not_list",
+   "cmd": "getMultipleTrafficLightsInfo",
+   "params": {
+    "trafficLightIdList": "x",
+    "attributes": [
+     "currentPhaseId",
+     "isCyclePoint",
+     "phases"
+    ]
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "获取信号灯信息失败：trafficLightIdList不是列表类型",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [
+    "idlist_not_list"
+   ],
+   "note": "trafficLightIdList 两态之一：非列表",
+   "source": "probe-signals.json#err.multi_str"
+  },
+  {
+   "id": "err_idlist_non_number",
+   "cmd": "getMultipleTrafficLightsInfo",
+   "params": {
+    "trafficLightIdList": [
+     "a"
+    ],
+    "attributes": [
+     "currentPhaseId",
+     "isCyclePoint",
+     "phases"
+    ]
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "获取信号灯信息失败：trafficLightIdList中包含非数字类型",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [
+    "idlist_non_number"
+   ],
+   "note": "trafficLightIdList 两态之二：含非数字",
+   "source": "probe-signals.json#err.multi_nonnum"
+  },
+  {
+   "id": "err_all_no_attrs",
+   "cmd": "getAllTrafficLightsInfo",
+   "params": {},
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "获取信号灯信息失败：attributes不是列表类型",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "attributes 缺失即报错（与车辆族「缺失=全部」相反）",
+   "source": "probe-signals.json#err.all_noattrs"
+  },
+  {
+   "id": "err_setid_phase99",
+   "cmd": "setCurrentPhaseId",
+   "params": {
+    "trafficLightId": 1,
+    "phaseId": 99
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "设置信号灯相位失败：相位99不存在",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "",
+   "source": "probe-signals.json#err.setid.phase99"
+  },
+  {
+   "id": "err_setid_tl99_colon_asymmetry",
+   "cmd": "setCurrentPhaseId",
+   "params": {
+    "trafficLightId": 99,
+    "phaseId": 1
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "设置信号灯相位失败：交叉口99不存在",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [
+    "colon_asymmetry"
+   ],
+   "note": "冒号不对称 A：交叉口99不存在（无冒号）",
+   "source": "probe-signals.json#err.setid.tl99"
+  },
+  {
+   "id": "err_state_len_mismatch",
+   "cmd": "setPhaseState",
+   "params": {
+    "trafficLightId": 1,
+    "phaseId": 1,
+    "state": "RR"
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "设置信号灯相位状态失败：相位状态长度不匹配",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [
+    "state_len_mismatch"
+   ],
+   "note": "state 两态之一：长度不匹配",
+   "source": "probe-signals.json#err.state_len"
+  },
+  {
+   "id": "err_state_bad_char",
+   "cmd": "setPhaseState",
+   "params": {
+    "trafficLightId": 1,
+    "phaseId": 1,
+    "state": "XXX"
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "设置信号灯相位状态失败：相位状态包含G、R、Y以外的字符",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [
+    "state_bad_char"
+   ],
+   "note": "state 两态之二：含 G/R/Y 以外字符",
+   "source": "probe-signals.json#err.state_char"
+  },
+  {
+   "id": "err_state_phase99",
+   "cmd": "setPhaseState",
+   "params": {
+    "trafficLightId": 1,
+    "phaseId": 99,
+    "state": "GGG"
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "设置信号灯相位状态失败：相位99不存在",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "",
+   "source": "probe-signals.json#err.state.phase99"
+  },
+  {
+   "id": "err_state_tl99_colon_asymmetry",
+   "cmd": "setPhaseState",
+   "params": {
+    "trafficLightId": 99,
+    "phaseId": 1,
+    "state": "GGG"
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "设置信号灯相位状态失败：交叉口:99不存在",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [
+    "colon_asymmetry"
+   ],
+   "note": "冒号不对称 B：交叉口:99不存在（有冒号）",
+   "source": "probe-signals.json#err.state.tl99"
+  },
+  {
+   "id": "err_dur_zero",
+   "cmd": "setPhaseDuration",
+   "params": {
+    "trafficLightId": 1,
+    "phaseId": 1,
+    "duration": 0
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "设置信号灯相位持续时间失败：相位时间duration应该为正值",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [
+    "dur_zero"
+   ],
+   "note": "duration<=0 两态之一：0",
+   "source": "probe-signals.json#err.dur.zero"
+  },
+  {
+   "id": "err_dur_negative",
+   "cmd": "setPhaseDuration",
+   "params": {
+    "trafficLightId": 1,
+    "phaseId": 1,
+    "duration": -5
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "设置信号灯相位持续时间失败：相位时间duration应该为正值",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [
+    "dur_negative"
+   ],
+   "note": "duration<=0 两态之二：负数",
+   "source": "probe-signals.json#err.dur.neg"
+  },
+  {
+   "id": "err_dur_tl99",
+   "cmd": "setPhaseDuration",
+   "params": {
+    "trafficLightId": 99,
+    "phaseId": 1,
+    "duration": 30
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "设置信号灯相位持续时间失败：交叉口:99不存在",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "有冒号（与写入族前缀一致）",
+   "source": "probe-signals.json#err.dur.tl99"
+  },
+  {
+   "id": "err_dur_phase99",
+   "cmd": "setPhaseDuration",
+   "params": {
+    "trafficLightId": 1,
+    "phaseId": 99,
+    "duration": 30
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": "设置信号灯相位持续时间失败：相位99不存在",
+   "expected_diff": "",
+   "untriggerable": false,
+   "covers": [],
+   "note": "",
+   "source": "probe-signals.json#err.dur.phase99"
+  },
+  {
+   "id": "d3_missing_traffic_light_id",
+   "cmd": "setCurrentPhaseId",
+   "params": {},
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": null,
+   "expected_diff": "D3",
+   "untriggerable": false,
+   "covers": [],
+   "expect_prefix": "请求失败：trafficLightId不是数字类型",
+   "note": "缺必填键：原版 NPE 关连接、无串可抄（共识 §10-D3）⇒ 白名单只放行「请求失败：」前缀，expect_prefix 是本实现自定契约（非黄金值）",
+   "source": "CONSENSUS.md §10-D3（用户裁决，由 T-213 登记 PROJECT_REFERENCE §4）"
+  },
+  {
+   "id": "d3_missing_phase_id",
+   "cmd": "setCurrentPhaseId",
+   "params": {
+    "trafficLightId": 1
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": null,
+   "expected_diff": "D3",
+   "untriggerable": false,
+   "covers": [],
+   "expect_prefix": "请求失败：phaseId不是数字类型",
+   "note": "缺必填键：原版 NPE 关连接、无串可抄（共识 §10-D3）⇒ 白名单只放行「请求失败：」前缀，expect_prefix 是本实现自定契约（非黄金值）",
+   "source": "CONSENSUS.md §10-D3（用户裁决，由 T-213 登记 PROJECT_REFERENCE §4）"
+  },
+  {
+   "id": "d3_missing_state",
+   "cmd": "setPhaseState",
+   "params": {
+    "trafficLightId": 1,
+    "phaseId": 1
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": null,
+   "expected_diff": "D3",
+   "untriggerable": false,
+   "covers": [],
+   "expect_prefix": "请求失败：state不是字符串类型",
+   "note": "缺必填键：原版 NPE 关连接、无串可抄（共识 §10-D3）⇒ 白名单只放行「请求失败：」前缀，expect_prefix 是本实现自定契约（非黄金值）",
+   "source": "CONSENSUS.md §10-D3（用户裁决，由 T-213 登记 PROJECT_REFERENCE §4）"
+  },
+  {
+   "id": "d3_missing_duration",
+   "cmd": "setPhaseDuration",
+   "params": {
+    "trafficLightId": 1,
+    "phaseId": 1
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": null,
+   "expected_diff": "D3",
+   "untriggerable": false,
+   "covers": [],
+   "expect_prefix": "请求失败：duration不是数字类型",
+   "note": "缺必填键：原版 NPE 关连接、无串可抄（共识 §10-D3）⇒ 白名单只放行「请求失败：」前缀，expect_prefix 是本实现自定契约（非黄金值）",
+   "source": "CONSENSUS.md §10-D3（用户裁决，由 T-213 登记 PROJECT_REFERENCE §4）"
+  },
+  {
+   "id": "d2_broken_phase_chain",
+   "cmd": "setPhaseDuration",
+   "params": {
+    "trafficLightId": 1,
+    "phaseId": 1,
+    "duration": 30
+   },
+   "mode": "exact",
+   "kind": "negative",
+   "setup": [],
+   "expected": null,
+   "expected_diff": "D2",
+   "untriggerable": true,
+   "covers": [],
+   "note": "环断裂：原版死循环/NPE、无串可抄（共识 §10-D2）；默认路网相位链完整 ⇒ 协议层不可触发，仅由 src/signal.rs 单测覆盖 ⇒ 归入「未覆盖」",
+   "source": "CONSENSUS.md §10-D2（用户裁决，由 T-213 登记 PROJECT_REFERENCE §4）"
+  }
+ ]
+}
