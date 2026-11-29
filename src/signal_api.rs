@@ -12,8 +12,9 @@
 //! 4. **串与冒号逐字照抄原版**：含原版自身的冒号不对称（`交叉口99不存在` vs
 //!    `交叉口:99不存在`），改一个字符就是行为差异。
 
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
+use crate::signal::Intersection;
 use crate::sim::Simulator;
 
 /// 信号族命令的**唯一入口**。
@@ -23,10 +24,8 @@ use crate::sim::Simulator;
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
     match func {
         "getTrafficLightIdList" => Some(get_traffic_light_id_list(sim)),
-        _ => {
-            let _ = params;
-            None
-        }
+        "getSingleTrafficLightInfo" => Some(get_single_traffic_light_info(params, sim)),
+        _ => None,
     }
 }
 #[cfg(test)]
@@ -160,6 +159,353 @@ mod tests {
                        "参数 {params} 不得影响 id 列表");
         }
     }
+    // ============ T-205：getSingleTrafficLightInfo ============
+    //
+    // 所有期望串逐字取自在线实测 `.scratch/m2-signals/evidence/probe-signals.json`
+    //（single1.* / single2.* / err.single99 / err.attrs_* 六条）。
+
+    /// 验收 1：全量 3 属性 ⇒ 键集合与每个值都与原版实测逐字段相同。
+    ///
+    /// 期望值全部取自 `probe-signals.json` 的 `single1.all` 响应字面量，不重算实现表达式。
+    #[test]
+    fn single_info_all_attrs_matches_original() {
+        let mut s = sim_with(signal_net());
+        let resp = dispatch("getSingleTrafficLightInfo",
+                            &json!({"trafficLightId": 1,
+                                    "attributes": ["currentPhaseId", "isCyclePoint", "phases"]}),
+                            &mut s).expect("必须认领");
+
+        let v: Value = serde_json::from_str(&resp).expect("合法 JSON");
+        let obj = v.as_object().expect("顶层是对象");
+        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["currentPhaseId", "isCyclePoint", "phases"]);
+        assert_eq!(obj["currentPhaseId"], json!(1));
+        assert_eq!(obj["isCyclePoint"], json!(0), "本路网恒 0");
+
+        let phases = obj["phases"].as_object().expect("phases 是对象");
+        let mut pkeys: Vec<&str> = phases.keys().map(|k| k.as_str()).collect();
+        pkeys.sort_unstable();
+        assert_eq!(pkeys, vec!["1", "2"], "键是字符串化相位号");
+
+        let p1 = &phases["1"];
+        assert_eq!(p1["phaseNo"], json!(1));
+        assert_eq!(p1["phaseName"], json!("东西"));
+        assert_eq!(p1["phaseState"], json!("GGG"));
+        assert_eq!(p1["nextPhaseNo"], json!(2));
+        assert_eq!(p1["phaseDuration"], json!(20));
+        assert_eq!(phases["2"]["nextPhaseNo"], json!(1), "相位 2 环回相位 1");
+        assert_eq!(phases["2"]["phaseNo"], json!(2));
+        // 五键固定（原版 `:66-84`）
+        let mut sub: Vec<&str> = p1.as_object().expect("相位是对象").keys().map(|k| k.as_str()).collect();
+        sub.sort_unstable();
+        assert_eq!(sub, vec!["nextPhaseNo", "phaseDuration", "phaseName", "phaseNo", "phaseState"]);
+    }
+
+    /// 验收 2：只请求 1 个属性 ⇒ 响应**逐字**等于原版实测串（单键、裸整数、无空格）。
+    #[test]
+    fn single_info_partial_attrs_returns_only_requested() {
+        let mut s = sim_with(signal_net());
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 1, "attributes": ["currentPhaseId"]}), &mut s),
+            Some(r#"{"currentPhaseId":1}"#.to_string()),
+            "期望串取自 probe-signals.json 的 single1.cpid"
+        );
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 1, "attributes": ["isCyclePoint"]}), &mut s),
+            Some(r#"{"isCyclePoint":0}"#.to_string()),
+            "期望串取自 probe-signals.json 的 single1.cycle"
+        );
+        // 节点 2 与节点 1 构型相同（原版 single2.all 与 single1.all 逐字相同）
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 2, "attributes": ["currentPhaseId"]}), &mut s),
+            Some(r#"{"currentPhaseId":1}"#.to_string())
+        );
+    }
+
+    /// `isCyclePoint` 是**按公式算的**，不是常量 0。
+    ///
+    /// 公式是 `nowCycleTime == cycleTime ? 1 : 0`（共识 §3.1，`TrafficLightsValueRetrieval:56-58`）。
+    /// 本路网默认 `duration=20/20`、`cycleTime=40`，在 T-203 的「先判等再自增」顺序下
+    /// 第 40 次整秒 tick 后 `now_cycle_time` 恰为 40 ⇒ 此刻公式给 **1**。
+    /// 故本测试跑到那一刻断言 1，再跑一拍（环点归 1）断言回到 0 —— 若实现写死常量 0，
+    /// 第一步必红。
+    ///
+    /// 说明（不冒充事实）：共识 §4.4 记「本路网 `isCyclePoint` 恒 0（400+ 采样）」，
+    /// 那是**采样结论**（客户端恰好在 `nowCycleTime=40` 那一拍轮询才看得到 1），
+    /// 不是「公式恒为 0」的语义断言。本实现按公式直译，两者不冲突。
+    #[test]
+    fn is_cycle_point_is_computed_not_constant_zero() {
+        let mut s = sim_with(signal_net());
+        // 40 次整秒 tick = 400 步
+        for _ in 0..400 {
+            s.step();
+        }
+        let inter = s.signals.intersection(1).expect("交叉口 1");
+        assert_eq!(inter.now_cycle_time, 40, "前提：此刻 nowCycleTime 恰等于 cycleTime");
+        assert_eq!(inter.cycle_time, 40);
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 1, "attributes": ["isCyclePoint"]}), &mut s),
+            Some(r#"{"isCyclePoint":1}"#.to_string()),
+            "公式成立时必须回 1（写死常量 0 的实现会在此红）"
+        );
+
+        // 再跑一拍：环点归 1 ⇒ 回到 0
+        for _ in 0..10 {
+            s.step();
+        }
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 1, "attributes": ["isCyclePoint"]}), &mut s),
+            Some(r#"{"isCyclePoint":0}"#.to_string()),
+            "离开环点后回 0"
+        );
+    }
+
+    /// 验收 3：`attributes` 缺失 / 非列表 ⇒ `attributes不是列表类型`（逐字，含冒号）。
+    ///
+    /// **票面口径订正（本票实测发现票面内部矛盾）**：验收 3 把入参 `{}` 也写作该失败串，
+    /// 但验收 7 与用户裁决 D3 明令「缺 `trafficLightId` 必填键 ⇒ `请求失败：…`」。
+    /// 二者对 `{}` 不可能同时成立（原版对缺键是 NPE 关连接，无串可抄）。
+    /// 处置：`{}` 归验收 7（必填键缺失，见 `single_info_rejects_bad_traffic_light_id`），
+    /// 本测试只锁 `trafficLightId` 存在而 `attributes` 缺失/坏类型的三种情形。
+    #[test]
+    fn single_info_rejects_missing_attributes() {
+        let mut s = sim_with(signal_net());
+        for params in [
+            json!({"trafficLightId": 1}),
+            json!({"trafficLightId": 1, "attributes": "x"}),
+            json!({"trafficLightId": 1, "attributes": null}),
+            json!({"trafficLightId": 1, "attributes": 7}),
+        ] {
+            assert_eq!(
+                dispatch("getSingleTrafficLightInfo", &params, &mut s),
+                Some("获取信号灯信息失败：attributes不是列表类型".to_string()),
+                "参数 {params} 的失败串必须逐字（probe: err.attrs_str）"
+            );
+        }
+    }
+
+    /// 验收 4：`attributes:[1]` ⇒ `attributes中包含非字符串类型`。
+    #[test]
+    fn single_info_rejects_non_string_attr() {
+        let mut s = sim_with(signal_net());
+        for bad in [json!(1), json!(null), json!(true), json!(["currentPhaseId"])] {
+            assert_eq!(
+                dispatch("getSingleTrafficLightInfo",
+                         &json!({"trafficLightId": 1, "attributes": [bad]}), &mut s),
+                Some("获取信号灯信息失败：attributes中包含非字符串类型".to_string()),
+                "元素 {bad} 必须归类为非字符串（probe: err.attrs_num）"
+            );
+        }
+    }
+
+    /// 验收 5：未知属性 ⇒ `未知交叉口交通信号灯参数请求: foo`（**末尾冒号 + 空格**，
+    /// 与车辆族的 `未知车辆参数请求: {a}` 同形不同词）。
+    #[test]
+    fn single_info_rejects_unknown_attribute() {
+        let mut s = sim_with(signal_net());
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 1, "attributes": ["foo"]}), &mut s),
+            Some("获取信号灯信息失败：未知交叉口交通信号灯参数请求: foo".to_string()),
+            "probe: err.attrs_unknown"
+        );
+        // 大小写敏感：`CurrentPhaseId` 不是白名单成员
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 1, "attributes": ["CurrentPhaseId"]}), &mut s),
+            Some("获取信号灯信息失败：未知交叉口交通信号灯参数请求: CurrentPhaseId".to_string())
+        );
+        // 任一未知键即整体失败（不做部分装配）
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 1,
+                             "attributes": ["currentPhaseId", "foo", "phases"]}), &mut s),
+            Some("获取信号灯信息失败：未知交叉口交通信号灯参数请求: foo".to_string())
+        );
+    }
+
+    /// 验收 6：不存在的交叉口 ⇒ `交叉口99不存在`（**无冒号** —— 原版缺陷，必须逐字复刻）。
+    ///
+    /// 同时锁**校验顺序**：交叉口存在性在 `attributes` 校验**之前**（原版先取 dto）。
+    /// 若顺序颠倒，`id:99 + attributes:{}` 会回 `attributes不是列表类型`。
+    #[test]
+    fn single_info_unknown_intersection() {
+        let mut s = sim_with(signal_net());
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 99,
+                             "attributes": ["currentPhaseId", "isCyclePoint", "phases"]}), &mut s),
+            Some("获取信号灯信息失败：交叉口99不存在".to_string()),
+            "probe: err.single99"
+        );
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 99, "attributes": "x"}), &mut s),
+            Some("获取信号灯信息失败：交叉口99不存在".to_string()),
+            "交叉口存在性必须先于 attributes 校验"
+        );
+        // 与 setPhaseState 的 `交叉口:99不存在`（有冒号）形成对照：本命令无冒号
+        assert!(!("获取信号灯信息失败：交叉口99不存在".contains("交叉口:99")),
+                "本命令的失败串不得带冒号（原版冒号不对称）");
+    }
+
+    /// 验收 7（安全，共识 §13.3）：坏 `trafficLightId` ⇒ 错误串，**不 panic、不越界索引**。
+    #[test]
+    fn single_info_rejects_bad_traffic_light_id() {
+        let mut s = sim_with(signal_net());
+        for bad in [json!("x"), json!(1.5), json!(4294967299i64), json!(null), json!(true), json!([1])] {
+            let resp = dispatch("getSingleTrafficLightInfo",
+                                &json!({"trafficLightId": bad, "attributes": ["currentPhaseId"]}), &mut s)
+                .expect("仍必须认领（不是 panic、不是 None）");
+            assert!(resp.starts_with("请求失败：trafficLightId不是数字类型"),
+                    "id={bad} 应回类型错误串，实际 {resp:?}");
+        }
+        // 缺键同样回错误串（原版 NPE 关连接；本实现按 D3 不断连接）
+        let resp = dispatch("getSingleTrafficLightInfo", &json!({"attributes": ["currentPhaseId"]}), &mut s)
+            .expect("必须认领");
+        assert!(resp.starts_with("请求失败：trafficLightId不是数字类型"), "实际 {resp:?}");
+        // 超长未知属性串：仍走「未知属性」而非 panic
+        let long = "x".repeat(10_000);
+        let resp = dispatch("getSingleTrafficLightInfo",
+                            &json!({"trafficLightId": 1, "attributes": [long]}), &mut s)
+            .expect("必须认领");
+        assert!(resp.starts_with("获取信号灯信息失败：未知交叉口交通信号灯参数请求: xxx"),
+                "超长属性串应走未知属性分支");
+        // `1.0` 形态必须可用（原版吃掉 `.0` 尾巴）
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 1.0, "attributes": ["currentPhaseId"]}), &mut s),
+            Some(r#"{"currentPhaseId":1}"#.to_string()),
+            "1.0 应等价于 1"
+        );
+    }
+}
+
+/// 交叉口属性白名单：**只有 3 个**（`TrafficLightsValueRetrieval:95-118` 的 switch case 全集）。
+///
+/// 与车辆族的 `AttrMode` 相反，本族对未知属性**报错**（不静默忽略），
+/// 这是实测确认的原版语义（`probe-signals.json` 的 `err.attrs_unknown`）。
+const LIGHT_ATTRS: [&str; 3] = ["currentPhaseId", "isCyclePoint", "phases"];
+
+/// 解析 `attributes` 参数：必须是**字符串列表**，元素必须全在白名单内。
+///
+/// 校验顺序照抄原版（实测四条错误串分别对应三处校验）：
+/// ① 不是数组 ⇒ `attributes不是列表类型`；
+/// ② 有非字符串元素 ⇒ `attributes中包含非字符串类型`；
+/// ③ 逐个查白名单 ⇒ `未知交叉口交通信号灯参数请求: <attr>`（**末尾是冒号 + 空格**）。
+///
+/// 返回的 `Vec` 保持请求顺序（装配时按它输出键，键序因此可复现）。
+fn light_attr_names(params: &Value) -> Result<Vec<String>, String> {
+    let Some(arr) = params.get("attributes").and_then(|v| v.as_array()) else {
+        return Err("attributes不是列表类型".to_string());
+    };
+    let mut names = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(name) = item.as_str() else {
+            return Err("attributes中包含非字符串类型".to_string());
+        };
+        if !LIGHT_ATTRS.contains(&name) {
+            return Err(format!("未知交叉口交通信号灯参数请求: {name}"));
+        }
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+/// 一个交叉口的属性装配（4 条读取命令共用**唯一实现点**）。
+///
+/// 语义来源 `TrafficLightsValueRetrieval:24-100`：
+/// - `currentPhaseId` = `now_phase`（裸整数）；
+/// - `isCyclePoint` = `now_cycle_time == cycle_time ? 1 : 0`（裸整数）。本路网**恒 0**
+///   （共识 §4.4，400+ 采样实测）—— 因为 `phase_change` 在同一函数内把 `now_cycle_time`
+///   归 1，客户端永远观测不到相等那一刻。照公式实现、照实返回 0，**不为它建「环点」语义**；
+/// - `phases` = `{phaseNo: {phaseNo, phaseName, phaseState, nextPhaseNo, phaseDuration}}`，
+///   五个键固定、值全为整数或字符串（无 4 位舍入问题）。
+///
+/// 键序用 `BTreeMap`（serde_json 默认）⇒ 确定可复现；原版 Gson 的 `HashMap` 序不可依赖，
+/// 对拍只比键集合 + 值。
+fn light_attrs(inter: &Intersection, names: &[String]) -> Map<String, Value> {
+    let mut out = Map::new();
+    for name in names {
+        let value = match name.as_str() {
+            "currentPhaseId" => json!(inter.now_phase),
+            "isCyclePoint" => json!(i32::from(inter.now_cycle_time == inter.cycle_time)),
+            "phases" => {
+                let mut phases = Map::new();
+                for (no, phase) in &inter.phases {
+                    phases.insert(no.to_string(), json!({
+                        "phaseNo": phase.no,
+                        "phaseName": phase.name,
+                        "phaseState": phase.state,
+                        "nextPhaseNo": phase.next,
+                        "phaseDuration": phase.duration,
+                    }));
+                }
+                Value::Object(phases)
+            }
+            // 白名单已在 `light_attr_names` 里挡住未知键，这里只是防御性兜底。
+            _ => Value::Null,
+        };
+        out.insert(name.clone(), value);
+    }
+    out
+}
+
+/// `getSingleTrafficLightInfo`：查一个交叉口，只返回请求的属性。
+///
+/// 校验顺序照抄原版（`TrafficLightsValueRetrieval:24-31` 的实测四条错误串）：
+/// ① 交叉口存在 ⇒ `获取信号灯信息失败：交叉口{id}不存在`（**无冒号**）；
+/// ② `attributes` 必须是列表 / 元素必须全字符串 / 未知键报错（由 `light_attr_names` 承担）；
+/// ③ `phases` 为空 ⇒ `获取信号灯信息失败：交叉口{id}当前相位为空`
+///    （**仅源码字面，未实测** —— 本路网两节点都有相位，不可触发）。
+///
+/// `trafficLightId` 缺键 / 坏类型 ⇒ 沿用 `server.rs` 既有风格回 `请求失败：…`，
+/// **不 panic、不断连接**（用户裁决 D3）。
+fn get_single_traffic_light_info(params: &Value, sim: &Simulator) -> String {
+    let id = match int_param(params, "trafficLightId") {
+        Ok(id) => id,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    let Some(inter) = sim.signals.intersection(id) else {
+        return format!("获取信号灯信息失败：交叉口{id}不存在");
+    };
+    // 校验顺序：交叉口存在性在前（原版先取 dto 再校验 attributes），故这里在拿到 inter 之后
+    // 才解析 attributes —— 顺序若颠倒，`trafficLightId:99 + attributes:{}` 会回
+    // `attributes不是列表类型` 而非 `交叉口99不存在`。
+    let names = match light_attr_names(params) {
+        Ok(n) => n,
+        Err(e) => return format!("获取信号灯信息失败：{e}"),
+    };
+    if inter.phases.is_empty() {
+        return format!("获取信号灯信息失败：交叉口{id}当前相位为空");
+    }
+    let out = light_attrs(inter, &names);
+    serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// 整数参数（原版 `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))`）。
+///
+/// `int` 与 `1.0` 都接受（原版吃掉 Gson 的 `.0` 尾巴）；缺键 / 非数字 / 非整数 /
+/// 超 `i32` 范围 ⇒ `Err`。**越界一律按类型错误**：Rust 的 `as` 会静默截断
+/// （`vehicle_api::int_param` 已为此加守卫，波末审核实测过 2³²+3 被截成 3 的 bug）。
+fn int_param(params: &Value, key: &str) -> Result<i32, String> {
+    let err = || format!("{key}不是数字类型");
+    let Some(v) = params.get(key) else { return Err(err()) };
+    if let Some(i) = v.as_i64() {
+        return i32::try_from(i).map_err(|_| err());
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f.abs() <= i32::MAX as f64 {
+            return Ok(f as i32);
+        }
+    }
+    Err(err())
 }
 
 /// `getTrafficLightIdList`：返回**所有 `num > 0` 节点**的 id 列表，Java `List.toString()` 形态。
