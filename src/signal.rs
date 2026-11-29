@@ -10,11 +10,6 @@
 //! 三处**有意偏离**原版，均写入 [`IntersectionTable::warnings`] 而不 panic：
 //! 相位环断裂、`state` 短于灯位号、`offset != 0`（不做对齐，仅存字段）。
 
-// T-202 只建层、不接线：本模块的公开面在 T-203（`Simulator` 持表 + 时钟推进）
-// 与 T-209/T-210（门控）之前没有任何生产消费者。写构建期死代码告警会把
-// 「warning 数不得超过基线 19」这条门禁撑破，而压掉整模块的告警又会掩盖
-// 后续真正的死代码 —— 故只对本模块临时放开，**T-203 接线后这行必须删除**。
-#![allow(dead_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -74,6 +69,9 @@ pub struct Intersection {
 
 impl Intersection {
     /// 当前相位对象；空相位节点返回 [`None`]。
+    ///
+    /// 到期：T-205（`getSingleTrafficLightInfo` 读 `currentPhaseId`）接入后删除下面这行。
+    #[allow(dead_code)]
     pub fn current_phase(&self) -> Option<&Phase> {
         self.phases.get(&self.now_phase)
     }
@@ -83,6 +81,9 @@ impl Intersection {
 #[derive(Debug, Clone, Default)]
 pub struct IntersectionTable {
     map: BTreeMap<i32, Intersection>,
+    /// 到期：T-213 判定是否保留为排障面（唯一读者是 `warnings()` 访问器，而它自身尚无
+    /// 生产消费者）。判定后删除本字段与访问器上的两处 allow。
+    #[allow(dead_code)]
     warnings: Vec<String>,
 }
 
@@ -109,16 +110,25 @@ impl IntersectionTable {
     }
 
     /// 取某个节点的交叉口。
+    ///
+    /// 到期：T-205 / T-206（读取命令按 id 取交叉口）接入后删除下面这行。
+    #[allow(dead_code)]
     pub fn intersection(&self, node_id: i32) -> Option<&Intersection> {
         self.map.get(&node_id)
     }
 
     /// 全部交叉口（键 = 节点号，有序）。
+    ///
+    /// 到期：T-204 / T-206（id 列表与全量读取遍历全部交叉口）接入后删除下面这行。
+    #[allow(dead_code)]
     pub fn intersections(&self) -> &BTreeMap<i32, Intersection> {
         &self.map
     }
 
     /// 建表期警告（降级原因）。
+    ///
+    /// 到期：T-213 判定（见 `warnings` 字段注释）后删除下面这行。
+    #[allow(dead_code)]
     pub fn warnings(&self) -> &[String] {
         &self.warnings
     }
@@ -129,12 +139,61 @@ impl IntersectionTable {
     /// 原版 `VehicleDto:302` / `:419` 对这类连接器一律跳过）。
     /// 节点不在表内、相位为空、灯位号 `<= 0`、该灯位没有映射 ⇒ 一律 [`None`]
     /// ——「查不到」与「绿灯」是两件事，`None` 表示**不门控**，绝不按红灯处理。
+    /// 到期：T-209 / T-210（门控读取当前灯色）接入后删除下面这行。
+    #[allow(dead_code)]
     pub fn light_of(&self, conn: &Connector) -> Option<Light> {
         if conn.kind != ConnKind::Connection || conn.link_index <= 0 {
             return None;
         }
         let inter = self.map.get(&conn.node_id)?;
         inter.now_light.get(&conn.link_index).copied()
+    }
+
+    /// 推进整张表的相位时钟**一步**（原版 `IntesectionControl.phaseChange`，每满 1 仿真秒调一次）。
+    ///
+    /// 这是 spec §4「S2 纯逻辑 seam」的一员：只改本模块内部的 `Intersection` 状态，
+    /// 不碰车辆、不碰 RNG、不进任何排序键 ⇒ 调用与否都不影响默认轨迹的其它字段。
+    ///
+    /// 逐交叉口复刻原版四条语句的**顺序**（顺序即语义，见
+    /// `IntesectionControl.phaseChange` 源码）：
+    ///
+    /// 1. `phase_time` 空 ⇒ 跳过该交叉口（无配时 = 无信号，绝不推进）；
+    /// 2. **先判等**：`phase_time[now_phase] == now_cycle_time` ⇒ `now_phase = now_to_next[now_phase]`
+    ///    （相等即「本相位恰好走完」，故翻转比 `duration` 晚一次 tick —— 这是原版固有一拍偏移，
+    ///    在线实测 `duration=20` 的翻转落在 t=21.0 s，见 `.scratch/m2-signals/evidence/probe-signals2.json`）；
+    /// 3. 刷新 `now_light`（= `phase_light[now_phase]`，对应原版 `connectionSignalChange`）；
+    /// 4. **再自增**：`cycle_time <= now_cycle_time` ⇒ 归 **1**（不是 0），否则 `+= 1`。
+    ///
+    /// 降级路径一律不 panic：`now_phase` 不在 `phase_time` 里 ⇒ 只自增不翻转；
+    /// `now_to_next` 缺键或指向不存在的相位 ⇒ 保持原相位。
+    pub fn phase_change(&mut self) {
+        for inter in self.map.values_mut() {
+            if inter.phase_time.is_empty() {
+                continue;
+            }
+            let now_cycle_time = inter.now_cycle_time;
+            let now_phase = inter.now_phase;
+            // ② 先判等再换相位（相等 = 当前相位恰好走完）
+            if inter.phase_time.get(&now_phase).copied() == Some(now_cycle_time) {
+                if let Some(&next) = inter.now_to_next.get(&now_phase) {
+                    if inter.phases.contains_key(&next) {
+                        inter.now_phase = next;
+                    }
+                }
+            }
+            // ③ 刷新当前相位下的灯色映射
+            inter.now_light = inter
+                .phase_light
+                .get(&inter.now_phase)
+                .cloned()
+                .unwrap_or_default();
+            // ④ 再自增；环尾归 1（原版 `setNowCycleTime(1)`，不是 0）
+            if inter.cycle_time <= now_cycle_time {
+                inter.now_cycle_time = 1;
+            } else {
+                inter.now_cycle_time = now_cycle_time.saturating_add(1);
+            }
+        }
     }
 }
 
@@ -601,6 +660,114 @@ mod tests {
             "应留无法识别字符的警告：{:?}",
             table.warnings()
         );
+    }
+
+    // ---------------- 时钟推进 `phase_change`（S2 纯逻辑 seam） ----------------
+    //
+    // 期望值来自 `IntesectionControl.phaseChange` 的源码顺序（先判等 → 刷灯 → 再自增），
+    // 手算写在注释里；在线实测对照见 `.scratch/m2-signals/evidence/probe-signals2.json`。
+
+    /// `phase_change` 按源码顺序推进一拍：`duration=20` ⇒ 第 21 拍才换相位。
+    ///
+    /// 手算：拍 1..20 判 `20 == now_cycle_time`（0..19）恒否 ⇒ now_cycle_time 递增到 20；
+    /// 拍 21 判 `20 == 20` 成立 ⇒ now_phase 1→2，之后 now_cycle_time 变 21。
+    #[test]
+    fn phase_change_flips_on_the_tick_that_reaches_phase_time() {
+        let net = real_network();
+        let mut table = IntersectionTable::build(&net);
+        for tick in 1..=20 {
+            table.phase_change();
+            let inter = table.intersection(1).expect("交叉口");
+            assert_eq!(inter.now_phase, 1, "第 {tick} 拍不得翻转");
+            assert_eq!(inter.now_cycle_time, tick, "第 {tick} 拍的 nowCycleTime");
+        }
+        table.phase_change();
+        let inter = table.intersection(1).expect("交叉口");
+        assert_eq!(inter.now_phase, 2, "第 21 拍翻转");
+        assert_eq!(inter.now_cycle_time, 21);
+    }
+
+    /// 换相位后 `now_light` 随之刷新（原版 `connectionSignalChange`）：相位 2 为 `RRR` 时，
+    /// 三个连接器的灯必须由全绿变全红。
+    ///
+    /// 期望值取自输入串字面量 `"RRR"` 的三个字符，不重算实现表达式。
+    #[test]
+    fn phase_change_refreshes_now_light_from_the_new_phase() {
+        let mut net = real_network();
+        net.signal_phases[1].phase_state = "RRR".to_string(); // 节点 1 的相位 2
+        let mut table = IntersectionTable::build(&net);
+        for _ in 0..20 {
+            table.phase_change();
+        }
+        assert_eq!(table.light_of(&conn(1, 1, ConnKind::Connection)), Some(Light::Green),
+                   "相位 1 尚未走完 ⇒ 仍绿");
+        table.phase_change();
+        for link in 1..=3 {
+            assert_eq!(table.light_of(&conn(1, link, ConnKind::Connection)), Some(Light::Red),
+                       "相位 2 的 state 是 RRR ⇒ 灯位 {link} 变红");
+        }
+        // 未被本节点覆盖的灯位号仍无映射（不误判为红/绿）
+        assert_eq!(table.light_of(&conn(1, 9, ConnKind::Connection)), None);
+    }
+
+    /// 环回点：`now_cycle_time` 触及 `cycle_time` 后归 **1**（不是 0、不是 cycle_time+1）。
+    ///
+    /// 手算（cycleTime=40）：拍 21 换相位且 =21，拍 40 判 `40 == 39` 否 ⇒ =40，
+    /// 拍 41 判 `40 == 40` 是 ⇒ 换回相位 1 且归 1。
+    #[test]
+    fn phase_change_wraps_now_cycle_time_to_one() {
+        let mut table = IntersectionTable::build(&real_network());
+        for _ in 0..40 {
+            table.phase_change();
+        }
+        let inter = table.intersection(1).expect("交叉口");
+        assert_eq!((inter.now_phase, inter.now_cycle_time), (2, 40), "拍 40：环尾");
+        table.phase_change();
+        let inter = table.intersection(1).expect("交叉口");
+        assert_eq!(inter.now_phase, 1, "拍 41 环回起始相位");
+        assert_eq!(inter.now_cycle_time, 1, "环点归 1");
+    }
+
+    /// 空相位节点（无 `<signalTiming>`）：`phase_change` 跳过它，字段一位不动、不 panic。
+    ///
+    /// 这是「无配时 ⇒ 无信号 ⇒ 门控惰性」的时钟侧保证；若实现漏了 `phase_time.is_empty()`
+    /// 守卫，`now_cycle_time` 会一路自增（在空表上执行 `cycle_time <= 0` 分支归 1 后又增）。
+    #[test]
+    fn phase_change_skips_intersections_without_timings() {
+        let mut net = real_network();
+        net.signal_phases.retain(|p| p.node_id == 1); // 节点 2 变空相位
+        let mut table = IntersectionTable::build(&net);
+        for _ in 0..50 {
+            table.phase_change();
+        }
+        let empty = table.intersection(2).expect("节点 2 在表内");
+        assert!(empty.phases.is_empty());
+        assert_eq!(empty.now_cycle_time, 0, "空相位节点不得被时钟推进");
+        assert_eq!(empty.now_phase, 0, "空相位节点不得被换相位");
+        assert!(empty.now_light.is_empty());
+    }
+
+    /// `build` 是**纯函数**：同一份 `Network` 连建两次，状态逐字段相同 —— 这正是
+    /// `Simulator::reset()` 用「整表重建」而不是「逐字段复位」所依赖的性质。
+    ///
+    /// 先把第一张表跑出非初值（21 拍），再建第二张：若 `build` 有任何残留状态
+    ///（静态可变、缓存），两次结果会分叉。
+    #[test]
+    fn rebuild_from_net_matches_xml_config() {
+        let net = real_network();
+        let mut first = IntersectionTable::build(&net);
+        for _ in 0..21 {
+            first.phase_change();
+        }
+        let a = first.intersection(1).expect("交叉口");
+        assert_eq!((a.now_phase, a.now_cycle_time), (2, 21), "第一张表已离开初值");
+
+        let second = IntersectionTable::build(&net);
+        let b = second.intersection(1).expect("交叉口");
+        assert_eq!((b.now_phase, b.now_cycle_time, b.cycle_time), (1, 0, 40),
+                   "第二次 build 回到 XML 构型初值");
+        assert_eq!(b.phase_time, a.phase_time, "累计时刻表与时钟无关");
+        assert_eq!(b.phases, a.phases, "相位表与时钟无关");
     }
 
     /// 真实路网整盘解析后建表（**默认跳过**）：`NET_REAL_XML=<路网.xml>` 时执行。

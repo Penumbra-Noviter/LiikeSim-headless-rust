@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::geom::lane_center_offset;
 use crate::network::{pos_within_road, Connector, LaneInfo, Network, Road, VehicleType};
+use crate::signal::IntersectionTable;
 
 /// 车辆动力学参数（来自路网 XML <vehicleProperty>，默认取家用小轿车真实值）
 #[derive(Debug, Clone, Copy)]
@@ -725,6 +726,12 @@ pub struct VehStats {
 
 pub struct Simulator {
     pub net: Network,
+    /// 交叉口信号表（相位构型 + 相位时钟）。`new()` 建、`reset()` 整表重建；
+    /// 每满 1 仿真秒由 `step()` 推进一拍（原版 `IntesectionControl.phaseChange`）。
+    ///
+    /// 默认路网（`highM`）四相位全 `GGG` ⇒ 六个连接器恒绿 ⇒ 本表只在自己的
+    /// `BTreeMap`/`i32` 里变化，不进任何排序键、不改车辆字段 ⇒ 轨迹逐字节不变。
+    pub signals: IntersectionTable,
     /// 当前整秒
     pub time: f64,
 
@@ -1306,6 +1313,8 @@ impl Simulator {
             .unwrap_or(DEFAULT_MIN_GAP_EXTRA);
         let mut sim = Self {
             net,
+            // 建表需要 &self.net，故先放空表，结构体构造完再填（见本函数末尾）
+            signals: IntersectionTable::default(),
             time: 0.0,
             time_step: 0.0,
             dt,
@@ -1374,6 +1383,9 @@ impl Simulator {
         sim.rebuild_demands();
         sim.build_vsl_zone();
         sim.build_type_class_names();
+        // 相位构型层（纯逻辑，不依赖上面任何一张表）。建表失败只会降级为
+        // 「空相位 + 警告」，`new` 的签名不可失败 ⇒ 永不 panic（spec §7 #23）。
+        sim.signals = IntersectionTable::build(&sim.net);
         sim
     }
 
@@ -1491,6 +1503,9 @@ impl Simulator {
         self.rebuild_demands();
         // 重建 VSL 区与按车型共享的速度上限（`type_max_speed` / `type_base_max_speed`）
         self.build_vsl_zone();
+        // 信号表**整表重建**而非逐字段复位（M1 §4.8 同一纪律）：三条写入命令
+        //（T-207/T-208）改的是表内状态，重建天然丢弃它们，`net` 全程不被改写。
+        self.signals = IntersectionTable::build(&self.net);
     }
 
     /// 当前仿真时刻（对外 getSimulationTime）。
@@ -1519,6 +1534,10 @@ impl Simulator {
         }
         if whole_second {
             self.activate_vehicles();
+            // 先 activate 再 phaseChange（原版 `SimulationScene.simulationStep:110-145`
+            // 的顺序）。两语句分开写：`phase_change` 借 `self.signals`，
+            // `activate_vehicles` 借整个 `self`，嵌套会撞借用检查。
+            self.signals.phase_change();
         }
         self.update_vehicles();
         self.emit_bsms();
@@ -6689,5 +6708,220 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
                 "round {round}：等距时 id 小者（alpha）必须是 pred ⇒ beta 的 gap = {expected}，实得 {gap}"
             );
         }
+    }
+
+    // ============ T-203：相位时钟接入（S2 纯逻辑 seam + 既有 step() seam） ============
+    //
+    // 期望值一律来自 `IntesectionControl.phaseChange` 的源码顺序（「先判等再自增」），
+    // 手算写在每个测试注释里；不用实现表达式重算期望值。
+    // 在线实测对照：`duration=20` ⇒ 翻转落在 t=21.0 s；`duration=5` ⇒ 间隔 5 s
+    //（`.scratch/m2-signals/evidence/probe-signals2.json` 的 a_flips_duration20 / b_flips_duration5）。
+
+    /// 合成路网：单节点 + 两相位 + 一个带灯位的 `<connector>`（1→2）。
+    ///
+    /// `durations` 是两相位的 `phaseDuration`（单位 = 仿真秒），`states` 是逐字符灯色串。
+    /// 刻意不用真实路网：翻转时机与环回位置必须由这里显式给定的 `duration`/`state` 推出，
+    /// 才能证伪「拿步数当时钟」这类实现。
+    fn signal_net(durations: (i32, i32), states: (&str, &str)) -> Network {
+        let mut net = Network::default();
+        net.roads.insert(1, straight_road_t102(1, 200.0, 1));
+        net.roads.insert(2, straight_road_t102(2, 200.0, 1));
+        net.nodes.insert(1, crate::network::Node { num: 1, tl: 1, node_type: "priority".into() });
+        net.connectors.push(Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 2,
+            to_lane: 1,
+            node_id: 1,
+            speed: 30.0,
+            length: 20.0,
+            link_index: 1,
+            kind: ConnKind::Connection,
+        });
+        net.signal_phases = vec![
+            crate::network::SignalPhase {
+                node_id: 1,
+                phase_no: 1,
+                phase_name: "东西".to_string(),
+                phase_state: states.0.to_string(),
+                next_phase: 2,
+                duration: durations.0,
+                offset: 0,
+            },
+            crate::network::SignalPhase {
+                node_id: 1,
+                phase_no: 2,
+                phase_name: "南北".to_string(),
+                phase_state: states.1.to_string(),
+                next_phase: 1,
+                duration: durations.1,
+                offset: 0,
+            },
+        ];
+        net.edge_order = vec![1, 2];
+        net
+    }
+
+    /// G7 主断言：`phaseDuration` 的单位是**仿真秒**，翻转落点由 `phaseChange` 的
+    /// 「先判等再自增」顺序决定 ⇒ `duration=20` 时**第 21 次整秒 tick** 才换相位。
+    ///
+    /// 手算（phaseTime[1]=20、cycleTime=40、nowCycleTime 从 0 起）：
+    /// tick1 判 `20 == 0` 否 ⇒ nowCycleTime=1；…；tick20 判 `20 == 19` 否 ⇒ =20；
+    /// tick21 判 `20 == 20` 是 ⇒ 换到相位 2。
+    /// dt=0.1 ⇒ 每 10 步 1 次整秒 tick（`step()` 的 whole_second 分支）。
+    #[test]
+    fn phase_flips_on_21st_whole_second_tick() {
+        let mut sim = Simulator::new(signal_net((20, 20), ("GGG", "RRR")), 0.1);
+        assert_eq!(sim.signals.intersection(1).expect("交叉口 1").now_phase, 1, "起步相位");
+
+        for _ in 0..200 {
+            sim.step();
+        }
+        assert_eq!(sim.time, 20.0, "200 步 × dt=0.1 = 20 个整秒");
+        assert_eq!(
+            sim.signals.intersection(1).expect("交叉口 1").now_phase,
+            1,
+            "20 次整秒 tick 后仍必须是相位 1：第 21 次才翻转（反例：断言 == 2 必红）"
+        );
+
+        for _ in 0..10 {
+            sim.step();
+        }
+        assert_eq!(sim.time, 21.0, "再 10 步 = 第 21 次整秒 tick");
+        assert_eq!(
+            sim.signals.intersection(1).expect("交叉口 1").now_phase,
+            2,
+            "第 21 次整秒 tick 必须翻转（时长单位 = 仿真秒）"
+        );
+    }
+
+    /// 验收 1：`Simulator::new` 后信号表非空，且交叉口 id 集合 == 路网里带配时的节点集合。
+    ///
+    /// 用两个节点、只给节点 1 配时：若实现「按 signalTiming 建表」而非「按 nodes 建表」，
+    /// 节点 2 就会缺席，键集会退化成 `[1]`。
+    #[test]
+    fn new_simulator_builds_signal_table() {
+        let mut net = signal_net((20, 20), ("GGG", "GGG"));
+        net.nodes.insert(2, crate::network::Node { num: 2, tl: 0, node_type: "priority".into() });
+        let sim = Simulator::new(net, 0.1);
+
+        let ids: Vec<i32> = sim.signals.intersections().keys().copied().collect();
+        assert_eq!(ids, vec![1, 2], "节点集合 = 全部 num>0 的 <node>（与 tl 无关）");
+        let inter = sim.signals.intersection(1).expect("节点 1 有配时");
+        assert_eq!(inter.phases.len(), 2);
+        assert_eq!(inter.cycle_time, 40, "phaseTime 累计 = 20 + 20");
+        assert!(sim.signals.intersection(2).expect("节点 2 在表内").phases.is_empty(),
+                "节点 2 无 <signalTiming> ⇒ 空相位（存在但不门控）");
+        assert!(sim.signals.warnings().is_empty(), "本构型合法：{:?}", sim.signals.warnings());
+    }
+
+    /// 验收 3：环回到 `cycle_time` 后 `now_cycle_time` 归 **1**（原版 `setNowCycleTime(1)`，不是 0
+    /// 也不是 `cycle_time+1`），`now_phase` 回到起始相位。
+    ///
+    /// 手算（duration 20/20 ⇒ phaseTime{1:20, 2:40}、cycleTime=40）：
+    /// tick21 换到相位 2 且 nowCycleTime = 21；tick40 → 判 `40 == 39` 否 ⇒ =40；
+    /// tick41 → 判 `40 == 40` 是 ⇒ 换回相位 1，且 `cycle_time <= 40` ⇒ 归 **1**。
+    /// 故第 41 次整秒 tick（= 410 步）后必须看到 `now_phase == 1 && now_cycle_time == 1`。
+    #[test]
+    fn phase_cycle_wraps_at_cycle_time() {
+        let mut sim = Simulator::new(signal_net((20, 20), ("GGG", "RRR")), 0.1);
+        for _ in 0..410 {
+            sim.step();
+        }
+        let inter = sim.signals.intersection(1).expect("交叉口 1");
+        assert_eq!(sim.time, 41.0);
+        assert_eq!(inter.now_phase, 1, "第 41 次 tick 环回到起始相位");
+        assert_eq!(inter.now_cycle_time, 1, "环点归 1（不是 0、不是 41）");
+
+        // 反例守卫：第 40 次 tick 时应恰好停在环尾（now_cycle_time == cycle_time），相位仍是 2
+        let mut sim40 = Simulator::new(signal_net((20, 20), ("GGG", "RRR")), 0.1);
+        for _ in 0..400 {
+            sim40.step();
+        }
+        let inter40 = sim40.signals.intersection(1).expect("交叉口 1");
+        assert_eq!(inter40.now_phase, 2, "第 40 次 tick 尚未环回");
+        assert_eq!(inter40.now_cycle_time, 40, "第 40 次 tick 恰好等于 cycle_time");
+    }
+
+    /// 验收 4：`duration` 的单位是**仿真秒**（不是步数）：两相位都设 5 ⇒ 稳定后相邻两次翻转
+    /// 相隔恰好 5 次整秒 tick（在线实测对照 t=29.0 → 34.0 的 5 s 间隔）。
+    ///
+    /// 手算（phaseTime{1:5, 2:10}、cycleTime=10、nowCycleTime 从 0 起）：首次翻转在 tick 6
+    /// （判 `5 == 5`），之后每次翻转间隔 5。
+    #[test]
+    fn duration_unit_is_sim_seconds_not_steps() {
+        let mut sim = Simulator::new(signal_net((5, 5), ("GGG", "RRR")), 0.1);
+        let mut flips: Vec<f64> = Vec::new();
+        let mut last = sim.signals.intersection(1).expect("交叉口 1").now_phase;
+        for _ in 0..400 {
+            sim.step();
+            let now = sim.signals.intersection(1).expect("交叉口 1").now_phase;
+            if now != last {
+                flips.push(sim.time);
+                last = now;
+            }
+        }
+        assert!(flips.len() >= 4, "400 步 = 40 个整秒应翻转多次：{flips:?}");
+        let first = flips[0];
+        assert_eq!(first, 6.0, "首次翻转 = duration + 1 拍（原版「先判等再自增」）：{flips:?}");
+        for w in flips.windows(2) {
+            assert_eq!(w[1] - w[0], 5.0, "稳定后翻转间隔必须是 5 仿真秒：{flips:?}");
+        }
+    }
+
+    /// 验收 5（G8 前半）：`reset()` **整表重建** ⇒ 时钟回到 XML 构型，连调两次状态一致不 panic。
+    ///
+    /// 这里只用「跑仿真」把时钟推到非初值（`now_phase=2`、`now_cycle_time≠0`）——
+    /// **不改** `phases[i].duration`：那类改动只能由 T-207/T-208 的写入命令产生，本票没有
+    /// 写入 seam，而裁决 A-1 明令不新增 `&mut Intersection` 访问器（公开面保持最小）。
+    /// 「重建而非逐字段复位」的判据在 `signal.rs::tests::rebuild_from_net_matches_xml_config`
+    /// 一条独立证明（`build` 从 `&Network` 重算，天然丢弃任何表内改动）。
+    #[test]
+    fn reset_rebuilds_signal_table() {
+        let mut sim = Simulator::new(signal_net((20, 20), ("GGG", "GGG")), 0.1);
+        for _ in 0..210 {
+            sim.step();
+        }
+        let moved = sim.signals.intersection(1).expect("交叉口 1");
+        assert_eq!((moved.now_phase, moved.now_cycle_time), (2, 21), "先跑出非初值");
+
+        sim.reset();
+        {
+            let inter = sim.signals.intersection(1).expect("交叉口 1");
+            assert_eq!(inter.now_phase, 1, "回 min(phases)");
+            assert_eq!(inter.now_cycle_time, 0, "时钟归零");
+            assert_eq!(inter.cycle_time, 40, "环总时长回 XML 构型");
+            assert_eq!(inter.phases[&1].duration, 20, "相位时长回 XML 构型");
+            assert_eq!(inter.phases[&2].duration, 20);
+        }
+        sim.reset();
+        let inter = sim.signals.intersection(1).expect("交叉口 1");
+        assert_eq!((inter.now_phase, inter.now_cycle_time, inter.cycle_time), (1, 0, 40),
+                   "连续两次 reset 状态一致且不 panic");
+    }
+
+    /// 验收 6：本路网构型（两相位全 `GGG`）跑满 100 次整秒 tick，`light_of` 恒 `Green`——
+    /// 「全绿 ⇒ 门控恒惰性」的结构前提。
+    ///
+    /// 期望值不来自实现：`state` 串是字面量 `"GGG"`，`link_index = 1` ⇒ 第一个字符 `'G'`。
+    #[test]
+    fn phase_change_is_inert_on_default_network() {
+        let mut sim = Simulator::new(signal_net((20, 20), ("GGG", "GGG")), 0.1);
+        let hop = Connector { link_index: 1, ..sim.net.connectors[0].clone() };
+        let before = sim.signals.light_of(&hop);
+        assert_eq!(before, Some(crate::signal::Light::Green), "初值全绿");
+
+        for _ in 0..1000 {
+            sim.step();
+        }
+        assert_eq!(sim.time, 100.0, "100 次整秒 tick");
+        assert_eq!(
+            sim.signals.light_of(&hop),
+            Some(crate::signal::Light::Green),
+            "全绿相位下 100 次 tick 后仍恒绿"
+        );
+        let inter = sim.signals.intersection(1).expect("交叉口 1");
+        assert!(inter.now_light.values().all(|&l| l == crate::signal::Light::Green),
+                "now_light 与初值逐元素相同：{:?}", inter.now_light);
     }
 }
