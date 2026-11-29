@@ -76,7 +76,7 @@ M2–M6 路线图（31 条）按原计划推进，**不得**以「教育版没�
 都是「明知原版如此，仍不照抄」。本节把这个原则从**个别决定**上升为**总体验收口径**，
 但**只针对限制与缺陷**，不针对真实行为。
 
-**不适用范围**：本节**不**放宽对「原版真实行为」的复刻义务——§4 登记的 20 条已知差异里，
+**不适用范围**：本节**不**放宽对「原版真实行为」的复刻义务——§4 登记的 22 条已知差异里，
 凡属**实现细节**（浮点文本格式、`maxSpeed` 共享粒度、统计口径等）而非**版本限制**的，
 仍按原判处置。本批已修的三条（TD-16 注入车加速延迟 / TD-20 路径命令校验顺序 /
 TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与版本限制无关，不因本节回退。
@@ -264,7 +264,17 @@ TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与�
    （`LS_LC_RESET_GAIN` / `LS_LC_PROB`），但因收益不足或叠加会崩，**均默认关闭**。
    详见 `DEV_LOG.md` 第 7 轮 7.2–7.3。
 7. **BSM 计数偏高 4 倍**：不模拟 802.11p 传播/丢包/时延，RSU 圆内每车每 0.1 s 各发一条。
-8. **无信号控制**：本路网 `tl=0`，未实现相位推进；有信号路网需补 `IntesectionControl`。
+8. **~~无信号控制~~ → 已实现相位构型 / 时钟 / 门控；本路网全绿 ⇒ 门控恒惰性**（2026-11-30 修订）。
+   M2 信号族（T-201~T-213）已交付相位内核：`src/signal.rs` 建交叉口构型
+   （`phases` / `phaseTime` / `phaseConnLight` / `cycleTime` / `nowPhase` / `nowCycleTime` / `offset`）、
+   整秒 `phase_change()` 时钟推进、红/黄灯让队首车停在「车道长 − 车长/2 − 3.0 m」的停线、
+   zipper 合流只收录绿灯连接器。**但本路网 4 条 `<signalTiming>` 全 `GGG`、`offset="0"`**
+   ⇒ 本路网默认构建**没有红灯、没有停车线行为**、门控路径恒惰性，默认轨迹逐字节不变
+   （`FE8A93B2…DD58E19`）。
+   **不再是「未实现」**：换成含 `R` 相位的路网即生效（门控真实性由合成路网测试锁定，
+   见 `CODE_WIKI.md` §9 的 `gating_stops_at_len_minus_5_5_when_red` / `zipper_ignores_red_connectors`）。
+   本条的剩余差异与信号有关但**不属门控**：灯色上色（`lampChange()` GUI `Paint`）不做、
+   `offset != 0` 的相位对齐不做（字段解析并保留）、行人相位 `pedPhaseState` 与左转区分支归 M3/M6。
 9. **`getSingleEdgeInfo.timeExitVehicleTravelTimeList` 恒空**（训练未用 `--throughput_edge` 时无影响）。
 10. **结果确定性**：本实现逐位可复现（sd = 0），原版 sd 1.22。这是能力差异不是缺陷，
     但意味着不能复现原版的运行间离散度（反过来可作"无噪声基座"）。
@@ -335,6 +345,34 @@ TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与�
     **为什么保持默认关**：开关打开后已实测判负——`merge_speed_ms` 与 `inject_edge1` 两项由 ✓ 变 ✗
     （完整数字见 `CODE_WIKI.md` §6.3 的 `LS_LC_LINE_BOUND` 条目与 `DEV_LOG.md` T-001e 节）。
     该行为**已否证**，不要为了"更贴近源码"把它改成默认做位置检查——那会改机理并打破基线轨迹。
+21. **`setPhaseDuration` 的相位环断裂不照抄挂死**（用户裁决 D2）。原版
+    `ChangeTrafficLightsState:100-118` 的环重走**没有环保护**：`phases` 的 `next` 链断裂或自环
+    ⇒ GUI 线程被拖死；`phaseTime.get(phaseId)` 因键是 `phaseNo` 而返回 null ⇒ NPE。原版靠
+    GUI 线程超时/异常对话框兜住。本实现改为**有限步内返回错误串**：环超长（> `phases.len()+1` 步）
+    或 `next` 指向缺失 ⇒ 返回
+    `设置信号灯相位持续时间失败：相位配置错误：相位{id}的下一相位不存在`
+    （**前缀逐字照抄，内层串自定义**），不入死循环、不 panic。
+    **这是本批两处「明知原版如此、仍故意不照抄」之一的入默认决定**（另一处见 #22）。
+    依据：`.scratch/m2-signals/CONSENSUS.md` §5.5 / §12-D2 / §4.5；
+    实现与三构型对照见 `.scratch/m2-signals/evidence/T-208.md` §3；
+    可失败性实测：删步数守卫后该测试**挂死 >45 s**（T-208 证据 E11）与 **>60 s 强制 kill**
+    （`.scratch/m2-signals/orchestration.md`〈Wave B 第 2 票〉）。
+    影响面：只在**相位配置本身非法**（`next` 断裂/自环/环未覆盖全表）时与 `setPhaseDuration` 分叉；
+    本路网相位环完整 ⇒ 协议层不可触发（`m2_parity_diff.py` 把该 case 标 `untriggerable` 归「未覆盖」，
+    单测则直接覆盖 `src/signal.rs` 的三构型）。
+22. **缺必填键不断连接**（用户裁决 D3）。原版对缺 `trafficLightId` / `phaseId` / `state` /
+    `duration` 或类型不可转的请求**抛 NPE 并直接关掉 socket 连接**（客户端整会话作废）。
+    本实现一律返回 `请求失败：<键名>不是数字类型` / `请求失败：state不是字符串类型` 这类错误串，
+    **不 panic、不断连接、不越界索引**；且该键名判定**优先于其它一切形态校验**
+    （如 `getSingleTrafficLightInfo` 传 `{}` 先报 `请求失败：trafficLightId不是数字类型`，
+    而非 `attributes不是列表类型`）。
+    **这是本批两处「明知原版如此、仍故意不照抄」的另一处**（同 #21），理由同 #17/#18：
+    复刻一个让客户端会话报废的崩溃没有收益，也没有客户端依赖它。
+    **知识产权边界**：原版此处**无串可抄**（NPE 关连接），故本实现用的是 `server.rs` 既有的
+    `请求失败：` 前缀风格——这是**自定契约**，不是原版行为，`m2_parity_diff.py` 的白名单
+    `EXPECTED_DIFFS` 只放行这一个前缀（D3）。依据：`.scratch/m2-signals/CONSENSUS.md` §3.2 末 /
+    §12-D3 / §16.1；实测见 `.scratch/m2-signals/evidence/T-211.md` §1.1 的 `err_conn_alive`
+    （17 条负例之后 `getSimulationTime` 仍可答）。
 
 > **已对齐（不再列入本清单）**：TD-20「`setSingleVehicleRoute` 对幽灵 id 报成功」曾按假设登记为
 > 「可能偏离」（原 `TECH_DEBT.md` 候选，本清单从未收录）。2026-11-28 原版在线探针实测**证伪该假设**：
