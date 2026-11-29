@@ -3002,6 +3002,45 @@ impl Simulator {
 
     // -------------------------------------------------------- zipper 合流
 
+    /// 该连接器是否**允许进入合流组**（源码头：`VehicleFollower.zipperMergeVehicles:96-107`）。
+    ///
+    /// 原版字面：
+    ///
+    /// ```java
+    /// if (!Objects.equals(connection.getType(), "Connection")) { zipperMergeConnections.add(connection); continue; }
+    /// TrafficLight trafficLight = intersectionDto.getNowConnectionTrafficLight().get(connection.getLinkIndex());
+    /// if (trafficLight != TrafficLight.green) continue;
+    /// zipperMergeConnections.add(connection);
+    /// ```
+    ///
+    /// 即：`type != "Connection"`（本项目 [`crate::network::ConnKind::RdConnector`]）**无条件收录**；
+    /// 其余只收录**当前为绿灯**的。
+    ///
+    /// 本实现把这两条合成为一次判断：`None`（= 无信控，见 [`IntersectionTable::light_of`]）与
+    /// `Some(Green)` 都放行，只有 `Some(Red | Yellow)` 剔除。
+    /// **绝不把 `None` 当红灯**：`RdConnector`、未知节点、`link_index <= 0`、灯位无映射
+    /// 一律走 `None`，若剔掉会改变默认路网行为、直接破 G1。
+    fn zipper_conn_admitted(&self, conn: &Connector) -> bool {
+        !matches!(self.signals.light_of(conn), Some(Light::Red | Light::Yellow))
+    }
+
+    /// **连接器上的车**所踩的那条连接器本体（[`Self::zipper_conn_admitted`] 的入参）。
+    ///
+    /// 该车已跨过节点，`v.edge`/`v.lane` 是**下游**（`to_edge`/`to_lane`），
+    /// 故不能用 [`Self::next_conn`]（那会取再下一条连接器）。四元组
+    /// `(from_edge, from_lane, to_edge, to_lane)` 在本项目数据里唯一确定一条连接器
+    /// （`link_index` 是节点内的灯位号，不参与跨节点识别）。
+    ///
+    /// 查不到 ⇒ [`None`]（不剔除、按既有行为收录），与「无信控」同向 —— 宁可保留也不误剔。
+    fn connector_of_conn(&self, c: &Conn) -> Option<&Connector> {
+        self.net.connectors.iter().find(|x| {
+            x.from_edge == c.from_edge
+                && x.from_lane == c.from_lane
+                && x.to_edge == c.to_edge
+                && x.to_lane == c.to_lane
+        })
+    }
+
     /// 合流控速：对每个合流点按「到达顺序」排序，后车以「前车 + 额外 5 m」为虚拟前车。
     ///
     /// **作用区口径（2026-11-25 源码核实，`VehicleFollower.zipperMergeVehicles:120`）**：
@@ -3012,20 +3051,29 @@ impl Simulator {
     /// 把进口车道的最后 30 m 也算进取，等效作用区被放大了整整一个连接器长度
     /// （本路网 3→4 的连接器 30.29 m → 原版该合流点的进口车道根本不在作用区内，
     /// 只有已经驶入连接器的车参与排序）。
+    ///
+    /// **T-210 绿灯过滤（同上源码 `:96-107`）**：两处收录点（进口车道候选 / 连接器内车）
+    /// 都先过 [`Self::zipper_conn_admitted`] —— 非绿连接器整条剔除，剔除后组内 ≤1 辆
+    /// 由下方 `windows(2)` 自然跳过。全绿时过滤逐元素不可观测（G1 前提）。
     fn zipper_constraints(&self) -> HashMap<String, (f64, f64, f64)> {
         let mut out: HashMap<String, (f64, f64, f64)> = HashMap::new();
         for m in &self.merges {
             // s = 到合流点（连接器末端）的剩余距离；已过合流点为负（= -pos）
             let mut entries: Vec<(f64, String)> = Vec::new();
             for v in self.vehicles.values() {
-                let Some((to_edge, to_lane, conn_len)) = self.next_hop(v.edge, v.lane, &v.route) else { continue };
+                let Some(conn) = self.next_conn(v.edge, v.lane, &v.route) else { continue };
                 if v.conn.is_some() {
                     continue; // 连接器车单独在下面那一轮入队
                 }
+                let (to_edge, to_lane, conn_len) = (conn.to_edge, conn.to_lane, conn.length);
                 if to_edge != m.to_edge || to_lane != m.to_lane {
                     continue;
                 }
                 if !m.approaches.iter().any(|&(e, l)| e == v.edge && l == v.lane) {
+                    continue;
+                }
+                // 收录点 ①（进口车道候选）：非绿连接器整条进口不参与本合流组
+                if !self.zipper_conn_admitted(conn) {
                     continue;
                 }
                 let road_len = self.net.roads.get(&v.edge).map(|r| r.length).unwrap_or(0.0);
@@ -3046,6 +3094,19 @@ impl Simulator {
                 if v.edge == m.to_edge && v.lane == m.to_lane
                     && v.pos >= -self.zip_zone && v.pos <= self.zip_zone
                 {
+                    // 收录点 ②（连接器内车 / 合流点附近车）：与收录点 ① 同一判据。
+                    //
+                    // 只有**已在连接器上**的车才有「其所在连接器」这个概念
+                    // （`v.conn`：原版 `intersectionVehicleNum` 里的 transfer 车）；
+                    // 尚未过节点的下游车 `v.conn == None`（本实现标定口径允许它们入队，
+                    // 见上方注释），它们没有可查的连接器 ⇒ 不做灯色判定、保持既有行为。
+                    if let Some(c) = v.conn {
+                        let admitted = self.connector_of_conn(&c)
+                            .is_none_or(|conn| self.zipper_conn_admitted(conn));
+                        if !admitted {
+                            continue;
+                        }
+                    }
                     entries.push((-v.pos, v.id.clone()));
                 }
             }
@@ -6798,6 +6859,11 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         sim.vehicles.get_mut(id).expect("车在网").route = vec![3];
     }
 
+    /// 给车设一条「接下来去 edge4」的路径（本路网合流点的目标路段）。
+    fn route_to_4(sim: &mut Simulator, id: &str) {
+        sim.vehicles.get_mut(id).expect("车在网").route = vec![4];
+    }
+
     /// `zipper_constraints` **按「到合流点剩余距离」升序排队**：距合流点近的车是前车（pred），
     /// 远的车拿到一条约束 `(gap, pred.speed, pred.maxDecel)`。
     ///
@@ -7483,6 +7549,498 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         assert!(
             (gap - expected).abs() < 1e-9,
             "黄灯停线间距 = 车道剩余 − 车长/2 − 3.0 = {expected}，实得 {gap}"
+        );
+    }
+
+    // ============ T-210：合流组只收录绿灯连接器（共识 §4.3 末段 / §5.3 第 2 处接入点） ============
+    //
+    // 语义唯一权威：`VehicleFollower.zipperMergeVehicles:96-107`（原版反编译源码）——
+    //
+    // ```java
+    // for (Connection connection : connections) {
+    //     if (!Objects.equals(connection.getType(), "Connection")) { zipperMergeConnections.add(connection); continue; }
+    //     TrafficLight trafficLight = intersectionDto.getNowConnectionTrafficLight().get(connection.getLinkIndex());
+    //     if (trafficLight != TrafficLight.green) continue;      // ← 非绿连接器直接跳过（不收录）
+    //     zipperMergeConnections.add(connection);
+    // }
+    // if (zipperMergeConnections.size() <= 1) continue;          // ← 剔除后组内 ≤1 辆 ⇒ 整段跳过
+    // ```
+    //
+    // 三条由源码字面直接推出的语义（本组测试逐条锁定）：
+    // ① 过滤发生在**成组之前**，两处收录点（进口车道候选 / 连接器内车）都要过；
+    // ② `!= green` 剔除的是**红与黄**，`RdConnection`（`type != "Connection"`）**无条件收录**；
+    // ③ 剔除后组内 ≤1 辆 ⇒ 整段跳过（既有 `windows(2)` 语义，不加特判）。
+    //
+    // 期望值口径（与既有 zipper 测试同源，不从实现反推）：
+    // `s = (路段长 − pos) + 连接器长`；`gap = s_cur − s_pred − 半车长之和 − zip_extra_gap`。
+
+    /// 合流 + 信号合成路网：两条进口（edge1 / edge2 的 lane1）经**同一节点 1** 汇入 edge3 lane1。
+    ///
+    /// 与 [`zipper_net`] 的唯一差别：两条连接器带**灯位号**（1 / 2）且节点 1 有配时。
+    /// `states` 是两字符灯色串：第 1 个字符 = 灯位 1（edge1 进口），第 2 个 = 灯位 2（edge2 进口）
+    /// —— 字符位 = `link_index − 1`（共识 §4.3），故 `"GR"` = edge1 进口绿、edge2 进口红。
+    ///
+    /// 相位 2 的灯色与本组断言无关：本组测试都不 `step()`，`now_phase` 恒 = `min(phases)` = 1。
+    fn zipper_gated_net(states: &str) -> Network {
+        let mut net = Network::default();
+        for edge in [1, 2, 3] {
+            net.roads.insert(edge, lc_road(edge, 300.0, 1));
+        }
+        net.nodes.insert(1, crate::network::Node { num: 1, tl: 1, node_type: "priority".into() });
+        for (from_edge, link_index) in [(1, 1), (2, 2)] {
+            net.connectors.push(Connector {
+                from_edge,
+                from_lane: 1,
+                to_edge: 3,
+                to_lane: 1,
+                node_id: 1,
+                speed: 20.0,
+                length: 10.0,
+                link_index,
+                kind: ConnKind::Connection,
+            });
+        }
+        net.signal_phases = vec![
+            crate::network::SignalPhase {
+                node_id: 1,
+                phase_no: 1,
+                phase_name: "东西".to_string(),
+                phase_state: states.to_string(),
+                next_phase: 2,
+                duration: 20,
+                offset: 0,
+            },
+            crate::network::SignalPhase {
+                node_id: 1,
+                phase_no: 2,
+                phase_name: "南北".to_string(),
+                phase_state: "RR".to_string(),
+                next_phase: 1,
+                duration: 20,
+                offset: 0,
+            },
+        ];
+        net.edge_order = vec![1, 2, 3];
+        net
+    }
+
+    /// 票面验收 1：红灯进口的车**不出现**在 `zipper_constraints` 的键里（锚 `zipper_constraints`）。
+    ///
+    /// 构型（路段长 300、连接器长 10、车长 5、`zip_extra_gap` 默认 5）：
+    /// * `green_ahead`（edge1，灯位 1 = 绿）`pos = 295` ⇒ `s = 5 + 10 = 15`
+    /// * `red_car`（edge2，灯位 2 = 红）`pos = 290` ⇒ `s = 10 + 10 = 20`
+    /// * `green_behind`（edge1，灯位 1 = 绿）`pos = 275` ⇒ `s = 25 + 10 = 35`（`到路段末端 25 ≤ 30` 进标定进口区）
+    ///
+    /// 过滤前排序 `15 → 20 → 35` ⇒ 两条约束（`red_car` 拿 `green_ahead` 的、`green_behind` 拿 `red_car` 的）；
+    /// 滤掉红灯后剩 `15 → 35` ⇒ **仅一条**约束，且 `gap = (35 − 15) − 5 − zip_extra_gap = 10`。
+    /// 该 `gap` 与「`red_car` 仍在队里」时的值（`35 − 20 − 5 − 5 = 5`）不同 ⇒ 断言同时锁住
+    /// 「被剔除的车既不能自己是键、也不能当别人的虚拟前车」。
+    #[test]
+    fn zipper_ignores_red_connectors() {
+        let mut sim = Simulator::new(zipper_gated_net("GR"), 0.1);
+        put_car(&mut sim, "green_ahead", 1, 1, 295.0);
+        put_car(&mut sim, "red_car", 2, 1, 290.0);
+        put_car(&mut sim, "green_behind", 1, 1, 275.0);
+        for id in ["green_ahead", "red_car", "green_behind"] {
+            route_to_3(&mut sim, id);
+        }
+
+        let out = sim.zipper_constraints();
+        assert!(
+            !out.contains_key("red_car"),
+            "红灯连接器（灯位 2）的进口车不得进合流组：{out:?}"
+        );
+        assert_eq!(out.len(), 1, "滤掉红灯后只剩 green_behind 一条约束：{out:?}");
+        let (gap, ..) = out["green_behind"];
+        let expected = (35.0 - 15.0) - 0.5 * (5.0 + 5.0) - sim.zip_extra_gap;
+        assert!(
+            (gap - expected).abs() < 1e-9,
+            "green_behind 的虚拟前车必须是 green_ahead（不是被剔除的 red_car）\
+             ⇒ gap = 20 − 5 − extra = {expected}，实得 {gap}"
+        );
+    }
+
+    /// 票面验收 2：同构型**全绿** ⇒ 两进口的车都在约束表里，且条目与「无信控」版**逐元素相等**。
+    ///
+    /// 判据取「与同一拓扑的**无信控** `zipper_net` 场景逐项相减差为 0」，而不是硬编码期望值：
+    /// 全绿时过滤必须**完全不可观测**（这是 G1 在单测层的镜像，共识 §5.4「zipper 绿灯过滤」行）。
+    /// 硬编码单个 `gap` 只能锁住一个数，锁不住「键集合 + 全部条目值都相同」。
+    ///
+    /// 布置与 [`zipper_ignores_red_connectors`] 相同的三车，但两连接器都绿（`"GG"`）。
+    #[test]
+    fn zipper_keeps_all_when_green() {
+        // 基线：同一拓扑、连接器无灯位（`link_index: 0`）⇒ `light_of` 恒 `None` ⇒ 过滤恒不生效。
+        let mut base = Simulator::new(zipper_net(), 0.1);
+        put_car(&mut base, "green_ahead", 1, 1, 295.0);
+        put_car(&mut base, "red_car", 2, 1, 290.0);
+        put_car(&mut base, "green_behind", 1, 1, 275.0);
+        for id in ["green_ahead", "red_car", "green_behind"] {
+            route_to_3(&mut base, id);
+        }
+        let base_out = base.zipper_constraints();
+
+        let mut sim = Simulator::new(zipper_gated_net("GG"), 0.1);
+        put_car(&mut sim, "green_ahead", 1, 1, 295.0);
+        put_car(&mut sim, "red_car", 2, 1, 290.0);
+        put_car(&mut sim, "green_behind", 1, 1, 275.0);
+        for id in ["green_ahead", "red_car", "green_behind"] {
+            route_to_3(&mut sim, id);
+        }
+        let out = sim.zipper_constraints();
+
+        // 前提：本构型确实产生 2 条约束（15 → 20 → 35 的两次相邻对），否则「逐元素相等」是空断言
+        assert_eq!(base_out.len(), 2, "手算前提：无信控基线应产生 2 条约束：{base_out:?}");
+        assert_eq!(out.len(), 2, "全绿 ⇒ 过滤惰性，条目数不变：{out:?}");
+
+        let mut keys_base: Vec<&String> = base_out.keys().collect();
+        let mut keys: Vec<&String> = out.keys().collect();
+        keys_base.sort();
+        keys.sort();
+        assert_eq!(keys, keys_base, "全绿 ⇒ 键集合与无信控基线逐元素相同");
+
+        for (id, &(gap_b, speed_b, decel_b)) in &base_out {
+            let (gap, speed, decel) = out[id];
+            assert!(
+                (gap - gap_b).abs() < 1e-12
+                    && (speed - speed_b).abs() < 1e-12
+                    && (decel - decel_b).abs() < 1e-12,
+                "{id}: 全绿时过滤必须逐元素不可观测，基线 ({gap_b}, {speed_b}, {decel_b}) \
+                 vs 实得 ({gap}, {speed}, {decel})"
+            );
+        }
+    }
+
+    /// 票面验收 3：红灯过滤后组内**仅剩 1 辆** ⇒ 该车无约束条目，且不 panic / 不越界索引。
+    ///
+    /// 源码字面判据（`zipperMergeVehicles:107`）：`if (zipperMergeConnections.size() <= 1) continue;`
+    /// —— 组内只剩一个**连接器**时整段跳过。本实现用的是「剔除后组内只剩 1 辆车 ⇒
+    /// `windows(2)` 自然不产出」的等价表达（既有语义，不加特判）。
+    ///
+    /// 构型：edge1（灯位 1 = 绿）1 辆、edge2（灯位 2 = 红）1 辆 ⇒ 滤掉红灯后组内 1 辆。
+    /// **同时**锁住「只剩 1 辆时不得退化成自比自」（若实现把 `windows(2)` 写成
+    /// `windows(1)` 或对单元素组补一条自约束，`out` 会非空）。
+    #[test]
+    fn zipper_skips_when_filter_leaves_one() {
+        let mut sim = Simulator::new(zipper_gated_net("GR"), 0.1);
+        put_car(&mut sim, "only_green", 1, 1, 295.0);
+        put_car(&mut sim, "red_only", 2, 1, 290.0);
+        route_to_3(&mut sim, "only_green");
+        route_to_3(&mut sim, "red_only");
+
+        let out = sim.zipper_constraints();
+        assert!(
+            out.is_empty(),
+            "红灯进口被剔除后组内只剩 1 辆 ⇒ 整段跳过、无任何约束条目：{out:?}"
+        );
+        assert!(!out.contains_key("only_green"), "组内唯一剩下的车不得有自约束条目");
+        assert!(!out.contains_key("red_only"), "被剔除的车不得有条目");
+    }
+
+    /// 票面验收 1 的**第二处收录点**：已经在连接器上的车，其所在连接器非绿 ⇒ 同样剔除。
+    ///
+    /// 源码把两处收录写在同一段里（`zipperMergeVehicles:111-123`）：先在
+    /// `intersectionVehicles`（连接器/节点上的车）里挑 `zipperMergeConnections.contains(nextConnection)`
+    /// 的，再按连接器逐条收进口车道尾部的车。**两处都必须过绿灯过滤**，
+    /// 只滤进口、不滤连接器中 ⇒ 红灯期间匝道车仍会与主线车互相礼让（票面 What to build 的核心行为）。
+    ///
+    /// 构型：两辆车都已在 `edge3 lane1` 的**连接器内**（`pos = 进度 − 连接器长`，负数）：
+    /// * `conn_green`：来自 edge1（灯位 1 = 绿），`pos = -5` ⇒ `s = 5`
+    /// * `conn_red`：来自 edge2（灯位 2 = 红），`pos = -15` ⇒ `s = 15`
+    ///
+    /// 不过滤时排序 `5 → 15` ⇒ `conn_red` 拿到 `gap = 10 − 5 − extra = 0`；
+    /// 滤掉红灯后组内只剩 1 辆 ⇒ 表空。
+    #[test]
+    fn zipper_ignores_red_connector_vehicles() {
+        let mut sim = Simulator::new(zipper_gated_net("GR"), 0.1);
+        for (id, from_edge, pos) in [("conn_green", 1, -5.0), ("conn_red", 2, -15.0)] {
+            put_car(&mut sim, id, 3, 1, pos);
+            let v = sim.vehicles.get_mut(id).expect("车在网");
+            v.conn = Some(Conn { from_edge, from_lane: 1, to_edge: 3, to_lane: 1, len: 10.0 });
+        }
+
+        let out = sim.zipper_constraints();
+        assert!(
+            !out.contains_key("conn_red"),
+            "已驶入红灯连接器的车不得进合流组：{out:?}"
+        );
+        assert!(out.is_empty(), "滤掉红灯后组内只剩 1 辆 ⇒ 整段跳过：{out:?}");
+    }
+
+    /// 本路网的**连接器构型**（逐字取自 `runs/highM_decoded.xml`，与
+    /// `network.rs::HIGHM_SIGNAL_FACTS` 同一份事实）：
+    ///
+    /// * 节点 1：`5-1→2-3`（灯位 1）、`1-1→2-1`（灯位 2）、`1-2→2-2`（灯位 3）
+    /// * 节点 2：`3-1→4-1`（灯位 1）、`3-2→4-2`（灯位 2）、`3-3→4-2`（灯位 3）
+    /// * `rdConnector`：`2-{1,2,3}→3-{1,2,3}`（灯位 1/2/3，**无信控**）
+    ///
+    /// 唯一的合流点是节点 2 汇入 `4-2`（`approaches = [(3,2), (3,3)]`）；四条 `<signalTiming>`
+    /// 全是 `GGG` ⇒ 本路网的合流组全绿。
+    ///
+    /// `gated` = `false` 时把带灯位连接器的 `link_index` 清 0（= 本票之前的 `zipper_net` 形态，
+    /// `light_of` 恒 `None`）；= `true` 时保留真实灯位号。两者相减用来证明「过滤在默认路网不可观测」。
+    fn highm_topology_net(gated: bool) -> Network {
+        let mut net = Network::default();
+        for edge in [1, 2, 3, 4, 5] {
+            net.roads.insert(edge, lc_road(edge, 300.0, 3));
+        }
+        net.nodes.insert(1, crate::network::Node { num: 1, tl: 1, node_type: "priority".into() });
+        net.nodes.insert(2, crate::network::Node { num: 2, tl: 1, node_type: "priority".into() });
+        // (node, from_edge, from_lane, to_edge, to_lane, link_index, kind)
+        let specs: [(i32, i32, i32, i32, i32, i32, ConnKind); 9] = [
+            (2, 3, 1, 4, 1, 1, ConnKind::Connection),
+            (2, 3, 2, 4, 2, 2, ConnKind::Connection),
+            (2, 3, 3, 4, 2, 3, ConnKind::Connection),
+            (1, 5, 1, 2, 3, 1, ConnKind::Connection),
+            (1, 1, 1, 2, 1, 2, ConnKind::Connection),
+            (1, 1, 2, 2, 2, 3, ConnKind::Connection),
+            (2, 2, 1, 3, 1, 1, ConnKind::RdConnector),
+            (2, 2, 2, 3, 2, 2, ConnKind::RdConnector),
+            (2, 2, 3, 3, 3, 3, ConnKind::RdConnector),
+        ];
+        for (node_id, from_edge, from_lane, to_edge, to_lane, link_index, kind) in specs {
+            net.connectors.push(Connector {
+                from_edge,
+                from_lane,
+                to_edge,
+                to_lane,
+                node_id,
+                speed: 30.0,
+                length: 30.0,
+                link_index: if gated || kind == ConnKind::RdConnector { link_index } else { 0 },
+                kind,
+            });
+        }
+        for node_id in [1, 2] {
+            for (phase_no, next_phase) in [(1, 2), (2, 1)] {
+                net.signal_phases.push(crate::network::SignalPhase {
+                    node_id,
+                    phase_no,
+                    phase_name: "东西".to_string(),
+                    phase_state: "GGG".to_string(),
+                    next_phase,
+                    duration: 20,
+                    offset: 0,
+                });
+            }
+        }
+        net.edge_order = vec![1, 2, 3, 4, 5];
+        net
+    }
+
+    /// 票面验收 5：本路网构型（全绿、`RdConnector` 不在合流组）⇒ 键集合与条目值**逐项相等**。
+    ///
+    /// 判据：同一拓扑跑两遍 —— 一遍保留真实灯位号（过滤生效但应当惰性），一遍把灯位清 0
+    /// （等价于本票之前的代码：`light_of` 恒 `None`）。两者必须**逐元素相同**。
+    /// 这直接对应 G1 的结构性前提（共识 §5.4「zipper 绿灯过滤：全绿 ⇒ 过滤后集合与原集合逐元素相同」）。
+    ///
+    /// 同时锁住 `RdConnector` 不参与：合流点只应有 1 个，`approaches` 只含两条 `Connection` 的进口。
+    #[test]
+    fn zipper_inert_on_default_network() {
+        let mut before = Simulator::new(highm_topology_net(false), 0.1);
+        let mut after = Simulator::new(highm_topology_net(true), 0.1);
+
+        // 前提 ①：本路网只有一个合流点（节点 2 → 4-2），两条进口都是 `Connection`
+        assert_eq!(after.merges.len(), 1, "本路网唯一合流点：{:?}", after.merges);
+        let m = &after.merges[0];
+        assert_eq!((m.to_edge, m.to_lane), (4, 2), "合流点目标车道");
+        let mut approaches = m.approaches.clone();
+        approaches.sort_unstable();
+        assert_eq!(approaches, vec![(3, 2), (3, 3)], "RdConnector（2→3）不得进合流组");
+
+        // 前提 ②：全绿相位下这两条连接器都在合流组里（不是「因为查不到灯而惰性」）
+        for c in after.net.connectors.iter().filter(|c| c.to_edge == 4) {
+            assert_eq!(after.signals.light_of(c), Some(Light::Green),
+                       "本路网全绿：{}→{} 必须查到 Green", c.from_edge, c.to_edge);
+        }
+
+        // 布置：两条进口各一辆（都在标定进口区 30 m 内），外加下游 4-2 一辆在作用区里
+        for (sim, tag) in [(&mut before, "before"), (&mut after, "after")] {
+            put_car(sim, "lane2", 3, 2, 280.0);
+            put_car(sim, "lane3", 3, 3, 270.0);
+            put_car(sim, "downstream", 4, 2, 10.0);
+            for id in ["lane2", "lane3"] {
+                route_to_4(sim, id);
+            }
+            assert!(sim.vehicles.contains_key("lane2") && sim.vehicles.contains_key("lane3"),
+                    "{tag}: 前提车都在网");
+        }
+
+        let base = before.zipper_constraints();
+        let out = after.zipper_constraints();
+        assert!(!base.is_empty(), "手算前提：本构型必须产生非空约束表（否则逐项相等是空断言）：{base:?}");
+
+        let mut ka: Vec<&String> = base.keys().collect();
+        let mut kb: Vec<&String> = out.keys().collect();
+        ka.sort();
+        kb.sort();
+        assert_eq!(kb, ka, "全绿 ⇒ 键集合与本票前逐项相同");
+        for (id, &(gap_b, speed_b, decel_b)) in &base {
+            let (gap, speed, decel) = out[id];
+            assert!(
+                (gap - gap_b).abs() < 1e-12
+                    && (speed - speed_b).abs() < 1e-12
+                    && (decel - decel_b).abs() < 1e-12,
+                "{id}: 全绿时条目值必须逐项相同，本票前 ({gap_b}, {speed_b}, {decel_b}) \
+                 vs 现在 ({gap}, {speed}, {decel})"
+            );
+        }
+    }
+
+    /// 票面验收 6（**安全 + `None` 语义**）：无映射 / `link_index == 0` / 节点不存在 /
+    /// `None` 灯色 ⇒ **一律不剔除、不 panic、不越界索引**。
+    ///
+    /// 这是本票的头号红线：`light_of` 全程返回 `Option`，把 `None` 当红灯会把
+    /// 默认路网（20 条 `link_index: 0` 的连接器 + `RdConnector`）整片误剔 ⇒ 既有 zipper
+    /// 测试全红 + G1 破。五个子引用逐个构造：
+    ///
+    /// ① `link_index == 0`（显式「无灯位」）—— `zipper_net` fixture 的既有形态；
+    /// ② 节点不存在（`node_id` 无 `<node>` / 无配时）；
+    /// ③ `(node_id, link_index)` 无映射（节点有配时但该灯位不在 `phaseState` 长度内）；
+    /// ④ `RdConnector`（原版无条件收录，**即便**其灯位号在灯色串里是红）；
+    /// ⑤ 连接器本体在 `net.connectors` 里找不到（`connector_of_conn` 返回 `None`）。
+    ///
+    /// 判定口径统一取「本构型的约束表 == 同拓扑 `link_index: 0` 无信控版的约束表」：
+    /// 「不剔除」= 逐项相同，比「键非空」强（既锁键集合也锁条目值）。
+    #[test]
+    fn zipper_gate_filter_is_safe_on_unmapped_lights() {
+        /// 建一个 `zipper_gated_net` 变体并对其施加 `mutate`，返回约束表。
+        fn run(states: &str, mutate: impl FnOnce(&mut Network)) -> HashMap<String, (f64, f64, f64)> {
+            let mut net = zipper_gated_net(states);
+            mutate(&mut net);
+            let mut sim = Simulator::new(net, 0.1);
+            put_car(&mut sim, "ahead", 1, 1, 295.0);
+            put_car(&mut sim, "behind", 2, 1, 290.0);
+            route_to_3(&mut sim, "ahead");
+            route_to_3(&mut sim, "behind");
+            sim.zipper_constraints()
+        }
+
+        /// 「不剔除」的断言：本构型结果必须与 `link_index: 0` 无信控基线的**同名场景**逐项相同。
+        fn assert_same_as_ungated(label: &str, got: &HashMap<String, (f64, f64, f64)>,
+                                 base: &HashMap<String, (f64, f64, f64)>) {
+            assert_eq!(got.len(), base.len(), "{label}: 条目数必须与无信控基线相同：{got:?} vs {base:?}");
+            let mut gk: Vec<&String> = got.keys().collect();
+            let mut bk: Vec<&String> = base.keys().collect();
+            gk.sort();
+            bk.sort();
+            assert_eq!(gk, bk, "{label}: 键集合必须与无信控基线相同");
+            for (id, &(gap_b, speed_b, decel_b)) in base {
+                let (gap, speed, decel) = got[id];
+                assert!(
+                    (gap - gap_b).abs() < 1e-12
+                        && (speed - speed_b).abs() < 1e-12
+                        && (decel - decel_b).abs() < 1e-12,
+                    "{label}: {id} 条目被改动（基线 ({gap_b}, {speed_b}, {decel_b}) vs 实得 ({gap}, {speed}, {decel})）"
+                );
+            }
+        }
+
+        // 基线：全红构型但把两条连接器的灯位清 0 ⇒ `light_of` 恒 None ⇒ 两车都在组里、产生 1 条约束
+        let base = run("RR", |net| {
+            for c in net.connectors.iter_mut() {
+                c.link_index = 0;
+            }
+        });
+        assert_eq!(base.len(), 1, "手算前提：两车相距 5 m ⇒ 1 条约束：{base:?}");
+        assert!(base.contains_key("behind"), "手算前提：behind 拿 ahead 的约束：{base:?}");
+
+        // ① link_index == 0：即便相位灯色串是 RR，也不得剔除
+        assert_same_as_ungated("① link_index=0", &run("RR", |net| {
+            for c in net.connectors.iter_mut() {
+                c.link_index = 0;
+            }
+        }), &base);
+
+        // ② 节点不存在：连接器的 node_id 指向一个没有 <node> ／ 没有配时的号
+        assert_same_as_ungated("② 节点不存在", &run("RR", |net| {
+            for c in net.connectors.iter_mut() {
+                c.node_id = 99;
+            }
+        }), &base);
+
+        // ③ (node_id, link_index) 无映射：节点有配时，但灯位号超出 phaseState 长度
+        //    （状态串 "RR" 长 2，灯位号 5/6 ⇒ `chars.get(pos)` 为 None ⇒ 无映射）
+        assert_same_as_ungated("③ 灯位无映射", &run("RR", |net| {
+            for (i, c) in net.connectors.iter_mut().enumerate() {
+                c.link_index = 5 + i as i32;
+            }
+        }), &base);
+
+        // ④ RdConnector：原版 `type != "Connection"` ⇒ 无条件收录（即使灯色串是 RR、灯位号命中）
+        assert_same_as_ungated("④ RdConnector", &run("RR", |net| {
+            for c in net.connectors.iter_mut() {
+                c.kind = ConnKind::RdConnector;
+            }
+        }), &base);
+
+        // ⑤ 连接器本体缺失：车报的 conn 在 net.connectors 里找不到 ⇒ 不剔除、不 panic
+        //    构造：一辆车摆在连接器里，但它的 `Conn` 四元组不对应任何连接器。
+        let mut net = zipper_gated_net("RR");
+        for c in net.connectors.iter_mut() {
+            c.link_index = 0; // 先让「连接器命中」路径不可达，单独隔离 ⑤
+        }
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "orphan", 3, 1, -5.0);
+        sim.vehicles.get_mut("orphan").expect("车在网").conn = Some(Conn {
+            from_edge: 7,
+            from_lane: 9,
+            to_edge: 3,
+            to_lane: 1,
+            len: 10.0,
+        });
+        put_car(&mut sim, "behind_conn", 3, 1, -15.0);
+        let out = sim.zipper_constraints();
+        assert!(
+            out.contains_key("behind_conn"),
+            "⑤ 连接器本体查不到 ⇒ 不剔除（参与排序，behind_conn 拿 orphan 的约束）：{out:?}"
+        );
+    }
+
+    /// Falsify ⑥：**组内全部红灯** ⇒ 空表、不 panic、不越界索引；黄灯与红灯同被剔除。
+    ///
+    /// 源码判据是 `trafficLight != TrafficLight.green ⇒ continue`（`:104`）——
+    /// 剔除的是「**非绿**」而非「红」，故 `Yellow` 与 `Red` 走同一分支。
+    /// 若实现只判 `Red`（漏 `Yellow`），黄灯期间匝道车会照旧参与合流。
+    ///
+    /// 构型：两条进口各 1 辆，两灯位分别为 `RR` / `YY` / `YR`（三个方向都试）。
+    /// 期望值来自源码字面「非绿即剔」⇒ 全部剔除 ⇒ `entries` 为空 ⇒ 空表。
+    #[test]
+    fn zipper_prunes_every_non_green_and_survives_all_red() {
+        for states in ["RR", "YY", "YR", "RY"] {
+            let mut sim = Simulator::new(zipper_gated_net(states), 0.1);
+            put_car(&mut sim, "edge1_car", 1, 1, 295.0);
+            put_car(&mut sim, "edge2_car", 2, 1, 290.0);
+            route_to_3(&mut sim, "edge1_car");
+            route_to_3(&mut sim, "edge2_car");
+
+            let out = sim.zipper_constraints();
+            assert!(
+                out.is_empty(),
+                "states={states}：两进口都非绿 ⇒ 组内 0 辆 ⇒ 空表且不 panic，实得 {out:?}"
+            );
+        }
+
+        // 反例守卫：至少一个绿灯 ⇒ 该进口的车必须留在组里（否则上面的空表断言可能是「恒空」伪测试）。
+        // 绿灯进口放**两辆**（组内需 ≥2 辆才会产出约束，见验收 3），黄灯进口放一辆。
+        // 手算：edge2 绿灯车 `s = (300−290)+10 = 20` 与 `(300−275)+10 = 35` ⇒
+        // `gap = 15 − 5 − zip_extra_gap = 5`；若黄灯车（`s = 15`，本该被剔）漏剔，
+        // 它会插在最前面，`gap` 变成 `20−15−5−extra = −5` 且键换人 ⇒ 本条必红。
+        let mut sim = Simulator::new(zipper_gated_net("YG"), 0.1);
+        put_car(&mut sim, "yellow_car", 1, 1, 295.0);
+        put_car(&mut sim, "green_ahead", 2, 1, 290.0);
+        put_car(&mut sim, "green_behind", 2, 1, 275.0);
+        for id in ["yellow_car", "green_ahead", "green_behind"] {
+            route_to_3(&mut sim, id);
+        }
+        let out = sim.zipper_constraints();
+        assert_eq!(out.len(), 1, "states=YG：组内只剩两辆绿灯进口车 ⇒ 1 条约束：{out:?}");
+        assert!(out.contains_key("green_behind"), "绿灯进口的后车必须拿到约束：{out:?}");
+        assert!(!out.contains_key("yellow_car"), "黄灯进口的车必须被剔除（既非键、也非前车）：{out:?}");
+        let (gap, ..) = out["green_behind"];
+        let expected = (35.0 - 20.0) - 0.5 * (5.0 + 5.0) - sim.zip_extra_gap;
+        assert!(
+            (gap - expected).abs() < 1e-9,
+            "green_behind 的前车必须是 green_ahead ⇒ gap = 15 − 5 − extra = {expected}，实得 {gap}"
         );
     }
 }
