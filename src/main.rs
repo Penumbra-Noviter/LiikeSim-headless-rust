@@ -13,6 +13,7 @@ mod geom;
 mod network;
 mod server;
 mod signal;
+mod signal_api;
 mod sim;
 mod vehicle_api;
 

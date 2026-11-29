@@ -231,12 +231,14 @@ fn dispatch(req: &str, sim: &SharedSim) -> String {
         "getSingleEdgeInfo" => handle_get_single_edge(&params, sim),
         "getSingleVehicleInfo" => handle_get_single_vehicle(&params, sim),
         _ => {
-            // 车辆实体族命令的唯一钩子（spec「协议口只开一个钩子」）：认领则返回，
-            // 否则保持既有「未实现 <func>」行为。后续票的 22 条命令都在
-            // `vehicle_api::dispatch` 内部登记，这张分派表不再被逐条命令触碰。
+            // 两个实体族命令的唯一钩子（spec「协议口只开一个钩子」）：认领则返回，
+            // 否则保持既有「未实现 <func>」行为。后续票的命令都在两个实体族
+            // 协议模块的内部登记，这张分派表不再被逐条命令触碰
+            // （M2 T-204 验收 8：本文件对信号族入口的字面命中数必须恰好为 1）。
             let handled = {
                 let mut guard = sim.lock().unwrap();
                 crate::vehicle_api::dispatch(func, &params, &mut guard)
+                    .or_else(|| crate::signal_api::dispatch(func, &params, &mut guard))
             };
             handled.unwrap_or_else(|| format!("请求失败：未实现 {func}"))
         }
@@ -410,6 +412,31 @@ mod tests {
             &format!(r#"{{"clientRequestFunction":"{func}","clientRequestParameter":{params}}}"#),
             sim,
         )
+    }
+
+    /// T-204 验收 5：`getTrafficLightIdList` 经 `server::dispatch` 端到端可答，
+    /// 且既有命令的响应**一字不变**（不因新增钩子而改变去向）。
+    ///
+    /// 判别式用「**不是** `请求失败：未实现 …`」而不是断言 id 列表内容：
+    /// 本测试只证明**路由**通了（内容正确性归 `signal_api` 的单测），
+    /// 这样将来 id 列表算法变化不会碎掉这条路由测试。
+    #[test]
+    fn server_routes_signal_command_to_signal_api() {
+        let sim = empty_sim();
+        let resp = ask(&sim, "getTrafficLightIdList", "{}");
+        assert!(
+            !resp.contains("未实现"),
+            "信号族命令必须已被认领，实际得到 {resp:?}"
+        );
+        assert!(resp.starts_with('[') && resp.ends_with(']'),
+                "Java List 文本形态：{resp:?}");
+
+        // 既有命令不受影响：内核命令 + 车辆族命令 + 未知命令三条各锁一条
+        assert_eq!(ask(&sim, "getSimulationTime", "{}"), "0.0000");
+        assert_eq!(ask(&sim, "getVehicleCount", "{}"), "0");
+        let unknown = ask(&sim, "不存在的命令", "{}");
+        assert_eq!(unknown, "请求失败：未实现 不存在的命令",
+                   "未知命令仍落到既有兜底：{unknown:?}");
     }
 
     /// 期末四轴 Critical 回归：**响应体里的裸换行不得把帧拆开**。
