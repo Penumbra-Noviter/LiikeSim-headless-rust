@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::geom::lane_center_offset;
 use crate::network::{pos_within_road, Connector, LaneInfo, Network, Road, VehicleType};
-use crate::signal::IntersectionTable;
+use crate::signal::{IntersectionTable, Light};
 
 /// 车辆动力学参数（来自路网 XML <vehicleProperty>，默认取家用小轿车真实值）
 #[derive(Debug, Clone, Copy)]
@@ -97,6 +97,11 @@ const LC_PROB_FLOOR: f64 = 0.5;
 const REACTION_TIME: f64 = 0.5;
 /// 新车投放前视距离（`VehicleBuilder` 里 `new VehicleDto(..., 10.0)`）
 const SEEN_DISTANCE: f64 = 10.0;
+/// 绿灯 3 s 前瞻的阈值（秒）。
+///
+/// **源码字面**：`VehicleDto.findStopLine:318` 的 `greenLightTime < 3`。它不是标定量、
+/// 也不提供 `LS_*` 开关（本路网 `greenLightTime ∈ [21,39]` ⇒ 恒不触发，见共识 §5.4）。
+const GREEN_LOOKAHEAD_SECONDS: i32 = 3;
 /// 外部注入车（`addVehicle` / `addVehicleXY`）保持初速的步数 —— **复刻原版行为，不是标定项**。
 ///
 /// 原版实测前 4 步 `speed` 恒等于注入初速、第 5 步才加速，且「恒为 4 步」（跨 4 个落位 ×
@@ -2102,17 +2107,28 @@ impl Simulator {
     }
 
     /// 下一跳：(to_edge, to_lane, conn_len)。车道无法直达时按目标路段兜底选最接近的车道。
+    ///
+    /// 选择逻辑全部收在 [`Self::next_conn`]（T-209：门控需要连接器本体来查灯色），
+    /// 本函数只做投影，行为与原实现逐位相同。
     fn next_hop(&self, edge: i32, lane: i32, route: &[i32]) -> Option<(i32, i32, f64)> {
+        self.next_conn(edge, lane, route).map(|c| (c.to_edge, c.to_lane, c.length))
+    }
+
+    /// 下一跳的**连接器本体**（`next_hop` 的选择逻辑的唯一实现处）。
+    ///
+    /// 与 `next_hop` 的三元组同源：先找「本车道直达下一路段」的那个连接器，
+    /// 没有则按目标路段兜底选 `to_lane` 最接近的。信号门控需要 `Connector` 本体
+    /// （`IntersectionTable::light_of` 的入参）与 `node_id`/`link_index`，故单列本函数。
+    fn next_conn(&self, edge: i32, lane: i32, route: &[i32]) -> Option<&Connector> {
         let ne = *route.first()?;
         if let Some(c) = self.net.connectors.iter()
             .find(|c| c.from_edge == edge && c.from_lane == lane && c.to_edge == ne)
         {
-            return Some((c.to_edge, c.to_lane, c.length));
+            return Some(c);
         }
         self.net.connectors.iter()
             .filter(|c| c.from_edge == edge && c.to_edge == ne)
             .min_by_key(|c| (c.to_lane - lane).abs())
-            .map(|c| (c.to_edge, c.to_lane, c.length))
     }
 
     /// 该车道能否直达下一路段（`LC2013ModelImpl.isRightLane`）
@@ -2455,6 +2471,32 @@ impl Simulator {
                     }
                 }
             }
+            // 信号停线（T-209，共识 §4.3/§5.3 的第 1 处接入点）。
+            //
+            // 原版这条分支**整体取代**自由流/跟驰结果（`CalculateSpeed:83-85`：`haveStopLine`
+            // 时用 `stopSpeed` 顶替），我们这里同样取 `min` 而不是「只在自由流时生效」——
+            // 取 min 与「顶替」在本步速度上的结果相同（`stopSpeed` 本身是
+            // `min(maximumSafeStopSpeed, maxNextSpeed)`，而上一步的速度计算已经把
+            // `speed` 收敛到 `[vmin, vmax]`），但取 min 不会掩盖任何别的约束。
+            //
+            // **`stopSpeed` 的 headway 实参是 `dt`，不是 `tau`**（`KraussModelImpl:50`：
+            // `maximumSafeStopSpeed(veh, gap, decel, speed, false, getTimeLength())`）。
+            // 用 `tau` 会让停车点提前约 0.2 m 停住（`x < 0.1 ⇒ 0` 的截断），
+            // 与原版实测停位（恰好停在停车线上，见 `probe-signals2.json` 的
+            // `c_result.max_pos_edge1_5 = 203.7325`）不符。这是本票对票面 `params.tau`
+            // 字样的**订正**，依据是源码 + 实测双方一致。
+            //
+            // G1 逐字节护栏：本路网全绿 ⇒ `signal_stop_gap` 恒 `None` ⇒ 整段不执行，
+            // 不调 `lcg`、不改任何车辆字段、不进任何排序键。
+            //
+            // **刻意不新增 `SimStats` 计数器**：`sim_stats_fields!` 的契约是「字段顺序即
+            // `Debug` 输出顺序」，加字段会改 `traj_diag` 的 `[stats]` 行口径并强制同步
+            // `CODE_WIKI.md` §10.1（四件套归 T-213）。票面验收 4 允许「直接断言
+            // `signal_stop_gap` 恒 `None`」，本票走该路，计数需求留 T-213 判定。
+            if let Some(gap) = self.signal_stop_gap(&index, &v) {
+                speed = speed.min(
+                    self.maximum_safe_stop_speed(gap, params.max_decel, self.dt));
+            }
             // 连接器入口准入（§8.1「进入下一车道前检查入口间隙」）。
             //
             // 原版把跨节点建成真实物理空间：车辆离开上游路段后进入节点的
@@ -2783,17 +2825,38 @@ impl Simulator {
         pos: f64,
         me: &str,
     ) -> Option<(f64, f64, f64)> {
+        let pred = self.leader_vehicle_in_lane(index, edge, lane, pos, me)?;
+        let length = pred.params.length;
+        let gap = (pred.pos - pos) - 0.5 * (self.vehicles.get(me).map(|x| x.params.length).unwrap_or(5.0) + length);
+        Some((gap, pred.speed, pred.params.max_decel))
+    }
+
+    /// 同车道前车的**车辆本体**（[`Self::leader_in_lane`] 的「身份版」）。
+    ///
+    /// 搜索规则与 `leader_in_lane` 完全同一个实现（后者改为投影本函数的结果，
+    /// 避免两处 `partition_point` 各自漂移）：车道索引按 `(pos, id)` 严格全序排序，
+    /// 第一个 `(pos', id') > (pos, me)` 的元素即前车。
+    ///
+    /// 存在的理由（T-209）：信号门控的「队首」判定要看前车**是不是还在连接器上**
+    /// （`VehicleDto.findStopLine:318/:324/:348` 的 `predVehicle.isTransfer`）
+    /// 或**是不是在别的边**，这需要前车本体而不只是 `(gap, speed, decel)` 三元组。
+    fn leader_vehicle_in_lane(
+        &self,
+        index: &LaneIndex,
+        edge: i32,
+        lane: i32,
+        pos: f64,
+        me: &str,
+    ) -> Option<&Vehicle> {
         let list = index.get(&(edge, lane))?;
         // 严格全序：第一个 (pos', id') > (pos, me) 的元素即前车
         let key = (pos, me.to_string());
         let idx = list.partition_point(|x| (x.0, x.1.clone()) <= key);
-        let (lpos, lid) = list.get(idx)?;
+        let (_, lid) = list.get(idx)?;
         if lid == me {
             return None;
         }
-        let Other { speed, decel, length } = self.other_info(lid)?;
-        let gap = (lpos - pos) - 0.5 * (self.vehicles.get(me).map(|x| x.params.length).unwrap_or(5.0) + length);
-        Some((gap, speed, decel))
+        self.vehicles.get(lid)
     }
 
     /// 跨连接器前车：目标车道里 pos > -conn_len 的最近车辆
@@ -2838,6 +2901,95 @@ impl Simulator {
         let Other { speed, decel, length } = self.other_info(lid)?;
         let gap = (road.length - v.pos) + conn_len + lpos - 0.5 * (v.params.length + length);
         Some((gap, speed, decel))
+    }
+
+    // ------------------------------------------------ 信号门控（T-209，共识 §4.3/§5.3）
+
+    /// 该车**下一个连接器**此刻的灯色；`None` = **不门控**。
+    ///
+    /// 「不门控」的五种来源（顺序即实现）：剩余路径为空 ⇒ 无下一跳；下一跳不由
+    /// [`Connector`] 承担；该连接器不是 [`ConnKind::Connection`]（原版
+    /// `VehicleDto:302`/`:419` 对 `RdConnection` 一律跳过）；节点无相位；
+    /// 该灯位没有映射。
+    ///
+    /// **绝不把 `None` 当红灯**：[`Light`] 刻意没有 `Unknown` 变体（`signal.rs` 模块文档），
+    /// 「查不到」与「红灯」是两件事。把 `None` 按红处理会让默认路网（全绿、且
+    /// `RdConnector` 2→3 无信控）被误门控，直接破 G1。
+    fn next_conn_light(&self, v: &Vehicle) -> Option<Light> {
+        let conn = self.next_conn(v.edge, v.lane, &v.route)?;
+        self.signals.light_of(conn)
+    }
+
+    /// 信号停线留下的**间距**（`VehicleDto.findStopLine` 的 `gap2stopLine`，米）；`None` = 不设停线。
+    ///
+    /// 停线位置 = 本车道长度 − 车长/2 − 3.0（源码 `:350` 的
+    /// `getTravelPosRe() − length/2 − 3.0`，`getTravelPosRe` = `车道长 − pos`，`:104-108`），
+    /// 故 `gap2stopLine` = 停线位置 − `pos` = `(车道长 − pos) − 车长/2 − 3.0`。
+    /// 返回值直接喂 [`Self::maximum_safe_stop_speed`]（**复用既有 primitive，不新写公式**）。
+    ///
+    /// 四道闸门（顺序即语义，全部来自 `VehicleDto.findStopLine` 字面）：
+    ///
+    /// 1. **连接器上的车不停**（`:414-441` 的 `else if (this.isTransfer)` 分支只做左转区判定，
+    ///    本路网无左转区 ⇒ 无行为）：`v.conn.is_some()` ⇒ `None`；
+    /// 2. **队首才停**（`:318`/`:324`/`:348` 的 `!havePredVehicle || pred.isTransfer ||
+    ///    pred.edgeId != edgeId`）：原版这三条析取在本实现的车道索引下**恰好等价于
+    ///    「本车道前方没有车」** —— 索引按 `(edge, lane)` 分桶，而连接器上的车记的是
+    ///    `(to_edge, to_lane)`、别的边的车记的是它自己的边，两者都**不会**落进本桶。
+    ///    故这里用 `leader_vehicle_in_lane(..).is_none()` 表达，并复用既有前车搜索
+    ///    （不新造排队判定）；
+    /// 3. **灯色**：只有 `Some(Red)`/`Some(Yellow)` 才停（黄灯与红灯同分支、**无绿灯缓冲**，
+    ///    `:323-329` 与 `:329-352`）；`None` ⇒ `None`（无信控）；
+    /// 4. **绿灯 3 s 前瞻**（`:310-322`）：见下方 `green_light_time` 计算。
+    ///
+    /// `index` 由调用方传入（速度循环每步建一次）：本函数**不自己建索引**，
+    /// 否则每车一次 O(n) 建表会把速度循环变成 O(n²)。
+    fn signal_stop_gap(&self, index: &LaneIndex, v: &Vehicle) -> Option<f64> {
+        // 闸门 1：连接器上的车红/黄不停
+        if v.conn.is_some() {
+            return None;
+        }
+        // 闸门 2：队首（本车道前方无车）
+        if self.leader_vehicle_in_lane(index, v.edge, v.lane, v.pos, &v.id).is_some() {
+            return None;
+        }
+        let light = self.next_conn_light(v)?;
+        // 闸门 3：只有红/黄（含绿灯前瞻）才设停线；None = 无信控 ⇒ 不门控
+        let travel_pos_re = self.net.roads.get(&v.edge)?.length - v.pos;
+        let stop_gap = travel_pos_re - 0.5 * v.params.length - 3.0;
+        match light {
+            Light::Red | Light::Yellow => Some(stop_gap),
+            Light::Green => {
+                // 闸门 4：绿灯 3 s 前瞻（源码 `:310-322` 字面）
+                //
+                // `greenLightTime = phaseTime[nowPhase] − nowCycleTime`（本相位**剩余秒**）；
+                // 若**下一相位**对同一灯位也是绿，则 `+= 下一相位 duration`。
+                // **本路网恒不触发**（`greenLightTime ∈ [21,39] ≥ 3`，共识 §5.4），
+                // 但语义必须完整实现 —— 用单测构造短绿灯触发它，而不是当死代码豁免。
+                //
+                // 只有本分支需要连接器本体（`node_id`/`link_index`）：红/黄分支在上方已返回，
+                // 故这次查询不落在红/黄路径上。
+                let conn = self.next_conn(v.edge, v.lane, &v.route)?;
+                let inter = self.signals.intersection(conn.node_id)?;
+                let now_phase = inter.now_phase;
+                let mut green_light_time = inter.phase_time.get(&now_phase).copied()
+                    .unwrap_or(0) - inter.now_cycle_time;
+                if let Some(&next_phase) = inter.now_to_next.get(&now_phase) {
+                    let next_green = inter.phase_light.get(&next_phase)
+                        .and_then(|m| m.get(&conn.link_index))
+                        .is_some_and(|l| *l == Light::Green);
+                    if next_green {
+                        green_light_time += inter.phases.get(&next_phase).map(|p| p.duration).unwrap_or(0);
+                    }
+                }
+                if green_light_time < GREEN_LOOKAHEAD_SECONDS
+                    && v.speed * f64::from(green_light_time) < travel_pos_re
+                {
+                    Some(stop_gap)
+                } else {
+                    None
+                }
+            }
+        }
     }
 
     fn other_info(&self, id: &str) -> Option<Other> {
@@ -6923,5 +7075,414 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         let inter = sim.signals.intersection(1).expect("交叉口 1");
         assert!(inter.now_light.values().all(|&l| l == crate::signal::Light::Green),
                 "now_light 与初值逐元素相同：{:?}", inter.now_light);
+    }
+
+    // ================== T-209：信号门控（红/黄停线，G6） ==================
+    //
+    // 期望值来源：`VehicleDto.findStopLine` 的源码字面（停线 = 车道长 − 车长/2 − 3.0）
+    // 与原版在线实测（`.scratch/m2-signals/evidence/probe-signals2.json` 的
+    // `c_result.max_pos_edge1_5 = 203.7325`、`crossings_into_edge2 = 0`）。
+    //
+    // **停车线基准不得硬编码 `203.7325`**：该值对应隐含车道长 209.232535（`<route geom>`
+    // 的**几何折线长度**），而本实现 `Road.length` 取 XML **属性** `length="209.24"`
+    // ⇒ 本实现停车点 = `209.24 − 2.5 − 3.0 = 203.74`，与原版差 0.00746。
+    // **该差值来源是长度口径不同（TD-38），不是门控公式有 bug。**
+    // 故本组断言一律写成「该车道的 `road.length − 车长/2 − 3.0`」+ `< 0.01` 容差。
+
+    /// 门控合成路网：1 节点 2 相位 + 一条进口路 + 一条出口路 + 一个带灯位的连接器。
+    ///
+    /// 与 [`signal_net`] 的差别：本函数显式给出**进口路段长度**与**两相位时长**，
+    /// 因为门控断言的期望值要由 `lane_len` 手算，不能从实现里读回来。
+    ///
+    /// `durations` 是两相位的 `phaseDuration`（仿真秒）；`states` 是逐字符灯色串。
+    fn gating_net(lane_len: f64, durations: (i32, i32), states: (&str, &str)) -> Network {
+        let mut net = Network::default();
+        net.roads.insert(1, straight_road_t102(1, lane_len, 1));
+        net.roads.insert(2, straight_road_t102(2, 200.0, 1));
+        net.nodes.insert(1, crate::network::Node { num: 1, tl: 1, node_type: "priority".into() });
+        net.connectors.push(Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 2,
+            to_lane: 1,
+            node_id: 1,
+            speed: 30.0,
+            length: 20.0,
+            link_index: 1,
+            kind: ConnKind::Connection,
+        });
+        net.signal_phases = vec![
+            crate::network::SignalPhase {
+                node_id: 1,
+                phase_no: 1,
+                phase_name: "东西".to_string(),
+                phase_state: states.0.to_string(),
+                next_phase: 2,
+                duration: durations.0,
+                offset: 0,
+            },
+            crate::network::SignalPhase {
+                node_id: 1,
+                phase_no: 2,
+                phase_name: "南北".to_string(),
+                phase_state: states.1.to_string(),
+                next_phase: 1,
+                duration: durations.1,
+                offset: 0,
+            },
+        ];
+        net.edge_order = vec![1, 2];
+        net
+    }
+
+    /// 该车道的**停车线位置**（本实现口径）：`车道长 − 车长/2 − 3.0`。
+    ///
+    /// 独立于实现算出来（从 `Road.length` 与车型 `length` 手算），不用
+    /// `signal_stop_gap` 反推 —— 否则断言会与被测公式同源（恒真测试）。
+    fn stop_line_pos(net: &Network, sim: &Simulator, edge: i32, id: &str) -> f64 {
+        let lane_len = net.roads.get(&edge).expect("路段在网").length;
+        let veh_len = sim.vehicles.get(id).expect("车在网").params.length;
+        lane_len - 0.5 * veh_len - 3.0
+    }
+
+    /// 建一个「单车道被红灯挡在停线前」的门控场景，返回 (sim, 车 id)。
+    ///
+    /// 车直接摆在下游：`pos` 选在离停线 80 m 处，`speed` 取车型 `max_speed` 的一半——
+    /// 这样 100 步（10 s）内必然完成「减速 → 停在停线」的全过程（数值预算见
+    /// `gating_stops_at_len_minus_5_5_when_red` 的注释），而不会还没停住就到期。
+    fn red_light_scene(lane_len: f64) -> (Simulator, String) {
+        let mut sim = Simulator::new(gating_net(lane_len, (20, 20), ("RRR", "GGG")), 0.1);
+        let start = lane_len - 5.5 - 80.0;
+        put_car(&mut sim, "lead", 1, 1, start);
+        // put_car 默认 20 m/s；给个「已经跑起来」的速度，让减速过程真实发生
+        sim.vehicles.get_mut("lead").expect("车在网").speed = 15.0;
+        sim.vehicles.get_mut("lead").expect("车在网").last_speed = 15.0;
+        // 路径必须指向下一路段，否则 `next_conn` 取不到连接器 ⇒ 不门控
+        sim.vehicles.get_mut("lead").expect("车在网").route = vec![2];
+        (sim, "lead".to_string())
+    }
+
+    /// **G6 主断言**（票面验收 1）：红灯下该车道所有停车样本都停在
+    /// `车道长 − 车长/2 − 3.0` 上（容差 0.01）。
+    ///
+    /// 手算（`lane_len = 150`、车长 5.0、dt 0.1、maxDecel 9.0）：
+    /// 停线 = `150 − 2.5 − 3.0 = 144.5`；起点 `150 − 5.5 − 80 = 64.5`，初速 15 m/s。
+    /// 以 9 m/s² 减速 15 m/s 需 ≈ 12.5 m 制动距离，远小于 80 m ⇒ 100 步内必然停住。
+    ///
+    /// **反例守卫**：若停线公式漏掉 `− 3.0`（写成 `车道长 − 车长/2`），停车点是 147.5，
+    /// 差 3.0 ≫ 0.01 ⇒ 本条必红；漏掉 `− 车长/2` 同理差 2.5。
+    #[test]
+    fn gating_stops_at_len_minus_5_5_when_red() {
+        const LANE_LEN: f64 = 150.0;
+        let (mut sim, id) = red_light_scene(LANE_LEN);
+        let stop = stop_line_pos(&sim.net, &sim, 1, &id);
+        assert!((stop - (LANE_LEN - 2.5 - 3.0)).abs() < 1e-12, "手算前提：停线 = 144.5");
+
+        let mut stopped = 0usize;
+        for _ in 0..100 {
+            sim.step();
+            let v = sim.vehicles.get(&id).expect("车仍在网");
+            if v.speed <= 0.0 {
+                stopped += 1;
+                assert!(
+                    (v.pos - stop).abs() < 0.01,
+                    "第 {} 步停车位置 {} 偏离停线 {}（差 {}）",
+                    stopped, v.pos, stop, (v.pos - stop).abs()
+                );
+            }
+        }
+        assert!(stopped > 0, "100 步内必须出现停车样本（否则门控根本没生效）");
+        let v = sim.vehicles.get(&id).expect("车仍在网");
+        assert!(v.pos < LANE_LEN, "车不得越过路段末端（pos={}）", v.pos);
+    }
+
+    /// 票面验收 2：红灯 100 步内**零穿越**到下游边。
+    ///
+    /// 判据是「下游边车辆数恒 0」而不是「`pos` 没超过停线」——后者在实现直接改写
+    /// `pos` 的假场景下也能通过，前者锁的是可观测结果（原版实测
+    /// `c_result.crossings_into_edge2 = 0`）。
+    #[test]
+    fn gating_blocks_crossing_when_red() {
+        const LANE_LEN: f64 = 150.0;
+        let (mut sim, id) = red_light_scene(LANE_LEN);
+        for step in 0..100 {
+            sim.step();
+            let n_downstream = sim.vehicles.values().filter(|v| v.edge == 2).count();
+            assert_eq!(n_downstream, 0, "第 {step} 步出现穿越：下游边有 {n_downstream} 辆车");
+            assert!(sim.vehicles.contains_key(&id), "车不得从路网中消失（那是绕过门控）");
+        }
+    }
+
+    /// 票面验收 3：把该相位改回全绿 ⇒ 同一场景出现穿越。
+    ///
+    /// **反例**：若实现把门控写成「无条件停车」，本条必红（绿了也不走）。
+    /// 与验收 2 成对：只做其中一条，无法区分「门控正确」与「车根本走不动」。
+    #[test]
+    fn gating_releases_when_green() {
+        const LANE_LEN: f64 = 150.0;
+        // 同一构型，只把相位 1（当前相位）的灯色改成全绿
+        let mut sim = Simulator::new(gating_net(LANE_LEN, (20, 20), ("GGG", "GGG")), 0.1);
+        let start = LANE_LEN - 5.5 - 80.0;
+        put_car(&mut sim, "lead", 1, 1, start);
+        {
+            let v = sim.vehicles.get_mut("lead").expect("车在网");
+            v.speed = 15.0;
+            v.last_speed = 15.0;
+            v.route = vec![2];
+        }
+        let mut crossed = false;
+        for _ in 0..100 {
+            sim.step();
+            if sim.vehicles.values().any(|v| v.edge == 2) {
+                crossed = true;
+                break;
+            }
+        }
+        assert!(crossed, "全绿相位下车必须能越过停线进入下游边（反例：无条件停车实现）");
+    }
+
+    /// 票面验收 4：全绿构型下新分支**零次命中**（`signal_stop_gap` 恒 `None`）。
+    ///
+    /// 这是 G1 的结构性保证在单测层的镜像：默认路网全绿 ⇒ 门控入口恒假 ⇒ 速度循环
+    /// 那一段不执行。**不用 `SimStats` 计数器**：加字段会改 `[stats]` 输出口径
+    /// （见 `sim_stats_fields!` 的两条契约），票面允许直接断言。
+    #[test]
+    fn gating_is_inert_when_all_green() {
+        const LANE_LEN: f64 = 150.0;
+        let mut sim = Simulator::new(gating_net(LANE_LEN, (20, 20), ("GGG", "GGG")), 0.1);
+        put_car(&mut sim, "lead", 1, 1, 20.0);
+        sim.vehicles.get_mut("lead").expect("车在网").route = vec![2];
+
+        for step in 0..100 {
+            let index = sim.build_lane_index();
+            let v = sim.vehicles.get("lead").expect("车在网").clone();
+            assert_eq!(
+                sim.signal_stop_gap(&index, &v), None,
+                "第 {step} 步全绿灯却命中了门控（绿色前瞻也必须恒假：剩余 [21,39] ≥ 3）"
+            );
+            sim.step();
+        }
+    }
+
+    /// 票面验收 5 + Falsify：连接器上的车、非队首车、无信控连接器 ⇒ 一律 `None`。
+    ///
+    /// 三条都是「不得停车」的方向 —— 写反了会把车永久钉死，且对默认路网是破 G1 的
+    /// 直接原因（`RdConnector` 2→3 无信控，若 `None` 被当红灯，默认轨迹立刻改变）。
+    #[test]
+    fn gating_skips_connector_vehicles_and_non_leaders() {
+        const LANE_LEN: f64 = 150.0;
+
+        // ① 连接器上的车：即使红灯，也不设停线（源码 `:414-441` 只做左转区判定）
+        let mut sim = Simulator::new(gating_net(LANE_LEN, (20, 20), ("RRR", "RRR")), 0.1);
+        put_car(&mut sim, "lead", 1, 1, 100.0);
+        {
+            let v = sim.vehicles.get_mut("lead").expect("车在网");
+            v.route = vec![2];
+            // 停在连接器里：pos = progress − len（负数），这里 progress = 10、len = 20
+            v.conn = Some(Conn { from_edge: 1, from_lane: 1, to_edge: 2, to_lane: 1, len: 20.0 });
+            v.pos = 10.0 - 20.0;
+        }
+        let index = sim.build_lane_index();
+        let v = sim.vehicles.get("lead").expect("车在网").clone();
+        assert_eq!(sim.signal_stop_gap(&index, &v), None, "连接器上的车红/黄不停");
+
+        // ② 非队首：前车在同车道（本边）⇒ 不设停线，靠跟驰自然排队
+        let mut sim2 = Simulator::new(gating_net(LANE_LEN, (20, 20), ("RRR", "RRR")), 0.1);
+        put_car(&mut sim2, "ahead", 1, 1, 120.0);
+        put_car(&mut sim2, "behind", 1, 1, 100.0);
+        for id in ["ahead", "behind"] {
+            sim2.vehicles.get_mut(id).expect("车在网").route = vec![2];
+        }
+        let index2 = sim2.build_lane_index();
+        let ahead = sim2.vehicles.get("ahead").expect("车在网").clone();
+        let behind = sim2.vehicles.get("behind").expect("车在网").clone();
+        assert!(sim2.signal_stop_gap(&index2, &ahead).is_some(), "队首必须设停线");
+        assert_eq!(sim2.signal_stop_gap(&index2, &behind), None, "非队首不得设停线");
+
+        // ③ 无信控连接器（`RdConnector`）：`light_of` 返回 `None` ⇒ 不门控
+        let mut sim3 = Simulator::new(gating_net(LANE_LEN, (20, 20), ("RRR", "RRR")), 0.1);
+        sim3.net.connectors[0].kind = ConnKind::RdConnector;
+        sim3.signals = IntersectionTable::build(&sim3.net);
+        put_car(&mut sim3, "lead", 1, 1, 100.0);
+        sim3.vehicles.get_mut("lead").expect("车在网").route = vec![2];
+        let index3 = sim3.build_lane_index();
+        let v3 = sim3.vehicles.get("lead").expect("车在网").clone();
+        assert_eq!(
+            sim3.signal_stop_gap(&index3, &v3), None,
+            "RdConnector 无信控：None 绝不能被当成红灯"
+        );
+
+        // ④ 无下一跳（终点边、无连接器）：不门控
+        let mut sim4 = Simulator::new(gating_net(LANE_LEN, (20, 20), ("RRR", "RRR")), 0.1);
+        put_car(&mut sim4, "lead", 1, 1, 100.0);
+        let index4 = sim4.build_lane_index();
+        let v4 = sim4.vehicles.get("lead").expect("车在网").clone();
+        assert!(v4.route.is_empty(), "前提：无剩余路径");
+        assert_eq!(sim4.signal_stop_gap(&index4, &v4), None, "没有下一连接器 ⇒ 不门控");
+    }
+
+    /// 票面验收 6（**可失败性核心**）：绿灯 3 s 前瞻只在「本相位剩余 < 3 s」时触发。
+    ///
+    /// 源码字面（`VehicleDto:313-322`）：
+    /// `greenLightTime = phaseTime[nowPhase] − nowCycleTime`，若**下一相位**对同一灯位
+    /// 也是绿则 `+= 下一相位 duration`；触发条件 = `greenLightTime < 3`
+    /// **且** `speed * greenLightTime < travelPosRe`。
+    ///
+    /// 构型设计（`durations = (5, 20)`、两相位都绿 ⇒ 前瞻会加上下一相位 20 s）：
+    /// * 刚起步（`nowCycleTime = 0`）：`greenLightTime = 5 − 0 + 20 = 25` ⇒ ≥ 3 ⇒ **不触发**；
+    /// * 相位 2 的**下一相位是相位 1**（全绿）⇒ 恒 +20，故单相位剩余永远补足到 ≥ 20。
+    ///   要让「剩余 < 3」出现，必须让**下一相位对同一灯位不是绿** ⇒ 用 `("GGG", "RRR")`：
+    ///   * 相位 1 期间：`next` = 相位 2（红）⇒ 不加 ⇒ `greenLightTime = 5 − nowCycleTime`；
+    ///     `nowCycleTime` 走到 3 时剩 2 s < 3 ⇒ **触发**（前提是 `speed*2 < travelPosRe`）。
+    ///
+    /// 期望值全部手算自上面的公式，不从 `signal_stop_gap` 反推。
+    #[test]
+    fn green_light_lookahead_only_when_under_3s() {
+        const LANE_LEN: f64 = 150.0;
+        // 相位 1 = 绿 5 s，相位 2 = 红 20 s ⇒ 相位 1 的下一相位不加时长
+        let mut sim = Simulator::new(gating_net(LANE_LEN, (5, 20), ("GGG", "RRR")), 0.1);
+        // 车停得很靠后：`travelPosRe = 150 − 10 = 140`，大到足以让 `speed*greenLightTime` 恒小
+        put_car(&mut sim, "lead", 1, 1, 10.0);
+        {
+            let v = sim.vehicles.get_mut("lead").expect("车在网");
+            v.route = vec![2];
+            v.speed = 10.0;
+        }
+
+        // 起拍：nowCycleTime = 0 ⇒ 剩余 5 s ≥ 3 ⇒ 不触发
+        let index = sim.build_lane_index();
+        let v = sim.vehicles.get("lead").expect("车在网").clone();
+        assert_eq!(sim.signals.intersection(1).expect("交叉口 1").now_phase, 1, "前提：当前相位 1");
+        assert_eq!(
+            sim.signal_stop_gap(&index, &v), None,
+            "绿灯剩余 5 s（≥ 3）⇒ 前瞻不得触发"
+        );
+
+        // 推进到 nowCycleTime = 3（tick 3 之后）⇒ 剩余 2 s < 3 ⇒ 触发
+        for _ in 0..30 {
+            sim.step();
+        }
+        let now = sim.signals.intersection(1).expect("交叉口 1").now_cycle_time;
+        assert_eq!(now, 3, "30 步 = 3 次整秒 tick");
+        let index = sim.build_lane_index();
+        let v = sim.vehicles.get("lead").expect("车在网").clone();
+        assert_eq!(
+            sim.signals.intersection(1).expect("交叉口 1").now_phase, 1,
+            "仍在相位 1（5 s 时长，第 6 次 tick 才翻）"
+        );
+        assert!(
+            sim.signal_stop_gap(&index, &v).is_some(),
+            "绿灯剩余 2 s（< 3）且 speed*2 < travelPosRe ⇒ 必须触发前瞻"
+        );
+    }
+
+    /// Falsify：`phase_time` 为空（节点无 `<signalTiming>`）时不得 panic 也不门控。
+    ///
+    /// 构型：节点 1 在 `nodes` 里但**没有**任何 `signal_phases` ⇒ `IntersectionTable::build`
+    /// 给它的 `Intersection` 是空相位 ⇒ `now_light` 为空 ⇒ `light_of` 返回 `None`。
+    #[test]
+    fn gating_survives_node_without_signal_timing() {
+        const LANE_LEN: f64 = 150.0;
+        let mut net = gating_net(LANE_LEN, (20, 20), ("RRR", "RRR"));
+        net.signal_phases.clear();
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "lead", 1, 1, 100.0);
+        sim.vehicles.get_mut("lead").expect("车在网").route = vec![2];
+
+        for step in 0..100 {
+            // 无配时 ⇒ 不门控 ⇒ 车照常跑完 edge1 进 edge2、再驶出路网。车驶离后无需继续断言：
+            // 本测试锁的是「不 panic + 不门控」，不是「车停在某处」。
+            let Some(v) = sim.vehicles.get("lead").cloned() else { break };
+            let index = sim.build_lane_index();
+            assert_eq!(
+                sim.signal_stop_gap(&index, &v), None,
+                "第 {step} 步：无配时节点 ⇒ phase_time 空 ⇒ 不门控（且不得 panic）"
+            );
+            sim.step();
+        }
+    }
+
+    /// Falsify：车位已越过停线（停线间距为负）时不得 panic、不得产生负速度。
+    ///
+    /// 构造：车 `pos` 摆在停线**之后**（`lane_len − 2.0`，而停线是 `lane_len − 5.5`）。
+    /// `maximum_safe_stop_speed` 对 `gap < 0` 返回 0（源码 `g < 0 ⇒ 0`），
+    /// 故结果是「立即停住」而不是崩溃或倒退。原版同构（该分支只影响 `nextSpeed`，
+    /// 位移仍按 `speed * dt` 向前，故车会继续滑出路段 —— 本实现同）。
+    #[test]
+    fn gating_with_negative_gap_stops_without_panic() {
+        const LANE_LEN: f64 = 150.0;
+        let (mut sim, id) = red_light_scene(LANE_LEN);
+        {
+            let v = sim.vehicles.get_mut(&id).expect("车在网");
+            v.pos = LANE_LEN - 2.0; // 已越过停线 3.5 m
+            v.speed = 5.0;
+            v.last_speed = 5.0;
+        }
+        let index = sim.build_lane_index();
+        let v = sim.vehicles.get(&id).expect("车在网").clone();
+        let gap = sim.signal_stop_gap(&index, &v).expect("红灯仍应设停线");
+        assert!(gap < 0.0, "前提：停线间距为负（{gap}）");
+        let safe = sim.maximum_safe_stop_speed(gap, v.params.max_decel, sim.dt);
+        assert_eq!(safe, 0.0, "负间距 ⇒ 安全停车速度为 0，不是负数也不是 NaN");
+
+        // 真跑几步：不得 panic、速度不得为负
+        for _ in 0..10 {
+            sim.step();
+            let v = sim.vehicles.get(&id).expect("车仍在网");
+            assert!(v.speed >= 0.0 && v.speed.is_finite(), "速度必须有限且非负：{}", v.speed);
+        }
+    }
+
+    /// Falsify：极短车道（停线位置算成负值）不得 panic、不得把车速算成负/NaN。
+    ///
+    /// 车道长 4 m < 车长 5 m ⇒ 停线 = `4 − 2.5 − 3.0 = −1.5`，任何位置都「已越过停线」。
+    /// 这是真实可能出现的脏数据（TD-38 的长度口径问题一旦出现偏差就会放大成这类形态），
+    /// 故要求「立刻停住」而不是崩溃。
+    #[test]
+    fn gating_survives_absurdly_short_lane() {
+        let net = gating_net(4.0, (20, 20), ("RRR", "RRR"));
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "lead", 1, 1, 0.0);
+        {
+            let v = sim.vehicles.get_mut("lead").expect("车在网");
+            v.route = vec![2];
+            v.speed = 8.0;
+        }
+        let index = sim.build_lane_index();
+        let v = sim.vehicles.get("lead").expect("车在网").clone();
+        let gap = sim.signal_stop_gap(&index, &v).expect("红灯仍设停线");
+        assert!((gap - (-1.5)).abs() < 1e-12, "手算：4 − 2.5 − 3.0 − 0 = −1.5，实得 {gap}");
+        let safe = sim.maximum_safe_stop_speed(gap, v.params.max_decel, sim.dt);
+        assert_eq!(safe, 0.0, "负停线间距 ⇒ 0（不得 NaN / 负数）");
+
+        for _ in 0..20 {
+            sim.step();
+            // 车会滑出这条 4 m 的路段进入连接器/下游，这是原版同构行为；
+            // 要求只是「不 panic、速度有限非负」。
+            if let Some(v) = sim.vehicles.get("lead") {
+                assert!(v.speed.is_finite() && v.speed >= 0.0, "speed={}", v.speed);
+            }
+        }
+    }
+
+    /// 黄灯与红灯同分支（**无绿灯缓冲**）：`Yellow` 也设停线。
+    ///
+    /// 源码 `:323-329` 与 `:329-352` 两个分支除左转区判定外**条件完全相同**，
+    /// 故不能用「红灯特判」实现。
+    #[test]
+    fn gating_treats_yellow_like_red() {
+        const LANE_LEN: f64 = 150.0;
+        let mut sim = Simulator::new(gating_net(LANE_LEN, (20, 20), ("YYY", "RRR")), 0.1);
+        put_car(&mut sim, "lead", 1, 1, 100.0);
+        sim.vehicles.get_mut("lead").expect("车在网").route = vec![2];
+        let index = sim.build_lane_index();
+        let v = sim.vehicles.get("lead").expect("车在网").clone();
+
+        let gap = sim.signal_stop_gap(&index, &v).expect("黄灯必须与红灯同样设停线");
+        let expected = (LANE_LEN - 100.0) - 0.5 * v.params.length - 3.0;
+        assert!(
+            (gap - expected).abs() < 1e-9,
+            "黄灯停线间距 = 车道剩余 − 车长/2 − 3.0 = {expected}，实得 {gap}"
+        );
     }
 }
