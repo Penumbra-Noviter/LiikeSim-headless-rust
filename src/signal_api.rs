@@ -14,7 +14,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::signal::{Intersection, RejectReason};
+use crate::signal::{DurationError, Intersection, RejectReason};
 use crate::sim::Simulator;
 
 /// 信号族命令的**唯一入口**。
@@ -29,6 +29,7 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
         "getAllTrafficLightsInfo" => Some(get_all_traffic_lights_info(params, sim)),
         "setCurrentPhaseId" => Some(set_current_phase_id(params, sim)),
         "setPhaseState" => Some(set_phase_state(params, sim)),
+        "setPhaseDuration" => Some(set_phase_duration(params, sim)),
         _ => None,
     }
 }
@@ -960,6 +961,277 @@ mod tests {
                      &json!({"trafficLightId": 1.0, "phaseId": 2.0, "state": "GGG"}), &mut s),
             Some("设置信号灯相位状态成功".to_string())
         );
+        // setPhaseDuration 同样接受 .0 形态（`ClientRequest:1150` 同一表达式）
+        assert_eq!(
+            dispatch("setPhaseDuration",
+                     &json!({"trafficLightId": 1.0, "phaseId": 1.0, "duration": 30.0}), &mut s),
+            Some("设置信号灯相位持续时间成功".to_string())
+        );
+        assert_eq!(s.signals.intersection(1).expect("交叉口").phases[&1].duration, 30);
+    }
+
+    // ============ T-208：写入 setPhaseDuration ============
+    //
+    // 期望串逐字取自在线实测 `.scratch/m2-signals/evidence/probe-signals.json`：
+    // set.dur.30 / set.dur.back20 / after_setdur.phases / err.dur.zero / err.dur.neg
+    // / err.dur.tl99 / err.dur.phase99。
+
+    /// 验收 3：`duration:0` 与 `duration:-5` **逐字** ⇒
+    /// `设置信号灯相位持续时间失败：相位时间duration应该为正值`（`duration` 英文原样保留）。
+    ///
+    /// 这是本票唯一含英文标识符的错误串，最容易被「顺手汉化」成 `时长` 而偏离原版。
+    #[test]
+    fn set_phase_duration_rejects_non_positive() {
+        let mut s = sim_with(signal_net());
+        for bad in [json!(0), json!(-5), json!(-1), json!(0.0), json!(-2.0)] {
+            assert_eq!(
+                dispatch("setPhaseDuration",
+                         &json!({"trafficLightId": 1, "phaseId": 1, "duration": bad}), &mut s),
+                Some("设置信号灯相位持续时间失败：相位时间duration应该为正值".to_string()),
+                "duration={bad}（probe: err.dur.zero / err.dur.neg）"
+            );
+        }
+        // 被拒后时长不得被改
+        assert_eq!(s.signals.intersection(1).expect("交叉口").phases[&1].duration, 20,
+                   "被拒不改变时长");
+    }
+
+    /// 验收 4（**冒号不对称**）：本命令的「交叉口不存在」串**有冒号** ——
+    /// 与 `setCurrentPhaseId` 的**无冒号**版本相反，与 `setPhaseState` 同侧。
+    ///
+    /// 三条命令各自的装配分支必须保持这个三角形关系：
+    /// `setCurrentPhaseId` 无冒号 / `setPhaseState` 有冒号 / `setPhaseDuration` 有冒号。
+    #[test]
+    fn set_phase_duration_error_messages() {
+        let mut s = sim_with(signal_net());
+        assert_eq!(
+            dispatch("setPhaseDuration",
+                     &json!({"trafficLightId": 99, "phaseId": 1, "duration": 30}), &mut s),
+            Some("设置信号灯相位持续时间失败：交叉口:99不存在".to_string()),
+            "probe: err.dur.tl99 —— 本命令**有冒号**"
+        );
+        assert_eq!(
+            dispatch("setPhaseDuration",
+                     &json!({"trafficLightId": 1, "phaseId": 99, "duration": 30}), &mut s),
+            Some("设置信号灯相位持续时间失败：相位99不存在".to_string()),
+            "probe: err.dur.phase99"
+        );
+
+        // 三条命令的「交叉口」串两两对照：只有 setCurrentPhaseId 无冒号
+        let cur = "设置信号灯相位失败：交叉口99不存在";
+        let st = "设置信号灯相位状态失败：交叉口:99不存在";
+        let du = "设置信号灯相位持续时间失败：交叉口:99不存在";
+        assert!(!cur.contains("交叉口:"), "setCurrentPhaseId 无冒号");
+        assert!(st.contains("交叉口:") && du.contains("交叉口:"), "另两条有冒号");
+        // 逐字复核：dispatch 的真实返回必须与上面常量一致
+        assert_eq!(dispatch("setCurrentPhaseId",
+                            &json!({"trafficLightId": 99, "phaseId": 1}), &mut s),
+                   Some(cur.to_string()));
+        assert_eq!(dispatch("setPhaseState",
+                            &json!({"trafficLightId": 99, "phaseId": 1, "state": "GGG"}), &mut s),
+                   Some(st.to_string()));
+        assert_eq!(dispatch("setPhaseDuration",
+                            &json!({"trafficLightId": 99, "phaseId": 1, "duration": 30}), &mut s),
+                   Some(du.to_string()));
+    }
+
+    /// 验收 1（协议层）：成功串逐字 + 读面 `phaseDuration` 立刻变（实测 `after_setdur.phases`）。
+    #[test]
+    fn set_phase_duration_rebuilds_cycle() {
+        let mut s = sim_with(signal_net());
+        assert_eq!(
+            dispatch("setPhaseDuration",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "duration": 30}), &mut s),
+            Some("设置信号灯相位持续时间成功".to_string()),
+            "probe: set.dur.30"
+        );
+        let inter = s.signals.intersection(1).expect("交叉口");
+        assert_eq!(inter.phases[&1].duration, 30);
+        assert_eq!(inter.phases[&2].duration, 20, "另一相位时长不变");
+        assert_eq!(inter.phase_time.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+                   vec![(1, 30), (2, 50)]);
+        assert_eq!(inter.cycle_time, 50);
+
+        // 读面立刻反映（实测 after_setdur.phases 的 phaseDuration 1=30、2=20）
+        let resp = dispatch("getSingleTrafficLightInfo",
+                            &json!({"trafficLightId": 1, "attributes": ["phases"]}), &mut s)
+            .expect("必须认领");
+        let v: Value = serde_json::from_str(&resp).expect("合法 JSON");
+        assert_eq!(v["phases"]["1"]["phaseDuration"], json!(30));
+        assert_eq!(v["phases"]["2"]["phaseDuration"], json!(20));
+
+        // 改回 20（probe: set.dur.back20）
+        assert_eq!(
+            dispatch("setPhaseDuration",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "duration": 20}), &mut s),
+            Some("设置信号灯相位持续时间成功".to_string()),
+            "probe: set.dur.back20"
+        );
+        let inter = s.signals.intersection(1).expect("交叉口");
+        assert_eq!(inter.cycle_time, 40, "改回后环总时长复原");
+        assert_eq!(inter.phase_time.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+                   vec![(1, 20), (2, 40)]);
+    }
+
+    /// 验收 2（协议层）：改时长后**当前时刻挪到等价位置**，不是重置、不是按比例缩放。
+    ///
+    /// 用 `Simulator` 的既有 step() seam 推进真实时钟（不新造驱动器）：
+    /// 跑 5 次整秒 tick ⇒ `now_cycle_time == 5`；改 `phase 1` 的时长 20 → 30
+    /// ⇒ 时钟**仍是 5**（公式两侧的相位起点项抵消）。
+    #[test]
+    fn set_phase_duration_preserves_cycle_clock() {
+        let mut s = sim_with(signal_net());
+        for _ in 0..50 {
+            s.step(); // 50 步 × dt=0.1 = 5 次整秒 tick
+        }
+        assert_eq!(s.time, 5.0);
+        {
+            let inter = s.signals.intersection(1).expect("交叉口");
+            assert_eq!((inter.now_phase, inter.now_cycle_time), (1, 5), "前置：时钟在 5");
+        }
+
+        assert_eq!(
+            dispatch("setPhaseDuration",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "duration": 30}), &mut s),
+            Some("设置信号灯相位持续时间成功".to_string())
+        );
+        let inter = s.signals.intersection(1).expect("交叉口");
+        assert_eq!(
+            inter.now_cycle_time, 5,
+            "时钟必须保持在 5：写 0 的实现得 0、按比例缩放的实现得 7.5 或 6.25，都会被抓住"
+        );
+        assert_eq!(inter.cycle_time, 50);
+        assert_eq!(inter.phase_time.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+                   vec![(1, 30), (2, 50)]);
+    }
+
+    /// 验收 5（**D2 核心**，协议层）：环断裂 ⇒ 有限时间内返回
+    /// `设置信号灯相位持续时间失败：相位配置错误：相位{id}的下一相位不存在`，不挂死、不 panic。
+    ///
+    /// 建表期会把断裂环降级为空相位，故攻击面是**运行期**：先建合法环，再把 `next` 改坏。
+    #[test]
+    fn set_phase_duration_does_not_hang_on_broken_chain() {
+        let mut s = sim_with(signal_net());
+        s.signals.break_phase_chain_for_test(1, 2, 99);
+        assert_eq!(
+            dispatch("setPhaseDuration",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "duration": 30}), &mut s),
+            Some("设置信号灯相位持续时间失败：相位配置错误：相位1的下一相位不存在".to_string()),
+            "必须回错误串（原版此处 NPE / 死循环，本实现按 D2 不照抄挂死）"
+        );
+
+        // 自环构型：原版 `while` 在此永远转
+        let mut s2 = sim_with(signal_net());
+        s2.signals.break_phase_chain_for_test(1, 1, 1);
+        assert_eq!(
+            dispatch("setPhaseDuration",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "duration": 30}), &mut s2),
+            Some("设置信号灯相位持续时间失败：相位配置错误：相位1的下一相位不存在".to_string()),
+            "自环也必须有限步返回"
+        );
+    }
+
+    /// 验收 6（协议层）：改 duration 后灯色不刷新（`now_light` 逐元素相同）。
+    ///
+    /// 构型要点同 `signal::tests::apply_duration_keeps_lights`（**必须让「刷」与「不刷」
+    /// 分叉**，否则零灵敏度）：先用 `setPhaseState` 把当前相位的灯串改成 `RRR`（该命令
+    /// 刻意不刷 `now_light`）⇒ 此刻 `phase_light[now_phase]` 与 `now_light` 不同；
+    /// 再调本命令 —— 顺手刷 `now_light` 的实现会把灯变成全红，本断言即红。
+    #[test]
+    fn set_phase_duration_keeps_lights() {
+        let mut s = sim_with(signal_net());
+        let green = crate::signal::Light::Green;
+        let link1 = Connector {
+            from_edge: 1, from_lane: 1, to_edge: 2, to_lane: 1,
+            node_id: 1, speed: 30.0, length: 20.0, link_index: 1, kind: ConnKind::Connection,
+        };
+        // 建立分叉
+        assert_eq!(
+            dispatch("setPhaseState",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "state": "RRR"}), &mut s),
+            Some("设置信号灯相位状态成功".to_string())
+        );
+        assert_eq!(s.signals.light_of(&link1), Some(green),
+                   "前置：now_light 仍是旧的全绿（setPhaseState 不刷）");
+        let before = s.signals.intersection(1).expect("交叉口").now_light.clone();
+
+        assert_eq!(
+            dispatch("setPhaseDuration",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "duration": 30}), &mut s),
+            Some("设置信号灯相位持续时间成功".to_string())
+        );
+        assert_eq!(s.signals.intersection(1).expect("交叉口").now_light, before,
+                   "now_light 必须逐元素不变（顺手刷的实现会换成全红）");
+        assert_eq!(s.signals.light_of(&link1), Some(green), "车辆看到的灯没变");
+        // 反向断言：时长确实改了
+        assert_eq!(s.signals.intersection(1).expect("交叉口").phases[&1].duration, 30);
+    }
+
+    /// 验收 7（协议层，安全红线）：`duration` / `trafficLightId` / `phaseId` 的坏形态
+    /// 一律回错误串，**不 panic、不溢出、不断连接、不改变状态**。
+    ///
+    /// 含票面点名的 `i32::MAX`（极大值）：不得让 `phase_time` 累加溢出 panic。
+    #[test]
+    fn set_phase_duration_survives_hostile_params() {
+        let mut s = sim_with(signal_net());
+        let before = s.signals.intersection(1).expect("交叉口").clone();
+
+        // duration 坏类型
+        for bad in [json!("x"), json!("30"), json!(1.5), json!(4294967299i64),
+                    json!(null), json!(true), json!([30]), json!({})] {
+            assert_eq!(
+                dispatch("setPhaseDuration",
+                         &json!({"trafficLightId": 1, "phaseId": 1, "duration": bad}), &mut s),
+                Some("请求失败：duration不是数字类型".to_string()),
+                "duration={bad}"
+            );
+        }
+        // trafficLightId / phaseId 坏类型（D4：优先于一切形态校验）
+        for bad in [json!("x"), json!(null), json!(4294967299i64), json!(true), json!([1])] {
+            assert_eq!(
+                dispatch("setPhaseDuration",
+                         &json!({"trafficLightId": bad, "phaseId": 1, "duration": 30}), &mut s),
+                Some("请求失败：trafficLightId不是数字类型".to_string()),
+                "trafficLightId={bad}"
+            );
+            assert_eq!(
+                dispatch("setPhaseDuration",
+                         &json!({"trafficLightId": 1, "phaseId": bad, "duration": 30}), &mut s),
+                Some("请求失败：phaseId不是数字类型".to_string()),
+                "phaseId={bad}"
+            );
+        }
+        // 缺键（D4）
+        assert_eq!(dispatch("setPhaseDuration", &json!({}), &mut s),
+                   Some("请求失败：trafficLightId不是数字类型".to_string()), "空对象先报 id");
+        assert_eq!(dispatch("setPhaseDuration", &json!({"trafficLightId": 1}), &mut s),
+                   Some("请求失败：phaseId不是数字类型".to_string()), "缺 phaseId");
+        assert_eq!(dispatch("setPhaseDuration",
+                            &json!({"trafficLightId": 1, "phaseId": 1}), &mut s),
+                   Some("请求失败：duration不是数字类型".to_string()), "缺 duration");
+
+        // 全部被拒 ⇒ 状态一位不变
+        let after = s.signals.intersection(1).expect("交叉口");
+        assert_eq!(after.phases, before.phases, "被拒不得改相位表");
+        assert_eq!(after.phase_time, before.phase_time, "被拒不得改 phase_time");
+        assert_eq!(after.cycle_time, before.cycle_time, "被拒不得改 cycle_time");
+        assert_eq!(after.now_light, before.now_light, "被拒不得改灯");
+
+        // i32::MAX：接受但不得溢出 panic，时钟仍在合法区间
+        assert_eq!(
+            dispatch("setPhaseDuration",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "duration": i32::MAX}), &mut s),
+            Some("设置信号灯相位持续时间成功".to_string()),
+            "极大值是合法正数，应被接受"
+        );
+        let inter = s.signals.intersection(1).expect("交叉口");
+        assert!(inter.cycle_time > 0, "cycle_time 不得溢出成负，实得 {}", inter.cycle_time);
+        assert!(inter.now_cycle_time >= 1 && inter.now_cycle_time <= inter.cycle_time,
+                "时钟仍在合法区间");
+        // 溢出后继续推进不得 panic
+        for _ in 0..30 {
+            s.step();
+        }
     }
 }
 
@@ -1261,6 +1533,60 @@ fn set_phase_state(params: &Value, sim: &mut Simulator) -> String {
         }
         Err(RejectReason::BadChar) => {
             "设置信号灯相位状态失败：相位状态包含G、R、Y以外的字符".to_string()
+        }
+    }
+}
+
+/// `setPhaseDuration`：改某相位的绿灯时长，整个路口的周期表与当前时钟自动跟着调整。
+///
+/// 源码依据 `ClientRequest.setPhaseDuration:1147-1171`（参数解析 + 失败前缀 + 成功串）
+/// 与 `ChangeTrafficLightsState.setPhaseDuration:83-122`（校验顺序 + 环重走 + 时钟平移）。
+///
+/// 校验顺序**即语义**：
+/// ① `trafficLightId` 解析 → ② `phaseId` 解析 → ③ `duration` 解析（数字类）
+///    → ④ 交叉口存在 ⇒ `…失败：交叉口:{id}不存在`（**有冒号**）
+///    → ⑤ 相位存在 ⇒ `…失败：相位{id}不存在`
+///    → ⑥ `duration > 0` ⇒ `…失败：相位时间duration应该为正值`
+///    → ⑦ 环重走重建 `phase_time`/`cycle_time` + 平移时钟（**不**刷灯色）。
+///
+/// `duration` 用 `int_param` 解析：`30` 与 `30.0` 都接受（原版 `:1150` 同一
+/// `replaceAll("\\.0*$", "")` 表达式）；缺键 / 非数字 / 超 `i32` 范围 ⇒
+/// `请求失败：duration不是数字类型`（用户裁决 D4：缺键优先落到参数解析层，不断连接）。
+///
+/// 成功串 `设置信号灯相位持续时间成功`（实测 `probe-signals.json` 的 `set.dur.30`）。
+fn set_phase_duration(params: &Value, sim: &mut Simulator) -> String {
+    // ①②③ 参数解析**先于**一切形态校验（D4）
+    let id = match int_param(params, "trafficLightId") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    let phase_id = match int_param(params, "phaseId") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    let duration = match int_param(params, "duration") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    // ④~⑦ 交给内核 seam
+    match sim.signals.apply_duration(id, phase_id, duration) {
+        Ok(()) => "设置信号灯相位持续时间成功".to_string(),
+        // ⚠ **有冒号**：原版 `ChangeTrafficLightsState:87` 是 `"交叉口:" + …`，与
+        // `set_current_phase_id` 的无冒号版本（`:25`）**相反**，与 `set_phase_state`（`:49`）同侧。
+        // 三条命令各自装配 —— 这是结构上防止冒号不对称被抹平的唯一办法。
+        Err(DurationError::NoIntersection) => {
+            format!("设置信号灯相位持续时间失败：交叉口:{id}不存在")
+        }
+        Err(DurationError::NoPhase) => {
+            format!("设置信号灯相位持续时间失败：相位{phase_id}不存在")
+        }
+        Err(DurationError::NonPositiveDuration) => {
+            "设置信号灯相位持续时间失败：相位时间duration应该为正值".to_string()
+        }
+        // **本实现自定，非源码事实**（用户裁决 D2）：原版此处无环守卫会挂死，无串可抄；
+        // 前缀逐字照抄（`ClientRequest:1156`），内层串自定义。
+        Err(DurationError::BrokenChain { phase_id }) => {
+            format!("设置信号灯相位持续时间失败：相位配置错误：相位{phase_id}的下一相位不存在")
         }
     }
 }

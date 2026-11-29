@@ -93,6 +93,39 @@ pub enum RejectReason {
     BadChar,
 }
 
+/// `setPhaseDuration` 的拒因（**自包含，不复用 [`RejectReason`]**）。
+///
+/// 为什么不复用：`RejectReason` 是 `setCurrentPhaseId` / `setPhaseState` 共用的四条拒因，
+/// 那两条**没有**「时长非正」这一支。把 `NonPositiveDuration` 塞进 `RejectReason` 会强迫
+/// 那两个 match 各加一个不可达分支（编译器会要求穷尽），等于为了第三条命令污染前两条的
+/// 类型面。本命令的拒因自成一枚举，前两条代码一字不动。
+///
+/// 为什么不直接让内核返回 `String`（票面第 19 行的签名）：T-207 已把三条写入命令的
+/// 错误串装配**统一收在协议层**，内核只回「哪一类拒因」，这让「交叉口不存在」的冒号
+/// 不对称（`setCurrentPhaseId` 无冒号 / 另两条有冒号）在结构上不可能被抹平。沿用该分工。
+///
+/// 带数据的只有 [`Self::BrokenChain`]：D2 的内层串
+/// `相位配置错误：相位{id}的下一相位不存在` 必须写出**哪一环断了**。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurationError {
+    /// 交叉口不存在（`ChangeTrafficLightsState:85-88`，本命令的串**有冒号**）
+    NoIntersection,
+    /// 相位不存在（`:89-92`）
+    NoPhase,
+    /// 相位时长非正（`:93-95`，`duration <= 0` 含 0 与负数）
+    NonPositiveDuration,
+    /// 相位环断裂，`phase_id` = 断链处的相位号。
+    ///
+    /// **本实现自定，非源码事实**：原版 `ChangeTrafficLightsState:104-116` 的 `while`
+    /// 无环长度守卫 —— `next` 断裂时 `phaseHashMap.get` 返回 `null` ⇒ NPE，
+    /// 自环时**死循环**把 GUI 线程拖死。按用户裁决 D2（`CONSENSUS.md` §5.5 / §12）
+    /// 我们不复刻挂死，改为在有限步内返回该拒因。
+    BrokenChain {
+        /// 断链处那个相位的相位号（= 其 `next` 不存在 / 环未闭合的位置）
+        phase_id: i32,
+    },
+}
+
 impl Intersection {
     /// 当前相位对象；空相位节点返回 [`None`]。
     ///
@@ -181,6 +214,130 @@ impl Intersection {
         // 刻意**不**刷 `now_light`：原版此处没有 connectionSignalChange。
         Ok(())
     }
+
+    /// 改写某相位的时长，**从起点沿 `next` 重走整环**重建 `phase_time`/`cycle_time`，
+    /// 并按位移公式平移当前周期时钟。**不**刷新灯色。
+    ///
+    /// 来源 `ChangeTrafficLightsState.setPhaseDuration:83-122`。校验顺序**即语义**：
+    /// ① 相位存在（`:89-92`）→ ② `duration <= 0` 拒（`:93-95`）
+    /// → ③ 记旧 `phase_time[pid]` 与旧 `duration`（`:96-97`）→ ④ 写新时长（`:98`）
+    /// → ⑤ 重走整环重建 `phase_time`/`cycle_time`（`:99-118`）→ ⑥ 平移 `now_cycle_time`（`:119-121`）。
+    ///
+    /// ## 环重走（`:104-116`）
+    ///
+    /// 从 `min(phases)`（源码写死 `phaseHashMap.get(1)`，本实现取最小键，二者在本路网等价
+    /// —— 建表期已断言 `phases` 键 == `Phase.no`）起，沿 `next` 走回起点为止，边累计时长
+    /// 边写 `phase_time[phaseNo] = 累计末时刻`。
+    ///
+    /// ## 时钟平移（`:119-121`）
+    ///
+    /// ```text
+    /// now_cycle_time' = now_cycle_time − (旧 phase_time[pid] − 旧 duration)
+    ///                                 + (新 phase_time[pid] − 新 duration)
+    ///                 = now_cycle_time − 被改相位的【旧起点】+ 被改相位的【新起点】
+    /// ```
+    ///
+    /// 语义是「把当前时刻挪到**等价的新位置**」，不是重置、不是按比例缩放。
+    /// 值得注意的**数学性质**（本票推导并写进测试注释，不是实现取巧）：相位的「起点」=
+    /// 环上它**之前**各相位时长之和，而改某相位自己的时长**不改变它自己的起点**
+    /// ⇒ 位移量恒为 **0** ⇒ 合法构型下「照抄公式」与「不动 `now_cycle_time`」**数学等价**。
+    /// 公式本身的可观测面只在「`phase_time` 与原始 `duration` 已分叉」的降级构型上出现
+    /// （如 XML 给负时长时 `build_one` 用 `max(0)` 累计），见测试
+    /// `apply_duration_shift_formula_is_source_faithful`。
+    ///
+    /// ## 两处**本实现自定，非源码事实**
+    ///
+    /// 1. **环断裂不挂死**（用户裁决 D2）：原版 `while` 无环守卫，`next` 断裂 ⇒ NPE、
+    ///    自环 ⇒ 死循环。这里在步数超过 `phases.len() + 1` 时中止并回
+    ///    [`DurationError::BrokenChain`]。
+    /// 2. **防越界守卫**：平移结果落在 `1..=cycle_time` 之外（`<= 0` 或 `> cycle_time`）时
+    ///    钳到 `max(1)` 再对区间归一。这是**防御性偏离**，不改写公式本身。
+    pub fn apply_duration(
+        &mut self,
+        phase_id: i32,
+        duration: i32,
+    ) -> Result<(), DurationError> {
+        // ① 相位存在（`:89-92`）
+        let Some(phase) = self.phases.get(&phase_id) else {
+            return Err(DurationError::NoPhase);
+        };
+        // ② duration 必须为正（`:93-95`）
+        if duration <= 0 {
+            return Err(DurationError::NonPositiveDuration);
+        }
+        // ③ 记旧值（`:96-97`）。**必须在写新时长之前取**，否则旧起点项会算成新值。
+        // `phase_time` 缺键 ⇒ 按 0 处理（原版此处直接 `get(...)` 得 null 即 NPE，我们降级不 panic）。
+        let pre_phase_time = self.phase_time.get(&phase_id).copied().unwrap_or(0);
+        let pre_duration = phase.duration;
+        // ④ 写新时长（`:98`）
+        if let Some(p) = self.phases.get_mut(&phase_id) {
+            p.duration = duration;
+        }
+        // ⑤ 重走整环（`:99-118`）
+        let Some((phase_time, cycle_time)) = self.walk_phase_ring() else {
+            // 环断裂：**必须回滚时长**，否则命令报错却已改了状态（半改状态不可接受）。
+            if let Some(p) = self.phases.get_mut(&phase_id) {
+                p.duration = pre_duration;
+            }
+            return Err(DurationError::BrokenChain { phase_id });
+        };
+        self.phase_time = phase_time;
+        self.cycle_time = cycle_time;
+        // ⑥ 平移当前周期时钟（`:119-121`），照抄公式
+        let now_phase_time = self.phase_time.get(&phase_id).copied().unwrap_or(0);
+        let shifted = self
+            .now_cycle_time
+            .saturating_sub(pre_phase_time.saturating_sub(pre_duration))
+            .saturating_add(now_phase_time.saturating_sub(duration));
+        // 防越界守卫（**本实现自定，非源码事实**）：原版此处直接 set，越界值会带进下一拍
+        // `phaseChange` 的判等（表现为该相位永远不翻）。这里钳进合法区间，宁可偏一拍也不卡死。
+        self.now_cycle_time = clamp_cycle_clock(shifted, self.cycle_time);
+        // 刻意**不**刷 `now_light`（同 `setPhaseState`：原版此处无 connectionSignalChange）。
+        Ok(())
+    }
+
+    /// 从最小相位号起沿 `next` 走一整环，返回 `(phase_time, cycle_time)`。
+    ///
+    /// 与建表期 [`build_one`] 的同名循环**语义相同**（累计末时刻、键 = `Phase.no`），
+    /// 这里是运行期重算版。走不回起点 / `next` 不存在 / 步数超限 ⇒ [`None`]。
+    ///
+    /// 步数上限取 `phases.len() + 1`：合法环恰好走 `phases.len()` 步闭合，多给一步余量，
+    /// 超出即断链或自环（**防挂死**，见 [`DurationError::BrokenChain`]）。
+    fn walk_phase_ring(&self) -> Option<(BTreeMap<i32, i32>, i32)> {
+        let first = *self.phases.keys().next()?;
+        let mut phase_time: BTreeMap<i32, i32> = BTreeMap::new();
+        let mut cycle_time = 0i32;
+        let mut cur = first;
+        let mut steps = 0usize;
+        loop {
+            if steps > self.phases.len() {
+                return None; // 超出上限：断链 / 自环 ⇒ 不再转（**防挂死**）
+            }
+            let phase = self.phases.get(&cur)?;
+            cycle_time = cycle_time.saturating_add(phase.duration.max(0));
+            phase_time.insert(cur, cycle_time);
+            steps += 1;
+            cur = phase.next;
+            if cur == first {
+                break; // 环闭合
+            }
+        }
+        // 走得少于全部相位 ⇒ 有相位不在环上（同样视为断链，与建表期同判据）
+        if phase_time.len() != self.phases.len() {
+            return None;
+        }
+        Some((phase_time, cycle_time))
+    }
+}
+
+/// 把周期时钟钳进 `1..=cycle_time`（**防越界守卫，非源码事实**）。
+///
+/// `cycle_time <= 0` 时无可归一区间，回 0（该交叉口即「无有效周期」，时钟不再有意义）。
+fn clamp_cycle_clock(value: i32, cycle_time: i32) -> i32 {
+    if cycle_time <= 0 {
+        return 0;
+    }
+    value.clamp(1, cycle_time)
 }
 
 /// 全部交叉口的信号表 + 建表期警告。
@@ -239,6 +396,21 @@ impl IntersectionTable {
         &self.warnings
     }
 
+    /// **仅测试用**：把某相位在环上的 `next` 改坏，以模拟运行期数据被改。
+    ///
+    /// 存在的理由：`build_one` 在**建表期**就会把断裂构型降级为空相位，因此从公开接口
+    /// 无法建出「有相位但环断裂」的交叉口 —— 而 D2 攻击面恰恰是**运行期**（原版这里
+    /// 没有环守卫，运行期数据一旦断裂就挂死）。本方法只在 `#[cfg(test)]` 下编译，
+    /// 不进生产二进制。
+    #[cfg(test)]
+    pub fn break_phase_chain_for_test(&mut self, node_id: i32, from_phase: i32, to_phase: i32) {
+        if let Some(inter) = self.map.get_mut(&node_id) {
+            if let Some(p) = inter.phases.get_mut(&from_phase) {
+                p.next = to_phase;
+            }
+        }
+    }
+
     /// 切相位（**整表转发**，仿 [`Self::phase_change`] 的「整表操作、不暴露
     /// `&mut Intersection`」风格）。
     ///
@@ -272,6 +444,25 @@ impl IntersectionTable {
             return Err(RejectReason::NoIntersection);
         };
         inter.apply_state(phase_id, state)
+    }
+
+    /// 改相位时长：重走整环重建 `phase_time`/`cycle_time` + 平移周期时钟，
+    /// **不**刷新灯色（**整表转发**，语义见 [`Intersection::apply_duration`]）。
+    ///
+    /// 校验顺序（顺序即语义）：交叉口存在 → 相位存在 → `duration > 0` → 环重走。
+    /// 与另两条写入命令的差异：本命令的「交叉口不存在」串**有冒号**
+    /// （`ChangeTrafficLightsState:87`），与 `setPhaseState` 同侧、与 `setCurrentPhaseId` 反侧
+    /// —— 协议层各自装配，不经手本层。
+    pub fn apply_duration(
+        &mut self,
+        node_id: i32,
+        phase_id: i32,
+        duration: i32,
+    ) -> Result<(), DurationError> {
+        let Some(inter) = self.map.get_mut(&node_id) else {
+            return Err(DurationError::NoIntersection);
+        };
+        inter.apply_duration(phase_id, duration)
     }
 
     /// 查某个连接器**此刻**的灯色。
@@ -1274,6 +1465,311 @@ mod tests {
         table.phase_change();
         assert_eq!(table.intersection(1).expect("交叉口").now_phase, 1,
                    "连续两拍不得翻转（`<=` 实现会翻）");
+    }
+
+    /// 验收 2（**核心难点**）：改时长后当前时刻挪到**等价的新位置** —— 不是重置、不是按比例缩放。
+    ///
+    /// 手算依据（源码 `ChangeTrafficLightsState:119-121`，公式见
+    /// [`Intersection::apply_duration`] 的文档）：
+    /// 位移量 = −被改相位的旧起点 + 被改相位的新起点，而「起点」= 环上它**之前**各相位
+    /// 时长之和 ⇒ 改某相位**自己**的时长不改它自己的起点 ⇒ 位移恒 0 ⇒ 时钟保持不变。
+    ///
+    /// 本测试同时锁住票面点名的两个反例：
+    /// - **写 0** 的实现：第一步断言 `now_cycle_time == 5` 即红；
+    /// - **按比例缩放**（如 `5 × 50/40` ≈ 6.25 或 `5 × 30/20` = 7.5）的实现：同样即红。
+    #[test]
+    fn apply_duration_preserves_cycle_clock() {
+        let mut table = IntersectionTable::build(&real_network());
+        // 时钟先推到 5（不是 0，才能区分「保持」与「归零」两种实现）
+        for _ in 0..5 {
+            table.phase_change();
+        }
+        {
+            let inter = table.intersection(1).expect("交叉口");
+            assert_eq!((inter.now_phase, inter.now_cycle_time), (1, 5), "前置：时钟在 5");
+        }
+
+        // 20 → 30：旧起点 20−20=0，新起点 30−30=0，位移 0 ⇒ 时钟仍 5
+        assert_eq!(table.apply_duration(1, 1, 30), Ok(()));
+        {
+            let inter = table.intersection(1).expect("交叉口");
+            assert_eq!(inter.now_cycle_time, 5,
+                       "时钟必须**保持**在 5（写 0 或按比例缩放都会在此红）");
+            assert_eq!(inter.now_phase, 1, "相位不变");
+            assert_eq!(inter.phase_time.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+                       vec![(1, 30), (2, 50)], "phase_time 重建");
+            assert_eq!(inter.cycle_time, 50);
+        }
+
+        // 再 30 → 40：旧起点 30−30=0，新起点 40−40=0 ⇒ 时钟仍 5
+        assert_eq!(table.apply_duration(1, 1, 40), Ok(()));
+        {
+            let inter = table.intersection(1).expect("交叉口");
+            assert_eq!(inter.now_cycle_time, 5, "连续改时长也不得漂移");
+            assert_eq!(inter.phase_time.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+                       vec![(1, 40), (2, 60)], "phase_time[2] 50 → 60");
+            assert_eq!(inter.cycle_time, 60);
+            // 相位 2 的起点 = phase_time[2] − duration[2] 恒为 40（只被**更早**相位的时长改变）
+            assert_eq!(inter.phase_time[&2] - inter.phases[&2].duration, 40,
+                       "相位 2 起点 = 40（相位 1 从 20 变 40 的结果）");
+        }
+
+        // 反向：改**相位 2** 的时长 ⇒ 相位 2 自己的起点不变（= 40），时钟仍 5
+        assert_eq!(table.apply_duration(1, 2, 100), Ok(()));
+        {
+            let inter = table.intersection(1).expect("交叉口");
+            assert_eq!(inter.now_cycle_time, 5, "改相位 2 也不得动时钟");
+            assert_eq!(inter.phase_time[&2] - inter.phases[&2].duration, 40,
+                       "相位 2 起点仍 40：改它自己的时长不改变它自己的起点");
+            assert_eq!(inter.cycle_time, 140, "40 + 100");
+        }
+    }
+
+    /// **平移公式本身的可观测面**：`phase_time` 与原始 `duration` 分叉时，位移量非 0。
+    ///
+    /// 合法构型下位移恒 0（见 `apply_duration_preserves_cycle_clock`），故「照抄公式」
+    /// 与「不动时钟」在那里数学等价、测不出差别。要证明实现**真的在算公式**而不是
+    /// 直接跳过，必须造一个「旧起点 ≠ 新起点」的构型。可达路径：XML 给**负** `phaseDuration`
+    /// （`build_one` 用 `duration.max(0)` 累计 ⇒ `phase_time[1]=0`，而原始 `duration=-20`）。
+    ///
+    /// 手算：`phase1.duration=-20, phase2.duration=20` ⇒ `phase_time={1:0, 2:20}`、`cycle_time=20`。
+    /// 改相位 1 为 30 ⇒ 旧起点 `0 − (−20) = 20`、新起点 `30 − 30 = 0` ⇒ 位移 **−20**。
+    /// 时钟从 15 ⇒ `15 − 20 = −5` ⇒ 防越界守卫钳到 1。
+    /// 若实现直接「不动时钟」，会得 15 —— 本断言即红。
+    #[test]
+    fn apply_duration_shift_formula_is_source_faithful() {
+        let mut net = net_with_nodes(&[1]);
+        net.signal_phases = vec![phase(1, 1, "GGG", 2, -20, 0), phase(1, 2, "GGG", 1, 20, 0)];
+        net.connectors = vec![conn(1, 1, ConnKind::Connection)];
+        let mut table = IntersectionTable::build(&net);
+        {
+            let inter = table.intersection(1).expect("交叉口");
+            assert_eq!(inter.phase_time.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+                       vec![(1, 0), (2, 20)], "前置：负时长按 max(0) 累计");
+            assert_eq!(inter.cycle_time, 20);
+            assert_eq!(inter.phases[&1].duration, -20, "前置：原始 duration 是 -20");
+        }
+        // 把时钟推到 15
+        for _ in 0..15 {
+            table.phase_change();
+        }
+        {
+            let inter = table.intersection(1).expect("交叉口");
+            assert_eq!((inter.now_phase, inter.now_cycle_time), (2, 15), "前置：时钟在 15");
+        }
+
+        assert_eq!(table.apply_duration(1, 1, 30), Ok(()));
+        let inter = table.intersection(1).expect("交叉口");
+        assert_eq!(inter.phase_time.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+                   vec![(1, 30), (2, 50)], "重建：30，再 +20 = 50");
+        assert_eq!(inter.cycle_time, 50);
+        // 位移 = −(0 − (−20)) + (30 − 30) = −20 ⇒ 15 − 20 = −5 ⇒ 防越界钳到 1
+        assert_eq!(
+            inter.now_cycle_time, 1,
+            "必须体现公式位移 −20（钳到合法下界 1）；「不动时钟」的实现会得 15"
+        );
+    }
+
+    /// 验收 5（**D2 核心断言，可失败性所在**）：相位环断裂时**有限步内返回错误**，不挂死、不 panic。
+    ///
+    /// 原版 `ChangeTrafficLightsState:104-116` 的 `while` **无环长度守卫**，三种断裂形态的
+    /// 原版后果各不相同（本票实测推导，逐一对应下面的构型）：
+    ///
+    /// | 构型 | 原版后果 | 本实现靠哪一层拦住 |
+    /// |---|---|---|
+    /// | `next` 指向不存在的相位 | `phaseHashMap.get` 得 `null` ⇒ 下一轮 NPE | `walk_phase_ring` 的 `?`（查表即返回 `None`） |
+    /// | 自环 `1→1` | `cycleTime` 累加一次后回到起点，**恰好**能退出 | 环闭合后 `phase_time.len() != phases.len()` 检查 |
+    /// | 环不闭合但点仍在表内（如 `1→2→2→…`） | **真死循环**（`cur` 永不等于起点） | `steps > phases.len()` 上限 |
+    ///
+    /// 第三行才是「删掉守卫必然挂死」的那一构型，故单列 [`Self::apply_duration_hangs_without_step_guard`]。
+    ///
+    /// 用户裁决 D2（`CONSENSUS.md` §5.5 / §12）明确**不复刻挂死**。
+    ///
+    /// 注意：`build_one` 建表期已对断裂构型降级为空相位，故攻击面要**绕过建表期校验**：
+    /// 先建**合法**环，再把 `next` 改坏（模拟运行期数据被改）。
+    #[test]
+    fn apply_duration_does_not_hang_on_broken_chain() {
+        // 构型 A：合法建表后把相位 2 的 next 改成不存在的 99 ⇒ 环走不回起点
+        let mut table = IntersectionTable::build(&real_network());
+        {
+            let inter = table.intersection(1).expect("交叉口");
+            assert!(inter.phases.contains_key(&2), "前置：合法环");
+        }
+        table.break_phase_chain_for_test(1, 2, 99);
+        assert_eq!(
+            table.apply_duration(1, 1, 30),
+            Err(DurationError::BrokenChain { phase_id: 1 }),
+            "next 指向不存在的相位 ⇒ 必须回 BrokenChain（不得挂死）"
+        );
+
+        // 构型 B：自环 1→1
+        let mut table2 = IntersectionTable::build(&real_network());
+        table2.break_phase_chain_for_test(1, 1, 1);
+        assert_eq!(
+            table2.apply_duration(1, 1, 30),
+            Err(DurationError::BrokenChain { phase_id: 1 }),
+            "自环 ⇒ 必须回 BrokenChain"
+        );
+
+        // 构型 C：环只覆盖部分相位（2 的 next 指回 2 自己，相位 1 被绕开）
+        let mut table3 = IntersectionTable::build(&real_network());
+        table3.break_phase_chain_for_test(1, 2, 2);
+        assert_eq!(
+            table3.apply_duration(1, 1, 30),
+            Err(DurationError::BrokenChain { phase_id: 1 }),
+            "环只覆盖部分相位 ⇒ 同样视为断链"
+        );
+    }
+
+    /// **D2 的真死循环构型**：`1→2→2→2…`（`cur` 永不回到起点）—— 唯一「删掉 `steps` 上限
+    /// 就会无限转」的形态，故单独成测试，使该守卫有**专属**的可失败断言。
+    ///
+    /// 与其他三种断裂形态的区别（见 [`Self::apply_duration_does_not_hang_on_broken_chain`]）：
+    /// - `next` 指向表外 ⇒ 查表 `?` 就返回 `None`，**不需要**步数守卫；
+    /// - 自环 `1→1` ⇒ 立即 `break`，靠 `len` 检查兜住，**也不需要**步数守卫；
+    /// - 本构型的每一步 `phases.get` 都成功、`cur` 也永不等于 `first` ⇒ **只有**步数上限能停住它。
+    ///
+    /// 若删掉 `steps > self.phases.len()` 守卫，本条会**无限循环直至测试超时**（证据文件
+    /// 记录该突变：在隔离子进程里跑并带硬超时，避免主工作树卡死）。
+    #[test]
+    fn apply_duration_hangs_without_step_guard() {
+        let mut table = IntersectionTable::build(&real_network());
+        // 相位 2 指回自己：first=1 → 2 → 2 → 2 → …，永远回不到 1
+        table.break_phase_chain_for_test(1, 2, 2);
+        assert_eq!(
+            table.apply_duration(1, 1, 30),
+            Err(DurationError::BrokenChain { phase_id: 1 }),
+            "1→2→2→… 必须被步数上限拦下（删该守卫则会无限循环）"
+        );
+    }
+
+    /// 环断裂时**必须回滚已写入的时长**：命令报了错，状态就不能留下半改痕迹。
+    ///
+    /// 这条防的是「先 `setDuration` 再走环、走失败就直接 return」的实现 ——
+    /// 那样命令回 `Err` 但 `phases[pid].duration` 已被改，读面会看到一次「未报错却变了」。
+    #[test]
+    fn apply_duration_rolls_back_duration_when_chain_broken() {
+        let mut table = IntersectionTable::build(&real_network());
+        table.break_phase_chain_for_test(1, 2, 99);
+        let before_dur = table.intersection(1).expect("交叉口").phases[&1].duration;
+        let before_pt = table.intersection(1).expect("交叉口").phase_time.clone();
+        let before_cyc = table.intersection(1).expect("交叉口").cycle_time;
+
+        assert!(table.apply_duration(1, 1, 30).is_err());
+        let inter = table.intersection(1).expect("交叉口");
+        assert_eq!(inter.phases[&1].duration, before_dur, "被拒后时长必须回滚");
+        assert_eq!(inter.phase_time, before_pt, "phase_time 不得被改");
+        assert_eq!(inter.cycle_time, before_cyc, "cycle_time 不得被改");
+    }
+
+    /// 验收 6（内核侧）：改 duration 后 `now_light` **逐元素相同**（灯色不刷新）。
+    ///
+    /// 原版 `setPhaseDuration:96-121` 全程无 `connectionSignalChange` ⇒ 与 `setPhaseState`
+    /// 同样「延迟到下一次 `phaseChange`」。
+    ///
+    /// ## 构型必须让「刷」与「不刷」**必然分叉**（本票突变抽查抓出的伪测试修正）
+    ///
+    /// 朴素写法（「改 duration 后比 `now_light` 前后是否相同」）**零灵敏度**：
+    /// 合法构型下 `now_light` 恒等于 `phase_light[now_phase]`，「重刷一次同样的映射」
+    /// 结果不变 ⇒ 把实现改成顺手刷 `now_light` 仍然全绿（实测确认，见证据文件 M4 第一次跑）。
+    ///
+    /// 要造出分叉必须先**人为打破**该不变量：用 `apply_state` 改写**当前生效相位**的灯串
+    /// —— 它按设计**不**刷 `now_light` ⇒ 此刻 `phase_light[now_phase]`（新）与
+    /// `now_light`（旧）**不同**。此时再调 `apply_duration`：
+    /// - 正确实现（不刷）⇒ `now_light` 仍是旧的全绿；
+    /// - 突变实现（顺手刷）⇒ `now_light` 变成新映射的全红，**本断言即红**。
+    #[test]
+    fn apply_duration_keeps_lights() {
+        let mut table = IntersectionTable::build(&real_network());
+        // 先制造分叉：改当前相位（1）的灯串为 RRR，apply_state 不刷 now_light
+        assert_eq!(table.apply_state(1, 1, "RRR"), Ok(()));
+        {
+            let inter = table.intersection(1).expect("交叉口");
+            assert!(inter.now_light.values().all(|l| *l == Light::Green),
+                    "前置：now_light 仍是旧的全绿（apply_state 不刷）");
+            assert!(inter.phase_light[&1].values().all(|l| *l == Light::Red),
+                    "前置：phase_light[1] 已是新的全红 —— 两者此刻**不同**，分叉已建立");
+        }
+        let before = table.intersection(1).expect("交叉口").now_light.clone();
+        assert_eq!(before.len(), 3, "前置：三个灯位都有映射");
+
+        assert_eq!(table.apply_duration(1, 1, 30), Ok(()));
+        let after = table.intersection(1).expect("交叉口").now_light.clone();
+        assert_eq!(
+            after, before,
+            "now_light 必须逐元素不变。**顺手刷 now_light 的实现会在此红**\
+             （它会把 now_light 换成 phase_light[1] 的全红）"
+        );
+        // 直接锁住「仍是绿」，不只看相等
+        assert!(after.values().all(|l| *l == Light::Green), "灯色仍是旧的全绿");
+
+        // 反向断言：时长确实写进去了（否则上一条是「什么都没做」的恒真断言）
+        assert_eq!(table.intersection(1).expect("交叉口").phases[&1].duration, 30);
+        assert_eq!(table.intersection(1).expect("交叉口").cycle_time, 50);
+
+        // 下一次 phaseChange 才让新灯生效（与 apply_state 的延迟纪律一致）
+        table.phase_change();
+        assert_eq!(table.intersection(1).expect("交叉口").now_phase, 1, "仍相位 1（未到翻转点）");
+        assert!(table.intersection(1).expect("交叉口").now_light.values().all(|l| *l == Light::Red),
+                "tick 之后新串才生效");
+    }
+
+    /// 验收 7（内核，安全红线）：`duration = i32::MAX` **不得**让 `phase_time` 累加溢出 panic。
+    ///
+    /// 源码 `:108-112` 是 `cycleTime += duration`（Java `int` 溢出静默回绕）。
+    /// 本实现用 `saturating_add`（**本实现自定，非源码事实**）：回绕会产生负的 `cycle_time`
+    /// （时钟区间失效），饱和更安全且可判定。断言只锁「不 panic + 时钟仍在合法区间」，
+    /// 不锁具体饱和值（那是实现细节，且不同展宽策略都能满足安全要求）。
+    #[test]
+    fn apply_duration_huge_duration_does_not_overflow() {
+        let mut table = IntersectionTable::build(&real_network());
+        assert_eq!(table.apply_duration(1, 1, i32::MAX), Ok(()));
+        let inter = table.intersection(1).expect("交叉口");
+        assert_eq!(inter.phases[&1].duration, i32::MAX, "时长照写");
+        assert!(inter.cycle_time > 0, "cycle_time 不得溢出成负数，实得 {}", inter.cycle_time);
+        assert!(inter.phase_time[&1] > 0, "phase_time[1] 不得溢出成负数");
+        assert!(
+            inter.now_cycle_time >= 1 && inter.now_cycle_time <= inter.cycle_time,
+            "时钟必须留在合法区间 [1, cycle_time]，实得 {}（cycle_time {}）",
+            inter.now_cycle_time, inter.cycle_time
+        );
+        // 再跑若干拍不得 panic、不得越界
+        for _ in 0..50 {
+            table.phase_change();
+        }
+        let inter = table.intersection(1).expect("交叉口");
+        assert!(inter.phases.contains_key(&inter.now_phase), "相位恒在表内");
+    }
+
+    /// 验收 1（内核侧）：改写某相位时长后**从起点沿 `next` 重走整环**，重建
+    /// `phase_time`（累计末时刻）与 `cycle_time`，且**只动被改相位的 `duration`**。
+    ///
+    /// 来源 `ChangeTrafficLightsState.setPhaseDuration:96-118`。
+    /// 期望值全部手算（不重算实现表达式）：节点 1 两相位各 20 s ⇒ 起点 `phase_time={1:20, 2:40}`、
+    /// `cycle_time=40`；把相位 1 改成 30 ⇒ `{1:30, 2:50}`、`cycle_time=50`；
+    /// `phases[2].duration` 必须**仍是 20**（原版只 `phase.setDuration` 一个）。
+    #[test]
+    fn apply_duration_rebuilds_phase_time_and_cycle() {
+        let mut table = IntersectionTable::build(&real_network());
+        {
+            let inter = table.intersection(1).expect("交叉口");
+            assert_eq!(inter.cycle_time, 40, "前置：20 + 20");
+            assert_eq!(inter.phase_time.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+                       vec![(1, 20), (2, 40)], "前置");
+            assert_eq!(inter.phases[&2].duration, 20, "前置：相位 2 时长");
+        }
+
+        assert_eq!(table.apply_duration(1, 1, 30), Ok(()), "duration=30 > 0");
+
+        let inter = table.intersection(1).expect("交叉口");
+        assert_eq!(inter.phases[&1].duration, 30, "被改相位时长写入");
+        assert_eq!(
+            inter.phase_time.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+            vec![(1, 30), (2, 50)],
+            "重走整环后的累计末时刻：30，再 +20 = 50"
+        );
+        assert_eq!(inter.cycle_time, 50, "环总时长 = 30 + 20");
+        assert_eq!(inter.phases[&2].duration, 20, "**未改**的相位时长必须不变");
     }
 
     /// 验收 1（内核侧）：`apply_phase` 把 `now_cycle_time` 写成**该相位的精确起点值**
