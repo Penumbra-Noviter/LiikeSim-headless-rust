@@ -25,6 +25,8 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
     match func {
         "getTrafficLightIdList" => Some(get_traffic_light_id_list(sim)),
         "getSingleTrafficLightInfo" => Some(get_single_traffic_light_info(params, sim)),
+        "getMultipleTrafficLightsInfo" => Some(get_multiple_traffic_lights_info(params, sim)),
+        "getAllTrafficLightsInfo" => Some(get_all_traffic_lights_info(params, sim)),
         _ => None,
     }
 }
@@ -385,6 +387,255 @@ mod tests {
             "1.0 应等价于 1"
         );
     }
+    // ============ T-206：getMultipleTrafficLightsInfo + getAllTrafficLightsInfo ============
+    //
+    // 期望值逐字取自在线实测 `.scratch/m2-signals/evidence/probe-signals.json`
+    //（multi.12 / multi.1_99 / all / err.multi_str / err.multi_nonnum / err.all_noattrs）。
+
+    /// 验收 1：两个 id ⇒ 顶层键是**字符串化整数**，每个值恰好只含请求的 2 键。
+    ///
+    /// 断言用「键集合 + 逐键核对」而不是比整串字节：原版 Gson 的 HashMap 键序不可依赖
+    ///（共识 §3.1 末），比字节会把「键序」这条本不该锁的性质冻进测试。
+    #[test]
+    fn multiple_info_two_ids_matches_original() {
+        let mut s = sim_with(signal_net());
+        let resp = dispatch("getMultipleTrafficLightsInfo",
+                            &json!({"trafficLightIdList": [1, 2],
+                                    "attributes": ["currentPhaseId", "phases"]}), &mut s)
+            .expect("必须认领");
+        let v: Value = serde_json::from_str(&resp).expect("合法 JSON");
+        let obj = v.as_object().expect("顶层是对象");
+        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["1", "2"], "顶层键是字符串化的整数 id");
+
+        for id in ["1", "2"] {
+            let inner = obj[id].as_object().expect("值是对象");
+            let mut sub: Vec<&str> = inner.keys().map(|k| k.as_str()).collect();
+            sub.sort_unstable();
+            assert_eq!(sub, vec!["currentPhaseId", "phases"], "id={id} 只含请求的 2 键");
+            assert_eq!(inner["currentPhaseId"], json!(1));
+            let phases = inner["phases"].as_object().expect("phases 是对象");
+            assert_eq!(phases.len(), 2);
+            assert_eq!(phases["1"]["phaseState"], json!("GGG"));
+            assert_eq!(phases["1"]["phaseDuration"], json!(20));
+            assert_eq!(phases["2"]["nextPhaseNo"], json!(1));
+        }
+    }
+
+    /// 验收 2（**本票最容易写成「整条失败」的一处**）：不存在的 id **静默跳过**，
+    /// 只返回存在的那几个，不报错、不含错误串。
+    #[test]
+    fn multiple_info_skips_missing_ids() {
+        let mut s = sim_with(signal_net());
+        let resp = dispatch("getMultipleTrafficLightsInfo",
+                            &json!({"trafficLightIdList": [1, 99],
+                                    "attributes": ["currentPhaseId"]}), &mut s)
+            .expect("必须认领");
+        assert_eq!(resp, r#"{"1":{"currentPhaseId":1}}"#,
+                   "probe: multi.1_99 —— 99 静默丢弃，响应逐字");
+        assert!(!resp.contains("不存在"), "不得把缺失 id 报成错误：{resp}");
+
+        let resp = dispatch("getMultipleTrafficLightsInfo",
+                            &json!({"trafficLightIdList": [98, 99],
+                                    "attributes": ["currentPhaseId"]}), &mut s)
+            .expect("必须认领");
+        assert_eq!(resp, "{}", "全都不存在 ⇒ 空对象（不是错误串）");
+    }
+
+    /// 验收 3：`trafficLightIdList` 不是列表 / 含非数字元素 ⇒ 逐字错误串（含冒号）。
+    #[test]
+    fn multiple_info_rejects_non_list_and_non_numeric() {
+        let mut s = sim_with(signal_net());
+        for bad in [json!("x"), json!(1), json!(null), json!({})] {
+            assert_eq!(
+                dispatch("getMultipleTrafficLightsInfo",
+                         &json!({"trafficLightIdList": bad, "attributes": ["currentPhaseId"]}), &mut s),
+                Some("获取信号灯信息失败：trafficLightIdList不是列表类型".to_string()),
+                "bad={bad}（probe: err.multi_str）"
+            );
+        }
+        for bad in [json!("a"), json!(null), json!(true), json!([]), json!({}), json!(1.5),
+                    json!(4294967299i64)] {
+            assert_eq!(
+                dispatch("getMultipleTrafficLightsInfo",
+                         &json!({"trafficLightIdList": [bad], "attributes": ["currentPhaseId"]}), &mut s),
+                Some("获取信号灯信息失败：trafficLightIdList中包含非数字类型".to_string()),
+                "bad={bad}（probe: err.multi_nonnum）"
+            );
+        }
+    }
+
+    /// 验收 4：id 合法但 `attributes` 坏 ⇒ **整条命令失败**，不返回部分结果。
+    #[test]
+    fn multiple_info_attr_error_fails_whole_command() {
+        let mut s = sim_with(signal_net());
+        let resp = dispatch("getMultipleTrafficLightsInfo",
+                            &json!({"trafficLightIdList": [1, 2], "attributes": ["foo"]}), &mut s)
+            .expect("必须认领");
+        assert_eq!(resp, "获取信号灯信息失败：未知交叉口交通信号灯参数请求: foo",
+                   "整条失败，无部分结果");
+        assert!(!resp.contains("\"1\""), "不得含任何 id 结果：{resp}");
+
+        assert_eq!(
+            dispatch("getMultipleTrafficLightsInfo",
+                     &json!({"trafficLightIdList": [1], "attributes": "x"}), &mut s),
+            Some("获取信号灯信息失败：attributes不是列表类型".to_string())
+        );
+    }
+
+    /// 验收 5：`getAllTrafficLightsInfo` 的 `attributes` **缺失即报错** ——
+    /// 与车辆族「缺失视为全量」**相反**（probe: err.all_noattrs）。
+    #[test]
+    fn all_info_requires_attribute_list() {
+        let mut s = sim_with(signal_net());
+        for params in [json!({}), json!({"attributes": null}), json!({"attributes": "x"}),
+                       json!({"attributes": 3})] {
+            assert_eq!(
+                dispatch("getAllTrafficLightsInfo", &params, &mut s),
+                Some("获取信号灯信息失败：attributes不是列表类型".to_string()),
+                "params={params}"
+            );
+        }
+        assert_eq!(
+            dispatch("getAllTrafficLightsInfo", &json!({"attributes": ["foo"]}), &mut s),
+            Some("获取信号灯信息失败：未知交叉口交通信号灯参数请求: foo".to_string()),
+            "未知属性同样报错（不是忽略）"
+        );
+    }
+
+    /// 验收 6：全量命令返回**每个**交叉口，键集合 == `{"1","2"}`，每个值 3 键齐全。
+    #[test]
+    fn all_info_returns_every_intersection() {
+        let mut s = sim_with(signal_net());
+        let resp = dispatch("getAllTrafficLightsInfo",
+                            &json!({"attributes": ["currentPhaseId", "isCyclePoint", "phases"]}), &mut s)
+            .expect("必须认领");
+        let v: Value = serde_json::from_str(&resp).expect("合法 JSON");
+        let obj = v.as_object().expect("顶层是对象");
+        let mut keys: Vec<&str> = obj.keys().map(|k| k.as_str()).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["1", "2"], "键集 = 全部交叉口（probe: all）");
+        for id in ["1", "2"] {
+            let inner = obj[id].as_object().expect("值是对象");
+            let mut sub: Vec<&str> = inner.keys().map(|k| k.as_str()).collect();
+            sub.sort_unstable();
+            assert_eq!(sub, vec!["currentPhaseId", "isCyclePoint", "phases"]);
+            assert_eq!(inner["currentPhaseId"], json!(1), "id={id}");
+            assert_eq!(inner["isCyclePoint"], json!(0), "本路网恒 0：id={id}");
+            assert_eq!(inner["phases"].as_object().expect("phases").len(), 2);
+        }
+    }
+
+    /// 验收 7（安全，共识 §13.3）：空列表 ⇒ `{}`；坏形态归类为「非数字类型」；
+    /// 空路网 ⇒ `{}`；重复 id 只出现一次；空 attributes ⇒ 每个 id 一个空对象。
+    /// 全程不 panic、不越界索引。
+    #[test]
+    fn multi_and_all_survive_hostile_input() {
+        let mut s = sim_with(signal_net());
+        assert_eq!(
+            dispatch("getMultipleTrafficLightsInfo",
+                     &json!({"trafficLightIdList": [], "attributes": ["currentPhaseId"]}), &mut s),
+            Some("{}".to_string()),
+            "空列表应回空对象"
+        );
+        let mut empty = sim_with(Network::default());
+        assert_eq!(
+            dispatch("getMultipleTrafficLightsInfo",
+                     &json!({"trafficLightIdList": [1], "attributes": ["currentPhaseId"]}), &mut empty),
+            Some("{}".to_string())
+        );
+        assert_eq!(
+            dispatch("getAllTrafficLightsInfo", &json!({"attributes": ["phases"]}), &mut empty),
+            Some("{}".to_string()),
+            "空路网全量应回空对象"
+        );
+        let resp = dispatch("getMultipleTrafficLightsInfo",
+                            &json!({"trafficLightIdList": [1, 1, 1],
+                                    "attributes": ["currentPhaseId"]}), &mut s)
+            .expect("必须认领");
+        assert_eq!(resp, r#"{"1":{"currentPhaseId":1}}"#, "重复 id 只出现一次");
+        assert_eq!(
+            dispatch("getAllTrafficLightsInfo", &json!({"attributes": []}), &mut s),
+            Some(r#"{"1":{},"2":{}}"#.to_string()),
+            "空 attributes 不是「全量」（与车辆族 Legacy 口径相反）"
+        );
+    }
+}
+
+/// `getMultipleTrafficLightsInfo`：一次查多个交叉口，`{id: {attrs}}`。
+///
+/// 三条反直觉语义（全部实测，`probe-signals.json`）：
+/// 1. **不存在的 id 静默跳过**（部分成功）：请求 `[1,99]` 得 `{"1":{…}}`，不报错。
+///    原版只往 stdout 打一行 `交叉口[…]不存在`；我们**不打 stdout**（避免污染服务日志），
+///    行为面等价（共识 §3.1 #3）。
+/// 2. `trafficLightIdList` 必须**是列表且元素全为数字**：
+///    `trafficLightIdList不是列表类型` / `trafficLightIdList中包含非数字类型`。
+/// 3. `attributes` 类错误由装配处抛出并**冒泡 ⇒ 整条命令失败**（不做「每个 id 各自成败」）。
+///
+/// 重复 id：后写覆盖（同 id 只出现一次），无实测，按「map 语义」实现。
+fn get_multiple_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
+    let ids = match int_list(params, "trafficLightIdList", "trafficLightIdList") {
+        Ok(v) => v,
+        Err(e) => return format!("获取信号灯信息失败：{e}"),
+    };
+    let names = match light_attr_names(params) {
+        Ok(n) => n,
+        Err(e) => return format!("获取信号灯信息失败：{e}"),
+    };
+    let mut out = Map::new();
+    for id in ids {
+        let Some(inter) = sim.signals.intersection(id) else {
+            continue; // 部分成功：静默跳过
+        };
+        if inter.phases.is_empty() {
+            continue;
+        }
+        out.insert(id.to_string(), Value::Object(light_attrs(inter, &names)));
+    }
+    serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// `getAllTrafficLightsInfo`：一次查全部交叉口，`{id: {attrs}}`。
+///
+/// **反直觉点（实测）**：`attributes` 缺失 = **报错**（`err.all_noattrs` ⇒
+/// `获取信号灯信息失败：attributes不是列表类型`），与车辆族 `getAllVehiclesInfo`
+/// 的「缺失视为全量」**相反**。
+///
+/// 遍历全部 id，**无「不存在」分支**（id 全部来自表内键集，天然不存在缺席问题）。
+/// 空表 ⇒ `{}`（未实测，按 map 语义）。
+fn get_all_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
+    let names = match light_attr_names(params) {
+        Ok(n) => n,
+        Err(e) => return format!("获取信号灯信息失败：{e}"),
+    };
+    let mut out = Map::new();
+    for (id, inter) in sim.signals.intersections() {
+        if inter.phases.is_empty() {
+            continue;
+        }
+        out.insert(id.to_string(), Value::Object(light_attrs(inter, &names)));
+    }
+    serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// 整数列表参数；`display` 是错误串里用的名字（原版变量名即 `trafficLightIdList`）。
+///
+/// 元素必须能转整数：`1` / `1.0` 都行；`"a"` / `null` / `true` / `[]` / `{}` /
+/// 超 `i32` 范围 ⇒ 一律 `{display}中包含非数字类型`（**越界不静默截断**）。
+fn int_list(params: &Value, key: &str, display: &str) -> Result<Vec<i32>, String> {
+    let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
+        return Err(format!("{display}不是列表类型"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let f = item.as_i64().map(|i| i as f64).or_else(|| item.as_f64());
+        match f.filter(|x| x.is_finite() && x.fract() == 0.0 && x.abs() <= i32::MAX as f64) {
+            Some(x) => out.push(x as i32),
+            None => return Err(format!("{display}中包含非数字类型")),
+        }
+    }
+    Ok(out)
 }
 
 /// 交叉口属性白名单：**只有 3 个**（`TrafficLightsValueRetrieval:95-118` 的 switch case 全集）。
@@ -523,3 +774,4 @@ fn get_traffic_light_id_list(sim: &Simulator) -> String {
     let ids: Vec<String> = sim.signals.intersections().keys().map(|id| id.to_string()).collect();
     format!("[{}]", ids.join(", "))
 }
+
