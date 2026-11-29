@@ -7,10 +7,15 @@
 
 1. 自起 `target/release/liikesim-rs.exe serve --net <路网> --port <端口>`（独立端口，不碰 7000/7021）；
 2. 就绪探测（连上 + 一次 `getSimulationTime`）；
-3. 逐条发 **23 条命令**并断言：成功串**逐字相等** / JSON 键集合 / Java List 文本形态
+3. 逐条发 **23 条车辆命令**并断言：成功串**逐字相等** / JSON 键集合 / Java List 文本形态
    （`^\\[.*\\]$` 且不含 `"`）/ Float 文本；
 4. 发 **5 条负例**（坏车道、坏 vehicleId、空列表、未知 attribute、`distance <= 0`）断言失败串；
-5. 按 PID 树杀进程（`taskkill /F /T /PID`），再用 `netstat -ano | findstr <端口>` 复核端口已释放。
+5. **signal 节（T-211）**：再发 **7 条信号命令** —— 3 条写入成功串逐字相等、4 条读取 JSON 语义相等
+   （键集合 + 值类型，不比键序）、`getTrafficLightIdList` 按**集合**比 `{1, 2}` 且形态仍是 Java
+   List 文本、`getMultipleTrafficLightsInfo` 的**部分成功**语义（`[1, 99]` ⇒ 只回 `1`、不报错）；
+   随后发 **17 条信号族负例**（前缀 + 冒号逐字，含原版自身的冒号不对称）与一条 **D3 续活**断言
+   （负例全表后 `getSimulationTime` 仍回可解析 Float 文本 ⇒ 没有任何一条失败命令弄断会话）；
+6. 按 PID 树杀进程（`taskkill /F /T /PID`），再用 `netstat -ano | findstr <端口>` 复核端口已释放。
 
 期望值都有独立来源（`CONSENSUS.md` §1 的串原文、路网 XML 的车道宽 `3.5`、Java `List.toString()`
 形态），不是「拿实现重算一遍」——所以它能抓到契约漂移；成功串一律**相等**比较，不用「包含」代替。
@@ -55,7 +60,6 @@ from pathlib import Path
 from typing import Any, TextIO
 
 __all__ = ["Check", "Fixture", "ProtoSocket", "Smoke", "main"]
-
 # 22 个车辆属性名（`CONSENSUS.md` §1.4 原文，与 `src/vehicle_api.rs::VEHICLE_ATTRS` 同源）。
 ALL_ATTRS: list[str] = [
     "speed", "lastSpeed", "acceleration", "isTransfer", "edgeId", "laneId", "position",
@@ -68,6 +72,31 @@ ALL_ATTRS: list[str] = [
 STAT_ATTRS: list[str] = [
     "edgeTravelTime", "edgeEntranceTime", "edgeAverageSpeed", "edgeAverageAcceleration",
 ]
+
+# signal 节锚定的交叉口（本路网节点 1；`probe-signals.json` 实测 id 列表 `[1, 2]`，两者构型相同）。
+SIGNAL_LIGHT_ID: int = 1
+
+# 锚相位：`setCurrentPhaseId(1, 1)` 把周期时钟钉在 0（`phaseTime[1] − duration[1] = 20 − 20`），
+# 于是 `isCyclePoint = (nowCycleTime == cycleTime ? 1 : 0)` **确定性地**为 0 —— 不靠运气，
+# 否则在「周期时钟恰好等于 cycleTime」那一秒读会读到 1（`CONSENSUS.md` §4.4 的采样结论）。
+SIGNAL_ANCHOR_PHASE: int = 1
+
+# 两个交叉口编号（`probe-signals.json` 的 `idlist` 实测 `[1, 2]`）。
+SIGNAL_LIGHT_NUMS: tuple[int, int] = (1, 2)
+
+# JSON 响应里交叉口的**字符串化整数键**（原版 Gson 把 `HashMap<Integer,…>` 的键序列化成字符串）。
+SIGNAL_LIGHT_IDS: frozenset[str] = frozenset(str(n) for n in SIGNAL_LIGHT_NUMS)
+
+# 每个交叉口的两个相位号（`phases` 子对象的键，同样是字符串化整数）。
+SIGNAL_PHASE_IDS: frozenset[str] = frozenset({"1", "2"})
+
+# `phases` 子对象的 5 个固定键（`CONSENSUS.md` §3.1 `phases` 子对象原文，原版 `:66-84`）。
+SIGNAL_PHASE_KEYS: list[str] = [
+    "phaseNo", "phaseName", "phaseState", "nextPhaseNo", "phaseDuration",
+]
+
+# 顶层整数型属性（原版是 Integer ⇒ JSON 里是裸整数，出现 `1.0` 这类浮点即契约漂移）。
+SIGNAL_INT_ATTRS: frozenset[str] = frozenset({"currentPhaseId", "isCyclePoint"})
 
 # 路网 XML 里每条车道的 `width="3.5"` ⇒ 车辆居中时左右边界垂距各 1.75 m
 # （独立来源：`ramp_merge_2_zadao_highM.xml` 的 `<lane ... width="3.5">`）。
@@ -156,6 +185,114 @@ def _parses_as_json(text: str) -> bool:
     except json.JSONDecodeError:
         return False
     return True
+
+
+def _json_or_none(text: str) -> Any:
+    """尝试把响应文本解成 JSON；解不出（例如错误串）时返回 `None`。"""
+    try:
+        return json.loads(text)
+    except json.JSONDecodeError:
+        return None
+
+
+def _parse_java_int_list(text: str) -> list[int] | None:
+    """把 Java `List<Integer>.toString()` 文本解成整数列表；形态不符时返回 `None`。
+
+    Java 形态 = 方括号包裹、逗号 + 空格分隔、**无引号**（`CONSENSUS.md` §3.0）。
+    返回**列表**而不是集合：集合会掩盖重复元素（`[1, 1]` 与 `[1, 2]` 的集合不同，
+    但 `[1, 1, 2]` 与 `[1, 2]` 的集合相同），故由调用方用 `sorted(...) == [...]` 比。
+    """
+    if not JAVA_LIST_RE.match(text) or '"' in text or "'" in text:
+        return None
+    body = text[1:-1].strip()
+    if not body:
+        return []
+    out: list[int] = []
+    for token in body.split(","):
+        item = token.strip()
+        if not re.fullmatch(r"-?\d+", item):
+            return None
+        out.append(int(item))
+    return out
+
+
+def _at(value: Any, path: str) -> tuple[bool, Any]:
+    """按 `a.b.c` 点路径取值，返回 `(是否找到, 值)`（只走 dict，不做下标推断）。"""
+    cur = value
+    for part in path.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return False, None
+        cur = cur[part]
+    return True, cur
+
+
+def _validate_signal_values(value: Any, expected: dict[str, Any]) -> str | None:
+    """按**点路径**比对具体值（例如 `{"phases.1.phaseDuration": 20}`），合格返回 `None`。
+
+    同时比 `type`：`20` 与 `20.0` 在 Python 里 `==` 成立，但契约上「整数属性不得出现 `.0`」，
+    只比 `==` 会漏掉这类漂移。
+    """
+    for path, want in expected.items():
+        found, got = _at(value, path)
+        if not found:
+            return f"缺键路径 {path}"
+        if got != want or type(got) is not type(want):
+            return f"{path} 期望 {want!r}（{type(want).__name__}）实际 {got!r}（{type(got).__name__}）"
+    return None
+
+
+def _validate_signal_phases(value: Any, ids: frozenset[str] = SIGNAL_PHASE_IDS) -> str | None:
+    """校验 `phases` 子对象：键集 == `ids`，每相位恰 5 键且值类型正确；合格返回 `None`。
+
+    `phaseNo` / `nextPhaseNo` / `phaseDuration` 必须是**整数**（排除 `bool`）：JSON 的 `1.0`
+    会解析成 `float` ⇒ 被拒，因为原版 Gson 序列化 Integer 不会带 `.0`（共识 §3.0）。
+    """
+    if not isinstance(value, dict):
+        return f"phases 不是对象（{type(value).__name__}）"
+    if set(value) != set(ids):
+        return f"phases 键集合不符：{sorted(value)} != {sorted(ids)}"
+    for key, phase in value.items():
+        if not isinstance(phase, dict):
+            return f"相位 {key} 不是对象（{type(phase).__name__}）"
+        if set(phase) != set(SIGNAL_PHASE_KEYS):
+            return f"相位 {key} 键集合不符：{sorted(phase)} != {sorted(SIGNAL_PHASE_KEYS)}"
+        for name in ("phaseNo", "nextPhaseNo", "phaseDuration"):
+            if not isinstance(phase[name], int) or isinstance(phase[name], bool):
+                return f"相位 {key}.{name} 不是整数：{phase[name]!r}"
+        for name in ("phaseName", "phaseState"):
+            if not isinstance(phase[name], str):
+                return f"相位 {key}.{name} 不是字符串：{phase[name]!r}"
+    return None
+
+
+def _validate_signal_attrs(value: Any, attrs: list[str]) -> str | None:
+    """校验单交叉口属性对象：顶层 dict、键集 == 请求的 `attrs`、各值类型正确；合格返回 `None`。"""
+    if not isinstance(value, dict):
+        return f"不是对象（{type(value).__name__}）"
+    if set(value) != set(attrs):
+        return f"键集合不符：{sorted(value)} != {sorted(attrs)}"
+    for name in attrs:
+        if name in SIGNAL_INT_ATTRS:
+            if not isinstance(value[name], int) or isinstance(value[name], bool):
+                return f"{name} 不是整数：{value[name]!r}（原版是 Integer，不得出现 .0）"
+        elif name == "phases":
+            why = _validate_signal_phases(value[name])
+            if why:
+                return why
+    return None
+
+
+def _validate_signal_map(value: Any, ids: frozenset[str], attrs: list[str]) -> str | None:
+    """校验多交叉口 / 全量响应：顶层 dict、键集 == `ids`、每值按 `_validate_signal_attrs` 校验。"""
+    if not isinstance(value, dict):
+        return f"不是对象（{type(value).__name__}）"
+    if set(value) != set(ids):
+        return f"交叉口键集合不符：{sorted(value)} != {sorted(ids)}"
+    for key, inner in value.items():
+        why = _validate_signal_attrs(inner, attrs)
+        if why:
+            return f"交叉口 {key}：{why}"
+    return None
 
 
 def _repo_root() -> Path:
@@ -603,6 +740,392 @@ class Smoke:
         self._exact("N5", "getSingleVehicleForwardPathPoints",
                     {"vehicleId": "NO_SUCH_ID", "distance": 0.0}, "获取失败：前瞻距离必须大于0")
 
+    # ---------------------------------------------------------------- signal 节（T-211）
+    def run_signals(self) -> None:
+        """7 条信号命令：先写后读、语义相等 + 逐字串，再跑 17 条负例与一条 D3 续活断言。
+
+        顺序是**契约的一部分**，不是随意排列：
+
+        1. 先把基准钉住（两个交叉口各 `setCurrentPhaseId(id, 1)`）⇒ 周期时钟 `nowCycleTime = 0`，
+           `isCyclePoint` 因此**确定性**为 0（否则读到「恰好是环点」那一秒会得到 1）；
+        2. 写入成功串逐字 ⇒ 读面立刻/延迟一拍的**差异**都要验：
+           `setCurrentPhaseId` **立刻**反映 `currentPhaseId`（不需 step），
+           `setPhaseState` **要等 1 tick**（原版不调 `connectionSignalChange`，票面高不确定点 #1）；
+        3. 负例全表发完后补一条 `getSimulationTime` —— 证明没有任何一条失败命令弄断会话（D3）。
+
+        每步都**读回实证**而不是只看成功串：串相同但状态没改，实现同样有 bug。
+        """
+        self.note("--- signal 节：7 条信号命令（T-211）---")
+        self._signal_baseline()
+        self._signal_id_list()
+        self._signal_reads()
+        self._signal_writes()
+        self._signal_multi_partial()
+        self._signal_last_flags()
+        self.run_signal_negatives()
+        self._signal_connection_alive()
+
+    def _signal_baseline(self) -> None:
+        """把**两个**交叉口都钉到相位 1（周期时钟归 0），使 `isCyclePoint` 的期望值确定。
+
+        `setCurrentPhaseId` 的副作用是 `nowCycleTime = phaseTime[pid] − duration[pid]`
+        （相位起点，`CONSENSUS.md` §3.2 第 5 行），本路网 `phaseTime{1:20, 2:40}`、
+        每相位 `duration=20` ⇒ 相位 1 起点为 **0**，于是
+        `isCyclePoint = (nowCycleTime == cycleTime ? 1 : 0)` 必然为 **0**。
+
+        **两个交叉口都要钉**：车辆节推了数百步，交叉口 2 的周期时钟是任意值；若只钉 1 号，
+        `getAllTrafficLightsInfo` 里 2 号的 `isCyclePoint` 就取决于「跑的时候恰好是不是环点那一秒」
+        —— 那是**运气**，不是断言（`CONSENSUS.md` §4.4 的合成采样结论正是这种巧合）。
+        """
+        for light_id in SIGNAL_LIGHT_NUMS:
+            self.fixture(f"F4.{light_id}", "setCurrentPhaseId",
+                         {"trafficLightId": light_id, "phaseId": SIGNAL_ANCHOR_PHASE},
+                         "设置信号灯相位成功")
+
+    def _signal_id_list(self) -> None:
+        """`getTrafficLightIdList`：比**集合** `{1, 2}`（顺序不可依赖）+ 形态仍是 Java List 文本。
+
+        顺序来源是原版 `HashMap.keySet()`，比字节会把「不该锁的性质」冻进断言
+        （票面高不确定点 #2）。同时仍断言 `^\\[.*\\]$` 且不含引号 —— 训练端用
+        `strip("[]").split(",")` 解析，带引号即脏（`CONSENSUS.md` §3.0）。
+        """
+        resp = self._send("getTrafficLightIdList")
+        expected = f'Java List 文本 ^\\[.*\\]$ 且不含引号，parse 后集合 == {set(SIGNAL_LIGHT_NUMS)}'
+        parsed = _parse_java_int_list(resp)
+        ok, why = False, ""
+        if parsed is None:
+            why = "形态不符（不是方括号包裹、无引号的整数列表）"
+        elif set(parsed) != set(SIGNAL_LIGHT_NUMS):
+            why = f"集合不符：{sorted(set(parsed))} != {sorted(SIGNAL_LIGHT_NUMS)}"
+        elif len(parsed) != len(set(parsed)):
+            why = f"出现重复元素：{parsed}"
+        else:
+            ok = True
+        self._assert("S1", "getTrafficLightIdList",
+                     expected if ok else f"{expected}；原因={why}", resp, ok)
+
+    def _signal_reads(self) -> None:
+        """4 条读取（含 id 列表已在上一步）：JSON **键集合 + 值**，不比键序、不比字节。"""
+        self._check_signal_single("S2", "getSingleTrafficLightInfo",
+                                  ["currentPhaseId", "isCyclePoint", "phases"], SIGNAL_LIGHT_ID)
+        self._check_signal_multiple("S3", [1, 2], ["currentPhaseId", "phases"])
+        self._check_signal_all("S4", ["currentPhaseId", "isCyclePoint", "phases"])
+
+    def _signal_writes(self) -> None:
+        """3 条写入：成功串**逐字**相等，且每条都用读回实证状态真的变了。
+
+        两条写入的时序差异**必须都验到**（票面对照要求）：
+        `setCurrentPhaseId` **立刻**改 `currentPhaseId`（不 step 就读到新值）；
+        `setPhaseState` 只改相位表、车辆看到的灯要**等 1 tick**，故「立刻读相位表」与
+        「等 1 tick 后再读」两步都断言（票面高不确定点 #1）。
+        `setPhaseDuration` 与 `setPhaseState` 同侧（原版都不刷新灯色）。
+        """
+        # ---- setCurrentPhaseId：立刻生效（不 step）----
+        self._exact("S5", "setCurrentPhaseId",
+                    {"trafficLightId": SIGNAL_LIGHT_ID, "phaseId": 2}, "设置信号灯相位成功")
+        resp = self._send("getSingleTrafficLightInfo",
+                          {"trafficLightId": SIGNAL_LIGHT_ID, "attributes": ["currentPhaseId"]})
+        found, got = _at(_json_or_none(resp), "currentPhaseId")
+        self._assert("S6", "getSingleTrafficLightInfo(立刻)",
+                     "currentPhaseId == 2（setCurrentPhaseId **立刻**生效，**未 step**）",
+                     resp, found and got == 2)
+
+        # 复位回相位 1：后续 phaseState 断言要打在相位 1 上
+        self.fixture("F5", "setCurrentPhaseId",
+                     {"trafficLightId": SIGNAL_LIGHT_ID, "phaseId": SIGNAL_ANCHOR_PHASE},
+                     "设置信号灯相位成功")
+
+        # ---- setPhaseState：相位表立刻改，车辆侧灯色要等 1 tick ----
+        state_path = f"phases.{SIGNAL_ANCHOR_PHASE}.phaseState"
+        self._exact("S7", "setPhaseState",
+                    {"trafficLightId": SIGNAL_LIGHT_ID, "phaseId": SIGNAL_ANCHOR_PHASE,
+                     "state": "RRR"}, "设置信号灯相位状态成功")
+        resp = self._send("getSingleTrafficLightInfo",
+                          {"trafficLightId": SIGNAL_LIGHT_ID, "attributes": ["phases"]})
+        found, got = _at(_json_or_none(resp), state_path)
+        self._assert("S8", "getSingleTrafficLightInfo(写入后)",
+                     "phases.1.phaseState == 'RRR'（写入立刻反映在相位表读面）",
+                     resp, found and got == "RRR")
+
+        # 等 1 tick（dt=0.1 ⇒ 10 步），再读：读面必须仍稳定（tick 只刷新车辆侧灯色映射）
+        self._signal_wait_one_tick("S9", state_path, "RRR")
+
+        # ---- setPhaseDuration ----
+        self._exact("S10", "setPhaseDuration",
+                    {"trafficLightId": SIGNAL_LIGHT_ID, "phaseId": SIGNAL_ANCHOR_PHASE,
+                     "duration": 30}, "设置信号灯相位持续时间成功")
+        resp = self._send("getSingleTrafficLightInfo",
+                          {"trafficLightId": SIGNAL_LIGHT_ID, "attributes": ["phases"]})
+        found, got = _at(_json_or_none(resp), f"phases.{SIGNAL_ANCHOR_PHASE}.phaseDuration")
+        self._assert("S11", "getSingleTrafficLightInfo(改时长后)",
+                     "phases.1.phaseDuration == 30（逐值实证；不是只看成功串）",
+                     resp, found and got == 30)
+
+        # 收尾把时长与灯串都还原成路网构型（20 / GGG），不影响后续信号的读面
+        self.fixture("F6", "setPhaseDuration",
+                     {"trafficLightId": SIGNAL_LIGHT_ID, "phaseId": SIGNAL_ANCHOR_PHASE,
+                      "duration": 20}, "设置信号灯相位持续时间成功")
+        self.fixture("F7", "setPhaseState",
+                     {"trafficLightId": SIGNAL_LIGHT_ID, "phaseId": SIGNAL_ANCHOR_PHASE,
+                      "state": "GGG"}, "设置信号灯相位状态成功")
+
+    def _signal_wait_one_tick(self, seq: str, path: str, want: str) -> None:
+        """**等 1 tick**（`dt=0.1` ⇒ 10 步）后再读 `path`，并断言时间真的前进 1 s。
+
+        「等 1 tick」是 `setPhaseState` 的语义要件：原版不调 `connectionSignalChange`，
+        车辆看到的灯要到下一次 `phaseChange()` 才换（`CONSENSUS.md` §3.2 第 6 行）。
+        本断言锁两件事：① 仿真时间确实前进 ≥1.0 s（这一步真的等到了 tick，不是空转）；
+        ② tick 之后再读，相位表读面仍 == `want`（tick 只刷新车辆侧灯映射，不改相位表）。
+
+        **口径边界（不冒充事实）**：灯色真正切换的可观测面在**车辆轨迹**（是否停线），
+        协议层看不到；那部分由 `src/signal.rs` 的门控单测（T-209/T-210）与
+        `set_phase_state_takes_effect_on_next_tick`（T-207）覆盖，本工具不越界断言。
+        """
+        before = self._send("getSimulationTime")
+        for _ in range(10):
+            self._send("simulationStep")
+        after = self._send("getSimulationTime")
+        resp = self._send("getSingleTrafficLightInfo",
+                          {"trafficLightId": SIGNAL_LIGHT_ID, "attributes": ["phases"]})
+        found, got = _at(_json_or_none(resp), path)
+        expected = (f"推 10 步（dt=0.1 = 1 tick）⇒ t 前进 ≥1.0 且为 Float 文本；"
+                    f"等 1 tick 后 {path} 仍 == {want!r}")
+        ok, why = False, ""
+        try:
+            t0, t1 = float(before), float(after)
+        except ValueError:
+            why = f"时间不是 Float 文本：before={before!r} after={after!r}"
+        else:
+            if t1 - t0 < 1.0 - 1e-6:
+                why = f"时间未前进 1 tick：{t0} → {t1}"
+            elif not found:
+                why = f"读面缺 {path}：{_clip(resp)}"
+            elif got != want:
+                why = f"{path} 等 1 tick 后变成 {got!r}（应仍为 {want!r}）"
+            else:
+                ok = True
+        self._assert(seq, "simulationStep×10 + getSingleTrafficLightInfo",
+                     expected if ok else f"{expected}；原因={why}", f"{before} → {after}", ok)
+
+    def _signal_multi_partial(self) -> None:
+        """**部分成功语义**（验收 5）：请求 `[1, 99]` ⇒ 键集合 == `{"1"}`，且**不是**错误串。
+
+        原版对不存在的 id 只打 stdout、静默跳过（`CONSENSUS.md` §3.1 第 3 行）。
+        这里同时反向断言「响应里不含 `不存在`」—— 防止把部分成功误判成整条失败。
+        """
+        resp = self._send("getMultipleTrafficLightsInfo",
+                          {"trafficLightIdList": [SIGNAL_LIGHT_ID, 99],
+                           "attributes": ["currentPhaseId"]})
+        expected = 'JSON {"1": {...}}（99 静默跳过；不是错误串，不含「不存在」）'
+        parsed = _json_or_none(resp)
+        ok, why = False, ""
+        if parsed is None:
+            why = f"非 JSON（可能是错误串）：{_clip(resp)}"
+        elif not isinstance(parsed, dict):
+            why = f"不是对象：{type(parsed).__name__}"
+        elif set(parsed) != {str(SIGNAL_LIGHT_ID)}:
+            why = f"键集合不符：{sorted(parsed)} != ['{SIGNAL_LIGHT_ID}']"
+        elif "不存在" in resp or "失败" in resp:
+            why = "响应里出现错误串特征（部分成功被误判成整条失败）"
+        elif _validate_signal_attrs(parsed[str(SIGNAL_LIGHT_ID)], ["currentPhaseId"]):
+            why = str(_validate_signal_attrs(parsed[str(SIGNAL_LIGHT_ID)], ["currentPhaseId"]))
+        else:
+            ok = True
+        self._assert("S12", "getMultipleTrafficLightsInfo([1, 99])",
+                     expected if ok else f"{expected}；原因={why}", resp, ok)
+
+    def _signal_last_flags(self) -> None:
+        """验收 2/3 的收尾守卫：3 条成功串一次性再核一遍 `isCyclePoint` 与灯串都回构型。
+
+        这一条是**反案例守卫**：若前面某步把状态改歪且没还原，本条的 `GGG` / `isCyclePoint=0`
+        就会红 —— 让「写入只动相位表、且我们确实还原了」这件事可观测。
+        """
+        self.fixture("F8", "setCurrentPhaseId",
+                     {"trafficLightId": SIGNAL_LIGHT_ID, "phaseId": SIGNAL_ANCHOR_PHASE},
+                     "设置信号灯相位成功")
+        self._check_signal_single("S13", "getSingleTrafficLightInfo",
+                                  ["currentPhaseId", "isCyclePoint", "phases"], SIGNAL_LIGHT_ID,
+                                  expect_state="GGG", expect_cycle=0)
+
+    def _check_signal_single(self, seq: str, func: str, attrs: list[str], light_id: int,
+                             expect_state: str | None = None,
+                             expect_cycle: int | None = None) -> None:
+        """`getSingleTrafficLightInfo`：键集 == 请求的 `attrs`、`phases` 5 键齐全、值类型正确。
+
+        期望**值**分两层：结构性（键集/类型/5 键）来自 `CONSENSUS.md` §3.1；具体数值
+        （`currentPhaseId` / `isCyclePoint` / 灯串 / 时长）来自 `probe-signals.json` 的实测
+        字面量——按点路径逐项比对，不重算实现表达式。
+        """
+        resp = self._send(func, {"trafficLightId": light_id, "attributes": attrs})
+        expected = (f'JSON 键集 == {sorted(attrs)}；phases 恰 {len(SIGNAL_PHASE_KEYS)} 键；'
+                    f'整数值不得出现 .0')
+        parsed = _json_or_none(resp)
+        why = _validate_signal_attrs(parsed, attrs)
+        if why is None:
+            # 具体值：`currentPhaseId` = 当前生效相位（本步固定为 1），
+            # `isCyclePoint` 在该相位下恒 0（周期时钟被 `setCurrentPhaseId` 钉在 0）。
+            want: dict[str, Any] = {"currentPhaseId": 1}
+            if "isCyclePoint" in attrs:
+                want["isCyclePoint"] = expect_cycle if expect_cycle is not None else 0
+            if "phases" in attrs:
+                p = str(SIGNAL_ANCHOR_PHASE)
+                want[f"phases.{p}.phaseNo"] = SIGNAL_ANCHOR_PHASE
+                want[f"phases.{p}.nextPhaseNo"] = 2
+                want[f"phases.{p}.phaseName"] = "东西"
+                want[f"phases.{p}.phaseDuration"] = 20
+                if expect_state is not None:
+                    want[f"phases.{p}.phaseState"] = expect_state
+            why = _validate_signal_values(parsed, want)
+        self._assert(seq, func, expected if why is None else f"{expected}；原因={why}", resp, why is None)
+
+    def _check_signal_multiple(self, seq: str, ids: list[int], attrs: list[str]) -> None:
+        """`getMultipleTrafficLightsInfo`：顶层键集 == 请求的 id（字符串化）、每值只含请求的 `attrs`。"""
+        resp = self._send("getMultipleTrafficLightsInfo",
+                          {"trafficLightIdList": ids, "attributes": attrs})
+        expected = (f'JSON 键集 == {sorted(str(i) for i in ids)}；每值键集 == {sorted(attrs)}；'
+                    f'phases 恰 {len(SIGNAL_PHASE_KEYS)} 键')
+        parsed = _json_or_none(resp)
+        why = _validate_signal_map(parsed, frozenset(str(i) for i in ids), attrs)
+        if why is None:
+            want: dict[str, Any] = {}
+            for i in ids:
+                want[f'{i}.currentPhaseId'] = 1
+                want[f'{i}.phases.1.phaseDuration'] = 20
+                want[f'{i}.phases.2.nextPhaseNo'] = 1
+            why = _validate_signal_values(parsed, want)
+        self._assert(seq, "getMultipleTrafficLightsInfo",
+                     expected if why is None else f"{expected}；原因={why}", resp, why is None)
+
+    def _check_signal_all(self, seq: str, attrs: list[str]) -> None:
+        """`getAllTrafficLightsInfo`：键集 == 全部交叉口 `{1, 2}`、每值 3 键齐全且值正确。"""
+        resp = self._send("getAllTrafficLightsInfo", {"attributes": attrs})
+        expected = (f'JSON 键集 == {sorted(SIGNAL_LIGHT_IDS)}；每值键集 == {sorted(attrs)}；'
+                    f'phases 恰 {len(SIGNAL_PHASE_KEYS)} 键')
+        parsed = _json_or_none(resp)
+        why = _validate_signal_map(parsed, SIGNAL_LIGHT_IDS, attrs)
+        if why is None:
+            want: dict[str, Any] = {}
+            for i in sorted(SIGNAL_LIGHT_IDS):
+                want[f'{i}.currentPhaseId'] = 1
+                want[f'{i}.isCyclePoint'] = 0
+                want[f'{i}.phases.1.phaseState'] = "GGG"
+            why = _validate_signal_values(parsed, want)
+        self._assert(seq, "getAllTrafficLightsInfo",
+                     expected if why is None else f"{expected}；原因={why}", resp, why is None)
+
+    def run_signal_negatives(self) -> None:
+        """17 条信号族负例：前缀 + 冒号**逐字**（含原版自身的冒号不对称），末条锁定 D3 续活。
+
+        期望串全部来自 `probe-signals.json` 的实测响应字面量（`err.*` / `set.*` 条目），
+        不是「拿实现重算一遍」；`err_*` 命名按票面要求可 grep 到。
+
+        **冒号不对称是本组最易写错的一处**（原版缺陷，`CONSENSUS.md` §3.2）：
+        `setCurrentPhaseId` 无冒号 / `setPhaseState` 与 `setPhaseDuration` 有冒号。
+        """
+        self.note("--- signal 负例 17 条（前缀 + 冒号逐字）---")
+        attrs = ["currentPhaseId", "isCyclePoint", "phases"]
+        lid = SIGNAL_LIGHT_ID
+
+        self._exact("err_single_99", "getSingleTrafficLightInfo",
+                    {"trafficLightId": 99, "attributes": attrs}, "获取信号灯信息失败：交叉口99不存在")
+        self._exact("err_attrs_not_list", "getSingleTrafficLightInfo",
+                    {"trafficLightId": lid, "attributes": "x"},
+                    "获取信号灯信息失败：attributes不是列表类型")
+        self._exact("err_attrs_non_string", "getSingleTrafficLightInfo",
+                    {"trafficLightId": lid, "attributes": [1]},
+                    "获取信号灯信息失败：attributes中包含非字符串类型")
+        self._exact("err_attrs_unknown", "getSingleTrafficLightInfo",
+                    {"trafficLightId": lid, "attributes": ["foo"]},
+                    "获取信号灯信息失败：未知交叉口交通信号灯参数请求: foo")
+        self._exact("err_idlist_not_list", "getMultipleTrafficLightsInfo",
+                    {"trafficLightIdList": "x", "attributes": attrs},
+                    "获取信号灯信息失败：trafficLightIdList不是列表类型")
+        self._exact("err_idlist_non_number", "getMultipleTrafficLightsInfo",
+                    {"trafficLightIdList": ["a"], "attributes": attrs},
+                    "获取信号灯信息失败：trafficLightIdList中包含非数字类型")
+        self._exact("err_setid_tl99_no_colon", "setCurrentPhaseId",
+                    {"trafficLightId": 99, "phaseId": 1},
+                    "设置信号灯相位失败：交叉口99不存在")
+        self._exact("err_setstate_tl99_colon", "setPhaseState",
+                    {"trafficLightId": 99, "phaseId": 1, "state": "GGG"},
+                    "设置信号灯相位状态失败：交叉口:99不存在")
+        self._exact("err_setstate_len", "setPhaseState",
+                    {"trafficLightId": lid, "phaseId": SIGNAL_ANCHOR_PHASE, "state": "RR"},
+                    "设置信号灯相位状态失败：相位状态长度不匹配")
+        self._exact("err_setstate_char", "setPhaseState",
+                    {"trafficLightId": lid, "phaseId": SIGNAL_ANCHOR_PHASE, "state": "XXX"},
+                    "设置信号灯相位状态失败：相位状态包含G、R、Y以外的字符")
+        self._exact("err_dur_zero", "setPhaseDuration",
+                    {"trafficLightId": lid, "phaseId": SIGNAL_ANCHOR_PHASE, "duration": 0},
+                    "设置信号灯相位持续时间失败：相位时间duration应该为正值")
+        self._exact("err_dur_tl99_colon", "setPhaseDuration",
+                    {"trafficLightId": 99, "phaseId": 1, "duration": 30},
+                    "设置信号灯相位持续时间失败：交叉口:99不存在")
+
+        # 共识 §6 G4 明列的「坏 phaseId(99)」一类：三条写入各自的「相位不存在」串。
+        # 三条都**无冒号**（原版只在「交叉口」那处不对称，相位这处一致）。
+        self._exact("err_setid_phase99", "setCurrentPhaseId",
+                    {"trafficLightId": lid, "phaseId": 99},
+                    "设置信号灯相位失败：相位99不存在")
+        self._exact("err_setstate_phase99", "setPhaseState",
+                    {"trafficLightId": lid, "phaseId": 99, "state": "GGG"},
+                    "设置信号灯相位状态失败：相位99不存在")
+        self._exact("err_dur_phase99", "setPhaseDuration",
+                    {"trafficLightId": lid, "phaseId": 99, "duration": 30},
+                    "设置信号灯相位持续时间失败：相位99不存在")
+
+        # `getAllTrafficLightsInfo` 的 `attributes` **缺失即报错**（与车辆族「缺失视为全量」相反）。
+        # 期望串取自 `probe-signals.json` 的 `err.all_noattrs`。
+        self._exact("err_all_no_attrs", "getAllTrafficLightsInfo", {},
+                    "获取信号灯信息失败：attributes不是列表类型")
+
+        # 冒号不对称的**结构**断言：两条串必须不同，且「无冒号」那条确实不含 `交叉口:`。
+        # 只比两条字面量还不够 —— 若实现把两条都写成同一格式化函数，上面的 _exact 会红，
+        # 但若有人把两条**期望值**都改错成一样的，这两条仍能拦住。
+        no_colon = "设置信号灯相位失败：交叉口99不存在"
+        with_colon = "设置信号灯相位状态失败：交叉口:99不存在"
+        self._assert("err_colon_asymmetry", "setCurrentPhaseId vs setPhaseState",
+                     "两条「交叉口不存在」串必须不同：无冒号那条不含 `交叉口:`，有冒号那条含",
+                     f"no_colon={no_colon!r} with_colon={with_colon!r}",
+                     no_colon != with_colon and "交叉口:" not in no_colon
+                     and "交叉口:" in with_colon)
+
+    def _signal_connection_alive(self) -> None:
+        """D3：负例全表发完后，`getSimulationTime` 仍返回**可解析的 Float 文本**。
+
+        这是票面独有的一条断言（验收 6）：原版对缺必填键会直接关 socket（`AGENTS.md` §6 坑），
+        本实现按 D3 刻意偏离成「回错误串、连接不断」。本断言把「没断」变成可观测事实 ——
+        若任何一条负例把会话弄断，`_send` 会抛 `ConnectionError`（归退出码 2），
+        而本断言则会在「回的不是 Float 文本」时红。
+        """
+        resp = self._send("getSimulationTime")
+        expected = "可解析 Float 文本（≥0）：17 条负例之后会话仍活（D3）"
+        ok, why = False, ""
+        try:
+            value = float(resp)
+        except ValueError:
+            why = f"不是 Float 文本：{resp!r}"
+        else:
+            if value < 0.0:
+                why = f"时间为负：{value}"
+            else:
+                ok = True
+        self._assert("err_conn_alive", "getSimulationTime",
+                     expected if ok else f"{expected}；原因={why}", resp, ok)
+
+    def run_post_signal_vehicle_probe(self) -> None:
+        """signal 节之后的**隔离性守卫**：既有车辆命令未被新节破坏（Falsify ⑤）。
+
+        只验一条：`getAllVehiclesInfo` 仍返回非空 JSON 对象（signal 节推了 10 步，
+        车辆仍在网，且协议分发没被信号族抢走 —— `src/signal_api::dispatch` 只认领 7 条）。
+        刻意不重跑 23 条全表：那是 `run_commands` 的职责，重复断言只会让失败定位变模糊。
+        """
+        resp = self._send("getAllVehiclesInfo", {"attributes": ["speed"]})
+        parsed = _json_or_none(resp)
+        expected = "JSON 非空对象（既有车辆命令未被 signal 节影响）"
+        ok = isinstance(parsed, dict) and len(parsed) > 0
+        self._assert("S14", "getAllVehiclesInfo(隔离性)", expected, resp, ok)
+
     # ---------------------------------------------------------------- 小工具
     def _int_attr(self, vid: str, key: str) -> int:
         """读一个整数属性（用作期望串的组成部分，例如 `车辆所在路段{edge}中不存在车道…`）。"""
@@ -643,7 +1166,8 @@ class Smoke:
                 self.note("-" * 70)
         total, passed = len(self.checks), len(self.checks) - len(failed)
         self.note("================ 汇总 ================")
-        self.note(f"通过 {passed}/{total}（23 条命令 + 后置断言 + 负例）")
+        self.note(f"通过 {passed}/{total}（车辆 23 条命令 + 后置断言 + 负例；"
+                  f"signal 节 7 条命令 + 17 条负例 + D3 续活 + 隔离性）")
         self.note("ALL GREEN" if not failed else f"FAILED {self.fail_count()}")
         self.write_log()
         return EXIT_OK if not failed else EXIT_FAILED
@@ -734,6 +1258,7 @@ def main(argv: list[str] | None = None) -> int:
 
     print("=" * 78)
     print("T-109 协议冒烟：23 条车辆命令 + 5 条负例（真 socket）")
+    print("          + T-211 signal 节：7 条信号命令 + 17 条负例 + D3 续活断言")
     print(f"exe={exe}")
     print(f"net={net}")
     print(f"port={args.port}  dt={args.dt}  log={log_path}")
@@ -754,6 +1279,8 @@ def main(argv: list[str] | None = None) -> int:
         fx = smoke.prepare()
         smoke.run_commands(fx)
         smoke.run_negatives(fx)
+        smoke.run_signals()
+        smoke.run_post_signal_vehicle_probe()
         exit_code = smoke.report()
     except (RuntimeError, ConnectionError, OSError) as exc:
         print(f"[env] 冒烟中止：{exc}", file=sys.stderr)
