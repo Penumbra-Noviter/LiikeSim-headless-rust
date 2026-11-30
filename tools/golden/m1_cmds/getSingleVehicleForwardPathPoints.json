@@ -1,0 +1,98 @@
+{
+  "calls": [
+    {
+      "function": "getSingleVehicleForwardPathPoints",
+      "params": {
+        "distance": 50.0,
+        "vehicleId": "1_19_1"
+      },
+      "raw": "[]",
+      "vehicle": "1_19_1"
+    },
+    {
+      "function": "getSingleVehicleForwardPathPoints",
+      "params": {
+        "distance": 0.0,
+        "vehicleId": "1_19_1"
+      },
+      "raw": "获取失败：前瞻距离必须大于0",
+      "vehicle": "1_19_1"
+    },
+    {
+      "function": "getSingleVehicleForwardPathPoints",
+      "params": {
+        "distance": -1.0,
+        "vehicleId": "1_19_1"
+      },
+      "raw": "获取失败：前瞻距离必须大于0",
+      "vehicle": "1_19_1"
+    },
+    {
+      "function": "getSingleVehicleForwardPathPoints",
+      "params": {
+        "distance": 50.0,
+        "vehicleId": "NO_SUCH_CAR"
+      },
+      "raw": "获取失败：车辆NO_SUCH_CAR不在路网中",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "dist_neg": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "获取失败：前瞻距离必须大于0"
+    },
+    "dist_zero": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "获取失败：前瞻距离必须大于0"
+    },
+    "points": {
+      "expected_diff": false,
+      "kind": "json",
+      "note": "A1：pos>0 时本路网每路仅 1 几何段 ⇒ 期望 []",
+      "soft": false,
+      "tol": null,
+      "value": []
+    },
+    "resp_raw": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "[]"
+    },
+    "unknown_vehicle": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "获取失败：车辆NO_SUCH_CAR不在路网中"
+    },
+    "vehicle_role": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "role=natural edge=1 pos=75.641",
+      "soft": false,
+      "tol": null,
+      "value": true
+    }
+  },
+  "command": "getSingleVehicleForwardPathPoints",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

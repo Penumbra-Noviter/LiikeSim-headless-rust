@@ -1,0 +1,60 @@
+{
+  "assumptions": {
+    "A1": [
+      "getSingleVehicleForwardPathPoints.points"
+    ],
+    "A2": [
+      "getMultipleVehiclesInfo.attrs.targetLaneIdList"
+    ],
+    "A6": [
+      "addVehicleXY.pos_delta",
+      "addVehicleXY.dup_id_text",
+      "moveSingleVehicle.pos_delta"
+    ],
+    "A7": [
+      "setSingleVehicleRoute.base_route_edge",
+      "setSingleVehicleRoute.route_edge_after",
+      "setSingleVehicleRoute.base_next_edge"
+    ],
+    "A8": [
+      "setSingleVehicleMaxSpeed.target_value",
+      "setSingleVehicleMaxSpeed.vsl_limit_observed",
+      "setSingleVehicleMaxSpeed.coverage_count"
+    ],
+    "A9": [
+      "setSingleVehicleSpeed.step1_speed",
+      "setSingleVehicleSpeed.step2_resumed",
+      "setSingleVehicleSpeed.step2_speed"
+    ]
+  },
+  "commands": [
+    "addVehicle",
+    "addVehicleXY",
+    "getAllVehiclesStatistics",
+    "getArrivedVehicleIdList",
+    "getDepartedVehicleIdList",
+    "getMultipleVehiclesInfo",
+    "getSingleVehicleDistanceToLaneCenter",
+    "getSingleVehicleDistanceToLaneLeft",
+    "getSingleVehicleDistanceToLaneRight",
+    "getSingleVehicleForwardPathPoints",
+    "moveMultipleVehicles",
+    "moveSingleVehicle",
+    "removeVehicle",
+    "setMultipleVehiclesAcceleration",
+    "setMultipleVehiclesMaxSpeed",
+    "setMultipleVehiclesRoute",
+    "setMultipleVehiclesSpeed",
+    "setMultipleVehiclesTargetLane",
+    "setSingleVehicleAcceleration",
+    "setSingleVehicleMaxSpeed",
+    "setSingleVehicleRoute",
+    "setSingleVehicleSpeed",
+    "setSingleVehicleTargetLane"
+  ],
+  "schema": 1,
+  "sentinel_resets": 1,
+  "side": "orig",
+  "steps_total": 2074,
+  "warmup_steps": 200
+}

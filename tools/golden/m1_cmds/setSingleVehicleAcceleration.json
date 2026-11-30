@@ -1,0 +1,56 @@
+{
+  "calls": [
+    {
+      "function": "setSingleVehicleAcceleration",
+      "params": {
+        "acceleration": 1.0,
+        "vehicleId": "1_13_1"
+      },
+      "raw": "设置车辆加速度成功",
+      "vehicle": "1_13_1"
+    },
+    {
+      "function": "setSingleVehicleAcceleration",
+      "params": {
+        "acceleration": 1.0,
+        "vehicleId": "NO_SUCH"
+      },
+      "raw": "设置车辆加速度失败：车辆NO_SUCH不在路网中",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "one_step_delta": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "a·dt = 1.0 × 0.1 = +0.1",
+      "soft": false,
+      "tol": 0.01,
+      "value": 0.1
+    },
+    "text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆加速度成功"
+    },
+    "unknown_vehicle": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆加速度失败：车辆NO_SUCH不在路网中"
+    }
+  },
+  "command": "setSingleVehicleAcceleration",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

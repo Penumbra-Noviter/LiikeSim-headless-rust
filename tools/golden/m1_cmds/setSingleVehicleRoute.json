@@ -1,0 +1,139 @@
+{
+  "calls": [
+    {
+      "function": "setSingleVehicleRoute",
+      "params": {
+        "route": "1 2",
+        "vehicleId": "1_16_1"
+      },
+      "raw": "设置车辆路径成功",
+      "vehicle": "1_16_1"
+    },
+    {
+      "function": "setSingleVehicleRoute",
+      "params": {
+        "route": "2 3",
+        "vehicleId": "1_16_1"
+      },
+      "raw": "设置车辆路径成功",
+      "vehicle": "1_16_1"
+    },
+    {
+      "function": "setSingleVehicleRoute",
+      "params": {
+        "route": "1 2",
+        "vehicleId": "NO_SUCH"
+      },
+      "raw": "设置车辆路径失败：车辆NO_SUCH不在路网中",
+      "vehicle": null
+    },
+    {
+      "function": "setSingleVehicleRoute",
+      "params": {
+        "route": "2.0 3",
+        "vehicleId": "1_16_1"
+      },
+      "raw": "设置车辆路径失败：For input string: \"2.0\"",
+      "vehicle": "1_16_1"
+    },
+    {
+      "function": "setSingleVehicleRoute",
+      "params": {
+        "route": "abc",
+        "vehicleId": "1_16_1"
+      },
+      "raw": "设置车辆路径成功",
+      "vehicle": "1_16_1"
+    }
+  ],
+  "checks": {
+    "bad_token": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆路径失败：For input string: \"2.0\""
+    },
+    "base_next_edge": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "A7：自然车应为唯一后继 2",
+      "soft": false,
+      "tol": null,
+      "value": 2
+    },
+    "base_route_edge": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "A7：自然车应为行程终点边 4",
+      "soft": false,
+      "tol": null,
+      "value": 4
+    },
+    "future_edge_no_immediate": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "routeMap 只登记未来转向；未到达时不改 routeEdgeId",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "next_edge_unchanged": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": 2
+    },
+    "route_edge_after": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "A7：设 \"1 2\" 后应变 2",
+      "soft": false,
+      "tol": null,
+      "value": 2
+    },
+    "single_token_success": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆路径成功"
+    },
+    "text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆路径成功"
+    },
+    "text_future": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆路径成功"
+    },
+    "unknown_vehicle": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆路径失败：车辆NO_SUCH不在路网中"
+    }
+  },
+  "command": "setSingleVehicleRoute",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

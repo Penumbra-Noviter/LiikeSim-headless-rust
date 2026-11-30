@@ -1,0 +1,73 @@
+{
+  "calls": [
+    {
+      "function": "setSingleVehicleTargetLane",
+      "params": {
+        "laneId": 2,
+        "vehicleId": "1_14_1"
+      },
+      "raw": "设置车辆目标车道成功",
+      "vehicle": "1_14_1"
+    },
+    {
+      "function": "setSingleVehicleTargetLane",
+      "params": {
+        "laneId": 99,
+        "vehicleId": "1_14_1"
+      },
+      "raw": "设置车辆目标车道失败：车辆所在路段不存在车道99",
+      "vehicle": "1_14_1"
+    },
+    {
+      "function": "setSingleVehicleTargetLane",
+      "params": {
+        "laneId": 1,
+        "vehicleId": "NO_SUCH"
+      },
+      "raw": "设置车辆目标车道失败：车辆NO_SUCH不在路网中",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "bad_lane": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆目标车道失败：车辆所在路段不存在车道99"
+    },
+    "no_teleport": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "命令只写 finalTargetLaneId，下一步换道决策才生效",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆目标车道成功"
+    },
+    "unknown_vehicle": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆目标车道失败：车辆NO_SUCH不在路网中"
+    }
+  },
+  "command": "setSingleVehicleTargetLane",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

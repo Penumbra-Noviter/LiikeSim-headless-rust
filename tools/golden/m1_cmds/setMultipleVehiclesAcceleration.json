@@ -1,0 +1,115 @@
+{
+  "calls": [
+    {
+      "function": "setMultipleVehiclesAcceleration",
+      "params": {
+        "accelerationList": [
+          2.0,
+          -1.0
+        ],
+        "vehicleIdList": [
+          "1_10_1",
+          "1_13_1"
+        ]
+      },
+      "raw": "设置车辆加速度成功",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesAcceleration",
+      "params": {
+        "accelerationList": [
+          1.0
+        ],
+        "vehicleIdList": [
+          "1_10_1",
+          "1_13_1"
+        ]
+      },
+      "raw": "设置车辆加速度失败：车辆ID列表和加速度列表长度不一致或为空",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesAcceleration",
+      "params": {
+        "accelerationList": [],
+        "vehicleIdList": []
+      },
+      "raw": "设置车辆加速度失败：车辆ID列表和加速度列表长度不一致或为空",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesAcceleration",
+      "params": {
+        "accelerationList": [
+          1.0,
+          1.0
+        ],
+        "vehicleIdList": [
+          "1_10_1",
+          "NO_SUCH"
+        ]
+      },
+      "raw": "设置车辆加速度失败：车辆[NO_SUCH]不在路网中",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "empty_lists": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆加速度失败：车辆ID列表和加速度列表长度不一致或为空"
+    },
+    "length_mismatch": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆加速度失败：车辆ID列表和加速度列表长度不一致或为空"
+    },
+    "one_step_delta_0": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "a·dt = +0.2",
+      "soft": false,
+      "tol": 0.01,
+      "value": 0.2
+    },
+    "one_step_delta_1": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "a·dt = -0.1",
+      "soft": false,
+      "tol": 0.01,
+      "value": -0.1
+    },
+    "text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆加速度成功"
+    },
+    "unknown_vehicle": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆加速度失败：车辆[NO_SUCH]不在路网中"
+    }
+  },
+  "command": "setMultipleVehiclesAcceleration",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

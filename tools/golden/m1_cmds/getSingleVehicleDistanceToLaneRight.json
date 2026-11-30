@@ -1,0 +1,73 @@
+{
+  "calls": [
+    {
+      "function": "getSingleVehicleDistanceToLaneRight",
+      "params": {
+        "laneId": 2,
+        "vehicleId": "1_19_1"
+      },
+      "raw": "1.75",
+      "vehicle": "1_19_1"
+    },
+    {
+      "function": "getSingleVehicleDistanceToLaneRight",
+      "params": {
+        "laneId": 1,
+        "vehicleId": "1_19_1"
+      },
+      "raw": "1.75",
+      "vehicle": "1_19_1"
+    },
+    {
+      "function": "getSingleVehicleDistanceToLaneRight",
+      "params": {
+        "laneId": 99,
+        "vehicleId": "1_19_1"
+      },
+      "raw": "获取失败：车辆所在路段1中不存在车道99",
+      "vehicle": "1_19_1"
+    }
+  ],
+  "checks": {
+    "bad_lane": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "获取失败：车辆所在路段1中不存在车道99"
+    },
+    "neighbor_lane": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "lane=1",
+      "soft": false,
+      "tol": 0.001,
+      "value": 1.75
+    },
+    "own_lane": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "edge=1 lane=2",
+      "soft": false,
+      "tol": 0.001,
+      "value": 1.75
+    },
+    "own_lane_expected": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "车道宽 3.5 m ⇒ 中心线距离 0.0 / 左右边界 1.75",
+      "soft": false,
+      "tol": null,
+      "value": true
+    }
+  },
+  "command": "getSingleVehicleDistanceToLaneRight",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

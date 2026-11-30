@@ -1,0 +1,402 @@
+{
+  "calls": [
+    {
+      "function": "addVehicle",
+      "params": {
+        "edgeId": 1,
+        "laneId": 1,
+        "position": 100.0,
+        "vehicleId": "P_ADD",
+        "vehicleTypeId": 3
+      },
+      "raw": "添加车辆成功",
+      "vehicle": "P_ADD"
+    },
+    {
+      "function": "getAllVehiclesInfo",
+      "params": {
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "isTransfer",
+          "edgeId",
+          "laneId",
+          "position",
+          "lateralOffset",
+          "xCoordinate",
+          "yCoordinate",
+          "zCoordinate",
+          "angle",
+          "routeEdgeId",
+          "nextEdgeId",
+          "targetLaneIdList",
+          "distance",
+          "length",
+          "width",
+          "maxSpeed",
+          "maxAccel",
+          "maxDecel",
+          "vehicleType"
+        ]
+      },
+      "raw": "{\"1_10_1\":{\"maxAccel\":7.0,\"targetLaneIdList\":[],\"routeEdgeId\":4,\"lastSpeed\":30.0,\"distance\":302.9883,\"isTransfer\":0,\"length\":5.0,\"maxDecel\":9.0,\"maxSpeed\":33.33,\"speed\":30.0,\"acceleration\":0.0,\"xCoordinate\":2915.1071,\"edgeId\":2,\"laneId\":1,\"lateralOffset\":0.0,\"yCoordinate\":1979.0243,\"nextEdgeId\":3,\"zCoordinate\":0.0,\"width\":1.8,\"angle\":-0.0356,\"position\":73.4293,\"vehicleType\":\"家用小轿车\"},\"P_ADD\":{\"maxAccel\":7.0,\"targetLaneIdList\":[],\"routeEdgeId\":4,\"lastSpeed\":0.0,\"distance\":0.0,\"isTransfer\":0,\"length\":5.0,\"maxDecel\":9.0,\"maxSpeed\":33.33,\"speed\":16.67,\"acceleration\":166.7,\"xCoordinate\":2712.1202,\"edgeId\":1,\"laneId\":1,\"lateralOffset\":0.0,\"yCoordinate\":1979.5677,\"nextEdgeId\":2,\"zCoordinate\":0.0,\"width\":1.8,\"angle\":-0.2821,\"position\":100.0,\"vehicleType\":\"家用小轿车\"},\"1_7_2\":{\"maxAccel\":7.0,\"targetLaneIdList\":[],\"routeEdgeId\":4,\"lastSpeed\":30.0,\"distance\":375.641,\"isTransfer\":0,\"length\":5.0,\"maxDecel\":9.0,\"maxSpeed\":33.33,\"speed\":30.0,\"acceleration\":0.0,\"xCoordinate\":2987.7766,\"edgeId\":3,\"laneId\":2,\"lateralOffset\":0.0,\"yCoordinate\":1982.397,\"nextEdgeId\":4,\"zCoordinate\":0.0,\"width\":1.8,\"angle\":0.0204,\"position\":19.5566,\"vehicleType\":\"家用小轿车\"},\"1_7_1\":{\"maxAccel\":7.0,\"targetLaneIdList\":[],\"routeEdgeId\":4,\"lastSpeed\":29.6536,\"distance\":371.3935,\"isTransfer\":0,\"length\":5.0,\"maxDecel\":9.0,\"maxSpeed\":33.33,\"speed\":29.6603,\"acceleration\":0.0666,\"xCoordinate\":2983.5118,\"edgeId\":3,\"laneId\":1,\"lateralOffset\":0.0,\"yCoordinate\":1978.8954,\"nextEdgeId\":4,\"zCoordinate\":0.0,\"width\":1.8,\"angle\":0.0204,\"position\":15.2906,\"vehicleType\":\"家用小轿车\"},\"1_5_1\":{\"maxAccel\":7.0,\"targetLaneIdList\":[],\"routeEdgeId\":4,\"lastSpeed\":30.0,\"distance\":435.641,\"isTransfer\":0,\"length\":5.0,\"maxDecel\":9.0,\"maxSpeed\":33.33,\"speed\":30.0,\"acceleration\":0.0,\"xCoordinate\":3047.7594,\"edgeId\":3,\"laneId\":1,\"lateralOffset\":0.0,\"yCoordinate\":1978.9183,\"nextEdgeId\":4,\"zCoordinate\":0.0,\"width\":1.8,\"angle\":0.0204,\"position\":79.5381,\"vehicleType\":\"家用小轿车\"},\"1_16_1\":{\"maxAccel\":7.0,\"targetLaneIdList\":[],\"routeEdgeId\":4,\"lastSpeed\":26.1137,\"distance\":88.5645,\"isTransfer\":0,\"length\":5.0,\"maxDecel\":9.0,\"maxSpeed\":33.33,\"speed\":26.193,\"acceleration\":0.7931,\"xCoordinate\":2700.702,\"edgeId\":1,\"laneId\":2,\"lateralOffset\":0.0,\"yCoordinate\":1983.124,\"nextEdgeId\":2,\"zCoordinate\":0.0,\"width\":1.8,\"angle\":-0.2821,\"position\":88.5645,\"vehicleType\":\"家用小轿车\"},\"1_15_1\":{\"maxAccel\":7.0,\"targetLaneIdList\":[],\"routeEdgeId\":4,\"lastSpeed\":30.0,\"distance\":135.641,\"isTransfer\":0,\"length\":5.0,\"maxDecel\":9.0,\"maxSpeed\":33.33,\"speed\":30.0,\"acceleration\":0.0,\"xCoordinate\":2747.778,\"edgeId\":1,\"laneId\":2,\"lateralOffset\":0.0,\"yCoordinate\":1982.8923,\"nextEdgeId\":2,\"zCoordinate\":0.0,\"width\":1.8,\"angle\":-0.2821,\"position\":135.641,\"vehicleType\":\"家用小轿车\"},\"5_11_1\":{\"maxAccel\":7.0,\"targetLaneIdList\":[],\"routeEdgeId\":4,\"lastSpeed\":30.0,\"distance\":255.641,\"isTransfer\":0,\"length\":5.0,\"maxDecel\":9.0,\"maxSpeed\":33.33,\"speed\":30.0,\"acceleration\":0.0,\"xCoordinate\":2907.8766,\"edgeId\":2,\"laneId\":3,\"lateralOffset\":0.0,\"yCoordinate\":1986.0288,\"nextEdgeId\":3,\"zCoordinate\":0.0,\"width\":1.8,\"angle\":-0.0356,\"position\":66.1944,\"vehicleType\":\"家用小轿车\"}}",
+      "vehicle": null
+    },
+    {
+      "function": "addVehicle",
+      "params": {
+        "edgeId": 1,
+        "laneId": 1,
+        "position": 100.0,
+        "vehicleId": "P_ADD",
+        "vehicleTypeId": 3
+      },
+      "raw": "添加车辆失败：车辆P_ADD已存在于路网中",
+      "vehicle": "P_ADD"
+    },
+    {
+      "function": "addVehicle",
+      "params": {
+        "edgeId": 1,
+        "laneId": 1,
+        "position": 100.0,
+        "vehicleId": "P_BADTYPE",
+        "vehicleTypeId": 99
+      },
+      "raw": "添加车辆失败：未识别车辆类型：99",
+      "vehicle": null
+    },
+    {
+      "function": "addVehicle",
+      "params": {
+        "edgeId": 9,
+        "laneId": 1,
+        "position": 100.0,
+        "vehicleId": "P_BADEDGE",
+        "vehicleTypeId": 3
+      },
+      "raw": "添加车辆失败：路段9不存在",
+      "vehicle": null
+    },
+    {
+      "function": "addVehicle",
+      "params": {
+        "edgeId": 1,
+        "laneId": 9,
+        "position": 100.0,
+        "vehicleId": "P_BADLANE",
+        "vehicleTypeId": 3
+      },
+      "raw": "添加车辆失败：路段1的车道9不存在",
+      "vehicle": null
+    },
+    {
+      "function": "addVehicle",
+      "params": {
+        "edgeId": 1,
+        "laneId": 2,
+        "position": 120.0,
+        "vehicleId": "P_DEP",
+        "vehicleTypeId": 3
+      },
+      "raw": "添加车辆成功",
+      "vehicle": "P_DEP"
+    },
+    {
+      "function": "addVehicle",
+      "params": {
+        "edgeId": 1,
+        "laneId": 1,
+        "position": 100.0,
+        "vehicleId": "P_STEP",
+        "vehicleTypeId": 3
+      },
+      "raw": "添加车辆成功",
+      "vehicle": "P_STEP"
+    }
+  ],
+  "checks": {
+    "bad_edge_text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "添加车辆失败：路段9不存在"
+    },
+    "bad_lane_text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "添加车辆失败：路段1的车道9不存在"
+    },
+    "bad_type_text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "添加车辆失败：未识别车辆类型：99"
+    },
+    "dup_id_text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "实测：addVehicle 对已存在 id **报错**（不覆盖）；静默覆盖只发生在 addVehicleXY",
+      "soft": false,
+      "tol": null,
+      "value": "添加车辆失败：车辆P_ADD已存在于路网中"
+    },
+    "one_step_pos_delta": {
+      "expected_diff": false,
+      "kind": "skip",
+      "note": "原版换道 NPE 整场景重置（spike §0.2），本段无法观测",
+      "soft": false,
+      "tol": null,
+      "value": null
+    },
+    "text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "添加车辆成功"
+    },
+    "unstep.acceleration": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 166.7
+    },
+    "unstep.acceleration_formula": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "acceleration == (speed - lastSpeed) / dt",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "unstep.angle": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": -0.2821
+    },
+    "unstep.distance": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 0.0
+    },
+    "unstep.edgeId": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": 1
+    },
+    "unstep.isTransfer": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": 0
+    },
+    "unstep.key_set": {
+      "expected_diff": false,
+      "kind": "set",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": [
+        "acceleration",
+        "angle",
+        "distance",
+        "edgeId",
+        "isTransfer",
+        "laneId",
+        "lastSpeed",
+        "lateralOffset",
+        "length",
+        "maxAccel",
+        "maxDecel",
+        "maxSpeed",
+        "nextEdgeId",
+        "position",
+        "routeEdgeId",
+        "speed",
+        "targetLaneIdList",
+        "vehicleType",
+        "width",
+        "xCoordinate",
+        "yCoordinate",
+        "zCoordinate"
+      ]
+    },
+    "unstep.laneId": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": 1
+    },
+    "unstep.lastSpeed": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 0.0
+    },
+    "unstep.lateralOffset": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 0.0
+    },
+    "unstep.length": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 5.0
+    },
+    "unstep.maxAccel": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 7.0
+    },
+    "unstep.maxDecel": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 9.0
+    },
+    "unstep.maxSpeed": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 33.33
+    },
+    "unstep.nextEdgeId": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": 2
+    },
+    "unstep.position": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 100.0
+    },
+    "unstep.routeEdgeId": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": 4
+    },
+    "unstep.speed": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 16.67
+    },
+    "unstep.speed_is_norm": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "初速 = 车型 normSpeed 16.67",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "unstep.targetLaneIdList": {
+      "expected_diff": false,
+      "kind": "json",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": []
+    },
+    "unstep.vehicleType": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "家用小轿车"
+    },
+    "unstep.width": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 1.8
+    },
+    "unstep.xCoordinate": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 2712.1202
+    },
+    "unstep.yCoordinate": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 1979.5677
+    },
+    "unstep.zCoordinate": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 0.0
+    }
+  },
+  "command": "addVehicle",
+  "notes": [
+    "addVehicle(edge1,lane1,100) -> '添加车辆成功'"
+  ],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[]",
+    "ok": false
+  },
+  "side": "orig"
+}

@@ -1,0 +1,86 @@
+{
+  "calls": [
+    {
+      "function": "removeVehicle",
+      "params": {
+        "vehicleId": "1_17_1"
+      },
+      "raw": "移除车辆成功",
+      "vehicle": "1_17_1"
+    },
+    {
+      "function": "removeVehicle",
+      "params": {
+        "vehicleId": "1_17_1"
+      },
+      "raw": "移除车辆失败：车辆1_17_1不在路网中",
+      "vehicle": "1_17_1"
+    },
+    {
+      "function": "removeVehicle",
+      "params": {
+        "vehicleId": "NO_SUCH_CAR"
+      },
+      "raw": "移除车辆失败：车辆NO_SUCH_CAR不在路网中",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "gone_from_ids": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "kept_in_statistics": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "原版 removeVehicle 不删 allVehicleMap ⇒ 统计残留",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "not_in_arrived": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "second_remove_fails": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "原文：移除车辆失败：车辆1_17_1不在路网中",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "移除车辆成功"
+    },
+    "unknown_vehicle": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "移除车辆失败：车辆NO_SUCH_CAR不在路网中"
+    }
+  },
+  "command": "removeVehicle",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}
