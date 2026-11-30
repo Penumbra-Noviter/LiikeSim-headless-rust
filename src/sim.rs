@@ -757,6 +757,12 @@ pub struct Simulator {
     rng: u64,
     /// 合流点：to_lane 由多条 from_lane 汇入 → (node_id, from_edge, from_lane, to_edge, to_lane, conn_len)
     merges: Vec<MergePoint>,
+    /// 连接器四元组 `(from_edge, from_lane, to_edge, to_lane)` → `net.connectors` 下标（TD-46）。
+    ///
+    /// 合流控速每步都要从车辆身上的四元组反查连接器本体（[`Self::connector_of_conn`]），
+    /// 本表把那次线性扫描变成常数时间查找。与 `merges` 同样**只由 `net` 推导**：
+    /// `new_with_config` 建一次，`reset()` 不重建（`reset` 全程不改 `net`）。
+    conn_index: HashMap<(i32, i32, i32, i32), usize>,
     pub stats: SimStats,
     /// 需求层诊断（注入成败计数）
     pub spawn: SpawnStats,
@@ -1466,6 +1472,7 @@ impl Simulator {
     /// 字段赋值一律来自 `cfg`，字段名与 `SimConfig` 同名：接线错误在构造处即可看出。
     pub fn new_with_config(net: Network, dt: f64, cfg: &SimConfig) -> Self {
         let merges = build_merge_points(&net);
+        let conn_index = build_conn_index(&net);
         let mut sim = Self {
             net,
             // 建表需要 &self.net，故先放空表，结构体构造完再填（见本函数末尾）
@@ -1485,6 +1492,7 @@ impl Simulator {
             demands: Vec::new(),
             rng: 0x5DEE_CE66_D0F1_1234,
             merges,
+            conn_index,
             stats: SimStats::default(),
             spawn: SpawnStats::default(),
             min_gap_extra: cfg.min_gap_extra,
@@ -1648,6 +1656,7 @@ impl Simulator {
         self.stats = SimStats::default();
         self.merge_area_occupied = false;
         self.rebuild_demands();
+        // 静态拓扑索引（`merges` / `conn_index`）**不重建**：两者只由 `net` 推导，本函数不改 `net`
         // 重建 VSL 区与按车型共享的速度上限（`type_max_speed` / `type_base_max_speed`）
         self.build_vsl_zone();
         // 信号表**整表重建**而非逐字段复位（M1 §4.8 同一纪律）：三条写入命令
@@ -3170,14 +3179,14 @@ impl Simulator {
     /// `(from_edge, from_lane, to_edge, to_lane)` 在本项目数据里唯一确定一条连接器
     /// （`link_index` 是节点内的灯位号，不参与跨节点识别）。
     ///
+    /// 查表而非线性扫描（TD-46）：下标来自构造时建好的 [`Self::conn_index`]。
+    /// 重复四元组的 winner 由 [`build_conn_index`] 的 first-wins 语义决定，与旧的
+    /// 「首次命中」逐案一致。
+    ///
     /// 查不到 ⇒ [`None`]（不剔除、按既有行为收录），与「无信控」同向 —— 宁可保留也不误剔。
     fn connector_of_conn(&self, c: &Conn) -> Option<&Connector> {
-        self.net.connectors.iter().find(|x| {
-            x.from_edge == c.from_edge
-                && x.from_lane == c.from_lane
-                && x.to_edge == c.to_edge
-                && x.to_lane == c.to_lane
-        })
+        let key = (c.from_edge, c.from_lane, c.to_edge, c.to_lane);
+        self.net.connectors.get(*self.conn_index.get(&key)?)
     }
 
     /// 合流控速：对每个合流点按「到达顺序」排序，后车以「前车 + 额外 5 m」为虚拟前车。
@@ -4086,6 +4095,31 @@ fn build_merge_points(net: &Network) -> Vec<MergePoint> {
     }
     out.sort_by_key(|m| (m.to_edge, m.to_lane));
     out
+}
+
+/// 连接器四元组 `(from_edge, from_lane, to_edge, to_lane)` → `net.connectors` 下标（TD-46）。
+///
+/// 服务 [`Simulator::connector_of_conn`]：合流控速每步每车都要反查一次「这辆车踩的那条
+/// 连接器本体」，此前是 `net.connectors` 的线性扫描，本索引把它变成一次哈希查找。
+///
+/// **为什么建在 `Simulator` 侧而不是 `Network` 侧**：大量测试直接用
+/// `net.connectors.push(..)` 造 fixture，若索引在加载期构建就会**静默为空** ⇒
+/// `connector_of_conn` 恒 `None` ⇒ 行为分叉且只在部分测试可见。所有 fixture 都经
+/// `Simulator::new` ⇒ 索引永远与 `net.connectors` 一致。
+///
+/// **first-wins 去重**：四元组在真实路网里唯一（由
+/// `tests::conn_index_matches_linear_scan_on_real_network` 的 `len` 相等断言背书），
+/// 但 fixture 允许重复；旧实现是「线性扫描取首次命中」，故重复键**保留先出现的下标**，
+/// 与旧语义逐案等价。**不对重复键断言**：fixture 合法，构建期 panic 会误伤既有测试。
+fn build_conn_index(net: &Network) -> HashMap<(i32, i32, i32, i32), usize> {
+    let mut index: HashMap<(i32, i32, i32, i32), usize> =
+        HashMap::with_capacity(net.connectors.len());
+    for (i, c) in net.connectors.iter().enumerate() {
+        index
+            .entry((c.from_edge, c.from_lane, c.to_edge, c.to_lane))
+            .or_insert(i);
+    }
+    index
 }
 
 #[cfg(test)]
@@ -7972,6 +8006,125 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
                  vs 现在 ({gap}, {speed}, {decel})"
             );
         }
+    }
+
+    // ============ T-726 / TD-46：连接器四元组索引 ============
+
+    /// 票面验收 3：真实路网上「索引查得的下标」与「线性扫描首次命中」**逐条等价**，
+    /// 且真实路网的四元组**确实唯一**（`conn_index.len() == net.connectors.len()`）。
+    ///
+    /// oracle 是**旧实现**（`iter().position(..)` = `.find(..)` 的下标版），期望值不由新实现反推。
+    /// 两条腿：
+    /// * **真实文件腿**：`NET_REAL_XML`，否则仓内 `runs/highM_decoded.xml`（`/runs` 不入库
+    ///   ⇒ 新克隆/CI 上缺失）；
+    /// * **fixture 腿（恒跑）**：`highm_topology_net(true)` —— 逐字取自同一真实文件的 9 条连接器
+    ///   构型（见该 fixture 文档；`network.rs::real_network_connector_signal_facts_match_sample`
+    ///   负责证明这份摘录没有替真实数据说话）。
+    ///
+    /// 判红方式：索引漏键 / 指错下标 / `connector_of_conn` 返回不是首次命中那条 /
+    /// 真实数据出现重复四元组（`len` 不等 ⇒ 立即失败，**不允许**静默去重让它变绿）。
+    #[test]
+    fn conn_index_matches_linear_scan_on_real_network() {
+        /// 对一份路网的**每一条**连接器做三项等价断言。
+        fn check(sim: &Simulator, source: &str) {
+            let net = &sim.net;
+            assert!(!net.connectors.is_empty(), "{source}: 连接器表为空 ⇒ 逐条等价是空断言");
+            for (i, c) in net.connectors.iter().enumerate() {
+                let key = (c.from_edge, c.from_lane, c.to_edge, c.to_lane);
+                // oracle：旧实现的线性扫描（首次命中的下标）
+                let scan = net
+                    .connectors
+                    .iter()
+                    .position(|x| (x.from_edge, x.from_lane, x.to_edge, x.to_lane) == key)
+                    .expect("该连接器自己就在表里 ⇒ 扫描必然命中");
+                let idx = *sim
+                    .conn_index
+                    .get(&key)
+                    .unwrap_or_else(|| panic!("{source}: 连接器 #{i} 的四元组 {key:?} 未进索引"));
+                assert_eq!(idx, scan, "{source}: {key:?} 的索引下标必须等于线性扫描首次命中");
+                // 方法级：旧扫描的消费者 `connector_of_conn` 必须返回同一条
+                let conn = Conn {
+                    from_edge: c.from_edge,
+                    from_lane: c.from_lane,
+                    to_edge: c.to_edge,
+                    to_lane: c.to_lane,
+                    len: c.length,
+                };
+                let got = sim.connector_of_conn(&conn).unwrap_or_else(|| {
+                    panic!("{source}: {key:?} 在表内 ⇒ 必须命中（`None` 会改变 zipper 收录行为）")
+                });
+                assert!(
+                    std::ptr::eq(got, &net.connectors[scan]),
+                    "{source}: `connector_of_conn` 必须返回线性扫描首次命中那条"
+                );
+            }
+            assert_eq!(
+                sim.conn_index.len(),
+                net.connectors.len(),
+                "{source}: 真实路网的四元组必须唯一（出现重复 ⇒ 停下回报，不得静默去重）"
+            );
+        }
+
+        // 腿 1：真实文件
+        let file = std::env::var("NET_REAL_XML").ok().or_else(|| {
+            let p = std::path::Path::new("runs/highM_decoded.xml");
+            p.exists().then(|| p.to_string_lossy().into_owned())
+        });
+        if let Some(path) = file {
+            let net = crate::network::load_network(std::path::Path::new(&path))
+                .expect("真实路网必须可解析");
+            let n = net.connectors.len();
+            let sim = Simulator::new(net, 0.1);
+            check(&sim, &format!("file:{path}"));
+            eprintln!("[conn_index] 真实文件腿：{path} ⇒ {n} 条连接器逐条等价，四元组无重复");
+        }
+
+        // 腿 2：本路网构型 fixture（恒跑；真实文件缺失时由它承担证明）
+        let sim = Simulator::new(highm_topology_net(true), 0.1);
+        assert_eq!(sim.net.connectors.len(), 9, "本路网构型：6 条 Connection + 3 条 RdConnector");
+        check(&sim, "fixture:highm_topology_net");
+        eprintln!("[conn_index] fixture 腿：本路网 9 条连接器逐条等价，四元组无重复");
+    }
+
+    /// 票面验收 4：四元组重复时 **first-wins**（= 旧 `.find()` 的首次命中），且不 panic。
+    ///
+    /// 旧实现取「首次命中」；若索引让后出现的覆盖先出现的，winner 会静默换人
+    /// （长度/`link_index`/`kind` 都可能不同 ⇒ 合流判据随之变）。本条用「长度」当区分属性，
+    /// 并用 `ptr::eq` 锁死「必须正好是下标 0 那条」。
+    #[test]
+    fn conn_index_first_wins_on_duplicate_quadruple() {
+        let mut net = Network::default();
+        for e in [1, 2] {
+            net.roads.insert(e, straight_road_t102(e, 50.0, 1));
+        }
+        // 前两条**四元组完全相同**、仅长度不同（10.0 先出现，99.0 后出现）
+        link(&mut net, 1, 2, 10.0);
+        link(&mut net, 1, 2, 99.0);
+        // 对照组：另一条不同四元组（去重只作用于重复键，不得吞掉别的键）
+        link(&mut net, 2, 1, 5.0);
+
+        let sim = Simulator::new(net, 0.1);
+        assert_eq!(sim.net.connectors.len(), 3, "fixture 前提：3 条连接器（其中 2 条四元组重复）");
+        assert_eq!(sim.conn_index.len(), 2, "重复四元组只占 1 个 key（first-wins 去重，不是剔除）");
+
+        let dup = Conn { from_edge: 1, from_lane: 1, to_edge: 2, to_lane: 1, len: 10.0 };
+        let got = sim.connector_of_conn(&dup).expect("重复四元组仍须命中（去重不得变 None）");
+        assert_eq!(got.length, 10.0, "必须返回**先出现**的那条（旧 `.find()` 语义）");
+        assert!(std::ptr::eq(got, &sim.net.connectors[0]), "winner 必须正好是下标 0 那条");
+
+        // 对照组仍按自己的下标命中
+        let other = Conn { from_edge: 2, from_lane: 1, to_edge: 1, to_lane: 1, len: 5.0 };
+        assert!(
+            std::ptr::eq(
+                sim.connector_of_conn(&other).expect("另一条四元组仍须命中"),
+                &sim.net.connectors[2]
+            ),
+            "非重复键不受去重影响"
+        );
+
+        // AC 2 的 `None` 语义（同一条代码路径的失败分支）
+        let missing = Conn { from_edge: 9, from_lane: 9, to_edge: 9, to_lane: 9, len: 0.0 };
+        assert!(sim.connector_of_conn(&missing).is_none(), "查不到 ⇒ None（调用方据此不剔除）");
     }
 
     /// 票面验收 6（**安全 + `None` 语义**）：无映射 / `link_index == 0` / 节点不存在 /
