@@ -245,8 +245,9 @@ impl Intersection {
     /// ## 两处**本实现自定，非源码事实**
     ///
     /// 1. **环断裂不挂死**（用户裁决 D2）：原版 `while` 无环守卫，`next` 断裂 ⇒ NPE、
-    ///    自环 ⇒ 死循环。这里在步数超过 `phases.len() + 1` 时中止并回
-    ///    [`DurationError::BrokenChain`]。
+    ///    自环 ⇒ 死循环。合并后走查在 [`ring_order`] 内完成（与建表期**同一份**实现），
+    ///    步数超过 `phases.len() + 1` 即中止；其四个变体一律收敛为
+    ///    [`DurationError::BrokenChain`]（不细化拒因，见该步的注释）。
     /// 2. **防越界守卫**：平移结果落在 `1..=cycle_time` 之外（`<= 0` 或 `> cycle_time`）时
     ///    钳到 `max(1)` 再对区间归一。这是**防御性偏离**，不改写公式本身。
     pub fn apply_duration(
@@ -270,13 +271,23 @@ impl Intersection {
         if let Some(p) = self.phases.get_mut(&phase_id) {
             p.duration = duration;
         }
-        // ⑤ 重走整环（`:99-118`）
-        let Some((phase_time, cycle_time)) = self.walk_phase_ring() else {
-            // 环断裂：**必须回滚时长**，否则命令报错却已改了状态（半改状态不可接受）。
-            if let Some(p) = self.phases.get_mut(&phase_id) {
-                p.duration = pre_duration;
+        // ⑤ 重走整环（`:99-118`）：环走查与建表期**共用** [`ring_order`]（TD-43）。
+        let rebuilt = ring_order(&self.phases).map(|order| ring_times(&self.phases, &order));
+        let (phase_time, cycle_time) = match rebuilt {
+            Ok(rebuilt) => rebuilt,
+            // 四个变体**逐一列出**（不写 `_ =>` 兜底）：新增变体时这里编译失败，
+            // 逼着作者显式决定它的运行期出口。运行期不细分拒因 —— 协议面已定（D2 只说
+            // 「哪一环断了」），把建表期的三条降级原因搬进 `DurationError` 属协议变更。
+            Err(RingBreak::Empty)
+            | Err(RingBreak::MissingNext { .. })
+            | Err(RingBreak::EarlyClosure { .. })
+            | Err(RingBreak::Partial { .. }) => {
+                // 环断裂：**必须回滚时长**，否则命令报错却已改了状态（半改状态不可接受）。
+                if let Some(p) = self.phases.get_mut(&phase_id) {
+                    p.duration = pre_duration;
+                }
+                return Err(DurationError::BrokenChain { phase_id });
             }
-            return Err(DurationError::BrokenChain { phase_id });
         };
         self.phase_time = phase_time;
         self.cycle_time = cycle_time;
@@ -340,39 +351,6 @@ impl Intersection {
             }
         }
         green_light_time
-    }
-
-    /// 从最小相位号起沿 `next` 走一整环，返回 `(phase_time, cycle_time)`。
-    ///
-    /// 与建表期 [`build_one`] 的同名循环**语义相同**（累计末时刻、键 = `Phase.no`），
-    /// 这里是运行期重算版。走不回起点 / `next` 不存在 / 步数超限 ⇒ [`None`]。
-    ///
-    /// 步数上限取 `phases.len() + 1`：合法环恰好走 `phases.len()` 步闭合，多给一步余量，
-    /// 超出即断链或自环（**防挂死**，见 [`DurationError::BrokenChain`]）。
-    fn walk_phase_ring(&self) -> Option<(BTreeMap<i32, i32>, i32)> {
-        let first = *self.phases.keys().next()?;
-        let mut phase_time: BTreeMap<i32, i32> = BTreeMap::new();
-        let mut cycle_time = 0i32;
-        let mut cur = first;
-        let mut steps = 0usize;
-        loop {
-            if steps > self.phases.len() {
-                return None; // 超出上限：断链 / 自环 ⇒ 不再转（**防挂死**）
-            }
-            let phase = self.phases.get(&cur)?;
-            cycle_time = cycle_time.saturating_add(phase.duration.max(0));
-            phase_time.insert(cur, cycle_time);
-            steps += 1;
-            cur = phase.next;
-            if cur == first {
-                break; // 环闭合
-            }
-        }
-        // 走得少于全部相位 ⇒ 有相位不在环上（同样视为断链，与建表期同判据）
-        if phase_time.len() != self.phases.len() {
-            return None;
-        }
-        Some((phase_time, cycle_time))
     }
 }
 
@@ -591,6 +569,110 @@ fn light_of_char(ch: char) -> Option<Light> {
     }
 }
 
+/// 相位环走查的失败原因（**两侧语义差异的唯一显式载体**，TD-43）。
+///
+/// 合并前有两份走查实现：建表期（[`build_one`]）用「已访问集合」区分三种降级原因并给三条
+/// 不同警告；运行期（改时长时的整环重算）只靠步数上限，一律收敛为单一拒因。
+/// 合并后走查只有 [`ring_order`] 一份，差异**全部落在本枚举的四个变体上**：
+///
+/// | 变体 | 建表期出口 | 运行期出口 |
+/// |---|---|---|
+/// | [`Self::Empty`] | 静默返回（不降级、不告警） | `BrokenChain`（协议面不可达，语义诚实） |
+/// | [`Self::MissingNext`] | `degrade()` + 警告（含「下一个相位编号不存在」） | `BrokenChain` |
+/// | [`Self::EarlyClosure`] | `degrade()` + 警告（含「提前闭合」） | `BrokenChain` |
+/// | [`Self::Partial`] | `degrade()` + 警告（含「只覆盖」） | `BrokenChain` |
+///
+/// 两侧都用**穷尽** `match` 消费它（不写 `_ =>` 兜底）：新增变体时两处都编译失败，
+/// 逼着作者显式决定它走哪个出口 —— 这正是「一份实现 + 两张错误映射表」要买到的东西。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RingBreak {
+    /// 相位表为空（该节点没有任何 `<signalTiming>`）。
+    Empty,
+    /// `from` 这个相位的 `next` 指向了不存在的相位号。
+    ///
+    /// `from` = **那个 `next` 缺失的相位号**（建表期警告里写的 `order.last()`），
+    /// 不是它指向的不存在目标号。
+    MissingNext { from: i32 },
+    /// 环回到起点以外的某个已访问相位（= 环有分支 / 走不回起点）。
+    ///
+    /// `at` = 首个被重复访问的相位号（合并前建表期警告里的 `cur`）。
+    EarlyClosure { at: i32 },
+    /// 环闭合了，但只覆盖 `covered` / `total` 个相位（其余相位不在环上）。
+    Partial { covered: usize, total: usize },
+}
+
+/// 相位环走查的**唯一**实现：从 `min(phases)` 起沿 [`Phase::next`] 走回起点，
+/// 返回环上相位号的顺序；时间重建交给 [`ring_times`]。
+///
+/// 建表期（[`build_one`]）与运行期（[`Intersection::apply_duration`] 的整环重算）
+/// **共用这一个循环**，两侧语义差异由 [`RingBreak`] 显式承载。
+///
+/// # 步数上限是唯一的「非闭合终止」条件（**不要换成「已访问集合」**）
+///
+/// 合法环恰好 `phases.len()` 步闭合，上限取 `phases.len() + 1`，超出即断链/原地打转。
+/// 这份口径与合并前的运行期实现**逐字一致**，是「自环不挂死」的唯一守卫：
+/// `1→2→2→2…` 这种构型每一步 `phases.get` 都成功、`cur` 也永不等于起点，
+/// **只有**步数上限能停住它（既有测试 `apply_duration_hangs_without_step_guard` 锁的就是这条）。
+///
+/// 因此下面的 `seen` 集合**只做归类**（`EarlyClosure` 的 `at` 取首个被重复访问的相位号），
+/// **不参与循环终止**：若改成「集合一命中就退出」，`1→2→2` 会由集合提前决定结局，
+/// 判定路径与原实现不同（票面高不确定点 #4 明令禁止）。
+fn ring_order(phases: &BTreeMap<i32, Phase>) -> Result<Vec<i32>, RingBreak> {
+    let Some(&first) = phases.keys().next() else {
+        return Err(RingBreak::Empty);
+    };
+    let mut order: Vec<i32> = Vec::with_capacity(phases.len());
+    let mut seen: BTreeSet<i32> = BTreeSet::new();
+    let mut first_repeated: Option<i32> = None;
+    let mut cur = first;
+    let mut steps = 0usize;
+    loop {
+        // ① 步数上限（先于一切判定）：超出 = 在回不到起点的环里打转（断链 / 自环）
+        if steps > phases.len() {
+            // 走到这里必然已经重复访问过某个相位（相位号有限且未闭合），`at` 取首个重复者
+            return Err(RingBreak::EarlyClosure { at: first_repeated.unwrap_or(cur) });
+        }
+        // ② 查表：`next` 指向不存在的相位。`from` = 那个 next 缺失的相位号
+        let Some(phase) = phases.get(&cur) else {
+            return Err(RingBreak::MissingNext { from: order.last().copied().unwrap_or(cur) });
+        };
+        // ③ 记录（`seen` 只归类，不做终止；`order` 在异常构型下可能含重复项，仅在 `Ok` 时使用）
+        if !seen.insert(cur) && first_repeated.is_none() {
+            first_repeated = Some(cur);
+        }
+        order.push(cur);
+        steps += 1;
+        cur = phase.next;
+        // ④ 环闭合：再检查覆盖度（只走回一部分相位 ⇒ 其余相位不在环上）
+        if cur == first {
+            if order.len() != phases.len() {
+                return Err(RingBreak::Partial { covered: order.len(), total: phases.len() });
+            }
+            return Ok(order);
+        }
+    }
+}
+
+/// 由走环顺序重建 `(phase_time, cycle_time)`：边沿环累计秒，边写每个相位的累计末时刻。
+///
+/// 与合并前两份实现的累计式**逐字同构**：`acc = acc.saturating_add(duration.max(0))`
+/// （饱和 = 防溢出守卫，`max(0)` = 负时长降级，两者都是既有行为，不是本票引入）。
+///
+/// `order` 必须来自 [`ring_order`] 的 `Ok`（其中每个相位号都能在 `phases` 里查到）。
+fn ring_times(
+    phases: &BTreeMap<i32, Phase>,
+    order: &[i32],
+) -> (BTreeMap<i32, i32>, i32) {
+    let mut phase_time: BTreeMap<i32, i32> = BTreeMap::new();
+    let mut acc = 0i32;
+    for &no in order {
+        let phase = &phases[&no];
+        acc = acc.saturating_add(phase.duration.max(0));
+        phase_time.insert(no, acc);
+    }
+    (phase_time, acc)
+}
+
 /// 建一个节点的交叉口构型。配置非法时清空该交叉口并记警告，**不 panic、不死循环**。
 fn build_one(
     inter: &mut Intersection,
@@ -634,53 +716,47 @@ fn build_one(
         warnings.push(format!("路口 {node_id} 的 offset = {offset}，本实现不做相位对齐（按 0 处理）"));
     }
 
-    // 走环：从 min(phases) 起沿 next 走回起点，边算累计秒边记相位环
-    let Some(&first) = table.keys().next() else {
-        return;
-    };
-    let mut order: Vec<i32> = Vec::with_capacity(table.len());
-    let mut cur = first;
-    loop {
-        if order.contains(&cur) {
-            // 回到起点 = 闭环；回到半路的其它相位 = 环有分支，按孤环处理
-            if cur != first {
-                warnings.push(format!("路口 {node_id} 的相位配置错误：相位环在 {cur} 处提前闭合"));
-                return degrade(inter);
-            }
-            break;
-        }
-        let Some(phase) = table.get(&cur) else {
-            // next 指向不存在的相位：原版加载期直接报错，我们降级
+    // 走环：从 min(phases) 起沿 next 走回起点，边算累计秒边记相位环。
+    //
+    // **TD-43**：环走查只有 [`ring_order`] 一份实现（建表期/运行期共用），两侧语义差异由
+    // [`RingBreak`] 的四个变体显式承载。三条警告模板**逐字取自合并前的实现**（既有测试断言
+    // 其子串、`PROJECT_REFERENCE` §4 #23 依赖其语义），任何一条都不许改写。
+    let order = match ring_order(&table) {
+        Ok(order) => order,
+        // 空相位表：静默返回（不降级、不告警），保留默认空交叉口
+        Err(RingBreak::Empty) => return,
+        // next 指向不存在的相位：原版加载期直接报错，我们降级
+        Err(RingBreak::MissingNext { from }) => {
             warnings.push(format!(
                 "路口 {node_id} 的相位配置错误，相位 {} 的下一个相位编号不存在",
-                order.last().copied().unwrap_or(cur)
+                from
             ));
             return degrade(inter);
-        };
-        order.push(cur);
-        cur = phase.next;
-    }
-    if order.len() != table.len() {
+        }
+        // 回到起点 = 闭环；回到半路的其它相位 = 环有分支，按孤环处理。
+        // 绑定名沿用 `cur`：警告模板里的 `{cur}` 必须逐字不变。
+        Err(RingBreak::EarlyClosure { at: cur }) => {
+            warnings.push(format!("路口 {node_id} 的相位配置错误：相位环在 {cur} 处提前闭合"));
+            return degrade(inter);
+        }
         // 只走回了一部分相位（其余相位不在环上）
-        warnings.push(format!(
-            "路口 {node_id} 的相位配置错误：相位环只覆盖 {} / {} 个相位",
-            order.len(),
-            table.len()
-        ));
-        return degrade(inter);
-    }
+        Err(RingBreak::Partial { covered, total }) => {
+            warnings.push(format!(
+                "路口 {node_id} 的相位配置错误：相位环只覆盖 {} / {} 个相位",
+                covered,
+                total
+            ));
+            return degrade(inter);
+        }
+    };
+
+    // 走环成功 ⇒ table 非空，`order[0]` 就是起点 min(phases)
+    let first = order[0];
 
     // phaseTime / nowToNext：累计末时刻
-    let mut phase_time: BTreeMap<i32, i32> = BTreeMap::new();
-    let mut now_to_next: BTreeMap<i32, i32> = BTreeMap::new();
-    let mut acc = 0i32;
-    for &no in &order {
-        let phase = &table[&no];
-        acc = acc.saturating_add(phase.duration.max(0));
-        phase_time.insert(no, acc);
-        now_to_next.insert(no, phase.next);
-    }
-    let cycle_time = acc;
+    let (phase_time, cycle_time) = ring_times(&table, &order);
+    let now_to_next: BTreeMap<i32, i32> =
+        order.iter().map(|&no| (no, table[&no].next)).collect();
 
     // phaseConnLight：state 逐字符按 1 基 linkIndex 对齐。
     // 只为本节点上游（kind == Connection）且灯位号为正的连接器建映射。
@@ -2010,5 +2086,206 @@ mod tests {
             .count();
         assert_eq!(greens, 6, "六个连接器全绿");
         eprintln!("[signal] 真实路网：交叉口 {ids:?}，6 个连接器全绿");
+    }
+
+    // ---------------- 相位环走查合一（TD-43 / T-725） ----------------
+
+    /// 直接构造 [`Phase`] 表：`(相位号, next)` 列表 + 统一时长。
+    ///
+    /// 走查不依赖 `Network`/`Simulator`（S3 seam 的意义），故纯函数测试直接用这个 fixture。
+    fn phase_map(items: &[(i32, i32)], duration: i32) -> BTreeMap<i32, Phase> {
+        items
+            .iter()
+            .map(|&(no, next)| {
+                (
+                    no,
+                    Phase {
+                        no,
+                        name: "东西".to_string(),
+                        state: "GGG".to_string(),
+                        next,
+                        duration,
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// 纯函数层：`Ok` 与 [`RingBreak`] 的**四个变体**各由一条构型钉死。
+    ///
+    /// 期望值全是**手算**的相位号（不重算实现表达式）：
+    /// - 合法 `1↔2` ⇒ `Ok([1, 2])`；单相位自环 `1→1` ⇒ `Ok([1])`（长度恰为 1，闭合即覆盖全部）；
+    /// - 空表 ⇒ `Empty`；
+    /// - `1→2`、`2→99` ⇒ `MissingNext { from: 2 }`（**`from` 是 `next` 缺失的那个相位，不是 99**）；
+    /// - `1→2`、`2→2` ⇒ `EarlyClosure { at: 2 }`（2 指回自己，永远走不回起点 1）；
+    /// - `1→1`、`2→1` ⇒ `Partial { covered: 1, total: 2 }`（在起点闭合，但相位 2 不在环上）。
+    ///
+    /// 最后一行的构型同时是「步数上限」那条守卫的形态：`2→2` 的每一步 `phases.get` 都成功、
+    /// `cur` 也永不等于起点，只有步数上限能停住它（若把上限换成「已访问集合即退出」，
+    /// 判定路径就变了 —— 票面高不确定点 #4 明令禁止）。
+    #[test]
+    fn ring_order_classifies_four_outcomes() {
+        assert_eq!(ring_order(&phase_map(&[(1, 2), (2, 1)], 20)), Ok(vec![1, 2]), "合法两相位环");
+        assert_eq!(ring_order(&phase_map(&[(1, 1)], 20)), Ok(vec![1]), "单相位自环 = 合法");
+        assert_eq!(ring_order(&BTreeMap::new()), Err(RingBreak::Empty), "空相位表");
+
+        assert_eq!(
+            ring_order(&phase_map(&[(1, 2), (2, 99)], 20)),
+            Err(RingBreak::MissingNext { from: 2 }),
+            "from = next 缺失的相位号（2），不是它指向的 99"
+        );
+        assert_eq!(
+            ring_order(&phase_map(&[(1, 2), (2, 2)], 20)),
+            Err(RingBreak::EarlyClosure { at: 2 }),
+            "自环 2→2 走不回起点 1 ⇒ at = 2"
+        );
+        assert_eq!(
+            ring_order(&phase_map(&[(1, 1), (2, 1)], 20)),
+            Err(RingBreak::Partial { covered: 1, total: 2 }),
+            "1→1 在起点闭合，但相位 2 不在环上"
+        );
+    }
+
+    /// 时间重建：期望值手算 `20 / 20+25=45`；负时长按 `max(0)` 不计入累计
+    /// （与合并前建表期/运行期的累计式同口径，不是本票引入的语义）。
+    #[test]
+    fn ring_times_accumulates_end_times_with_floor_at_zero() {
+        let (phase_time, cycle_time) = ring_times(&phase_map(&[(1, 2), (2, 1)], 20), &[1, 2]);
+        assert_eq!(
+            phase_time.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+            vec![(1, 20), (2, 40)],
+            "累计末时刻 20、40"
+        );
+        assert_eq!(cycle_time, 40, "环总时长 20 + 20");
+
+        let mut phases = phase_map(&[(1, 2), (2, 1)], 20);
+        phases.get_mut(&2).expect("相位 2 存在").duration = -5;
+        let (phase_time, cycle_time) = ring_times(&phases, &[1, 2]);
+        assert_eq!(
+            phase_time.iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+            vec![(1, 20), (2, 20)],
+            "负时长按 0 计 ⇒ 相位 2 的累计末时刻仍是 20"
+        );
+        assert_eq!(cycle_time, 20);
+    }
+
+    /// **AC3 的可失败断言**：三构型在建表侧的警告**互相可区分**。
+    ///
+    /// 每条都同时断言「命中自己的关键短语」+「不含另外两条的关键短语」：
+    /// 任一变体被映射到错误分支（例如把 `EarlyClosure` 塞进 `Partial` 的格式串），
+    /// 立刻有一条断言变红 —— 只查「有警告」是不够的（三构型都会留警告）。
+    #[test]
+    fn build_warnings_distinguish_three_ring_breaks() {
+        // 构型 A：提前闭合（相位 2 的 next 指回 2 自己，永远走不回起点 1）
+        let mut net_a = net_with_nodes(&[1]);
+        net_a.signal_phases = vec![phase(1, 1, "GGG", 2, 20, 0), phase(1, 2, "GGG", 2, 20, 0)];
+        let table_a = IntersectionTable::build(&net_a);
+        let w_a = table_a.warnings().join(" | ");
+        assert!(w_a.contains("提前闭合"), "提前闭合 ⇒ 警告须含「提前闭合」：{w_a}");
+        assert!(!w_a.contains("下一个相位编号不存在"), "不得混入 MissingNext 文案：{w_a}");
+        assert!(!w_a.contains("只覆盖"), "不得混入 Partial 文案：{w_a}");
+        assert!(
+            table_a.intersection(1).expect("交叉口").phases.is_empty(),
+            "提前闭合 ⇒ 降级为空相位"
+        );
+
+        // 构型 B：next 缺失（相位 1 的 next 指向不存在的 99）
+        let mut net_b = net_with_nodes(&[1]);
+        net_b.signal_phases = vec![phase(1, 1, "GGG", 99, 20, 0)];
+        let table_b = IntersectionTable::build(&net_b);
+        let w_b = table_b.warnings().join(" | ");
+        assert!(w_b.contains("下一个相位编号不存在"), "next 缺失 ⇒ 警告须含该短语：{w_b}");
+        assert!(!w_b.contains("提前闭合"), "不得混入 EarlyClosure 文案：{w_b}");
+        assert!(!w_b.contains("只覆盖"), "不得混入 Partial 文案：{w_b}");
+        assert!(
+            table_b.intersection(1).expect("交叉口").phases.is_empty(),
+            "next 缺失 ⇒ 降级为空相位"
+        );
+
+        // 构型 C：只覆盖部分相位（1→1 在起点闭合，相位 2 被绕开）
+        let mut net_c = net_with_nodes(&[1]);
+        net_c.signal_phases = vec![phase(1, 1, "GGG", 1, 20, 0), phase(1, 2, "GGG", 1, 20, 0)];
+        let table_c = IntersectionTable::build(&net_c);
+        let w_c = table_c.warnings().join(" | ");
+        assert!(w_c.contains("只覆盖"), "部分覆盖 ⇒ 警告须含「只覆盖」：{w_c}");
+        assert!(!w_c.contains("提前闭合"), "不得混入 EarlyClosure 文案：{w_c}");
+        assert!(!w_c.contains("下一个相位编号不存在"), "不得混入 MissingNext 文案：{w_c}");
+        assert!(
+            table_c.intersection(1).expect("交叉口").phases.is_empty(),
+            "部分覆盖 ⇒ 降级为空相位"
+        );
+    }
+
+    /// **AC4 + AC5**：同一三构型经 `break_phase_chain_for_test` 注入后调 `apply_duration` ⇒
+    /// 均回 [`DurationError::BrokenChain`]，且「拒因 + 零半改状态」**双断言同时成立**：
+    /// 时长回到旧值（20），`phase_time` / `cycle_time` 一字未动。
+    ///
+    /// 三构型与 `ring_order` 的三个 `Err` 变体一一对应：
+    /// - 相位 2 的 next → 99 ⇒ `MissingNext`；
+    /// - 相位 2 的 next → 2 ⇒ `EarlyClosure`（自环，走不回起点）；
+    /// - 相位 1 的 next → 1 ⇒ `Partial`（环只覆盖 1 个相位）。
+    #[test]
+    fn apply_duration_rejects_all_three_ring_breaks_with_zero_state_change() {
+        for (from_phase, to_phase, why) in
+            [(2, 99, "next 缺失"), (2, 2, "提前闭合/自环"), (1, 1, "只覆盖部分相位")]
+        {
+            let mut table = IntersectionTable::build(&real_network());
+            table.break_phase_chain_for_test(1, from_phase, to_phase);
+            let (before_pt, before_cyc) = {
+                let inter = table.intersection(1).expect("交叉口");
+                assert_eq!(inter.phases[&1].duration, 20, "{why}：前置时长 20");
+                (inter.phase_time.clone(), inter.cycle_time)
+            };
+
+            assert_eq!(
+                table.apply_duration(1, 1, 30),
+                Err(DurationError::BrokenChain { phase_id: 1 }),
+                "{why} ⇒ 必须回 BrokenChain"
+            );
+            let inter = table.intersection(1).expect("交叉口");
+            assert_eq!(inter.phases[&1].duration, 20, "{why} ⇒ 时长必须回滚到旧值");
+            assert_eq!(inter.phase_time, before_pt, "{why} ⇒ phase_time 不得被改");
+            assert_eq!(inter.cycle_time, before_cyc, "{why} ⇒ cycle_time 不得被改");
+        }
+    }
+
+    /// `BrokenChain.phase_id` 必须是**命令传入的**相位号，不是断链处的相位号。
+    ///
+    /// 构型：把**相位 1** 的 next 改坏成 1（环只覆盖 1 个相位 = `Partial`），
+    /// 然后命令改**相位 2** 的时长 —— 断链处是相位 1、命令相位是 2，
+    /// 正确实现回 `BrokenChain { phase_id: 2 }`；若写成「断链处相位号」本条即红。
+    #[test]
+    fn broken_chain_reports_command_phase_not_break_site() {
+        let mut table = IntersectionTable::build(&real_network());
+        table.break_phase_chain_for_test(1, 1, 1);
+        assert_eq!(
+            table.apply_duration(1, 2, 30),
+            Err(DurationError::BrokenChain { phase_id: 2 }),
+            "phase_id = 命令传入的 2（断链发生在相位 1 的 next 上）"
+        );
+        let inter = table.intersection(1).expect("交叉口");
+        assert_eq!(inter.phases[&2].duration, 20, "被命令的相位时长必须回滚");
+        assert_eq!(inter.phases[&1].duration, 20, "未被命令的相位时长不变");
+    }
+
+    /// 运行期 [`RingBreak::Empty`] **不可达**：相位表为空时，`apply_duration` 的
+    /// ①「相位存在」校验先返回 `NoPhase`，走不到环走查。
+    ///
+    /// 这条锁的是「`Empty` 在运行期映射为 `BrokenChain` 是**语义诚实但不可达**」这个事实：
+    /// 若哪天 ① 校验被挪到环走查之后，本条立刻红。
+    #[test]
+    fn apply_duration_on_empty_phases_returns_no_phase() {
+        let mut net = net_with_nodes(&[1]); // 无 <signalTiming> ⇒ 空相位交叉口
+        net.connectors = vec![conn(1, 1, ConnKind::Connection)];
+        let mut table = IntersectionTable::build(&net);
+        assert!(
+            table.intersection(1).expect("交叉口").phases.is_empty(),
+            "前置：空相位交叉口"
+        );
+        assert_eq!(
+            table.apply_duration(1, 1, 30),
+            Err(DurationError::NoPhase),
+            "空相位 ⇒ ① 相位存在性校验先拦，永不抵达 RingBreak::Empty"
+        );
     }
 }
