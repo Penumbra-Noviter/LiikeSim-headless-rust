@@ -1283,6 +1283,9 @@ struct LcTarget {
 
 /// 布尔 `LS_*` 开关取值（默认关）。
 ///
+/// `get` 是**取值来源**：生产路径传进程环境（`SimConfig::from_env`），测试传注入的 lookup。
+/// 判定表达式与来源无关，所以两条路径的三态语义不可能漂移。
+///
 /// 语义：未设 ⇒ false；设且值 ∈ {"1","true","TRUE"} ⇒ true；
 /// 设且值可 parse 成 f64 且 != 0.0 ⇒ true；其余（"0"/"false"/"abc"/""）⇒ false。
 ///
@@ -1290,12 +1293,12 @@ struct LcTarget {
 /// 不再把「显式关闭」变成「反而开启」（技术债 TD-08，旧语义见 `DEV_LOG.md` T-001 批次）。
 ///
 /// 源码依据：无（本函数是本实现的开关解析器，不对应原版任何代码）。三态口径登记在
-/// `CODE_WIKI.md` §6 开头。`Err` 分支同时覆盖「未设」与「值非 UTF-8」，两者都按「未设」处理。
-fn env_flag(name: &str) -> bool {
-    match std::env::var(name) {
-        Ok(raw) if matches!(raw.as_str(), "1" | "true" | "TRUE") => true,
-        Ok(raw) => raw.parse::<f64>().map(|v| v != 0.0).unwrap_or(false),
-        Err(_) => false,
+/// `CODE_WIKI.md` §6 开头。`None` 分支同时覆盖「未设」与「值非 UTF-8」，两者都按「未设」处理。
+fn env_flag(get: &dyn Fn(&str) -> Option<String>, name: &str) -> bool {
+    match get(name) {
+        Some(raw) if matches!(raw.as_str(), "1" | "true" | "TRUE") => true,
+        Some(raw) => raw.parse::<f64>().map(|v| v != 0.0).unwrap_or(false),
+        None => false,
     }
 }
 
@@ -1307,15 +1310,162 @@ fn env_flag(name: &str) -> bool {
 /// 旧实现 `env::var(..).is_err()` 的 `LS_NO_LC=0` 会**关掉换道**——与本意相反；
 /// 现改为取值语义后 `=0` 表示「不关闭」（TD-08）。取反而非另写一套解析，
 /// 保证两个函数的三态判定永不漂移。
-fn env_flag_default_on(name: &str) -> bool {
-    !env_flag(name)
+fn env_flag_default_on(get: &dyn Fn(&str) -> Option<String>, name: &str) -> bool {
+    !env_flag(get, name)
+}
+
+/// 仿真器全部 `LS_*` 开关 / 标定参数的值对象 —— 配置进入 `Simulator` 的**唯一 seam**。
+///
+/// # 为什么需要这个对象（不是过度设计）
+///
+/// 这些开关原先在 `Simulator::new` 里**就地读进程环境变量**。进程环境是**进程级全局状态**，
+/// 而 `cargo test` 默认多线程并行：某个测试为了验证 `LS_NO_LC=1` 而 `set_var`，同一进程里
+/// 任何恰在此刻构造 `Simulator` 的换道测试都会静默拿到 `enable_lc = false`，表现为**偶发**失败
+/// （污染窗口窄 ⇒ 压测也难稳定复现；Rust 2024 因此把 `set_var` 标成 `unsafe`）。
+///
+/// 历史做法是「测试自己持一把模块级互斥锁 + RAII 环境守卫事后还原」，把污染窗口压到一次构造函数
+/// 执行期。但窗口压不到零：另外 121 个测试（其中 76 处 `Simulator::new`）**不取那把锁**，
+/// 随时可能落在窗口内，于是并行跑全量时假红率约 10%，只能靠 `--test-threads=1` 兜。
+///
+/// 根因不是「锁不够严」，而是「配置只能被全局修改、不能被传递」。因此本对象的职责是：
+/// - **生产**：`SimConfig::from_env()` 是**唯一**读进程环境的地方（`env::var` 在全文件只有这一处，
+///   `Simulator` 的构造体内零命中）；
+/// - **测试**：构造一个 `SimConfig` 交给 `Simulator::new_with_config`，**进程环境一次都不写**
+///   —— 配置成为普通值，可传参、可并行、无共享状态；
+/// - 两个 flag 解析器接受「取值来源」`&dyn Fn(&str) -> Option<String>`：生产传进程 env，
+///   测试传注入 lookup，**判定表达式只有一份**，三态语义不会在两处漂移。
+///
+/// # 字段与默认值
+///
+/// 字段与 `Simulator` 的同名开关/标定字段**一一对应**（同名 ⇒ 接线错误在构造处一眼可见），
+/// 每个字段的默认值 = 「该环境变量未设时的现行默认」，由 `Default` 统一给出（见其实现：
+/// 直接以「全部未设」的 lookup 走同一条解析路径，不另抄一份默认值）。
+#[derive(Debug, Clone)]
+pub struct SimConfig {
+    /// 跟驰安全间距附加余量（`LS_MIN_GAP_EXTRA`，标定项，默认 `DEFAULT_MIN_GAP_EXTRA`）
+    pub min_gap_extra: f64,
+    /// `LS_NO_ZIP`（默认开）：=1 关闭 zipper 合流
+    pub enable_zip: bool,
+    /// `LS_NO_LC`（默认开）：=1 关闭换道模块
+    pub enable_lc: bool,
+    /// `LS_NO_MANDATORY_SLOW`（默认开）：=1 关闭强制换道礼让减速
+    pub enable_mandatory_slow: bool,
+    /// `LS_NO_LOOKAHEAD`（默认开）：=1 关闭跨连接器前视
+    pub enable_lookahead: bool,
+    /// `LS_IGNORE_CONN_LEADER`（默认开）：=1 不再把连接器里的车当可见前车
+    pub enable_conn_leader: bool,
+    /// 强制换道减速触发距离（`LS_MAND_SLOW_DIST`，默认 1e9 = 等效全路段）
+    pub mandatory_slow_distance: f64,
+    /// `LS_MAND_STOP`（默认关）：=1 复刻原版距末端硬停车
+    pub enable_mandatory_stop: bool,
+    /// zipper 额外间距（`LS_ZIP_GAP`，源码 5 m）
+    pub zip_extra_gap: f64,
+    /// zipper 作用区半径（`LS_ZIP_ZONE`，源码 30 m）
+    pub zip_zone: f64,
+    /// 进口车道纳入合流队列的「到路段末端」距离（`LS_ZIP_APPROACH`，标定项，默认 30 m）
+    pub zip_approach_zone: f64,
+    /// 投放初速覆盖（`LS_INIT_SPEED`）；`None` = 按源码公式计算
+    pub init_speed_override: Option<f64>,
+    /// 连接器入口准入阈值（`LS_CONN_GAP`，默认 0 = 关闭）
+    pub conn_entry_clear: f64,
+    /// 入口区长度（`LS_ENTRY_ZONE`，默认 `DEFAULT_ENTRY_ZONE_M`）
+    pub entry_zone: f64,
+    /// 入口区跟驰间距余量（`LS_ENTRY_GAP`，默认 `DEFAULT_ENTRY_GAP_EXTRA`）
+    pub entry_gap_extra: f64,
+    /// 连接器驻留实验（`LS_CONN_HOLD`，默认 0 = 关）
+    pub conn_hold: f64,
+    /// 驻留实验的间距阈值（`LS_CONN_HOLD_GAP`，默认 45 m）
+    pub conn_hold_gap: f64,
+    /// 合流队列跟驰的 Krauss 间距余量（`LS_ZIP_KRAUSS_EXTRA`）；`None` = 沿用位置相关余量
+    pub zip_krauss_extra: Option<f64>,
+    /// 入口门控对新投放车辆的豁免窗口（`LS_ENTRY_FREE_S`，默认 `DEFAULT_ENTRY_FREE_S`）
+    pub entry_free_s: f64,
+    /// `LS_LC_YIELD`（默认关）：=1 打开换道执行期后车让行
+    pub enable_lc_yield: bool,
+    /// 让行机制的后车间距余量（`LS_LC_YIELD_GAP`）；`None` = 沿用位置相关余量
+    pub lc_yield_gap_extra: Option<f64>,
+    /// `LS_LC_PROB`（默认关）：=1 用源码字面换道概率公式
+    pub lc_prob_source: bool,
+    /// `LS_LC_RESET_GAIN`（默认关）：=1 换道完成时归零四个增益累积器
+    pub lc_reset_gain: bool,
+    /// `LS_LC_LINE_BOUND`（默认关）：=1 启用「pos 越界即禁换」的车道线边界
+    pub lc_line_bound: bool,
+    /// `LS_LC_ACCEL_ESCAPE`（默认关）：=1 启用逃离被占用加速车道
+    pub lc_accel_escape: bool,
+}
+
+impl Default for SimConfig {
+    /// 全部开关取「未设」时的现行默认（= 生产默认行为）。
+    ///
+    /// 刻意**不另写一份默认值**：以「什么都不回答」的 lookup 走 `from_lookup` 的同一条解析路径，
+    /// 因此默认值只有一个来源（`unwrap_or(DEFAULT_*)` 那 25 处），不会与 `from_env` 漂移。
+    fn default() -> Self {
+        Self::from_lookup(|_| None)
+    }
+}
+
+impl SimConfig {
+    /// 生产入口：从进程环境变量读取配置（**本文件唯一的 `env::var` 读取点**）。
+    pub fn from_env() -> Self {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// 从任意「取值来源」构造配置：`get(name)` 返回 `None` ⇒ 该开关按「未设」处理。
+    ///
+    /// 生产传 `std::env::var(..).ok()`；测试传注入的 lookup（map / 闭包），
+    /// 因此测试能覆盖三态语义而**不改进程环境**。
+    ///
+    /// 解析表达式与原 `Simulator::new` 体内**逐字相同**（同样的 `unwrap_or(DEFAULT_*)`、
+    /// 同样的 `env_flag` / `env_flag_default_on`），只把「取值来源」从 env 换成 `get`。
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Self {
+        let num = |name: &str| get(name).and_then(|s| s.parse::<f64>().ok());
+        Self {
+            min_gap_extra: num("LS_MIN_GAP_EXTRA").unwrap_or(DEFAULT_MIN_GAP_EXTRA),
+            enable_zip: env_flag_default_on(&get, "LS_NO_ZIP"),
+            enable_lc: env_flag_default_on(&get, "LS_NO_LC"),
+            enable_mandatory_slow: env_flag_default_on(&get, "LS_NO_MANDATORY_SLOW"),
+            enable_lookahead: env_flag_default_on(&get, "LS_NO_LOOKAHEAD"),
+            enable_conn_leader: env_flag_default_on(&get, "LS_IGNORE_CONN_LEADER"),
+            mandatory_slow_distance: num("LS_MAND_SLOW_DIST").unwrap_or(1.0e9),
+            enable_mandatory_stop: env_flag(&get, "LS_MAND_STOP"),
+            zip_extra_gap: num("LS_ZIP_GAP").unwrap_or(ZIP_EXTRA_GAP),
+            zip_zone: num("LS_ZIP_ZONE").unwrap_or(ZIP_ZONE),
+            zip_approach_zone: num("LS_ZIP_APPROACH").unwrap_or(ZIP_APPROACH_ZONE),
+            init_speed_override: num("LS_INIT_SPEED"),
+            conn_entry_clear: num("LS_CONN_GAP").unwrap_or(CONN_ENTRY_CLEAR),
+            entry_zone: num("LS_ENTRY_ZONE").unwrap_or(DEFAULT_ENTRY_ZONE_M),
+            entry_gap_extra: num("LS_ENTRY_GAP").unwrap_or(DEFAULT_ENTRY_GAP_EXTRA),
+            conn_hold: num("LS_CONN_HOLD").unwrap_or(0.0),
+            conn_hold_gap: num("LS_CONN_HOLD_GAP").unwrap_or(45.0),
+            zip_krauss_extra: num("LS_ZIP_KRAUSS_EXTRA"),
+            entry_free_s: num("LS_ENTRY_FREE_S").unwrap_or(DEFAULT_ENTRY_FREE_S),
+            enable_lc_yield: env_flag(&get, "LS_LC_YIELD"),
+            lc_yield_gap_extra: num("LS_LC_YIELD_GAP"),
+            lc_prob_source: env_flag(&get, "LS_LC_PROB"),
+            lc_reset_gain: env_flag(&get, "LS_LC_RESET_GAIN"),
+            lc_line_bound: env_flag(&get, "LS_LC_LINE_BOUND"),
+            lc_accel_escape: env_flag(&get, "LS_LC_ACCEL_ESCAPE"),
+        }
+    }
 }
 
 impl Simulator {
+    /// 生产入口：读进程环境变量（`SimConfig::from_env`）后构造。
+    ///
+    /// 25 个开关的读取已全部搬进 `SimConfig`，本函数只剩一行委托。**签名保持不变**，
+    /// 因此全仓 149 处调用点（含 `server.rs` 的生产路径）零改动。
     pub fn new(net: Network, dt: f64) -> Self {
+        Self::new_with_config(net, dt, &SimConfig::from_env())
+    }
+
+    /// 用显式配置构造仿真器 —— 配置进入 `Simulator` 的**唯一入口**。
+    ///
+    /// 生产经 `new` → `SimConfig::from_env()`；测试直接构造 `SimConfig`（含注入 lookup 的
+    /// 版本），**不触碰进程环境**，因此并行测试之间没有共享状态可踩。
+    ///
+    /// 字段赋值一律来自 `cfg`，字段名与 `SimConfig` 同名：接线错误在构造处即可看出。
+    pub fn new_with_config(net: Network, dt: f64, cfg: &SimConfig) -> Self {
         let merges = build_merge_points(&net);
-        let min_gap_extra = std::env::var("LS_MIN_GAP_EXTRA").ok().and_then(|s| s.parse().ok())
-            .unwrap_or(DEFAULT_MIN_GAP_EXTRA);
         let mut sim = Self {
             net,
             // 建表需要 &self.net，故先放空表，结构体构造完再填（见本函数末尾）
@@ -1337,36 +1487,28 @@ impl Simulator {
             merges,
             stats: SimStats::default(),
             spawn: SpawnStats::default(),
-            min_gap_extra,
-            enable_zip: env_flag_default_on("LS_NO_ZIP"),
-            enable_lc: env_flag_default_on("LS_NO_LC"),
-            enable_mandatory_slow: env_flag_default_on("LS_NO_MANDATORY_SLOW"),
-            enable_lookahead: env_flag_default_on("LS_NO_LOOKAHEAD"),
-            enable_conn_leader: env_flag_default_on("LS_IGNORE_CONN_LEADER"),
-            mandatory_slow_distance: std::env::var("LS_MAND_SLOW_DIST").ok().and_then(|s| s.parse().ok()).unwrap_or(1.0e9),
+            min_gap_extra: cfg.min_gap_extra,
+            enable_zip: cfg.enable_zip,
+            enable_lc: cfg.enable_lc,
+            enable_mandatory_slow: cfg.enable_mandatory_slow,
+            enable_lookahead: cfg.enable_lookahead,
+            enable_conn_leader: cfg.enable_conn_leader,
+            mandatory_slow_distance: cfg.mandatory_slow_distance,
             // 原版在「加速车道且距末端 < 80 m 且无安全间隙」时硬停车 stop()；本实现默认**不开**：
             // 实测训练奖励会从 +0.66 掉到 -3.95（目标车道本身拥堵时停车后无法再起步，
             // 形成死锁式过度拥堵）。需要复刻时用 LS_MAND_STOP=1 打开。
-            enable_mandatory_stop: env_flag("LS_MAND_STOP"),
-            zip_extra_gap: std::env::var("LS_ZIP_GAP").ok().and_then(|s| s.parse().ok())
-                .unwrap_or(ZIP_EXTRA_GAP),
-            zip_zone: std::env::var("LS_ZIP_ZONE").ok().and_then(|s| s.parse().ok())
-                .unwrap_or(ZIP_ZONE),
-            zip_approach_zone: std::env::var("LS_ZIP_APPROACH").ok().and_then(|s| s.parse().ok())
-                .unwrap_or(ZIP_APPROACH_ZONE),
-            init_speed_override: std::env::var("LS_INIT_SPEED").ok().and_then(|s| s.parse().ok()),
-            conn_entry_clear: std::env::var("LS_CONN_GAP").ok().and_then(|s| s.parse().ok())
-                .unwrap_or(CONN_ENTRY_CLEAR),
-            entry_zone: std::env::var("LS_ENTRY_ZONE").ok().and_then(|s| s.parse().ok())
-                .unwrap_or(DEFAULT_ENTRY_ZONE_M),
-            entry_gap_extra: std::env::var("LS_ENTRY_GAP").ok().and_then(|s| s.parse().ok())
-                .unwrap_or(DEFAULT_ENTRY_GAP_EXTRA),
-            conn_hold: std::env::var("LS_CONN_HOLD").ok().and_then(|s| s.parse().ok()).unwrap_or(0.0),
-            conn_hold_gap: std::env::var("LS_CONN_HOLD_GAP").ok().and_then(|s| s.parse().ok())
-                .unwrap_or(45.0),
-            zip_krauss_extra: std::env::var("LS_ZIP_KRAUSS_EXTRA").ok().and_then(|s| s.parse().ok()),
-            entry_free_s: std::env::var("LS_ENTRY_FREE_S").ok().and_then(|s| s.parse().ok())
-                .unwrap_or(DEFAULT_ENTRY_FREE_S),
+            enable_mandatory_stop: cfg.enable_mandatory_stop,
+            zip_extra_gap: cfg.zip_extra_gap,
+            zip_zone: cfg.zip_zone,
+            zip_approach_zone: cfg.zip_approach_zone,
+            init_speed_override: cfg.init_speed_override,
+            conn_entry_clear: cfg.conn_entry_clear,
+            entry_zone: cfg.entry_zone,
+            entry_gap_extra: cfg.entry_gap_extra,
+            conn_hold: cfg.conn_hold,
+            conn_hold_gap: cfg.conn_hold_gap,
+            zip_krauss_extra: cfg.zip_krauss_extra,
+            entry_free_s: cfg.entry_free_s,
             merge_area_occupied: false,
             vsl_zone_edges: Vec::new(),
             vsl_upstream: Vec::new(),
@@ -1374,12 +1516,12 @@ impl Simulator {
             type_base_max_speed: HashMap::new(),
             vsl_latched: HashMap::new(),
             // 默认关闭：见字段注释（净负收益，`LS_LC_YIELD=1` 打开做对照）
-            enable_lc_yield: env_flag("LS_LC_YIELD"),
-            lc_yield_gap_extra: std::env::var("LS_LC_YIELD_GAP").ok().and_then(|s| s.parse().ok()),
-            lc_prob_source: env_flag("LS_LC_PROB"),
-            lc_reset_gain: env_flag("LS_LC_RESET_GAIN"),
-            lc_line_bound: env_flag("LS_LC_LINE_BOUND"),
-            lc_accel_escape: env_flag("LS_LC_ACCEL_ESCAPE"),
+            enable_lc_yield: cfg.enable_lc_yield,
+            lc_yield_gap_extra: cfg.lc_yield_gap_extra,
+            lc_prob_source: cfg.lc_prob_source,
+            lc_reset_gain: cfg.lc_reset_gain,
+            lc_line_bound: cfg.lc_line_bound,
+            lc_accel_escape: cfg.lc_accel_escape,
             departed_tick: Vec::new(),
             arrived_tick: Vec::new(),
             veh_stats: BTreeMap::new(),
@@ -3965,9 +4107,6 @@ fn build_merge_points(net: &Network) -> Vec<MergePoint> {
 mod tests {
     use super::*;
     use crate::network::{CarInput, ConnKind, Connector};
-    use std::env;
-    use std::ffi::OsString;
-    use std::sync::{Mutex, MutexGuard};
 
     /// 边 4 的等价几何：起点 (3110.63, 1980.58)，向 +x，两条 3.5 m 车道。
     fn road4() -> Road {
@@ -5713,91 +5852,57 @@ mod tests {
         assert!(v.mandatory, "强制意愿仍然点亮（等许可恢复）");
     }
 
-    /// 串行化所有读写 `LS_*` 环境变量的测试。
-    ///
-    /// 环境变量是**进程级全局状态**，而 `cargo test` 默认多线程并行：不串行化时两个
-    /// 测试会互相看见对方的设置值，表现为随机失败（Rust 2024 因此把 `set_var` 标成 `unsafe`）。
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
-
-    /// 环境变量 RAII 守卫：持锁期间独占探针变量，`Drop` 时删除本轮设过的所有变量。
-    ///
-    /// 用 `unwrap_or_else(|e| e.into_inner())` 而非 `unwrap()`：别的测试 panic 只会让锁中毒，
-    /// 此处仍要跑完并把环境清理干净——真正的失败信息由那个 panic 的测试负责报告。
-    struct EnvGuard {
-        /// 字段本身不读，只为把锁持有到守卫析构（名字带 `_` 表明这是刻意的）。
-        _lock: MutexGuard<'static, ()>,
-        /// 本轮设过的变量名，`Drop` 时一律删除，避免污染其他测试。
-        names: Vec<String>,
-    }
-
-    impl EnvGuard {
-        fn new() -> Self {
-            let lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            Self { _lock: lock, names: Vec::new() }
-        }
-
-        /// 设置变量（`None` ⇒ 删除该变量），并登记到 `Drop` 的清理清单。
-        fn set(&mut self, name: &str, value: Option<&str>) {
-            match value {
-                Some(v) => unsafe { env::set_var(name, v) },
-                None => unsafe { env::remove_var(name) },
-            }
-            if !self.names.iter().any(|n| n == name) {
-                self.names.push(name.to_string());
-            }
-        }
-    }
-
-    impl Drop for EnvGuard {
-        fn drop(&mut self) {
-            for n in &self.names {
-                unsafe { env::remove_var(n) };
-            }
-        }
-    }
-
     /// 测试用的探针开关名。
     ///
     /// **刻意在运行期拼出来**：`scripts/doc_sync.py` 会把源码里任何 `LS_*` 字面量当成真实
     /// 开关并要求在 `CODE_WIKI.md` §6 登记；探针不是真开关，直接写全名会让开关计数从 25 漂移到 26。
     const PROBE_FLAG: &str = concat!("LS_", "T708_FLAG");
 
+    /// 注入式取值来源：只回答 `PROBE_FLAG`，其余名字一律按「未设」处理。
+    ///
+    /// 取代原来的「RAII 环境守卫 + 模块级互斥锁」：解析器已改为接受「取值来源」，测试因此
+    /// **不必写进程环境**。进程环境是并行测试的共享状态，写它正是假红的根因（机理见 `SimConfig`
+    /// 的文档注释）。
+    fn probe(value: Option<&str>) -> impl Fn(&str) -> Option<String> {
+        move |name: &str| {
+            if name == PROBE_FLAG {
+                value.map(str::to_string)
+            } else {
+                None
+            }
+        }
+    }
+
     /// `env_flag` 的完整四态语义：未设 / 真值 / 假值 / 非法值。
     ///
     /// 期望值全部来自 `CODE_WIKI.md` §6 的新语义说明（未设⇒false；`"1"`/`"true"`/`"TRUE"`⇒true；
     /// 可 parse 成 f64 且 ≠ 0.0 ⇒ true；其余⇒false），**不由实现表达式反推**。
+    ///
+    /// 取值来源是注入的 `probe(..)`，不是进程环境——三态判定只换来源、不换表达式。
     #[test]
     fn env_flag_tristate_semantics() {
-        let mut env = EnvGuard::new();
-
         // 未设 ⇒ 关（旧实现 `is_ok()` 的默认值，保持不变）
-        env.set(PROBE_FLAG, None);
-        assert!(!env_flag(PROBE_FLAG), "未设 ⇒ false");
+        assert!(!env_flag(&probe(None), PROBE_FLAG), "未设 ⇒ false");
 
         // 真值字面量
         for v in ["1", "true", "TRUE"] {
-            env.set(PROBE_FLAG, Some(v));
-            assert!(env_flag(PROBE_FLAG), "= {v} ⇒ true");
+            assert!(env_flag(&probe(Some(v)), PROBE_FLAG), "= {v} ⇒ true");
         }
 
         // 假值字面量：这是 TD-08 的核心——`=0` 必须真的关（旧实现反而开）
         for v in ["0", "false", ""] {
-            env.set(PROBE_FLAG, Some(v));
-            assert!(!env_flag(PROBE_FLAG), "= \"{v}\" ⇒ false");
+            assert!(!env_flag(&probe(Some(v)), PROBE_FLAG), "= \"{v}\" ⇒ false");
         }
 
         // 非法文本 ⇒ 关（旧实现 `is_ok()` 会判开）
-        env.set(PROBE_FLAG, Some("abc"));
-        assert!(!env_flag(PROBE_FLAG), "= abc ⇒ false");
+        assert!(!env_flag(&probe(Some("abc")), PROBE_FLAG), "= abc ⇒ false");
 
         // 数值口径：非零数（含负数、小数）⇒ 开；数值零 ⇒ 关
         for v in ["2", "-1", "0.5"] {
-            env.set(PROBE_FLAG, Some(v));
-            assert!(env_flag(PROBE_FLAG), "= {v} ⇒ true（可 parse 且 ≠ 0.0）");
+            assert!(env_flag(&probe(Some(v)), PROBE_FLAG), "= {v} ⇒ true（可 parse 且 ≠ 0.0）");
         }
         for v in ["0.0", "-0.0"] {
-            env.set(PROBE_FLAG, Some(v));
-            assert!(!env_flag(PROBE_FLAG), "= {v} ⇒ false（数值零）");
+            assert!(!env_flag(&probe(Some(v)), PROBE_FLAG), "= {v} ⇒ false（数值零）");
         }
     }
 
@@ -5807,54 +5912,36 @@ mod tests {
     /// 关键断言是 `=1 ⇒ false` 与 `=0 ⇒ true` 这一对——它锁定「`LS_NO_LC=0` 不得关掉换道」。
     #[test]
     fn env_flag_default_on_tristate_semantics() {
-        let mut env = EnvGuard::new();
-
         // 未设 ⇒ 机制开（旧实现 `is_err()` 的默认值，保持不变）
-        env.set(PROBE_FLAG, None);
-        assert!(env_flag_default_on(PROBE_FLAG), "未设 ⇒ true（机制开）");
+        assert!(env_flag_default_on(&probe(None), PROBE_FLAG), "未设 ⇒ true（机制开）");
 
         // 设 1 ⇒ 机制关
-        env.set(PROBE_FLAG, Some("1"));
-        assert!(!env_flag_default_on(PROBE_FLAG), "= 1 ⇒ false（机制关）");
+        assert!(!env_flag_default_on(&probe(Some("1")), PROBE_FLAG), "= 1 ⇒ false（机制关）");
 
         // 设 0 ⇒ 机制仍开：TD-08 的核心，旧实现会把它关掉
-        env.set(PROBE_FLAG, Some("0"));
-        assert!(env_flag_default_on(PROBE_FLAG), "= 0 ⇒ true（不关闭）");
+        assert!(env_flag_default_on(&probe(Some("0")), PROBE_FLAG), "= 0 ⇒ true（不关闭）");
 
         // 非法文本 ⇒ 机制仍开（同「未设」）
-        env.set(PROBE_FLAG, Some("abc"));
-        assert!(env_flag_default_on(PROBE_FLAG), "= abc ⇒ true（不关闭）");
+        assert!(env_flag_default_on(&probe(Some("abc")), PROBE_FLAG), "= abc ⇒ true（不关闭）");
     }
 
-    /// 在受控环境变量状态下构造一个 `Simulator`（空路网足够：开关全在 `new` 里读）。
+    /// 把「开关名 → 值」表变成 `SimConfig`（注入 lookup，**不碰进程环境**）。
     ///
-    /// `settings` 给每项 `(变量名, 值)`；`None` ⇒ 该变量未设。
-    /// `_guard` 只用来**强制调用方持有 `ENV_LOCK`**（不读字段，故带 `_` 前缀）。
+    /// `settings` 里 `None` ⇒ 该开关按「未设」处理（lookup 不回答它）。
+    fn config_with(settings: &[(&str, Option<&str>)]) -> SimConfig {
+        let map: HashMap<&str, &str> =
+            settings.iter().filter_map(|(n, v)| v.map(|v| (*n, v))).collect();
+        SimConfig::from_lookup(|name| map.get(name).map(|v| v.to_string()))
+    }
+
+    /// 用注入的开关取值构造一个 `Simulator`（空路网足够：开关全在 `new_with_config` 里赋值）。
     ///
-    /// **必须「设 → 构造 → 立刻恢复」，不能只设不管**：`ENV_LOCK` 只能串行化本模块的 3 个
-    /// env 测试，另外 121 个测试（其中 76 处 `Simulator::new`）不取这把锁、却在并行线程上跑。
-    /// 若把 `LS_NO_LC=1` 留在进程环境里直到测试结束，任何一个恰在此刻构造 `Simulator` 的
-    /// 换道测试都会静默拿到 `enable_lc = false`，表现为**偶发**失败（窗口窄 ⇒ 压力跑也难复现）。
-    /// 因变量都是「设了就要还原」，这里逐个记住原值并在 `new` 返回后立即写回，把污染窗口
-    /// 压到「一次构造函数执行期」。
-    fn sim_with_env(_guard: &EnvGuard, settings: &[(&str, Option<&str>)]) -> Simulator {
-        let saved: Vec<(&str, Option<OsString>)> =
-            settings.iter().map(|(n, _)| (*n, env::var_os(n))).collect();
-        for (name, value) in settings {
-            match value {
-                Some(v) => unsafe { env::set_var(name, v) },
-                None => unsafe { env::remove_var(name) },
-            }
-        }
-        let sim = Simulator::new(Network::default(), 0.1);
-        // 恢复原值（原先未设的仍保持未设），保证本函数不留任何残留。
-        for (name, prev) in saved {
-            match prev {
-                Some(v) => unsafe { env::set_var(name, v) },
-                None => unsafe { env::remove_var(name) },
-            }
-        }
-        sim
+    /// 与原「写进程环境再还原」做法的关键差别：**进程环境一次都不写**。原实现靠
+    /// 「设 → 构造 → 立刻还原」把污染窗口压到「一次构造函数执行期」，但另外 121 个测试
+    /// 不持那把锁、随时可能落进窗口 —— 这正是并行跑全量时约 10% 假红的根因。
+    /// 现在配置是普通值对象，构造完即丢，跨测试没有任何共享状态可踩。
+    fn sim_with_config(settings: &[(&str, Option<&str>)]) -> Simulator {
+        Simulator::new_with_config(Network::default(), 0.1, &config_with(settings))
     }
 
     /// **11 处开关接线**：每个开关经 `Simulator::new` 后的字段值必须符合各自的三态语义。
@@ -5884,44 +5971,48 @@ mod tests {
             "LS_IGNORE_CONN_LEADER",
         ];
 
-        let mut env = EnvGuard::new();
-
         // 期望值来自开关的**语义**（默认关 / 默认开），不来自实现。
         for name in DEFAULT_OFF {
             let (unset, one, zero) = {
-                let sim = sim_with_env(&env, &[(name, None)]);
+                let sim = sim_with_config(&[(name, None)]);
                 let unset = field_by_name(&sim, name);
-                let sim1 = sim_with_env(&env, &[(name, Some("1"))]);
+                let sim1 = sim_with_config(&[(name, Some("1"))]);
                 let one = field_by_name(&sim1, name);
-                let sim0 = sim_with_env(&env, &[(name, Some("0"))]);
+                let sim0 = sim_with_config(&[(name, Some("0"))]);
                 (unset, one, field_by_name(&sim0, name))
             };
             assert!(!unset, "{name}: 未设 ⇒ 关（默认关开关）");
             assert!(one, "{name}: = 1 ⇒ 开");
             assert!(!zero, "{name}: = 0 ⇒ 关（TD-08：旧实现这里反而开）");
+            // 原断言是「构造后该变量必须已从进程环境还原为未设」——那是为「写 env 再还原」
+            // 的旧做法守残留用的。现在进程环境根本不写，残留的唯一可能形态变成「配置带了全局
+            // 状态（如 static 缓存）泄漏到下一次构造」，故换成等价位置的回归闸：紧接着用
+            // 「全未设」再构造一次，必须回到未设极性。**如实说明**：在当前设计下它只在有人
+            // 重新引入全局配置状态时才会红，不是对现有实现的独立验证。
             assert_eq!(
-                env::var_os(name),
-                None,
-                "{name}: 构造后必须已恢复为「未设」——残留值会污染并行的其他测试"
+                field_by_name(&sim_with_config(&[]), name),
+                unset,
+                "{name}: 构造不得留下跨构造残留——残留值会污染并行的其他测试"
             );
         }
 
         for name in DEFAULT_ON {
             let (unset, one, zero) = {
-                let sim = sim_with_env(&env, &[(name, None)]);
+                let sim = sim_with_config(&[(name, None)]);
                 let unset = field_by_name(&sim, name);
-                let sim1 = sim_with_env(&env, &[(name, Some("1"))]);
+                let sim1 = sim_with_config(&[(name, Some("1"))]);
                 let one = field_by_name(&sim1, name);
-                let sim0 = sim_with_env(&env, &[(name, Some("0"))]);
+                let sim0 = sim_with_config(&[(name, Some("0"))]);
                 (unset, one, field_by_name(&sim0, name))
             };
             assert!(unset, "{name}: 未设 ⇒ 开（默认开开关）");
             assert!(!one, "{name}: = 1 ⇒ 关");
             assert!(zero, "{name}: = 0 ⇒ 开（TD-08：旧实现这里反而关）");
+            // 同上：跨构造隔离的回归闸（原为「进程环境已还原」断言；证伪力说明见上）。
             assert_eq!(
-                env::var_os(name),
-                None,
-                "{name}: 构造后必须已恢复为「未设」——残留值会污染并行的其他测试"
+                field_by_name(&sim_with_config(&[]), name),
+                unset,
+                "{name}: 构造不得留下跨构造残留——残留值会污染并行的其他测试"
             );
         }
 
@@ -5930,8 +6021,8 @@ mod tests {
         // 上面只验「字段接对了」。C1 实测证明：`enable_lc` / `enable_lookahead` 曾**零生产
         // 读取点**（`=1` 跑出来的轨迹哈希与默认完全相同）—— 字段接对 ≠ 开关有行为。
         //
-        // 这里**不经环境变量**构造：直接改 `pub` 字段，把窗口缩到零。
-        // 原因：`sim_with_env` 的「设置→构造→恢复」窗口虽小，但非 env 测试在窗口内构造
+        // 这里**不经配置注入**构造：直接改 `pub` 字段，把窗口缩到零。
+        // 原因：旧「设置→构造→恢复」窗口虽小，但非 env 测试在窗口内构造
         // `Simulator` 就会读到污染值（本测试首版即因此把 `no_final_target_*` 打红）。
         // 「环境变量 → 字段」的映射已由上面的三态断言覆盖，本段只验「字段 → 行为」。
         {
