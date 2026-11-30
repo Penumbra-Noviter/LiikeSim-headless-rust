@@ -76,7 +76,7 @@ M2–M6 路线图（31 条）按原计划推进，**不得**以「教育版没�
 都是「明知原版如此，仍不照抄」。本节把这个原则从**个别决定**上升为**总体验收口径**，
 但**只针对限制与缺陷**，不针对真实行为。
 
-**不适用范围**：本节**不**放宽对「原版真实行为」的复刻义务——§4 登记的 22 条已知差异里，
+**不适用范围**：本节**不**放宽对「原版真实行为」的复刻义务——§4 登记的 23 条已知差异里，
 凡属**实现细节**（浮点文本格式、`maxSpeed` 共享粒度、统计口径等）而非**版本限制**的，
 仍按原判处置。本批已修的三条（TD-16 注入车加速延迟 / TD-20 路径命令校验顺序 /
 TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与版本限制无关，不因本节回退。
@@ -373,6 +373,26 @@ TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与�
     `EXPECTED_DIFFS` 只放行这一个前缀（D3）。依据：`.scratch/m2-signals/CONSENSUS.md` §3.2 末 /
     §12-D3 / §16.1；实测见 `.scratch/m2-signals/evidence/T-211.md` §1.1 的 `err_conn_alive`
     （17 条负例之后 `getSimulationTime` 仍可答）。
+23. **相位配置非法时的降级策略（不 panic）**。原版 `IntersectionDto` 在**加载期**对非法配置
+    （相位环断裂、`next` 指向缺失相位、`state` 长度与灯位号不匹配、未知灯色字符、`offset != 0`）
+    抛错或死循环；本实现**降级为空相位 / 跳过该灯位 + 记警告串**，`Simulator::new` **永不 panic**
+    ——`Simulator::new` 的签名不可失败，加载期报错会把整个服务拖挂（一个坏路网 XML 就能拒绝服务），
+    故降级是**签名强制的选择**而非偏好。
+    降级原因只写入 `IntersectionTable::warnings()`。
+    **注意**：`warnings()` 目前**无生产消费者**（只有 `#[cfg(test)]` 读它），
+    故降级在**运行期无外部可观测提示**——这一点的取舍已在 `DEV_LOG.md` 记录为
+    「保留为排障面」（删掉它，「某交叉口为什么没灯」就完全静默；接入日志输出后自然转正）。
+    依据：`src/signal.rs::build_one` / `degrade`；测试
+    `broken_phase_chain_degrades_without_panic`、`open_phase_ring_without_return_degrades_without_hang`、
+    `phase_key_must_equal_phase_no`、`node_without_timings_has_empty_phases_and_no_lights`；
+    spec 委派见 `.scratch/m2-signals/spec.md` §7 的 **#23** 行（原标「候选，T-213 判定是否登记」，
+    本票裁定**登记**）。
+    **已知后果（零时长相位卡死）**：XML 写 `phaseDuration="0"`（或非整数经 `attr_i32` 回落 0）时
+    `phase_time[该相位] = 0`，而 `phase_change` 的判等是
+    `phase_time[now_phase] == now_cycle_time`，且 `now_cycle_time` 在环回后归 **1**（不是 0）
+    ⇒ 该判等**永不成立** ⇒ **该相位永久卡住**，且 `warnings()` 为**空**（这条降级路径不触发）。
+    原版**同构**（Java 亦用 `==` 判等、`setNowCycleTime(1)` 同样归 1），属**忠实复刻的源码缺陷**；
+    本批**不改**（改即偏离源码、且会动 T-203 已锁的时钟语义），已登记 `TECH_DEBT.md` 候选。
 
 > **已对齐（不再列入本清单）**：TD-20「`setSingleVehicleRoute` 对幽灵 id 报成功」曾按假设登记为
 > 「可能偏离」（原 `TECH_DEBT.md` 候选，本清单从未收录）。2026-11-28 原版在线探针实测**证伪该假设**：
