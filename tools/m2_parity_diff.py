@@ -55,7 +55,7 @@
 - **不碰** `runs/` 下的任何基准数据（G1 纪律），也不跑 `traj_diag`。
 - 黄金语料默认路径是 `tools/golden/`（**版本控制 + 可 diff**），不是共识 §6 G5 原先设想的
   "放在 `runs/` 下的语料文件" —— 那个目录在 `.gitignore` 域内，会被清理且 CI 不可复现。
-  相关字符串仅出现在本段注释与 `--orig-dir` 可选参数中，**默认路径不读 `runs/`**。
+  `runs/` 仅作为历史背景出现在本段说明里，**默认路径不读 `runs/`**。
 """
 
 from __future__ import annotations
