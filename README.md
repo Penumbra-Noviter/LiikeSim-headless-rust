@@ -78,6 +78,7 @@ cd tools; python r5_accept.py ..\runs\smoke.csv:smoke
 ```text
 src/          network.rs 路网解析 / geom.rs 纯几何（反解·边界垂距·前推点）/
               sim.rs 仿真内核 / vehicle_api.rs 车辆实体族 23 条命令装配 + 22 属性 /
+              signal.rs 信号相位构型·时钟·门控 / signal_api.rs 信号族 7 条命令装配 /
               server.rs socket 层 / main.rs CLI
 src/bin/      parse_diag 解析诊断 / sim_diag 车辆数曲线 / traj_diag 轨迹导出
 tools/        诊断与两侧对照工具（全表见 CODE_WIKI.md §7）
