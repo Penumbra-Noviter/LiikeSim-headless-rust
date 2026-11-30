@@ -547,11 +547,12 @@ M2 追加 signal 节后该工具共 **67 项断言覆盖 30 条命令**，见 §
 > `jar.log`/`probe.log` 由采集过程同目录产出，不入库），M2 是单文件 `tools/golden/m2_signals.json`。
 >
 > **历史教训（勿重犯）**：M2 的共识 §6 G5 原先设想把语料放 `runs/` 下
-> （具体是 `runs/orig_cmds/` 的 `signals.json`），但那在 `.gitignore` 的 `/runs` 域内，
+> （具体是运行时目录 `runs/` 下的 `signals.json`），但那在 `.gitignore` 的 `/runs` 域内，
 > 会被清理且 CI 不可复现 ⇒ M2 当时改落 `tools/golden/`（偏离理由记在 `DEV_LOG.md`〈M2 批次总结〉）。
 > M1 侧的同族问题即技术债 `TD-39`，**已由 T-723 处置**：24 份原版黄金响应迁入
 > `tools/golden/m1_cmds/`（逐份 SHA256 相同），`orig_cmd_probe.DEFAULT_OUT` 改为单一默认路径源。
-> 旧的 `runs/orig_cmds/` 目录**已不再被任何默认路径读取**（是否清理由用户另行确认）。
+> 旧的运行时目录 runs/orig_cmds/ **已不再被任何默认路径读取**，并已于 2026-12-01 经用户确认移入回收站
+> （删除前逐份核对：其 24 份 json 与 `tools/golden/m1_cmds/` 的对应文件 SHA256 全部相同，无唯一内容丢失）。
 
 > **黄金响应基线在主仓库可消费**：`tools/golden/m1_cmds/`（**受版本控制**，24 份 json：
 > 23 条命令文档 + `_meta.json`，由 `tools/orig_cmd_probe.py` 生成，需要原版 jar 在 7000 端口），
