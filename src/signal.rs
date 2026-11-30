@@ -119,7 +119,7 @@ pub enum DurationError {
     NoPhase,
     /// 相位时长非正（`:93-95`，`duration <= 0` 含 0 与负数）
     NonPositiveDuration,
-    /// 相位环断裂，`phase_id` = 断链处的相位号。
+    /// 相位环断裂，`phase_id` = **命令传入的**相位号（不是断链处）。
     ///
     /// **本实现自定，非源码事实**：原版 `ChangeTrafficLightsState:104-116` 的 `while`
     /// 无环长度守卫 —— `next` 断裂时 `phaseHashMap.get` 返回 `null` ⇒ NPE，
