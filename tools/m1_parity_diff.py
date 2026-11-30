@@ -23,6 +23,10 @@
     python tools/m1_parity_diff.py --ours-dir runs/ours_cmds   # 用已采集的本实现数据
     python tools/m1_parity_diff.py --attach-ours --ours-port 7034
 
+`--orig` 的默认值**不是**本文件里的字面量，而是 `orig_cmd_probe.DEFAULT_OUT`——它指向受版本控制的
+M1 黄金语料目录（`tools/golden/` 下，环境重建后仍可复跑）。显式 `--orig <目录>` 会覆盖它，
+保留指向任意外部语料的能力（回退路径）。
+
 退出码：0 = 无不一致；1 = 存在不一致；3 = 环境不可用（任一侧起不来）。
 """
 

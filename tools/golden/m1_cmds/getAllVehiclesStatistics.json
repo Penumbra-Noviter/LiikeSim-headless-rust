@@ -1,0 +1,74 @@
+{
+  "calls": [
+    {
+      "function": "getAllVehiclesStatistics",
+      "params": {
+        "attributes": [
+          "edgeTravelTime",
+          "edgeEntranceTime",
+          "edgeAverageSpeed",
+          "edgeAverageAcceleration"
+        ]
+      },
+      "raw": "{\"1_10_1\":{\"edgeAverageAcceleration\":{\"1\":0.0042,\"2\":0.0},\"edgeAverageSpeed\":{\"1\":29.9983,\"2\":30.0},\"edgeEntranceTime\":{\"1\":10.0,\"2\":17.6},\"edgeTravelTime\":{\"1\":6.9}},\"5_15_1\":{\"edgeAverageAcceleration\":{\"5\":2.6137},\"edgeAverageSpeed\":{\"5\":26.5963},\"edgeEntranceTime\":{\"5\":15.0},\"edgeTravelTime\":{}},\"1_6_1\":{\"edgeAverageAcceleration\":{\"1\":1.7773,\"2\":0.0,\"3\":0.0},\"edgeAverageSpeed\":{\"1\":27.6855,\"2\":30.0,\"3\":30.0},\"edgeEntranceTime\":{\"1\":6.0,\"2\":14.2,\"3\":18.4},\"edgeTravelTime\":{\"1\":7.5,\"2\":3.7}},\"1_18_1\":{\"edgeAverageAcceleration\":{\"1\":1.5655},\"edgeAverageSpeed\":{\"1\":18.7284},\"edgeEntranceTime\":{\"1\":18.0},\"edgeTravelTime\":{}},\"1_16_2\":{\"edgeAverageAcceleration\":{\"1\":1.2856},\"edgeAverageSpeed\":{\"1\":22.6782},\"edgeEntranceTime\":{\"1\":16.0},\"edgeTravelTime\":{}},\"1_16_1\":{\"edgeAverageAcceleration\":{\"1\":1.9419},\"edgeAverageSpeed\":{\"1\":19.6464},\"edgeEntranceTime\":{\"1\":16.0},\"edgeTravelTime\":{}},\"1_14_2\":{\"edgeAverageAcceleration\":{\"1\":0.2164},\"edgeAverageSpeed\":{\"1\":28.7203},\"edgeEntranceTime\":{\"1\":14.0},\"edgeTravelTime\":{}},\"1_15_1\":{\"edgeAverageAcceleration\":{\"1\":1.1288},\"edgeAverageSpeed\":{\"1\":24.257},\"edgeEntranceTime\":{\"1\":15.0},\"edgeTravelTime\":{}},\"1_14_1\":{\"edgeAverageAcceleration\":{\"1\":2.371},\"edgeAverageSpeed\":{\"1\":23.3418},\"edgeEntranceTime\":{\"1\":14.0},\"edgeTravelTime\":{}},\"1_13_1\":{\"edgeAverageAcceleration\":{\"1\":1.8775},\"edgeAverageSpeed\":{\"1\":27.5551},\"edgeEntranceTime\":{\"1\":13.0},\"edgeTravelTime\":{}},\"1_12_1\":{\"edgeAverageAcceleration\":{\"1\":0.1235,\"2\":0.048},\"edgeAverageSpeed\":{\"1\":29.3679,\"2\":29.7503},\"edgeEntranceTime\":{\"1\":12.0,\"2\":19.8},\"edgeTravelTime\":{\"1\":7.1}}}",
+      "vehicle": null
+    },
+    {
+      "function": "getAllVehiclesStatistics",
+      "params": {
+        "attributes": [
+          "foo"
+        ]
+      },
+      "raw": "获取车辆统计信息失败：未知车辆统计参数请求: foo",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "attr_keys": {
+      "expected_diff": false,
+      "kind": "set",
+      "note": "统计属性只应有 4 个",
+      "soft": false,
+      "tol": null,
+      "value": [
+        "edgeAverageAcceleration",
+        "edgeAverageSpeed",
+        "edgeEntranceTime",
+        "edgeTravelTime"
+      ]
+    },
+    "edgeAverageSpeed_mean": {
+      "expected_diff": false,
+      "kind": "num_rel",
+      "note": "全表均值：5% 相对容差仅作记录阈值 —— 实测原版**自身**两次会话就差 7.6%（28.6621 vs 26.6411，见 runs/orig_cmds_repeatability.log），故差异不计失败",
+      "soft": true,
+      "tol": 0.05,
+      "value": 26.555
+    },
+    "unknown_attribute": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "获取车辆统计信息失败：未知车辆统计参数请求: foo"
+    },
+    "vehicle_count": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "「曾出现过」的车数（轨迹相关，仅供参考）",
+      "soft": true,
+      "tol": null,
+      "value": 11
+    }
+  },
+  "command": "getAllVehiclesStatistics",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

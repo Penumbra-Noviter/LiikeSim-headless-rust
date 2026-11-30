@@ -1,0 +1,110 @@
+{
+  "calls": [
+    {
+      "function": "getArrivedVehicleIdList",
+      "params": {},
+      "raw": "[]",
+      "vehicle": null
+    },
+    {
+      "function": "addVehicle",
+      "params": {
+        "edgeId": 4,
+        "laneId": 1,
+        "position": 290.0,
+        "vehicleId": "P_ARR",
+        "vehicleTypeId": 3
+      },
+      "raw": "添加车辆成功",
+      "vehicle": "P_ARR"
+    },
+    {
+      "function": "getArrivedVehicleIdList",
+      "params": {},
+      "raw": "[P_ARR]",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "contains_added": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "first_step_pos_delta": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "外部加车（初速 = normSpeed 16.67）+ 1 步：原版第 1 步 speed 仍为 16.67 ⇒ 1.667 m",
+      "soft": false,
+      "tol": 0.02,
+      "value": 1.667
+    },
+    "first_step_speed": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "第 1 步后的 speed：原版保持 16.67（加速延后），本实现第 1 步即 17.37",
+      "soft": false,
+      "tol": 0.001,
+      "value": 16.67
+    },
+    "removed_from_ids": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "shape": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "speed_trace": {
+      "expected_diff": false,
+      "kind": "json",
+      "note": "外部加车后第 1..6 步的 speed 序列（步内顺序的完整证据，动态量仅记录）",
+      "soft": true,
+      "tol": null,
+      "value": [
+        16.67,
+        16.67,
+        16.67,
+        16.67,
+        17.37
+      ]
+    },
+    "steps_to_arrive": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": 6
+    },
+    "text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "[P_ARR]"
+    }
+  },
+  "command": "getArrivedVehicleIdList",
+  "notes": [
+    "addVehicle(edge4,lane1,290) -> '添加车辆成功'"
+  ],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

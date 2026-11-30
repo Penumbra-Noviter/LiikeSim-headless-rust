@@ -1,0 +1,344 @@
+{
+  "calls": [
+    {
+      "function": "getMultipleVehiclesInfo",
+      "params": {
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "isTransfer",
+          "edgeId",
+          "laneId",
+          "position",
+          "lateralOffset",
+          "xCoordinate",
+          "yCoordinate",
+          "zCoordinate",
+          "angle",
+          "routeEdgeId",
+          "nextEdgeId",
+          "targetLaneIdList",
+          "distance",
+          "length",
+          "width",
+          "maxSpeed",
+          "maxAccel",
+          "maxDecel",
+          "vehicleType"
+        ],
+        "vehicleIdList": [
+          "1_13_1",
+          "1_10_1"
+        ]
+      },
+      "raw": "{\"1_10_1\":{\"maxAccel\":7.0,\"targetLaneIdList\":[],\"routeEdgeId\":4,\"lastSpeed\":30.0,\"distance\":302.9883,\"isTransfer\":0,\"length\":5.0,\"maxDecel\":9.0,\"maxSpeed\":33.33,\"speed\":30.0,\"acceleration\":0.0,\"xCoordinate\":2915.1071,\"edgeId\":2,\"laneId\":1,\"lateralOffset\":0.0,\"yCoordinate\":1979.0243,\"nextEdgeId\":3,\"zCoordinate\":0.0,\"width\":1.8,\"angle\":-0.0356,\"position\":73.4293,\"vehicleType\":\"家用小轿车\"},\"1_13_1\":{\"maxAccel\":7.0,\"targetLaneIdList\":[],\"routeEdgeId\":4,\"lastSpeed\":30.0,\"distance\":195.641,\"isTransfer\":0,\"length\":5.0,\"maxDecel\":9.0,\"maxSpeed\":33.33,\"speed\":30.0,\"acceleration\":0.0,\"xCoordinate\":2807.7773,\"edgeId\":1,\"laneId\":2,\"lateralOffset\":0.0,\"yCoordinate\":1982.5969,\"nextEdgeId\":2,\"zCoordinate\":0.0,\"width\":1.8,\"angle\":-0.2821,\"position\":195.641,\"vehicleType\":\"家用小轿车\"}}",
+      "vehicle": null
+    },
+    {
+      "function": "getMultipleVehiclesInfo",
+      "params": {
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "isTransfer",
+          "edgeId",
+          "laneId",
+          "position",
+          "lateralOffset",
+          "xCoordinate",
+          "yCoordinate",
+          "zCoordinate",
+          "angle",
+          "routeEdgeId",
+          "nextEdgeId",
+          "targetLaneIdList",
+          "distance",
+          "length",
+          "width",
+          "maxSpeed",
+          "maxAccel",
+          "maxDecel",
+          "vehicleType"
+        ],
+        "vehicleIdList": [
+          "1_13_1",
+          "NO_SUCH_CAR"
+        ]
+      },
+      "raw": "获取车辆信息失败：车辆[NO_SUCH_CAR]不在路网中",
+      "vehicle": null
+    },
+    {
+      "function": "getMultipleVehiclesInfo",
+      "params": {
+        "attributes": [
+          "foo"
+        ],
+        "vehicleIdList": [
+          "1_13_1"
+        ]
+      },
+      "raw": "获取车辆信息失败：未知车辆参数请求: foo",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "attrs.acceleration.value": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": true,
+      "tol": 0.001,
+      "value": 0.0
+    },
+    "attrs.acceleration_formula": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "acceleration == (speed - lastSpeed) / dt",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "attrs.angle.value": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": true,
+      "tol": 0.001,
+      "value": -0.2821
+    },
+    "attrs.distance.value": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": true,
+      "tol": 0.001,
+      "value": 195.641
+    },
+    "attrs.distance_nonneg": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "attrs.edgeId": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": 1
+    },
+    "attrs.isTransfer": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": 0
+    },
+    "attrs.key_set": {
+      "expected_diff": false,
+      "kind": "set",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": [
+        "acceleration",
+        "angle",
+        "distance",
+        "edgeId",
+        "isTransfer",
+        "laneId",
+        "lastSpeed",
+        "lateralOffset",
+        "length",
+        "maxAccel",
+        "maxDecel",
+        "maxSpeed",
+        "nextEdgeId",
+        "position",
+        "routeEdgeId",
+        "speed",
+        "targetLaneIdList",
+        "vehicleType",
+        "width",
+        "xCoordinate",
+        "yCoordinate",
+        "zCoordinate"
+      ]
+    },
+    "attrs.laneId": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": true,
+      "tol": null,
+      "value": 2
+    },
+    "attrs.lastSpeed.value": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": true,
+      "tol": 0.001,
+      "value": 30.0
+    },
+    "attrs.lateralOffset": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 0.0
+    },
+    "attrs.length": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 5.0
+    },
+    "attrs.maxAccel": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 7.0
+    },
+    "attrs.maxDecel": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 9.0
+    },
+    "attrs.maxSpeed": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 33.33
+    },
+    "attrs.nextEdgeId": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": 2
+    },
+    "attrs.position.value": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": true,
+      "tol": 0.001,
+      "value": 195.641
+    },
+    "attrs.routeEdgeId": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": 4
+    },
+    "attrs.speed.value": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": true,
+      "tol": 0.001,
+      "value": 30.0
+    },
+    "attrs.targetLaneIdList": {
+      "expected_diff": false,
+      "kind": "json",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": []
+    },
+    "attrs.vehicleType": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "家用小轿车"
+    },
+    "attrs.width": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 1.8
+    },
+    "attrs.xCoordinate.value": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": true,
+      "tol": 0.001,
+      "value": 2807.7773
+    },
+    "attrs.yCoordinate.value": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": true,
+      "tol": 0.001,
+      "value": 1982.5969
+    },
+    "attrs.zCoordinate": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 0.0
+    },
+    "both_ids_present": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "unknown_attribute": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "获取车辆信息失败：未知车辆参数请求: foo"
+    },
+    "unknown_vehicle": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "获取车辆信息失败：车辆[NO_SUCH_CAR]不在路网中"
+    }
+  },
+  "command": "getMultipleVehiclesInfo",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

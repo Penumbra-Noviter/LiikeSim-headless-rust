@@ -1,0 +1,115 @@
+{
+  "calls": [
+    {
+      "function": "setMultipleVehiclesRoute",
+      "params": {
+        "routeList": [
+          "1 2",
+          "1 2"
+        ],
+        "vehicleIdList": [
+          "1_18_1",
+          "1_19_1"
+        ]
+      },
+      "raw": "设置车辆路径成功",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesRoute",
+      "params": {
+        "routeList": [
+          "1 2"
+        ],
+        "vehicleIdList": [
+          "1_18_1",
+          "1_19_1"
+        ]
+      },
+      "raw": "设置车辆路径失败：车辆ID列表和路线列表长度不一致",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesRoute",
+      "params": {
+        "routeList": [
+          1,
+          2
+        ],
+        "vehicleIdList": [
+          "1_18_1",
+          "1_19_1"
+        ]
+      },
+      "raw": "设置车辆路径失败：routeList中包含非字符串类型",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesRoute",
+      "params": {
+        "routeList": [],
+        "vehicleIdList": []
+      },
+      "raw": "设置车辆路径成功",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "empty_lists": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆路径成功"
+    },
+    "length_mismatch": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆路径失败：车辆ID列表和路线列表长度不一致"
+    },
+    "non_string_element": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆路径失败：routeList中包含非字符串类型"
+    },
+    "route_edge_after": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "改前=4；\"1 2\" 后应为 2",
+      "soft": false,
+      "tol": null,
+      "value": 2
+    },
+    "route_edge_after_2": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "改前=4；\"1 2\" 后应为 2",
+      "soft": false,
+      "tol": null,
+      "value": 2
+    },
+    "text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆路径成功"
+    }
+  },
+  "command": "setMultipleVehiclesRoute",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

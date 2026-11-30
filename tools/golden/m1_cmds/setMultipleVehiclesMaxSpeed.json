@@ -1,0 +1,92 @@
+{
+  "calls": [
+    {
+      "function": "setMultipleVehiclesMaxSpeed",
+      "params": {
+        "maxSpeedList": [
+          20.0,
+          20.0
+        ],
+        "vehicleIdList": [
+          "1_10_1",
+          "1_14_1"
+        ]
+      },
+      "raw": "设置车辆最大速度成功",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesMaxSpeed",
+      "params": {
+        "maxSpeedList": [
+          20.0
+        ],
+        "vehicleIdList": [
+          "1_10_1",
+          "1_14_1"
+        ]
+      },
+      "raw": "设置车辆最大速度失败：车辆ID列表和最大速度列表长度不一致",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesMaxSpeed",
+      "params": {
+        "maxSpeedList": [],
+        "vehicleIdList": []
+      },
+      "raw": "设置车辆最大速度成功",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "empty_lists": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆最大速度成功"
+    },
+    "length_mismatch": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆最大速度失败：车辆ID列表和最大速度列表长度不一致"
+    },
+    "target_value_0": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 20.0
+    },
+    "target_value_1": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 20.0
+    },
+    "text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆最大速度成功"
+    }
+  },
+  "command": "setMultipleVehiclesMaxSpeed",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

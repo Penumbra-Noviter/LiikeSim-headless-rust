@@ -1,0 +1,177 @@
+{
+  "calls": [
+    {
+      "function": "setMultipleVehiclesSpeed",
+      "params": {
+        "speedList": [
+          7.0,
+          8.0
+        ],
+        "vehicleIdList": [
+          "1_19_1",
+          "1_1_1"
+        ]
+      },
+      "raw": "设置车辆速度成功",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesSpeed",
+      "params": {
+        "speedList": [
+          7.0
+        ],
+        "vehicleIdList": [
+          "1_19_1",
+          "1_1_1"
+        ]
+      },
+      "raw": "设置车辆速度失败：车辆ID列表和速度列表长度不一致或为空",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesSpeed",
+      "params": {
+        "speedList": [],
+        "vehicleIdList": []
+      },
+      "raw": "设置车辆速度失败：车辆ID列表和速度列表长度不一致或为空",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesSpeed",
+      "params": {
+        "speedList": [
+          7.0,
+          8.0
+        ],
+        "vehicleIdList": [
+          "1_19_1",
+          "NO_SUCH"
+        ]
+      },
+      "raw": "设置车辆速度失败：车辆[NO_SUCH]不在路网中",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesSpeed",
+      "params": {
+        "speedList": [
+          "x",
+          8.0
+        ],
+        "vehicleIdList": [
+          "1_19_1",
+          "1_1_1"
+        ]
+      },
+      "raw": "设置车辆速度失败：speedList中包含非数字类型",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesSpeed",
+      "params": {
+        "speedList": [
+          7.0,
+          8.0
+        ],
+        "vehicleIdList": [
+          1,
+          2
+        ]
+      },
+      "raw": "设置车辆速度失败：vehicleIdList中包含非字符串类型",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "empty_lists": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆速度失败：车辆ID列表和速度列表长度不一致或为空"
+    },
+    "length_mismatch": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆速度失败：车辆ID列表和速度列表长度不一致或为空"
+    },
+    "non_number_element": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆速度失败：speedList中包含非数字类型"
+    },
+    "non_string_id": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆速度失败：vehicleIdList中包含非字符串类型"
+    },
+    "step1_speed_0": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 7.0
+    },
+    "step1_speed_1": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "",
+      "soft": false,
+      "tol": 0.001,
+      "value": 8.0
+    },
+    "step2_resumed_0": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "注入值 7.0，第 2 步应回到跟驰（不等于注入值，方向由前车决定）",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "step2_resumed_1": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "注入值 8.0，第 2 步应回到跟驰（不等于注入值，方向由前车决定）",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆速度成功"
+    },
+    "unknown_vehicle": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆速度失败：车辆[NO_SUCH]不在路网中"
+    }
+  },
+  "command": "setMultipleVehiclesSpeed",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

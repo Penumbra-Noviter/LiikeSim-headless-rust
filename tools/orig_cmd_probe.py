@@ -6,7 +6,8 @@
 M1 的 6 条关键假设（A1 前推点恒 `[]` / A2 `targetLaneIdList` 恒 `[]` / A6 x/y 吸附 /
 A7 `routeEdgeId` 语义 / A8 VSL 复原 `maxSpeed` / A9 受控只维持一步）只能靠**真跑原版**钉成事实。
 本工具把「同一批命令」打成一份**可复跑的脚本**，原版侧执行后逐命令写
-`runs/orig_cmds/<命令>.json`（请求参数 + 原始响应 + 立刻回读的属性 + 检查项结论）；
+`tools/golden/m1_cmds/<命令>.json`（请求参数 + 原始响应 + 立刻回读的属性 + 检查项结论；
+**受版本控制**，环境重建后对拍仍可复跑）；
 `tools/m1_parity_diff.py` 用**同一份脚本**在 we 侧执行并逐字段 diff。
 
 协议与坑（全部来自 `.scratch/parity-m1/spike-orig-online.md` 末段操作规程）
@@ -35,7 +36,7 @@ A7 `routeEdgeId` 语义 / A8 VSL 复原 `maxSpeed` / A9 受控只维持一步）
 用法：
     python tools/orig_cmd_probe.py                      # 默认参数即本机环境，起 jar → 采集 → 收尾杀 java
     python tools/orig_cmd_probe.py --attach --port 7000  # 连一个已在跑的原版（不负责起停）
-    python tools/orig_cmd_probe.py --out runs/orig_cmds --warmup 140
+    python tools/orig_cmd_probe.py --out tools/golden/m1_cmds --warmup 140
 
 退出码：0 = 全部命令采集成功；3 = 原版不可用（降级路径，写 `UNAVAILABLE.log` + `ASSUMPTIONS_PENDING.md`）；
 1 = 采集过程出现未预期异常。
@@ -82,7 +83,12 @@ DEFAULT_NET = (
     r"D:\Desktop\ai-course\高速公路_RSU_学生版（本科）\训练程序\roadNet\ramp_merge_2_zadao_highM.xml"
 )
 DEFAULT_PORT = 7000
-DEFAULT_OUT = os.path.join("runs", "orig_cmds")
+DEFAULT_OUT = os.path.join("tools", "golden", "m1_cmds")
+"""黄金响应默认落点：受版本控制的 `tools/golden/`（与 M2 语料同域），不在 `.gitignore` 的 `/runs` 域内。
+
+**唯一默认路径源**：`tools/m1_parity_diff.py` 的 `--orig` 默认值直接 `from orig_cmd_probe import DEFAULT_OUT`，
+因此改这里两端同时生效，不得在别处复制第二份路径字面量。
+"""
 PROBE_STEP = 0.1
 DEFAULT_WARMUP = 200
 RSU_ID = "RSU_1"
@@ -668,7 +674,7 @@ def _phase_reads_attrs(ctx: Ctx) -> None:
         tol=0.05,
         soft=True,
         note="全表均值：5% 相对容差仅作记录阈值 —— 实测原版**自身**两次会话就差 7.6%"
-             "（28.6621 vs 26.6411，见 runs/orig_cmds_repeatability.log），故差异不计失败",
+             "（28.6621 vs 26.6411），故差异不计失败",
     )
     st.check("unknown_attribute", "text",
              st.call("getAllVehiclesStatistics", {"attributes": ["foo"]}))

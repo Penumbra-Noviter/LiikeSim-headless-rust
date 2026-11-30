@@ -1,0 +1,54 @@
+{
+  "calls": [
+    {
+      "function": "setMultipleVehiclesTargetLane",
+      "params": {
+        "laneIdList": [
+          2,
+          2
+        ],
+        "vehicleIdList": [
+          "1_14_1",
+          "1_18_1"
+        ]
+      },
+      "raw": "设置车辆目标车道失败：java.lang.Double cannot be cast to java.lang.Integer",
+      "vehicle": null
+    },
+    {
+      "function": "setMultipleVehiclesTargetLane",
+      "params": {
+        "laneIdList": [],
+        "vehicleIdList": []
+      },
+      "raw": "设置车辆目标车道成功",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "empty_lists": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆目标车道成功"
+    },
+    "text": {
+      "expected_diff": true,
+      "kind": "text",
+      "note": "已记已知差异：原版 `(Integer)` 强转 Gson Double ⇒ 任何 ≥1 数字元素都抛 CCE，本实现按意图实现并返回成功（spike §Q4(f)，CONSENSUS §4.3）",
+      "soft": false,
+      "tol": null,
+      "value": "设置车辆目标车道失败：java.lang.Double cannot be cast to java.lang.Integer"
+    }
+  },
+  "command": "setMultipleVehiclesTargetLane",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

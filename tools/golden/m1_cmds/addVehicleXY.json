@@ -1,0 +1,101 @@
+{
+  "calls": [
+    {
+      "function": "addVehicleXY",
+      "params": {
+        "angle": 0.0,
+        "vehicleId": "P_XY",
+        "vehicleTypeId": 3,
+        "x": 2915.1071,
+        "y": 1979.0243,
+        "z": 0.0
+      },
+      "raw": "添加车辆成功",
+      "vehicle": "P_XY"
+    },
+    {
+      "function": "addVehicleXY",
+      "params": {
+        "angle": 0.0,
+        "vehicleId": "P_XY",
+        "vehicleTypeId": 3,
+        "x": 2915.1071,
+        "y": 1979.0243,
+        "z": 0.0
+      },
+      "raw": "添加车辆成功",
+      "vehicle": "P_XY"
+    },
+    {
+      "function": "addVehicleXY",
+      "params": {
+        "angle": 0.0,
+        "vehicleId": "P_OFF",
+        "vehicleTypeId": 3,
+        "x": 0.0,
+        "y": 0.0,
+        "z": 0.0
+      },
+      "raw": "添加车辆失败：坐标[0.0,0.0,0.0]不在路网上",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "dup_id_text": {
+      "expected_diff": true,
+      "kind": "text",
+      "note": "已记已知差异：原版同 id 静默覆盖（返回成功），本实现按 id 冲突报错",
+      "soft": false,
+      "tol": null,
+      "value": "添加车辆成功"
+    },
+    "edge_delta": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": 0
+    },
+    "lane_delta": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": 0
+    },
+    "off_road_text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "添加车辆失败：坐标[0.0,0.0,0.0]不在路网上"
+    },
+    "pos_delta": {
+      "expected_diff": false,
+      "kind": "num",
+      "note": "A6：x/y 回投应落回原 position（吸附容差 1.75 m 只在横向）",
+      "soft": false,
+      "tol": 0.001,
+      "value": 0.0001
+    },
+    "text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "添加车辆成功"
+    }
+  },
+  "command": "addVehicleXY",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[]",
+    "ok": false
+  },
+  "side": "orig"
+}

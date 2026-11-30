@@ -1,0 +1,99 @@
+{
+  "calls": [
+    {
+      "function": "moveMultipleVehicles",
+      "params": {
+        "angleList": [
+          0.0,
+          0.0
+        ],
+        "vehicleIdList": [
+          "1_17_1",
+          "1_18_1"
+        ],
+        "xList": [
+          2687.7788,
+          2661.7049
+        ],
+        "yList": [
+          1983.1876,
+          1983.316
+        ],
+        "zList": [
+          0.0,
+          0.0
+        ]
+      },
+      "raw": "移动车辆成功",
+      "vehicle": null
+    },
+    {
+      "function": "moveMultipleVehicles",
+      "params": {
+        "angleList": [
+          0.0,
+          0.0
+        ],
+        "vehicleIdList": [
+          "1_17_1",
+          "1_18_1"
+        ],
+        "xList": [
+          0.0
+        ],
+        "yList": [
+          1983.1876,
+          1983.316
+        ],
+        "zList": [
+          0.0,
+          0.0
+        ]
+      },
+      "raw": "移动车辆失败：车辆列表和坐标列表长度不一致",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "frozen_0": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "frozen_1": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "length_mismatch": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "移动车辆失败：车辆列表和坐标列表长度不一致"
+    },
+    "text": {
+      "expected_diff": false,
+      "kind": "text",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": "移动车辆成功"
+    }
+  },
+  "command": "moveMultipleVehicles",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[1, 2, 3, 4, 5]",
+    "ok": true
+  },
+  "side": "orig"
+}

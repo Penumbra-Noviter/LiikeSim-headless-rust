@@ -1,0 +1,66 @@
+{
+  "calls": [
+    {
+      "function": "getDepartedVehicleIdList",
+      "params": {},
+      "raw": "[]",
+      "vehicle": null
+    },
+    {
+      "function": "getDepartedVehicleIdList",
+      "params": {},
+      "raw": "[P_ADD, P_DEP]",
+      "vehicle": null
+    }
+  ],
+  "checks": {
+    "at_start_count": {
+      "expected_diff": false,
+      "kind": "int",
+      "note": "",
+      "soft": true,
+      "tol": null,
+      "value": 0
+    },
+    "at_start_shape": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "warm-up 末步可能已有自然投放 ⇒ 只比形态，不比内容",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "cleared_after_step": {
+      "expected_diff": false,
+      "kind": "skip",
+      "note": "原版换道 NPE 整场景重置（spike §0.2）",
+      "soft": false,
+      "tol": null,
+      "value": null
+    },
+    "contains_added": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": true
+    },
+    "shape": {
+      "expected_diff": false,
+      "kind": "bool",
+      "note": "",
+      "soft": false,
+      "tol": null,
+      "value": true
+    }
+  },
+  "command": "getDepartedVehicleIdList",
+  "notes": [],
+  "schema": 1,
+  "sentinel": {
+    "edges": "[]",
+    "ok": false
+  },
+  "side": "orig"
+}
