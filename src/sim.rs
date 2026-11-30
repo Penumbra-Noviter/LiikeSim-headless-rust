@@ -2971,14 +2971,26 @@ impl Simulator {
                 let conn = self.next_conn(v.edge, v.lane, &v.route)?;
                 let inter = self.signals.intersection(conn.node_id)?;
                 let now_phase = inter.now_phase;
+                // **饱和算术 = 防溢出守卫，非源码事实。**
+                //
+                // 原版 Java `int` 无溢出检查（`phaseTime[nowPhase] − nowCycleTime` 与
+                // `+= duration` 都是裸 `int` 运算），极端配时会静默回绕；我们**不复刻该缺陷**
+                // （同 CONSENSUS §12-D2「不复刻挂死/缺陷」纪律）。攻击面：协议接受
+                // `setPhaseDuration(id, 1, i32::MAX)`（`signal_api.rs` 明文「极大值是合法正数」）
+                // ⇒ `build_one` 的 `saturating_add` 把 `phase_time[1]` 饱和成 `i32::MAX`；
+                // 若下一相位对同灯位也是绿（本路网默认全绿，恒成立），旧实现的
+                // `i32::MAX − 0 + 20` 会 debug panic / release 回绕成负数 ⇒ 绿灯反而设停线。
+                // 饱和后 `green_light_time` 停在 `i32::MAX`（≥ 3）⇒ 前瞻不触发，语义正确。
+                // 减法与加法同源，一并加固（防止 `now_cycle_time > phase_time` 的降级构型下溢）。
                 let mut green_light_time = inter.phase_time.get(&now_phase).copied()
-                    .unwrap_or(0) - inter.now_cycle_time;
+                    .unwrap_or(0).saturating_sub(inter.now_cycle_time);
                 if let Some(&next_phase) = inter.now_to_next.get(&now_phase) {
                     let next_green = inter.phase_light.get(&next_phase)
                         .and_then(|m| m.get(&conn.link_index))
                         .is_some_and(|l| *l == Light::Green);
                     if next_green {
-                        green_light_time += inter.phases.get(&next_phase).map(|p| p.duration).unwrap_or(0);
+                        green_light_time = green_light_time.saturating_add(
+                            inter.phases.get(&next_phase).map(|p| p.duration).unwrap_or(0));
                     }
                 }
                 if green_light_time < GREEN_LOOKAHEAD_SECONDS
@@ -8041,6 +8053,51 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         assert!(
             (gap - expected).abs() < 1e-9,
             "green_behind 的前车必须是 green_ahead ⇒ gap = 15 − 5 − extra = {expected}，实得 {gap}"
+        );
+    }
+
+    // ============ T-209 修复轮 1：绿灯 3 s 前瞻的 i32 溢出加固 ============
+
+    /// **复现测试（修复前红、修复后绿）**：`setPhaseDuration(id, 1, i32::MAX)` 被协议接受
+    /// （`signal_api.rs` 明文「极大值是合法正数，应被接受」）⇒ `build_one` 用
+    /// `saturating_add` 把 `phase_time[1]` 饱和成 `i32::MAX`。此时若**下一相位对同灯位
+    /// 也是绿**（本路网默认全 `GGG`，恒成立），旧实现在 `signal_stop_gap` 的绿灯分支做
+    /// `green_light_time = phase_time[1] − now_cycle_time` 再 `+= 下一相位 duration`：
+    ///
+    /// * **debug**：`attempt to add with overflow` panic（`i32::MAX − 0 + 20`）；
+    /// * **release**（`Cargo.toml` 无 `overflow-checks`）：静默回绕成**负数** ⇒
+    ///   `green_light_time < 3` 成立 ⇒ **绿灯反而设了停车线**（车在绿灯前无理由减速）。
+    ///
+    /// 正确行为：绿灯剩余时间是极大值 ⇒ 远 ≥ 3 s ⇒ **不设停线**（`None`）。
+    ///
+    /// **期望值来源**：不是「跑出来是多少」，而是语义不变量 —— 「剩余绿灯时间极大 ⇒ 必然
+    /// 不进入 3 s 前瞻」。修复后 `green_light_time` 被饱和到 `i32::MAX`，仍然 ≥ 3，故 `None`。
+    ///
+    /// 车放在车道中段、`route` 指向下游，确保能走到绿灯分支（否则 `next_conn_light` 直接
+    /// 返回 `None`，测不到溢出点 —— 这正是既有 281 条测试的覆盖空隙：`signal_api` 的
+    /// `i32::MAX` fixture 无车，本体 fixture 只有 20/20 小 duration）。
+    #[test]
+    fn green_lookahead_does_not_overflow_on_huge_duration() {
+        // 相位 1 时长 = i32::MAX，相位 2 = 20；两相位全绿 ⇒ 下一相位对同灯位也是绿 ⇒ 走 += 分支
+        let mut sim = Simulator::new(gating_net(200.0, (i32::MAX, 20), ("GGG", "GGG")), 0.1);
+        put_car(&mut sim, "lead", 1, 1, 100.0);
+        sim.vehicles.get_mut("lead").expect("车在网").route = vec![2];
+
+        // 前置事实：build_one 已把 phase_time[1] 饱和成 i32::MAX，且下一相位对灯位 1 是绿
+        let inter = sim.signals.intersection(1).expect("交叉口 1");
+        assert_eq!(inter.phase_time[&1], i32::MAX, "前置：phase_time[1] 被 saturating_add 饱和");
+        assert_eq!(inter.now_cycle_time, 0, "前置：时钟从 0 起");
+        assert!(
+            inter.phase_light.get(&2).and_then(|m| m.get(&1)) == Some(&crate::signal::Light::Green),
+            "前置：下一相位（2）对灯位 1 也是绿 ⇒ 走 += duration 分支"
+        );
+
+        let index = sim.build_lane_index();
+        let v = sim.vehicles.get("lead").expect("车在网").clone();
+        // 绿灯剩余时间是极大值（≥ 3 s）⇒ 3 s 前瞻必须不触发
+        assert_eq!(
+            sim.signal_stop_gap(&index, &v), None,
+            "绿灯剩余时间为极大值 ⇒ 必须 ≥ 3 s ⇒ 不设停线（旧实现会溢出/回绕成负数而误设停线）"
         );
     }
 }
