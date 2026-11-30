@@ -224,21 +224,23 @@ fn dispatch(req: &str, sim: &SharedSim) -> String {
             let ids: Vec<String> = sim.lock().unwrap().vehicles.keys().cloned().collect();
             serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
         }
-        "getEdgeIdList" => {
-            let edges: Vec<i32> = sim.lock().unwrap().net.roads.keys().copied().collect();
-            format!("{:?}", edges)
-        }
-        "getSingleEdgeInfo" => handle_get_single_edge(&params, sim),
         "getSingleVehicleInfo" => handle_get_single_vehicle(&params, sim),
         _ => {
-            // 两个实体族命令的唯一钩子（spec「协议口只开一个钩子」）：认领则返回，
-            // 否则保持既有「未实现 <func>」行为。后续票的命令都在两个实体族
+            // 三个实体族协议模块的唯一钩子（spec「协议口只开一个钩子」）：认领则返回，
+            // 否则保持既有「未实现 <func>」行为。后续票的命令都在三个实体族
             // 协议模块的内部登记，这张分派表不再被逐条命令触碰
             // （M2 T-204 验收 8：本文件对信号族入口的字面命中数必须恰好为 1）。
+            //
+            // M3 T-302：路段族（4 条）与车道族（6 条）在 M3 首票就被全部迁出本文件——
+            // 其中 `getEdgeIdList` / `getSingleEdgeInfo` 原是本文件的逐条分支，且旧口径
+            // 与要复刻的原版口径不符（`preflight.md` §8.1），故连旧实现一并删除，
+            // 由 T-304 在 `road_api.rs` 内重写。
             let handled = {
                 let mut guard = sim.lock().unwrap();
                 crate::vehicle_api::dispatch(func, &params, &mut guard)
                     .or_else(|| crate::signal_api::dispatch(func, &params, &mut guard))
+                    .or_else(|| crate::road_api::dispatch(func, &params, &mut guard))
+                    .or_else(|| crate::lane_api::dispatch(func, &params, &mut guard))
             };
             handled.unwrap_or_else(|| format!("请求失败：未实现 {func}"))
         }
@@ -327,43 +329,6 @@ fn handle_get_all_vehicles(params: &serde_json::Value, sim: &SharedSim) -> Strin
     serde_json::to_string(&serde_json::Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
 }
 
-/// getSingleEdgeInfo：返回 Edge dict；重点支持 throughput_edge 的
-/// timeExitVehicleTravelTimeList（当前返回空 dict {time exit}，与训练起点一致）
-fn handle_get_single_edge(params: &serde_json::Value, sim: &SharedSim) -> String {
-    let edge_id = params.get("edgeId").and_then(|v| v.as_i64()).unwrap_or(0) as i32;
-    let attributes: Vec<String> = params.get("attributes")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
-    let wants = |field: &str| attributes.is_empty() || attributes.iter().any(|a| a == field);
-
-    let sim = sim.lock().unwrap();
-    let mut out = serde_json::Map::new();
-    if wants("name") { out.insert("name".into(), format!("edge{edge_id}").into()); }
-    if wants("laneNumber") {
-        let lanes = sim.net.roads.get(&edge_id).map(|r| r.lane_num).unwrap_or(0);
-        out.insert("laneNumber".into(), lanes.into());
-    }
-    if wants("vehicleNumber") {
-        let n = sim.vehicles.values().filter(|v| v.edge == edge_id).count();
-        out.insert("vehicleNumber".into(), n.into());
-    }
-    if wants("vehicleAverageSpeed") {
-        let speeds: Vec<f64> = sim.vehicles.values().filter(|v| v.edge == edge_id).map(|v| v.speed).collect();
-        let avg = if speeds.is_empty() { -1.0 } else { speeds.iter().sum::<f64>() / speeds.len() as f64 };
-        out.insert("vehicleAverageSpeed".into(), avg.into());
-    }
-    if wants("haltingNumber") {
-        let h = sim.vehicles.values().filter(|v| v.edge == edge_id && v.speed < 0.1).count() as i64;
-        out.insert("haltingNumber".into(), h.into());
-    }
-    if wants("timeExitVehicleTravelTimeList") {
-        // 出口历史：当前无出口记录，返回空 dict（与训练未过 throughput 时一致）
-        out.insert("timeExitVehicleTravelTimeList".into(), serde_json::json!({}).into());
-    }
-    serde_json::to_string(&serde_json::Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
-}
-
 /// getSingleVehicleInfo：返回单辆车 dict
 ///
 /// 属性装配走 `vehicle_api::vehicle_attrs`（22 属性唯一实现，与
@@ -439,8 +404,46 @@ mod tests {
                    "未知命令仍落到既有兜底：{unknown:?}");
     }
 
-    /// 期末四轴 Critical 回归：**响应体里的裸换行不得把帧拆开**。
+    /// T-302 验收 7（AC7）：**10 条**路段/车道命令经 `server::dispatch` 全部**不落**
+    /// 既有兜底 `请求失败：未实现 <func>`。
     ///
+    /// 判别式用「不等于兜底串」而非「不含『未实现』子串」：T-302 的占位串按票面 §2
+    /// 形态是 `请求失败：T-30x 未实现 {func}`，字面上含「未实现」——两者对子串的要求
+    /// 互相矛盾，故取整串判等这个可同时满足的口径（本票 concern，见证据文件）。
+    ///
+    /// 本测试只证明**路由**通了（内容正确性归 `road_api` / `lane_api` 的单测与 T-304/T-305），
+    /// 于是实体实现变化不会碎掉这条路由测试。
+    #[test]
+    fn server_routes_road_and_lane_commands_to_their_modules() {
+        let sim = empty_sim();
+        let commands = [
+            // 路段族 4 条
+            "getEdgeIdList",
+            "getSingleEdgeInfo",
+            "getMultipleEdgesInfo",
+            "getAllEdgesInfo",
+            // 车道族 6 条
+            "getLaneIdList",
+            "getSingleLaneInfo",
+            "getAllLanesInfo",
+            "setLaneSpeedLimit",
+            "setLaneOpen",
+            "setLaneVehicleTypeRestriction",
+        ];
+        assert_eq!(commands.len(), 10, "本批恰好 10 条命令");
+        for func in commands {
+            let resp = ask(&sim, func, "{}");
+            assert_ne!(
+                resp,
+                format!("请求失败：未实现 {func}"),
+                "{func} 必须已被 road_api/lane_api 认领，实际 {resp:?}"
+            );
+        }
+        // 反向断言：兜底分支仍对**真未知**命令生效（证明上面对比的是同一个兜底串）
+        assert_eq!(ask(&sim, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
+    }
+
+    /// 期末四轴 Critical 回归：**响应体里的裸换行不得把帧拆开**。
     /// 复现：同一连接依次发 `removeVehicle{vehicleId:"a\nb"}` → `getVehicleCount` →
     /// `getSimulationTime`。修复前（写帧不做消毒）第 2 个请求读到 `b不在路网中`、
     /// 第 3 个读到 `0`——每条响应此后固定错一格且无任何报错。

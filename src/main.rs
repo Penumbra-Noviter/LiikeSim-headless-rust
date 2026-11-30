@@ -10,7 +10,9 @@
 use std::path::Path;
 
 mod geom;
+mod lane_api;
 mod network;
+mod road_api;
 mod server;
 mod signal;
 mod signal_api;

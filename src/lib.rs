@@ -1,7 +1,10 @@
 //! liikesim-rs 库入口：路网解析 + 仿真内核 + socket 兼容层
 
 pub mod geom;
+pub mod lane_api;
+pub mod lane_state;
 pub mod network;
+pub mod road_api;
 pub mod server;
 pub mod signal;
 pub mod signal_api;
