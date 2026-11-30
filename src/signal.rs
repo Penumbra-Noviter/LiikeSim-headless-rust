@@ -127,14 +127,6 @@ pub enum DurationError {
 }
 
 impl Intersection {
-    /// 当前相位对象；空相位节点返回 [`None`]。
-    ///
-    /// 到期：T-205（`getSingleTrafficLightInfo` 读 `currentPhaseId`）接入后删除下面这行。
-    #[allow(dead_code)]
-    pub fn current_phase(&self) -> Option<&Phase> {
-        self.phases.get(&self.now_phase)
-    }
-
     /// 切到指定相位并**立刻**刷新灯色（原版 `ChangeTrafficLightsState.setCurrentPhaseId:22-43`）。
     ///
     /// 逐条照抄源码的三处写入：
@@ -373,17 +365,11 @@ impl IntersectionTable {
     }
 
     /// 取某个节点的交叉口。
-    ///
-    /// 到期：T-205 / T-206（读取命令按 id 取交叉口）接入后删除下面这行。
-    #[allow(dead_code)]
     pub fn intersection(&self, node_id: i32) -> Option<&Intersection> {
         self.map.get(&node_id)
     }
 
     /// 全部交叉口（键 = 节点号，有序）。
-    ///
-    /// 到期：T-204 / T-206（id 列表与全量读取遍历全部交叉口）接入后删除下面这行。
-    #[allow(dead_code)]
     pub fn intersections(&self) -> &BTreeMap<i32, Intersection> {
         &self.map
     }
@@ -471,8 +457,6 @@ impl IntersectionTable {
     /// 原版 `VehicleDto:302` / `:419` 对这类连接器一律跳过）。
     /// 节点不在表内、相位为空、灯位号 `<= 0`、该灯位没有映射 ⇒ 一律 [`None`]
     /// ——「查不到」与「绿灯」是两件事，`None` 表示**不门控**，绝不按红灯处理。
-    /// 到期：T-209 / T-210（门控读取当前灯色）接入后删除下面这行。
-    #[allow(dead_code)]
     pub fn light_of(&self, conn: &Connector) -> Option<Light> {
         if conn.kind != ConnKind::Connection || conn.link_index <= 0 {
             return None;
