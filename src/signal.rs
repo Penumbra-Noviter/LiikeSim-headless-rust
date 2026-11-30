@@ -51,8 +51,13 @@ pub struct Intersection {
     pub phases: BTreeMap<i32, Phase>,
     /// 相位起点累计末时刻（秒），键 = [`Phase::no`]
     pub phase_time: BTreeMap<i32, i32>,
-    /// 相位环：当前相位 → 下一相位
-    pub now_to_next: BTreeMap<i32, i32>,
+    /// 相位环：当前相位 → 下一相位。
+    ///
+    /// **私有**（TD-44 / T-724）：环只有两个内部读者 —— 本模块的
+    /// [`Intersection::remaining_green_time`] 与 [`IntersectionTable::phase_change`]。
+    /// 「剩余绿灯时间」的计算搬回本模块后，本字段失去唯一外部读者（仿真内核），故撤 `pub`。
+    /// 相位号/灯色/时钟的对外读面仍走其余字段。
+    now_to_next: BTreeMap<i32, i32>,
     /// 每个相位下「灯位号(1 基) → 灯」
     pub phase_light: BTreeMap<i32, BTreeMap<i32, Light>>,
     /// 当前相位下的「灯位号 → 灯」
@@ -288,6 +293,55 @@ impl Intersection {
         Ok(())
     }
 
+    /// 本相位**剩余绿灯时间**（秒，原版 `greenLightTime` 的口径）。
+    ///
+    /// 语义逐语句同构于原版 `VehicleDto:310-322`：
+    /// 剩余 = `phase_time[now_phase] − now_cycle_time`（缺键按 **0**）；
+    /// 若**下一相位**对**同一灯位**也是 [`Light::Green`]，再 `+=` 下一相位的 `duration`
+    /// （缺相位按 **0**）。
+    ///
+    /// `link_index` 只用于判定「下一相位该灯位是否绿」：本相位剩余秒数与灯位无关
+    /// （同相位下所有灯位共享同一时钟），但下一相位的配色逐灯位不同，故必须传入。
+    /// 灯位无映射（`link_index <= 0` / `state` 短于灯位号 / 脏字符）⇒ 视为「下一相位不绿」，
+    /// **不叠加、也不当红灯**（与 [`IntersectionTable::light_of`] 的 `None` 口径同源）。
+    ///
+    /// **饱和算术 = 防溢出守卫，非源码事实。**
+    ///
+    /// 原版 Java `int` 无溢出检查（`phaseTime[nowPhase] − nowCycleTime` 与 `+= duration`
+    /// 都是裸 `int` 运算），极端配时会静默回绕；我们**不复刻该缺陷**
+    /// （同 CONSENSUS §12-D2「不复刻挂死/缺陷」纪律）。攻击面：协议接受
+    /// `setPhaseDuration(id, 1, i32::MAX)`（`signal_api.rs` 明文「极大值是合法正数」）
+    /// ⇒ 建表期/环重走的 `saturating_add` 把该相位的累计末时刻饱和成 `i32::MAX`；
+    /// 若下一相位对同灯位也是绿（本路网默认全绿，恒成立），旧实现的
+    /// `i32::MAX − 0 + 20` 会 debug panic / release 回绕成负数 ⇒ 绿灯反而设停线。
+    /// 饱和后结果停在 `i32::MAX`（≥ 3 s）⇒ 内核的前瞻不触发，语义正确。
+    /// 减法与加法同源，一并加固（防止 `now_cycle_time > phase_time` 的降级构型下溢）。
+    ///
+    /// 本方法**只回答「还剩多少秒」，不回答「要不要停」**：3 s 前瞻阈值属门控策略，
+    /// 留在仿真内核（`sim.rs` 的 `GREEN_LOOKAHEAD_SECONDS`），不随相位数据搬入本模块。
+    pub fn remaining_green_time(&self, link_index: i32) -> i32 {
+        let now_phase = self.now_phase;
+        let mut green_light_time = self
+            .phase_time
+            .get(&now_phase)
+            .copied()
+            .unwrap_or(0)
+            .saturating_sub(self.now_cycle_time);
+        if let Some(&next_phase) = self.now_to_next.get(&now_phase) {
+            let next_green = self
+                .phase_light
+                .get(&next_phase)
+                .and_then(|m| m.get(&link_index))
+                .is_some_and(|l| *l == Light::Green);
+            if next_green {
+                green_light_time = green_light_time.saturating_add(
+                    self.phases.get(&next_phase).map(|p| p.duration).unwrap_or(0),
+                );
+            }
+        }
+        green_light_time
+    }
+
     /// 从最小相位号起沿 `next` 走一整环，返回 `(phase_time, cycle_time)`。
     ///
     /// 与建表期 [`build_one`] 的同名循环**语义相同**（累计末时刻、键 = `Phase.no`），
@@ -463,6 +517,20 @@ impl IntersectionTable {
         }
         let inter = self.map.get(&conn.node_id)?;
         inter.now_light.get(&conn.link_index).copied()
+    }
+
+    /// 某灯位**此刻的剩余绿灯时间**（秒）；[`None`] = 该节点不在表内。
+    ///
+    /// **`None` 的语义与 [`Self::light_of`] 同风格：不门控，绝不按红灯处理。**
+    /// 实现即 `self.map.get(&node_id)?` + [`Intersection::remaining_green_time`]，
+    /// 与仿真内核原先的 `intersection(node_id)?` 短路**逐案等价**：节点不存在 ⇒ 内核拿到
+    /// `None` ⇒ 不设停线（而不是「剩余 0 秒 ⇒ 立刻停」）。
+    ///
+    /// 节点在表内但无相位配时（无 `<signalTiming>`）⇒ `Some(0)`（与旧实现「缺键按 0」一致）；
+    /// 这类节点的灯色查询本身返回 [`None`]，内核走不到本方法。
+    pub fn remaining_green_time(&self, node_id: i32, link_index: i32) -> Option<i32> {
+        let inter = self.map.get(&node_id)?;
+        Some(inter.remaining_green_time(link_index))
     }
 
     /// 推进整张表的相位时钟**一步**（原版 `IntesectionControl.phaseChange`，每满 1 仿真秒调一次）。
@@ -820,6 +888,117 @@ mod tests {
         assert_eq!(got, vec![(1, Light::Red), (2, Light::Green), (3, Light::Yellow)]);
         // 单相位自环：now_light == phase_light[now_phase]
         assert_eq!(inter.now_light, inter.phase_light[&1]);
+    }
+
+    // ---------------- 剩余绿灯时间（TD-44 / T-724） ----------------
+
+    /// 剩余绿灯时间 = **本相位累计末时刻 − 周期内秒数**；下一相位对同一灯位**不是绿**
+    /// 时不叠加。
+    ///
+    /// 期望值**手算**（不重算实现表达式）：两相位 `duration = 20 / 25` ⇒ 相位 1 的累计末
+    /// 时刻 = **20**；推进 7 次整秒 tick 后周期内秒数 = **7** ⇒ 剩余 = 20 − 7 = **13**。
+    /// 相位 2 的灯串是 `RRR` ⇒ 下一相位对灯位 1 不是绿 ⇒ 不叠加它的 25。
+    #[test]
+    fn remaining_green_time_equals_phase_time_minus_clock() {
+        let mut net = net_with_nodes(&[1]);
+        net.signal_phases = vec![phase(1, 1, "GGG", 2, 20, 0), phase(1, 2, "RRR", 1, 25, 0)];
+        net.connectors = vec![conn(1, 1, ConnKind::Connection)];
+        let mut table = IntersectionTable::build(&net);
+
+        // 起拍：时钟 0 ⇒ 剩余 = 20 − 0
+        assert_eq!(table.remaining_green_time(1, 1), Some(20), "前置：累计末时刻 20 − 时钟 0");
+        for _ in 0..7 {
+            table.phase_change();
+        }
+        {
+            let inter = table.intersection(1).expect("交叉口");
+            assert_eq!((inter.now_phase, inter.now_cycle_time), (1, 7), "前置：7 次 tick 仍在相位 1");
+        }
+
+        assert_eq!(
+            table.remaining_green_time(1, 1),
+            Some(13),
+            "手算：累计末时刻 20 − 周期内秒数 7 = 13（下一相位 RRR ⇒ 不叠加 25）"
+        );
+        // 实例方法与表级方法必须同值（表级只是转发 + 节点存在性判定）
+        assert_eq!(
+            table.intersection(1).expect("交叉口").remaining_green_time(1),
+            13,
+            "实例方法：20 − 7 = 13"
+        );
+    }
+
+    /// 下一相位对**同一灯位**是绿 ⇒ 叠加其 `duration`；不是绿 ⇒ 不叠加。
+    ///
+    /// 期望值**手算**：相位 1 的累计末时刻 = 20、时钟 = 0；相位 2 的 `duration` = 25。
+    /// 全绿构型 ⇒ 20 − 0 + 25 = **45**；相位 2 对灯位 1 红 ⇒ 仍 **20**。
+    /// 逐灯位差异用相位 2 = `"RRG"` 验证：灯位 3 叠加（45）、灯位 1 不叠加（20）。
+    #[test]
+    fn remaining_green_time_adds_next_phase_when_next_green() {
+        // ① 两相位全绿：叠加下一相位时长
+        let mut net = net_with_nodes(&[1]);
+        net.signal_phases = vec![phase(1, 1, "GGG", 2, 20, 0), phase(1, 2, "GGG", 1, 25, 0)];
+        net.connectors = vec![conn(1, 1, ConnKind::Connection)];
+        let table = IntersectionTable::build(&net);
+        assert_eq!(table.remaining_green_time(1, 1), Some(45), "手算：20 − 0 + 25 = 45");
+
+        // ② 下一相位对灯位 1 是红：不叠加
+        let mut net_red = net_with_nodes(&[1]);
+        net_red.signal_phases = vec![phase(1, 1, "GGG", 2, 20, 0), phase(1, 2, "RRR", 1, 25, 0)];
+        net_red.connectors = vec![conn(1, 1, ConnKind::Connection)];
+        let table_red = IntersectionTable::build(&net_red);
+        assert_eq!(table_red.remaining_green_time(1, 1), Some(20), "下一相位红 ⇒ 不叠加");
+
+        // ③ 逐灯位：相位 2 = "RRG" ⇒ 灯位 1/2 不叠加（20），灯位 3 叠加（45）
+        let mut net_mixed = net_with_nodes(&[1]);
+        net_mixed.signal_phases = vec![phase(1, 1, "GGG", 2, 20, 0), phase(1, 2, "RRG", 1, 25, 0)];
+        net_mixed.connectors = vec![
+            conn(1, 1, ConnKind::Connection),
+            conn(1, 2, ConnKind::Connection),
+            conn(1, 3, ConnKind::Connection),
+        ];
+        let table_mixed = IntersectionTable::build(&net_mixed);
+        assert_eq!(table_mixed.remaining_green_time(1, 1), Some(20), "灯位 1：下一相位红 ⇒ 20");
+        assert_eq!(table_mixed.remaining_green_time(1, 3), Some(45), "灯位 3：下一相位绿 ⇒ 20 + 25");
+        assert_eq!(table_mixed.remaining_green_time(1, 9), Some(20), "无映射灯位 ⇒ 视为不绿 ⇒ 不叠加");
+    }
+
+    /// `i32::MAX` 构型：饱和算术把剩余时间钉在极大值 —— 不 panic、不回绕成负数，
+    /// 且仍 **≥ 内核的 3 s 前瞻阈值**（内核只在 `remaining < 3` 时才设停线）。
+    ///
+    /// 构型：相位 1 时长 `i32::MAX`、相位 2 = 20，两相位全绿 ⇒ 走 `+= duration` 的加法分支
+    /// （这正是 T-209 修复轮 1 的攻击面）。累计末时刻饱和成 `i32::MAX`，再加 20 仍饱和。
+    #[test]
+    fn remaining_green_time_saturates_on_huge_duration() {
+        let mut net = net_with_nodes(&[1]);
+        net.signal_phases = vec![
+            phase(1, 1, "GGG", 2, i32::MAX, 0),
+            phase(1, 2, "GGG", 1, 20, 0),
+        ];
+        net.connectors = vec![conn(1, 1, ConnKind::Connection)];
+        let table = IntersectionTable::build(&net);
+
+        let remaining = table.remaining_green_time(1, 1).expect("节点 1 在表内");
+        assert!(
+            remaining >= 3,
+            "极大时长 ⇒ 剩余远大于内核 3 s 前瞻阈值，不得为负（实得 {remaining}）"
+        );
+        assert_eq!(remaining, i32::MAX, "饱和加法钉在 i32::MAX，不得回绕成负数");
+    }
+
+    /// 未知节点 ⇒ [`None`]：**不是** `Some(0)`（`Some(0)` 会被内核读成「剩余 0 秒 ⇒ 立刻停」）。
+    ///
+    /// 与 [`IntersectionTable::light_of`] 的 `None` 口径同源：查不到 = 不门控，绝不按红灯。
+    #[test]
+    fn remaining_green_time_none_for_unknown_node() {
+        let mut net = net_with_nodes(&[1]);
+        net.signal_phases = vec![phase(1, 1, "GGG", 2, 20, 0), phase(1, 2, "RRR", 1, 20, 0)];
+        net.connectors = vec![conn(1, 1, ConnKind::Connection)];
+        let table = IntersectionTable::build(&net);
+
+        assert_eq!(table.remaining_green_time(1, 1), Some(20), "前置：已知节点有值");
+        assert_eq!(table.remaining_green_time(2, 1), None, "节点不在表内 ⇒ None（不门控）");
+        assert_eq!(table.remaining_green_time(99, 1), None, "完全不存在的节点 ⇒ None");
     }
 
     // ---------------- 降级（不 panic） ----------------
