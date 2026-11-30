@@ -3081,7 +3081,8 @@ impl Simulator {
     ///    （不新造排队判定）；
     /// 3. **灯色**：只有 `Some(Red)`/`Some(Yellow)` 才停（黄灯与红灯同分支、**无绿灯缓冲**，
     ///    `:323-329` 与 `:329-352`）；`None` ⇒ `None`（无信控）；
-    /// 4. **绿灯 3 s 前瞻**（`:310-322`）：见下方 `green_light_time` 计算。
+    /// 4. **绿灯 3 s 前瞻**（`:310-322`）：剩余秒数问
+    ///    [`IntersectionTable::remaining_green_time`]（相位计算在信号模块），阈值留在这里。
     ///
     /// `index` 由调用方传入（速度循环每步建一次）：本函数**不自己建索引**，
     /// 否则每车一次 O(n) 建表会把速度循环变成 O(n²)。
@@ -3103,38 +3104,22 @@ impl Simulator {
             Light::Green => {
                 // 闸门 4：绿灯 3 s 前瞻（源码 `:310-322` 字面）
                 //
-                // `greenLightTime = phaseTime[nowPhase] − nowCycleTime`（本相位**剩余秒**）；
-                // 若**下一相位**对同一灯位也是绿，则 `+= 下一相位 duration`。
+                // 「剩余绿灯时间」（本相位剩余秒 + 下一相位对同灯位为绿时其 `duration`）
+                // 是**信号模块的语义值**：本函数只问「那盏灯还剩多少秒」，不再摸相位内部
+                // 映射（TD-44：计算归属 [`IntersectionTable::remaining_green_time`]）。
+                // 3 s 阈值本身是**门控策略**，留在内核（`GREEN_LOOKAHEAD_SECONDS`）——
+                // seam 只回答「剩多少秒」，不回答「要不要停」。
+                //
                 // **本路网恒不触发**（`greenLightTime ∈ [21,39] ≥ 3`，共识 §5.4），
                 // 但语义必须完整实现 —— 用单测构造短绿灯触发它，而不是当死代码豁免。
                 //
                 // 只有本分支需要连接器本体（`node_id`/`link_index`）：红/黄分支在上方已返回，
                 // 故这次查询不落在红/黄路径上。
-                let conn = self.next_conn(v.edge, v.lane, &v.route)?;
-                let inter = self.signals.intersection(conn.node_id)?;
-                let now_phase = inter.now_phase;
-                // **饱和算术 = 防溢出守卫，非源码事实。**
                 //
-                // 原版 Java `int` 无溢出检查（`phaseTime[nowPhase] − nowCycleTime` 与
-                // `+= duration` 都是裸 `int` 运算），极端配时会静默回绕；我们**不复刻该缺陷**
-                // （同 CONSENSUS §12-D2「不复刻挂死/缺陷」纪律）。攻击面：协议接受
-                // `setPhaseDuration(id, 1, i32::MAX)`（`signal_api.rs` 明文「极大值是合法正数」）
-                // ⇒ `build_one` 的 `saturating_add` 把 `phase_time[1]` 饱和成 `i32::MAX`；
-                // 若下一相位对同灯位也是绿（本路网默认全绿，恒成立），旧实现的
-                // `i32::MAX − 0 + 20` 会 debug panic / release 回绕成负数 ⇒ 绿灯反而设停线。
-                // 饱和后 `green_light_time` 停在 `i32::MAX`（≥ 3）⇒ 前瞻不触发，语义正确。
-                // 减法与加法同源，一并加固（防止 `now_cycle_time > phase_time` 的降级构型下溢）。
-                let mut green_light_time = inter.phase_time.get(&now_phase).copied()
-                    .unwrap_or(0).saturating_sub(inter.now_cycle_time);
-                if let Some(&next_phase) = inter.now_to_next.get(&now_phase) {
-                    let next_green = inter.phase_light.get(&next_phase)
-                        .and_then(|m| m.get(&conn.link_index))
-                        .is_some_and(|l| *l == Light::Green);
-                    if next_green {
-                        green_light_time = green_light_time.saturating_add(
-                            inter.phases.get(&next_phase).map(|p| p.duration).unwrap_or(0));
-                    }
-                }
+                // `?` 保留旧语义：节点不在信号表内 ⇒ `None` ⇒ **不门控**（绝不按红灯）。
+                let conn = self.next_conn(v.edge, v.lane, &v.route)?;
+                let green_light_time =
+                    self.signals.remaining_green_time(conn.node_id, conn.link_index)?;
                 if green_light_time < GREEN_LOOKAHEAD_SECONDS
                     && v.speed * f64::from(green_light_time) < travel_pos_re
                 {
@@ -7545,7 +7530,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         );
     }
 
-    /// Falsify：`phase_time` 为空（节点无 `<signalTiming>`）时不得 panic 也不门控。
+    /// Falsify：节点无相位配时（无 `<signalTiming>`）时不得 panic 也不门控。
     ///
     /// 构型：节点 1 在 `nodes` 里但**没有**任何 `signal_phases` ⇒ `IntersectionTable::build`
     /// 给它的 `Intersection` 是空相位 ⇒ `now_light` 为空 ⇒ `light_of` 返回 `None`。
@@ -7565,7 +7550,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
             let index = sim.build_lane_index();
             assert_eq!(
                 sim.signal_stop_gap(&index, &v), None,
-                "第 {step} 步：无配时节点 ⇒ phase_time 空 ⇒ 不门控（且不得 panic）"
+                "第 {step} 步：无配时节点 ⇒ 无相位配时 ⇒ 不门控（且不得 panic）"
             );
             sim.step();
         }
@@ -8150,10 +8135,10 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
     // ============ T-209 修复轮 1：绿灯 3 s 前瞻的 i32 溢出加固 ============
 
     /// **复现测试（修复前红、修复后绿）**：`setPhaseDuration(id, 1, i32::MAX)` 被协议接受
-    /// （`signal_api.rs` 明文「极大值是合法正数，应被接受」）⇒ `build_one` 用
-    /// `saturating_add` 把 `phase_time[1]` 饱和成 `i32::MAX`。此时若**下一相位对同灯位
-    /// 也是绿**（本路网默认全 `GGG`，恒成立），旧实现在 `signal_stop_gap` 的绿灯分支做
-    /// `green_light_time = phase_time[1] − now_cycle_time` 再 `+= 下一相位 duration`：
+    /// （`signal_api.rs` 明文「极大值是合法正数，应被接受」）⇒ 建表期的 `saturating_add` 把
+    /// 相位 1 的**累计末时刻**饱和成 `i32::MAX`。此时若**下一相位对同灯位也是绿**
+    /// （本路网默认全 `GGG`，恒成立），旧实现在 `signal_stop_gap` 的绿灯分支做
+    /// `剩余 = 相位 1 累计末时刻 − 周期内秒数` 再 `+= 下一相位 duration`：
     ///
     /// * **debug**：`attempt to add with overflow` panic（`i32::MAX − 0 + 20`）；
     /// * **release**（`Cargo.toml` 无 `overflow-checks`）：静默回绕成**负数** ⇒
@@ -8174,13 +8159,19 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         put_car(&mut sim, "lead", 1, 1, 100.0);
         sim.vehicles.get_mut("lead").expect("车在网").route = vec![2];
 
-        // 前置事实：build_one 已把 phase_time[1] 饱和成 i32::MAX，且下一相位对灯位 1 是绿
-        let inter = sim.signals.intersection(1).expect("交叉口 1");
-        assert_eq!(inter.phase_time[&1], i32::MAX, "前置：phase_time[1] 被 saturating_add 饱和");
-        assert_eq!(inter.now_cycle_time, 0, "前置：时钟从 0 起");
+        // 前置事实：相位 1 的累计末时刻已被 `saturating_add` 饱和成 `i32::MAX`
+        // ⇒ 新 seam 给出的剩余绿灯时间必须是极大值（下一相位对同灯位为绿，走叠加分支仍饱和）。
+        assert_eq!(
+            sim.signals.intersection(1).expect("交叉口 1").now_cycle_time, 0,
+            "前置：时钟从 0 起"
+        );
+        let remaining = sim
+            .signals
+            .remaining_green_time(1, 1)
+            .expect("前置：节点 1 在信号表内");
         assert!(
-            inter.phase_light.get(&2).and_then(|m| m.get(&1)) == Some(&crate::signal::Light::Green),
-            "前置：下一相位（2）对灯位 1 也是绿 ⇒ 走 += duration 分支"
+            remaining >= GREEN_LOOKAHEAD_SECONDS,
+            "前置：剩余绿灯时间是极大值（≥ 3 s 阈值），实得 {remaining}"
         );
 
         let index = sim.build_lane_index();
