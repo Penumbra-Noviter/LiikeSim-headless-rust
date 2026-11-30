@@ -53,8 +53,8 @@
 - `setPhaseState` / `setPhaseDuration` 的灯色对车辆生效延迟到下一次 `phaseChange()`
   （原版不调 `connectionSignalChange`），故`读面`只断协议字段，不断车辆行为。
 - **不碰** `runs/` 下的任何基准数据（G1 纪律），也不跑 `traj_diag`。
-- 黄金语料默认路径是 `tools/golden/`（**版本控制 + 可 diff**），不是共识 §6 G5 写的
-  `runs/orig_cmds/signals.json` —— 后者在 `.gitignore` 里，会被清理且 CI 不可复现。
+- 黄金语料默认路径是 `tools/golden/`（**版本控制 + 可 diff**），不是共识 §6 G5 原先设想的
+  "放在 `runs/` 下的语料文件" —— 那个目录在 `.gitignore` 域内，会被清理且 CI 不可复现。
   相关字符串仅出现在本段注释与 `--orig-dir` 可选参数中，**默认路径不读 `runs/`**。
 """
 
@@ -909,7 +909,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
                     help="黄金语料路径（默认 <repo>/tools/golden/m2_signals.json）")
     ap.add_argument(
         "--orig-dir", default="",
-        help="（可选，M1 遗留口径）原版黄金响应目录，例如 runs/orig_cmds；"
+        help="（可选，M1 遗留口径）原版黄金响应目录，例如 tools/golden/m1_cmds；"
              "**默认不使用**，本族黄金值在 --golden 指向的版本控制文件里",
     )
     ap.add_argument("--net", default="",
