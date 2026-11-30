@@ -626,9 +626,10 @@ fn set_multiple_vehicles_max_speed(params: &Value, sim: &mut Simulator) -> Strin
 /// 口径与 [`int_list`] 的 `|x| <= i32::MAX` 守卫一致（原版 `Integer.parseInt` 对超范围也抛）。
 ///
 /// **裁决锚（TD-41 / M2 T-205，`CONSENSUS.md` §16.3）**：本函数与 `signal_api.rs` 的同名
-/// `int_param` 属**有意保留的重复**，两族函数体逐字相同但**不合并**——不提 `pub(crate)`
-/// （会扩 `vehicle_api` 刚收口的协议面，后人勿重复提议），跨族共享若确需应新建 `proto_util`
-/// 模块承载（本批不做，需独立设计两族的错误串前缀/校验顺序差异）。
+/// `int_param` 属**有意保留的重复**——签名与全部可执行语句逐字相同，仅本份多一行
+/// 「`2.0` → 2」的口径注释；**不合并**：不提 `pub(crate)`（会扩 `vehicle_api` 刚收口的
+/// 协议面，后人勿重复提议），跨族共享若确需应新建 `proto_util` 模块承载
+/// （本批不做，需独立设计两族的错误串前缀/校验顺序差异）。
 fn int_param(params: &Value, key: &str) -> Result<i32, String> {
     let err = || format!("{key}不是数字类型");
     let Some(v) = params.get(key) else { return Err(err()) };
