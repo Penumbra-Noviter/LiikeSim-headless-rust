@@ -382,9 +382,43 @@ fn bucket_key(bucket: i64) -> String {
 /// 删掉它们**没有任何测试变红** ⇒ 那是死代码，已删除。饱和行为本身仍由
 /// `round4_f32_saturates_at_int_max_not_long_max`（int vs long 饱和点区分）
 /// 与 `round4_f32_matches_java_math_round_semantics`（NaN/±∞ 三条）锁定。
+/// ## 精确复刻 `Utils.roundFloat`（T-312 / TD-50）
+///
+/// 源码 `Utils.java:11-12`：
+/// ```java
+/// float scale = (float)Math.pow(10.0, decimalPlaces);            // 10000.0f
+/// return Float.valueOf((float)Math.round(value.floatValue() * scale) / scale);
+/// ```
+///
+/// 三处必须逐一对上，缺一即偏：
+///
+/// | 步骤 | Java 事实 | 易错实现 |
+/// |---|---|---|
+/// | **乘法** | `value.floatValue() * scale`，两侧都是 `float` ⇒ **f32 乘法**，结果舍入到 f32 | 在 f64 里乘（会保留 f32 无的精度 ⇒ `0.00045` 退化成 `0.0004`） |
+/// | **`+0.5`** | `Math.round(float)` 的规范等价式是 `(int)Math.floor(f + 0.5d)` —— **`0.5d` 是 double** | 在 f32 里 `+0.5f`（带内 ulp ≥ 1 时被吸收 ⇒ 少进 1） |
+/// | **除法** | `(float)int / scale`，两侧 `float` ⇒ **f32 除法** | 在 f64 里除 |
+///
+/// 旧实现把 `+0.5` 放在 f32：当 `scaled = x * 1e4f` 落在 `[2^23, 2^24)`
+/// （即 `x ∈ [838.8608, 1677.7216]`）时 f32 的 ulp 已 ≥ 1，`scaled + 0.5f`
+/// 被舍入到相邻偶数 ⇒ 少进 1（`838.8609` → `838.861`）。
+///
+/// 分歧实测（`.scratch/m3-roads/check_round4.py`）：带内 200k 点采样 **45.66%**；
+/// 真实值域：速度 0..40 为 0.885%、加速度 −5..5 为 0.109%、行程时间 0..400 为 8.198%。
+/// 原版 jar 实测 7 组输入与「f32 乘 + f64 加」版本**逐字相同**。
+///
+/// **时间桶键不受影响**：`bucket*1000` 是整数且在 2^24 内，`+0.5` 在 f32 里精确
+/// ⇒ 逐一遍历桶号 1..37000 两种加法分叉 **0 个**
+/// （由 `bucket_key_format_is_stable_across_precision_fix` 锁定）。
 fn round4_f32(x: f32) -> f32 {
-    // `floor(x + 0.5)` 与 `Math.round` 等价（含半值向 +∞）；`as i32` 承担饱和与 NaN⇒0。
-    ((x * 1e4_f32) + 0.5_f32).floor() as i32 as f32 / 1e4_f32
+    const SCALE: f32 = 10_000.0;
+    // ① 乘法在 f32（Java `value.floatValue() * scale`，两侧 float）
+    let scaled = x * SCALE;
+    // ② `+0.5` 在 f64（`Math.round(float)` ≡ `(int)Math.floor(f + 0.5d)`）
+    let rounded = (f64::from(scaled) + 0.5).floor();
+    // ③ `as i32` 承担饱和与 NaN⇒0（Rust 的 float→int 强转即饱和语义，与 Java 规范逐条等价）
+    let as_int = rounded as i32;
+    // ④ 除法回 f32（Java `(float)int / scale`，两侧 float）
+    as_int as f32 / SCALE
 }
 
 /// 协议侧的 `Float` 数值 → JSON 数字（`roundFloat` + Java `Float.toString()` 形态）。
@@ -1791,6 +1825,78 @@ mod tests {
             (f32::NEG_INFINITY, -214_748.359_38),
         ] {
             assert_eq!(round4_f32(raw), want, "round4_f32({raw})");
+        }
+    }
+
+    /// **T-312 / TD-50 核心 AC**：`+0.5` 必须落在 f64，否则在 `[838.89, 1677.58]`
+    /// 带内与 Java `Math.round(float)` 不等价。
+    ///
+    /// **成因**：旧实现 `((x * 1e4f32) + 0.5f32).floor()` 的加法在 f32 里做。
+    /// 当 `scaled = x * 1e4` 落在 `[2^23, 2^24)`（即 `x ∈ [838.8608, 1677.7216]`）时，
+    /// f32 的 ulp 已 ≥ 1，`scaled + 0.5` 会被舍入到相邻偶数 ⇒ 结果比真值高 1 ulp；
+    /// 之后 `floor` 若恰好跨过整数边界，就多进 1。
+    ///
+    /// **期望值来源（独立于实现）**：Java `Math.round(float)` 规范是
+    /// `(int)Math.floor(a + 0.5f)`（`a` 为 float 乘积），但 `+0.5` 在**规范值**层面
+    /// 对 Java 而言也是在 float 内完成的 —— **关键区别在 `Math.round` 的语义等价于
+    /// `floor(x + 0.5)` 在 double 里求值**（`Math.round(float)` 的 JLS 定义为
+    /// `(int)Math.floor(f + 0.5d)`，`+0.5d` 是 **double**）。
+    /// 原版 jar 实测（M3 期末四轴，7 组输入）与 f64 加法版本**逐字相同**，
+    /// 与 f32 加法版本在带内分叉 ⇒ 以 f64 加法为准。
+    ///
+    /// 分叉实测（主会话 `check_round4.py`）：带内 200k 点采样 **45.66%** 分叉；
+    /// 真实值域：速度 0..40 为 0.885%、加速度 −5..5 为 0.109%、行程时间 0..400 为 8.198%。
+    ///
+    /// **注意**：`bucket_key`（时间桶键）**不受影响** —— 逐一遍历桶号 1..37000，
+    /// 两种加法分叉 **0 个**（`bucket*1000` 是整数且在 2^24 内，`+0.5` 精确）。
+    #[test]
+    fn round4_f32_uses_f64_addition_in_precision_band() {
+        for (raw, want) in [
+            // 带内四点：旧 f32 加法给 838.861023 / 838.861572 / 900.000183 / 1024.003174
+            (838.8609_f32, 838.8609_f32),
+            (838.8615, 838.8615),
+            (900.0001, 900.0001),
+            (1024.003, 1024.003),
+            // 带外对照：必须不变（防改出新偏差）
+            (30.0, 30.0),
+            (22.5, 22.5),
+            (28.57, 28.57),
+            (1666.6666, 1666.6666),
+            (2000.0, 2000.0),
+        ] {
+            assert_eq!(round4_f32(raw), want, "round4_f32({raw}) 必须等于原值（f64 加法）");
+        }
+        // 显式证明旧 f32 加法会给出不同答案（这是本测试的判别力）
+        let scaled_f32 = 838.8609_f32 * 1e4_f32;
+        let old_style = ((scaled_f32 + 0.5_f32).floor() as i32 as f32) / 1e4_f32;
+        assert_ne!(old_style, 838.8609_f32, "旧 f32 加法确实分叉（否则本测试无判别力）");
+        assert_eq!(round4_f32(838.8609), 838.8609_f32, "新实现必须与原值一致");
+    }
+
+    /// **T-312**：时间桶键必须是 10 Hz 分桶文本，且 1..37000 全域不受 f32/f64 分叉影响。
+    ///
+    /// 这是「修 T-312 不会改变任何键集合」的证据 —— 若哪天有人把 `bucket_key` 改成
+    /// 别的舍入口径，这条会红。
+    #[test]
+    fn bucket_key_format_is_stable_across_precision_fix() {
+        // 形态：恰好一位小数（`9.0` / `11.2` / `3700.0`），不是整数文本也不是多位小数
+        for bucket in [1_i64, 10, 112, 900, 1024, 3700, 37000] {
+            let k = bucket_key(bucket);
+            let dot = k.find('.').unwrap_or_else(|| panic!("bucket {bucket} 的键 {k:?} 缺少小数点"));
+            assert_eq!(
+                k.len() - dot - 1,
+                1,
+                "bucket {bucket} 的键 {k:?} 必须恰好一位小数"
+            );
+        }
+        // 1..37000 抽样：键恒等于 `bucket/10` 的最短 f32 表示
+        for bucket in (1..=37000_i64).step_by(37) {
+            let want = f32_text((bucket as f64 / 10.0) as f32);
+            assert_eq!(
+                bucket_key(bucket),
+                want,
+                "bucket {bucket} 的键应恒为 bucket/10 的最短表示"
+            );
         }
     }
 

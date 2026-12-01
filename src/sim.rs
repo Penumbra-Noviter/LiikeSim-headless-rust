@@ -2477,6 +2477,23 @@ impl Simulator {
 
     /// 车道限速上限（`CalculateSpeed`：目标速度 = min(车道限速, 车型 maxSpeed)）。
     ///
+    /// **限速的读取面（T-309 / TD-48 修复）**：车道限速是**可变**的，必须走覆盖层
+    /// [`LaneOverlay::speed_limit`]，XML 的 `lane.speed` 只作默认值。
+    ///
+    /// 源码依据：`CalculateSpeed.java:79`
+    /// `double speedLimit = currentLane.getLane().getSpeed().floatValue();`
+    /// 读的是**可变字段**（`entity/Lane.java:27 private Float speed`），
+    /// 而协议侧 `ChangeEdgeState.java:31` 的 `lane.getLane().setSpeed(maxSpeed)`
+    /// 写的正是同一字段 ⇒ 原版「写」与「动力学读」同源。
+    ///
+    /// **修前缺陷**：本函数曾只读 `net.roads[..].lanes[..].speed`（XML 静态值），
+    /// 从不查覆盖层 ⇒ `setLaneSpeedLimit` 写进去的值对车辆速度**零影响**
+    /// （M3 期末实测：写 `2.0` 后 180 个速度样本均值逐位不变、180/180 超限）。
+    ///
+    /// **默认路径零成本**：`LaneOverlay::speed_limit` 自带 `is_empty()` 快路径
+    /// （`lane_state.rs:82-84`），空表直接返回 `default` ⇒ 不做 map 查找。
+    /// 这是 G1 逐字节不变的前提。
+    ///
     /// **VSL 语义（2026-11-25 实测 + 源码核实）**：限速写的是**按车型共享**的
     /// `VehicleType.maxSpeed`（`VehicleInterface.changeVehicleSpeedLimit`），只有
     /// `freeSpeed` 的 `min(车道限速, maxSpeed)` 用到它；跟驰分支的上限走
@@ -2489,10 +2506,12 @@ impl Simulator {
     /// `params.max_speed` 同源（都来自 XML 的 `maxSpeed`）⇒ 该 `.min` 是恒等，
     /// 删除由轨迹 hash（G1）+ 单测 `lane_speed_cap_follows_shared_type_cap` 双背书。
     fn lane_speed_cap(&self, edge: i32, lane: i32, params: &VehicleParams) -> f64 {
-        let lane_speed = self.net.roads.get(&edge)
+        let default = self.net.roads.get(&edge)
             .and_then(|r| r.lane(lane))
             .map(|l| l.speed)
             .unwrap_or(30.0);
+        // T-309 / TD-48：覆盖层优先，XML 仅作默认值
+        let lane_speed = self.lanes.speed_limit(edge, lane, default);
         let type_cap = self.type_max_speed.get(&params.type_id).copied().unwrap_or(params.max_speed);
         lane_speed.min(type_cap)
     }
@@ -4036,6 +4055,22 @@ impl Simulator {
         right_benefit: f64,
         index: &LaneIndex,
     ) -> GainChoice {
+        // **T-311 / TD-49**：限行并入方向可用性（源码 `getTargetLane:584-585`）。
+        //
+        // ```java
+        // boolean left  = isLeftLaneRight  && isAllowLeftLaneChange  && !isLeftLaneObstructed  && isVehicleTypeAllowedInLeftLane;
+        // boolean right = isRightLaneRight && isAllowRightLaneChange && !isRightLaneObstructed && isVehicleTypeAllowedInRightLane;
+        // ```
+        //
+        // 限行在这里是**硬门控**（`left`/`right` 布尔量的一部分），之后 `:586-619`
+        // 整个增益级联都基于它 ⇒ 被限行的一侧**没有任何回退机会**。
+        // 这与强制分支（`:338-345` 只判方向、不查限行）是**不同的**语义，不可混用。
+        //
+        // `change_target_admissible` 内部先调 `lane_exists`，越界（如 `v.lane - 1 == 0`）
+        // 返回 `false` —— 与「方向本来就不可用」等价，故 `&&` 不会引入额外语义。
+        // 默认路径 `banned` 为空 ⇒ 两者恒 `true` ⇒ `left_ok && true == left_ok`，G1 不变。
+        let left_ok = left_ok && self.change_target_admissible(v.edge, v.lane - 1, v.params.type_id);
+        let right_ok = right_ok && self.change_target_admissible(v.edge, v.lane + 1, v.params.type_id);
         let left_safe = left_ok && self.is_safe_to_change(v, v.edge, v.lane - 1, index);
         let right_safe = right_ok && self.is_safe_to_change(v, v.edge, v.lane + 1, index);
         classify_gain_target(GainInputs {
@@ -5682,6 +5717,121 @@ mod tests {
         // 调到车道限速：上限 = 车道限速（共享上限不再是天花板）
         sim.type_max_speed.insert(3, 100.0);
         assert_eq!(sim.lane_speed_cap(1, 1, &params), 100.0, "抬到车道限速");
+    }
+
+    /// **T-309 / TD-48 核心 AC**：`setLaneSpeedLimit` 写进 `LaneOverlay` 后，
+    /// `lane_speed_cap` 必须读到覆盖值（而不是永远读 XML 静态值）。
+    ///
+    /// 源码依据：`CalculateSpeed.java:79` 读的是 `currentLane.getLane().getSpeed()`
+    /// ——**可变字段**，而 `ChangeEdgeState.java:31` 的 `setSpeed` 写的正是同一字段
+    /// （`entity/Lane.java:27 private Float speed`）。⇒ 原版「写」与「动力学读」同源。
+    ///
+    /// 修前实测（M3 期末四轴）：写 2.0 后 180 个速度样本均值逐位不变、180/180 超限。
+    #[test]
+    fn lane_speed_cap_reads_overlay_after_set_speed_limit() {
+        let mut net = straight_net(1, 300.0, 2, 0.0);
+        for road in net.roads.values_mut() {
+            road.lanes = vec![
+                LaneInfo { no: 1, width: 3.5, speed: 30.0, acceleration: false,
+                           solid_left: Vec::new(), solid_right: Vec::new() },
+                LaneInfo { no: 2, width: 3.5, speed: 30.0, acceleration: false,
+                           solid_left: Vec::new(), solid_right: Vec::new() },
+            ];
+        }
+        let mut sim = Simulator::new(net, 0.1);
+        let params = VehicleParams::default();
+        // 写前：XML 静态值（30.0）
+        assert!((sim.lane_speed_cap(1, 1, &params) - 30.0).abs() < 1e-9, "写前 = XML 30.0");
+        // 写覆盖层：降到 2.0
+        sim.lanes.set_speed_limit(1, 1, 2.0);
+        assert_eq!(sim.lanes.speed_limit(1, 1, 30.0), 2.0, "覆盖层写入应成功");
+        // **核心断言**：动力学必须读到 2.0（修前这里是 30.0 ⇒ 必红）
+        assert!((sim.lane_speed_cap(1, 1, &params) - 2.0).abs() < 1e-9,
+                "写入限速后 lane_speed_cap 必须是 2.0，实际 {}",
+                sim.lane_speed_cap(1, 1, &params));
+        // 相邻车道不受影响
+        assert!((sim.lane_speed_cap(1, 2, &params) - 30.0).abs() < 1e-9, "lane 2 不受影响");
+        // reset 后回到 XML 默认
+        sim.reset();
+        assert!((sim.lane_speed_cap(1, 1, &params) - 30.0).abs() < 1e-9, "reset 后回 XML 30.0");
+    }
+
+    /// **T-309**：调高限速也必须生效（不能只降不升），且仍受车型上限约束。
+    ///
+    /// 源自 `CalculateSpeed.java:95` 的 `min(speedLimit, typeMaxSpeed)` 双层结构。
+    #[test]
+    fn lane_speed_cap_overlay_respects_type_cap() {
+        let mut net = straight_net(1, 300.0, 2, 0.0);
+        for road in net.roads.values_mut() {
+            road.lanes = vec![
+                LaneInfo { no: 1, width: 3.5, speed: 30.0, acceleration: false,
+                           solid_left: Vec::new(), solid_right: Vec::new() },
+                LaneInfo { no: 2, width: 3.5, speed: 30.0, acceleration: false,
+                           solid_left: Vec::new(), solid_right: Vec::new() },
+            ];
+        }
+        let mut sim = Simulator::new(net, 0.1);
+        let params = VehicleParams::default(); // type_id 3, max_speed 33.33
+        // 调高到 100 ⇒ 受 type_cap 33.33 约束
+        sim.lanes.set_speed_limit(1, 1, 100.0);
+        let cap = sim.lane_speed_cap(1, 1, &params);
+        assert!((cap - 33.33).abs() < 1e-9, "调高到 100 仍受 type_cap 33.33 约束，实际 {cap}");
+        // 车型上限抬到 120 ⇒ 覆盖率限速 100 生效
+        sim.type_max_speed.insert(3, 120.0);
+        let cap = sim.lane_speed_cap(1, 1, &params);
+        assert!((cap - 100.0).abs() < 1e-9, "type_cap 抬到 120 后应回 100.0，实际 {cap}");
+        // 降到 5.0 ⇒ 取 5.0
+        sim.lanes.set_speed_limit(1, 1, 5.0);
+        let cap = sim.lane_speed_cap(1, 1, &params);
+        assert!((cap - 5.0).abs() < 1e-9, "降速应立即生效，实际 {cap}");
+    }
+
+    /// **T-309**：自由流分支真的用上了覆盖层限速（端到端，不是只看 `lane_speed_cap`）。
+    ///
+    /// **口径（重要）**：车道限速**只约束自由流**。`CODE_WIKI.md` §5 第 3 条已记录：
+    /// `CalculateSpeed` 的自由流分支用 `freeSpeed(veh, min(车道限速, maxSpeed), 车道限速)`；
+    /// 而**跟驰分支**的速度上限走 `maxNextSpeed → getMaxSpeedCopy()`，
+    /// `maxSpeedCopy` 只在构造时从 XML `maxSpeed` 赋值一次、`setMaxSpeed` 不改它
+    /// （字节码核实：`setMaxSpeedCopy` 全 jar 只在 `VehicleType` 内部出现）。
+    ///
+    /// ⇒ 正确判据不是「所有样本 ≤ 限速」（跟驰车本来就不受限速约束，
+    /// 原版实测 40 km/h 限速下区内仍有 80% 样本超限），而是
+    /// **「单车在空车道上（纯自由流）的末速上界被限速压下来」**。
+    #[test]
+    fn free_flow_speed_is_capped_by_overlay_limit() {
+        // 同一台车两种配置：不限速 vs 限速 5.0，比自由流末速。
+        // 路段取 5000 m 且只跑 100 步（10 s）—— 保证车不会驶出路网（取不到 `speed` 会返回 -1）。
+        let mut net = straight_net(1, 5000.0, 2, 0.0);
+        for road in net.roads.values_mut() {
+            road.lanes = vec![
+                LaneInfo { no: 1, width: 3.5, speed: 30.0, acceleration: false,
+                           solid_left: Vec::new(), solid_right: Vec::new() },
+                LaneInfo { no: 2, width: 3.5, speed: 30.0, acceleration: false,
+                           solid_left: Vec::new(), solid_right: Vec::new() },
+            ];
+        }
+        let run = |limit: Option<f64>| -> f64 {
+            let mut sim = Simulator::new(net.clone(), 0.1);
+            if let Some(v) = limit {
+                sim.lanes.set_speed_limit(1, 1, v);
+            }
+            // 只放这一辆车 + 空车道 ⇒ 无前车 ⇒ 走自由流分支
+            put_car(&mut sim, "FF1", 1, 1, 10.0);
+            if let Some(v) = sim.vehicles.get_mut("FF1") {
+                v.speed = 0.0;
+                v.last_speed = 0.0;
+            }
+            // 跑 100 步（10 s）足以从 0 加速到自由流上限
+            for _ in 0..100 {
+                sim.step();
+            }
+            sim.vehicles.get("FF1").map(|v| v.speed).unwrap_or(-1.0)
+        };
+        let base = run(None);
+        let capped = run(Some(5.0));
+        assert!(base > 5.0 + 1e-6, "基线自由流末速应超过 5.0，实际 {base}");
+        assert!(capped <= 5.0 + 1e-6,
+                "限速 5.0 后自由流末速必须 ≤ 5.0，实际 {capped}（修前与基线相同 ⇒ 必红）");
     }
 
     // ============ T-105 目标车道钩子（LC2013 强制换道）============
@@ -9286,6 +9436,128 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
             sim.preferred_change_lane(&v, &road),
             Some(3),
             "目标车道限行车型 3 ⇒ 只能用 lane3（证明闸门查限行，不是恒放行）"
+        );
+    }
+
+    /// **T-311 / TD-49 核心 AC**：限行必须约束**真实换道目标选择**（增益分支），
+    /// 而不只是 `preferred_change_lane`（那只是 `adjustSpeed` 的减速探测）。
+    ///
+    /// **缺陷回顾**：修前 `change_target_admissible` 的唯一生产调用点在
+    /// `preferred_change_lane`，而该函数唯一生产调用点是 `:2915` 的
+    /// `adjustSpeed` 强制减速探测分支。真实目标选择 `pick_mandatory_target` /
+    /// `pick_gain_target` 都不查限行 ⇒ 被限行的车道照样能换进去。
+    ///
+    /// 源码依据 `LC2013ModelImpl.getTargetLane:584-585`：
+    /// ```java
+    /// boolean left  = isLeftLaneRight  && isAllowLeftLaneChange  && !isLeftLaneObstructed  && isVehicleTypeAllowedInLeftLane;
+    /// boolean right = isRightLaneRight && isAllowRightLaneChange && !isRightLaneObstructed && isVehicleTypeAllowedInRightLane;
+    /// ```
+    /// ⇒ 限行被并入 `left`/`right` **布尔量**，之后 `:586-619` 的整个增益级联都基于它
+    /// ⇒ 被限行的一侧在该分支里**没有任何回退机会**（与强制分支的分层语义不同）。
+    ///
+    /// 判据：把目标车道对本车型限行后，`pick_gain_target` 必须报告该侧不可用；
+    /// 而不限行时同场景必须能选到该侧（对照，防伪红）。
+    #[test]
+    fn banned_lane_is_not_a_gain_change_target() {
+        let type_id = VehicleParams::default().type_id;
+        assert_eq!(type_id, 3, "前置：默认车型 id 取自 XML");
+
+        let build = || {
+            let mut sim = Simulator::new(predicate_net(), 0.1);
+            put_car(&mut sim, "v", 1, 2, 100.0);
+            sim
+        };
+        let v = |sim: &Simulator| sim.vehicles.get("v").expect("车在网").clone();
+        let index = |sim: &mut Simulator| sim.build_lane_index();
+
+        // ① 对照：不限行 ⇒ 左侧（lane1）是可用的增益目标
+        let mut sim = build();
+        let car = v(&sim);
+        let idx = index(&mut sim);
+        let choice = sim.pick_gain_target(&car, true, false, 10.0, 0.0, &idx);
+        assert_eq!(
+            choice,
+            GainChoice::Side(-1),
+            "不限行时左侧必须有增益目标（对照；若这里就失败说明 fixture 造错）"
+        );
+
+        // ② 限行 lane1 的车型 3 ⇒ 左侧不再是增益目标（修前这里仍是 Side(-1) ⇒ 必红）
+        let mut sim = build();
+        sim.lanes.set_banned_types(1, 1, vec![type_id]);
+        let car = v(&sim);
+        let idx = index(&mut sim);
+        let choice = sim.pick_gain_target(&car, true, false, 10.0, 0.0, &idx);
+        assert_ne!(
+            choice,
+            GainChoice::Side(-1),
+            "被限行的车道不得成为增益换道目标（源码 getTargetLane:584-585 把限行并入 left/right）"
+        );
+        // 原因归类：本 fixture 里右侧本来就不传（right_ok=false）⇒ 限行左侧后两侧皆不可用
+        // ⇒ 按既有口径归 `BothBlocked`（`classify_gain_target` 的 `!left_ok && !right_ok` 分支）。
+        assert_eq!(
+            choice,
+            GainChoice::NoTarget(GainNoTargetReason::BothBlocked),
+            "左侧被限行且右侧本不可用 ⇒ 两侧皆不可用，归 BothBlocked，实得 {choice:?}"
+        );
+
+        // ②b 两侧方向都可传、只限行左侧 ⇒ 必须改选右侧（不得再选被限行的左侧）
+        let mut sim = build();
+        sim.lanes.set_banned_types(1, 1, vec![type_id]);
+        let car = v(&sim);
+        let idx = index(&mut sim);
+        let choice = sim.pick_gain_target(&car, true, true, 10.0, 10.0, &idx);
+        assert_eq!(
+            choice,
+            GainChoice::Side(1),
+            "左侧被限行 ⇒ 即使左侧增益更高也必须改选右侧，实得 {choice:?}"
+        );
+
+        // ②c 两侧方向都可传、只限行左侧、右侧**无意愿** ⇒ 归 DirNotAllowed
+        //（区分「方向不可用」与「两侧皆不可用」，与既有计数器口径一致）
+        let mut sim = build();
+        sim.lanes.set_banned_types(1, 1, vec![type_id]);
+        let car = v(&sim);
+        let idx = index(&mut sim);
+        let choice = sim.pick_gain_target(&car, true, true, 10.0, 0.0, &idx);
+        assert_ne!(choice, GainChoice::Side(-1), "限行左侧后不得选左");
+        assert_eq!(
+            choice,
+            GainChoice::NoTarget(GainNoTargetReason::DirNotAllowed),
+            "左侧被限行、右侧可用但无意愿 ⇒ 归 DirNotAllowed，实得 {choice:?}"
+        );
+
+        // ③ 限行的若是**别的**车型 ⇒ 本车型仍可换入（防过度限制）
+        let mut sim = build();
+        sim.lanes.set_banned_types(1, 1, vec![7]);
+        let car = v(&sim);
+        let idx = index(&mut sim);
+        assert_eq!(
+            sim.pick_gain_target(&car, true, false, 10.0, 0.0, &idx),
+            GainChoice::Side(-1),
+            "只限行车型 7 时车型 3 仍可换入 lane1"
+        );
+    }
+
+    /// **T-311**：强制分支**不受**限行影响（源码 `:338-345` 不查限行）。
+    ///
+    /// 这是本票**故意不做**的那一半 —— 原诊断说「强制分支也该查」是错的，
+    /// 源码在那一段只判 `finalTargetLaneId` 方向，不调 `isVehicleTypeAllowed`。
+    /// 本测试把「不做」这件事锁死，防止后来者「顺手补全」而偏离源码。
+    #[test]
+    fn banned_lane_is_still_a_mandatory_change_target() {
+        let type_id = VehicleParams::default().type_id;
+        let mut sim = Simulator::new(predicate_net(), 0.1);
+        put_car(&mut sim, "v", 1, 2, 100.0);
+        sim.lanes.set_banned_types(1, 1, vec![type_id]);
+
+        // 强制分支：left_ok/right_ok 由方向可用性给出，不看限行
+        let car = sim.vehicles.get("v").expect("车在网").clone();
+        let idx = sim.build_lane_index();
+        let picked = sim.pick_mandatory_target(&car, true, false, &idx);
+        assert_eq!(
+            picked,
+            Some(1),
+            "强制换道不看限行（getTargetLane:338-345 只判方向）⇒ 仍应选 lane1"
         );
     }
 
