@@ -1949,9 +1949,16 @@ impl Simulator {
         let Some(road) = self.net.roads.get(&road_no).cloned() else { return true };
         let lane_num = road.lane_num.max(1) as i32;
         // 可用出发车道：车道上第一辆车离入口 >= seenDistance（LaneDto.isAvailableDepartureForVehicle）
+        //
+        // **T-306 消费点 ①**：先过 [`Self::lane_open`]（**只查开闭、不查限行** ——
+        // 源码 `LaneDto.isAvailableDepartureForVehicle:90-103` 只看 `isAvailable` +
+        // `isEmergencyLane`，故原版「有限行也可能从受限车道出生」）。
+        //
+        // 这里**不需要** `type_id`，因此车型抽样仍留在原位置（下方 `pick_vehicle_type`），
+        // `lcg` 调用次数与顺序与加闸门前逐位相同 ⇒ RNG 顺序天然不变（票面 AC5）。
         let mut available: Vec<i32> = Vec::new();
         for cand in 1..=lane_num {
-            if self.entry_clear(road_no, cand) {
+            if self.lane_open(road_no, cand) && self.entry_clear(road_no, cand) {
                 available.push(cand);
             }
         }
@@ -2123,6 +2130,74 @@ impl Simulator {
         v.change = None;
         v.freeze();
         true
+    }
+
+    // ------------------------- 车道可用性三层谓词（T-306，`CONSENSUS.md` §3.5）
+    //
+    // 覆盖层（[`crate::lane_state::LaneOverlay`]）的三个读访问器本身是惰性求值的
+    // 「有覆盖就用、否则用默认」，因此**默认路径（空覆盖层）下三个谓词恒 `true`** ——
+    // 这是 G1 逐字节的结构性前提（票面 AC4）。
+    //
+    // 为什么是**三层**而不是一层（票面「核心设计」表，逐条源码依据）：
+    // 原版对「关闭车道」的三种反应确实不同 —— 出发拦、换道目标不拦、下一跳拦
+    // （T-301 的 O5 原版在线实测 + 源码逐行重核，见 `tools/golden/m3_roads.json`
+    // `open_items.O5`）。合并成一个谓词只能靠哨兵值区分，反而更难读，故按源码事实拆三层。
+
+    /// `(edge, lane)` 是否是路网里**真实存在**的车道（边存在 且 `1 <= lane <= lane_num`）。
+    ///
+    /// 车道编号在原版是 `Integer`（可为 0/负数），本实现的车道号来自
+    /// `Road.lane_numbers`，故「不存在的车道号」必须由这一处明确拒绝，
+    /// 而不是让三个谓词各自越界判断（那会是三份会漂移的副本）。
+    fn lane_exists(&self, edge: i32, lane: i32) -> bool {
+        self.net
+            .roads
+            .get(&edge)
+            .is_some_and(|r| lane >= 1 && lane <= r.lane_num as i32)
+    }
+
+    /// 「能不能**从**这条车道开出去」—— **只看开闭**，不看限行。
+    ///
+    /// 消费点：出发车道选择（[`Self::try_spawn`]）、换道方向的**当前车道**
+    /// （[`Self::preferred_change_lane`] 传 `lane_change_allowance` 前）。
+    ///
+    /// 源码依据（两条都只看 `isAvailable`，**不查** `disallowedVehicleTypeNoList`）：
+    /// - `LaneDto.isAvailableDepartureForVehicle:90-103`：`!isAvailable() || isEmergencyLane()`
+    ///   即拒绝，剩下只比较车道内前车距离；
+    /// - `LaneDto.isLeftLaneChangeAllowed:113-126` 第一道闸 `this.lane.isAvailable()`，
+    ///   而调用方 `LC2013ModelImpl.isAllowLeftLaneChange:1232-1238` 传的是**当前车道** ——
+    ///   即「能不能从那开出去」，不是「能不能开进去」。
+    pub fn lane_open(&self, edge: i32, lane: i32) -> bool {
+        self.lane_exists(edge, lane) && self.lanes.is_open(edge, lane)
+    }
+
+    /// 「能不能选这条车道作**换道目标**」—— **只看限行**，不看开闭。
+    ///
+    /// 消费点：换道目标限定（[`Self::preferred_change_lane`] 选完候选、`pick_lane_candidate`
+    /// 之前）。
+    ///
+    /// 源码依据 `LC2013ModelImpl.getTargetLane:324-500`：整段只调 `isVehicleTypeAllowed`
+    /// （`:1240-1245` = `!disallowedVehicleTypeNoList.contains(typeId)`），**根本不查目标
+    /// 车道的 `isAvailable`**。故「关闭某车道后仍能换进去」是原版行为，不是缺陷
+    /// （O5 实测：关闭 `(3,1)` 后 300 帧内仍有 6 辆车进入，全部 `origin=same_edge`）。
+    pub fn change_target_admissible(&self, edge: i32, lane: i32, type_id: i32) -> bool {
+        self.lane_exists(edge, lane) && !self.lanes.is_banned(edge, lane, type_id)
+    }
+
+    /// 「能不能选这条车道作**下一跳**」—— 开闭 + 限行**都查**。
+    ///
+    /// 消费点：下一跳连接器过滤（[`Self::next_conn`] 的 `to_lane`）。
+    ///
+    /// 源码依据（两处语义叠加，故这里是前两个谓词的组合而非独立实现）：
+    /// - `Init.initConnection:212`：`setLaneOpen` 重建连接表时把 `!isAvailable()`
+    ///   **目标车道**的连接器整条剔除 ⇒ 关闭的车道不可达；
+    /// - `VehicleManagement.randomRoute:459-494`：`isAvailableForVehicleWithType`
+    ///   （`LaneDto:109-111` = `isAvailable() && !isEmergencyLane() && !disallowed.contains(id)`）
+    ///   ⇒ 关闭与限行都拦。
+    ///
+    /// **硬约束**（票面 AC1）：必须是 [`Self::lane_open`] 与
+    /// [`Self::change_target_admissible`] 的组合，不得在此重写任一判定。
+    pub fn hop_admissible(&self, edge: i32, lane: i32, type_id: i32) -> bool {
+        self.lane_open(edge, lane) && self.change_target_admissible(edge, lane, type_id)
     }
 
     /// 入口是否可投放：车道上没有「车中心 - (新车长+旧车长)/2 < seenDistance」的车。
@@ -2376,14 +2451,27 @@ impl Simulator {
     /// 委托给纯函数 `pick_lane_candidate`（能直达下一路段优先，同优先级保留先出现的候选 =
     /// 左优先）。本处只把仿真状态翻译成候选集，判定逻辑不在本处复写。
     fn preferred_change_lane(&self, v: &Vehicle, road: &Road) -> Option<i32> {
+        // **T-306 消费点 ②**：换道方向的判定对象是**当前车道**，先过
+        // [`Self::lane_open`]（源码 `LC2013ModelImpl.isAllowLeftLaneChange:1232-1234` 传的是
+        // `currentLane`，`LaneDto.isLeftLaneChangeAllowed:114` 的第一道闸是 `this.lane.isAvailable()`）。
+        // 关闭车辆所在车道 ⇒ 两个方向都不许换（原版语义：只阻止「从那开出去」，不阻止「开进去」）。
+        // 默认路径该谓词恒 `true` ⇒ 短路求值的第二个操作数照旧执行，轨迹逐字节不变。
+        let cur_open = self.lane_open(v.edge, v.lane);
         let Some(cur) = road.lane(v.lane) else { return None };
         let lane_num = road.lane_num as i32;
         // 方向可用性只由 S3 一处判定；位置边界只在 `LS_LC_LINE_BOUND=1` 时传入路段长度
         let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, self.lc_line_bound.then_some(road.length));
+        let (left_ok, right_ok) = (allow.left_ok && cur_open, allow.right_ok && cur_open);
         let next_edge = v.route.first().copied();
-        let candidates = first_seen_candidates(v.lane, allow.left_ok, allow.right_ok, |cand| {
+        // **T-306 消费点 ③**：候选定下来后按 [`Self::change_target_admissible`]
+        // （**只查限行、不查开闭**）过滤 —— 源码 `getTargetLane:324-500` 从不查目标车道的
+        // `isAvailable`，故关闭的目标车道**仍可被选中**（复刻原版 O5 实测）。
+        let candidates = first_seen_candidates(v.lane, left_ok, right_ok, |cand| {
             next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true)
-        });
+        })
+        .into_iter()
+        .filter(|c| self.change_target_admissible(v.edge, c.lane, v.params.type_id))
+        .collect::<Vec<_>>();
         pick_lane_candidate(&candidates, LaneTieBreak::FirstSeen)
     }
 
@@ -2469,8 +2557,12 @@ impl Simulator {
     ///
     /// 选择逻辑全部收在 [`Self::next_conn`]（T-209：门控需要连接器本体来查灯色），
     /// 本函数只做投影，行为与原实现逐位相同。
-    fn next_hop(&self, edge: i32, lane: i32, route: &[i32]) -> Option<(i32, i32, f64)> {
-        self.next_conn(edge, lane, route).map(|c| (c.to_edge, c.to_lane, c.length))
+    ///
+    /// `type_id` 只服务 T-306 的下一跳闸门（[`Self::hop_admissible`] 的限行半部）；
+    /// 默认路径（空覆盖层）该闸门恒 `true` ⇒ 与加参数前逐位相同。
+    fn next_hop(&self, edge: i32, lane: i32, route: &[i32], type_id: i32) -> Option<(i32, i32, f64)> {
+        self.next_conn(edge, lane, route, type_id)
+            .map(|c| (c.to_edge, c.to_lane, c.length))
     }
 
     /// 下一跳的**连接器本体**（`next_hop` 的选择逻辑的唯一实现处）。
@@ -2478,15 +2570,25 @@ impl Simulator {
     /// 与 `next_hop` 的三元组同源：先找「本车道直达下一路段」的那个连接器，
     /// 没有则按目标路段兜底选 `to_lane` 最接近的。信号门控需要 `Connector` 本体
     /// （`IntersectionTable::light_of` 的入参）与 `node_id`/`link_index`，故单列本函数。
-    fn next_conn(&self, edge: i32, lane: i32, route: &[i32]) -> Option<&Connector> {
+    ///
+    /// **T-306 消费点 ④**：两条分支都先过 [`Self::hop_admissible`]（开闭 + 限行）——
+    /// 原版 `setLaneOpen` 会调 `Init.initConnection()`（`:212`）把通向关闭车道的连接器
+    /// **整条从连接表剔除**，等价语义就是「选下一跳时该连接器不存在」。
+    /// 落地点选在**选择处**而非建表处：本实现没有连接表缓存，选择处过滤即等价。
+    ///
+    /// 默认路径（空覆盖层）`hop_admissible` 恒 `true` ⇒ 过滤不删任何候选，
+    /// 两条分支的遍历顺序与结果与加闸门前逐位相同（G1 逐字节护栏）。
+    fn next_conn(&self, edge: i32, lane: i32, route: &[i32], type_id: i32) -> Option<&Connector> {
         let ne = *route.first()?;
         if let Some(c) = self.net.connectors.iter()
-            .find(|c| c.from_edge == edge && c.from_lane == lane && c.to_edge == ne)
+            .find(|c| c.from_edge == edge && c.from_lane == lane && c.to_edge == ne
+                && self.hop_admissible(c.to_edge, c.to_lane, type_id))
         {
             return Some(c);
         }
         self.net.connectors.iter()
-            .filter(|c| c.from_edge == edge && c.to_edge == ne)
+            .filter(|c| c.from_edge == edge && c.to_edge == ne
+                && self.hop_admissible(c.to_edge, c.to_lane, type_id))
             .min_by_key(|c| (c.to_lane - lane).abs())
     }
 
@@ -2753,7 +2855,9 @@ impl Simulator {
             // （期末四轴 C1 实测：`=1` 与默认的 G1 哈希相同），已在此接上真实门控；
             // 默认 `enable_lookahead = true` ⇒ 默认路径逐字节不变。
             if self.enable_lookahead && own_leader.is_none() && v.conn.is_none() {
-                if let Some((to_edge, to_lane, conn_len)) = self.next_hop(v.edge, v.lane, &v.route) {
+                if let Some((to_edge, to_lane, conn_len)) =
+                    self.next_hop(v.edge, v.lane, &v.route, params.type_id)
+                {
                     if let Some((gap, pred_speed, pred_decel)) =
                         self.lookahead_leader(&index, &v, &road, to_edge, to_lane, conn_len)
                     {
@@ -2865,7 +2969,9 @@ impl Simulator {
             // `LS_CONN_GAP=<m>` 打开「连接器尾部车必须已推进 <m> 米才准驶入」的准入判定，
             // 复刻原版观测到的合流点排队（停车发生在连接器入口 3–6 m / 路段末端）。
             if self.conn_entry_clear > 0.0 && v.conn.is_none() {
-                if let Some((_te, _tl, conn_len)) = self.next_hop(v.edge, v.lane, &v.route) {
+                if let Some((_te, _tl, conn_len)) =
+                    self.next_hop(v.edge, v.lane, &v.route, params.type_id)
+                {
                     let remaining = road.length - v.pos;
                     if remaining <= speed * self.dt + 1e-9 {
                         let tail = self.conn_tail_progress(v.edge, v.lane, id);
@@ -2954,7 +3060,9 @@ impl Simulator {
                 continue;
             }
             // 跨节点：进入连接器相位
-            let Some((to_edge, to_lane, conn_len)) = self.next_hop(v.edge, v.lane, &v.route) else {
+            let Some((to_edge, to_lane, conn_len)) =
+                self.next_hop(v.edge, v.lane, &v.route, v.params.type_id)
+            else {
                 // 驶出路网（终点边走到头且无下一连接）：入「本步驶离」表后移除。
                 // `remove_vehicle` 移除的车**不**走这支（共识 §4.6 / research §2.12）。
                 let now = self.current_time();
@@ -3288,7 +3396,7 @@ impl Simulator {
     /// 「查不到」与「红灯」是两件事。把 `None` 按红处理会让默认路网（全绿、且
     /// `RdConnector` 2→3 无信控）被误门控，直接破 G1。
     fn next_conn_light(&self, v: &Vehicle) -> Option<Light> {
-        let conn = self.next_conn(v.edge, v.lane, &v.route)?;
+        let conn = self.next_conn(v.edge, v.lane, &v.route, v.params.type_id)?;
         self.signals.light_of(conn)
     }
 
@@ -3347,7 +3455,7 @@ impl Simulator {
                 // 故这次查询不落在红/黄路径上。
                 //
                 // `?` 保留旧语义：节点不在信号表内 ⇒ `None` ⇒ **不门控**（绝不按红灯）。
-                let conn = self.next_conn(v.edge, v.lane, &v.route)?;
+                let conn = self.next_conn(v.edge, v.lane, &v.route, v.params.type_id)?;
                 let green_light_time =
                     self.signals.remaining_green_time(conn.node_id, conn.link_index)?;
                 if green_light_time < GREEN_LOOKAHEAD_SECONDS
@@ -3430,7 +3538,7 @@ impl Simulator {
             // s = 到合流点（连接器末端）的剩余距离；已过合流点为负（= -pos）
             let mut entries: Vec<(f64, String)> = Vec::new();
             for v in self.vehicles.values() {
-                let Some(conn) = self.next_conn(v.edge, v.lane, &v.route) else { continue };
+                let Some(conn) = self.next_conn(v.edge, v.lane, &v.route, v.params.type_id) else { continue };
                 if v.conn.is_some() {
                     continue; // 连接器车单独在下面那一轮入队
                 }
@@ -9028,5 +9136,345 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
             );
             assert_eq!(sim.edge_time_stats(edge), None, "边 {edge} 无记录");
         }
+    }
+
+    // ============ T-306 车道可用性三层谓词 + 4 个消费点接线 ============
+    //
+    // 期望值来源（不复用实现表达式）：
+    // - 三层拆分的依据：`LaneDto.java:89-111`（`isAvailableDepartureForVehicle` /
+    //   `isAvailableForVehicleWithType`）、`LaneDto.java:113-126`（`isLeftLaneChangeAllowed`
+    //   的第一道闸判**当前车道** `isAvailable`）、`LC2013ModelImpl.java:1240-1245`
+    //   （`isVehicleTypeAllowed` 只查限行列表）、`Init.java:212`（关闭的目标车道从连接表剔除）、
+    //   `VehicleManagement.java:467`（`randomRoute` 查 `isAvailableForVehicleWithType`）。
+    // - 原版在线实测反直觉项：`tools/golden/m3_roads.json` 的 `open_items.O5`
+    //   （关闭 `(3,1)` 后 300 帧内仍有 6 辆车进入，全部 `origin=same_edge`）。
+
+    /// 三车道合成路 + 一个投放源（`volume = 0` ⇒ 不发自然车）。每条车道都带 `LaneInfo`
+    /// （`lane_change_allowance` 要求 `road.lane(no)` 存在）。
+    fn predicate_net() -> Network {
+        let mut net = Network::default();
+        net.roads.insert(1, lc_road(1, 300.0, 3));
+        net.car_inputs.push(CarInput {
+            road_no: 1,
+            start_time: 0.0,
+            end_time: 10.0,
+            volume: 0.0,
+            cino: 0,
+            vehicle_types: vec![VehicleType::default()],
+        });
+        net.end_time = 10.0;
+        net.edge_order = vec![1];
+        net
+    }
+
+    /// 验收 2（AC2）：三个谓词的**四条真值**逐条锁定。
+    ///
+    /// 这是本票的核心语义判据——三层对「关闭」与「限行」的反应**确实不同**：
+    /// 关闭拦「出发」与「下一跳」但**不拦**「选作换道目标」（原版 O5 实测）；
+    /// 限行拦「目标」与「下一跳」但**不拦**「出发」（`LaneDto:89-105` 只看 `isAvailable`）。
+    ///
+    /// 可失败判据：任何把三者合并成一个谓词的实现，第 ② 或第 ③ 条必红。
+    #[test]
+    fn lane_availability_predicates_have_three_distinct_truth_tables() {
+        let type_id = VehicleParams::default().type_id;
+        assert_eq!(type_id, 3, "前置：默认车型 id 取自 XML（docs/04 §3.5）");
+
+        // ① 无覆盖 ⇒ 三者全 true（默认路径零行为的结构性前提，AC4 的单元级对应）
+        let sim = Simulator::new(predicate_net(), 0.1);
+        assert!(sim.lane_open(1, 2), "空覆盖层 ⇒ 出发可用");
+        assert!(sim.change_target_admissible(1, 2, type_id), "空覆盖层 ⇒ 可作换道目标");
+        assert!(sim.hop_admissible(1, 2, type_id), "空覆盖层 ⇒ 可作下一跳");
+
+        // ② open=false ⇒ 出发拦、下一跳拦，**换道目标仍放行**（关键反直觉项）
+        let mut sim = Simulator::new(predicate_net(), 0.1);
+        sim.lanes.set_open(1, 2, false);
+        assert!(!sim.lane_open(1, 2), "关闭 ⇒ 不能从该车道开出去");
+        assert!(!sim.hop_admissible(1, 2, type_id), "关闭 ⇒ 不能作下一跳（Init.java:212）");
+        assert!(
+            sim.change_target_admissible(1, 2, type_id),
+            "关闭**不影响**『选作换道目标』——getTargetLane 只查限行（O5 实测）"
+        );
+
+        // ③ banned=[3] ⇒ 出发仍放行，目标与下一跳拦
+        let mut sim = Simulator::new(predicate_net(), 0.1);
+        sim.lanes.set_banned_types(1, 2, vec![3]);
+        assert!(sim.lane_open(1, 2), "限行**不影响**『能不能开出去』（LaneDto:89-105）");
+        assert!(!sim.change_target_admissible(1, 2, type_id), "限行 ⇒ 不能作换道目标");
+        assert!(!sim.hop_admissible(1, 2, type_id), "限行 ⇒ 不能作下一跳");
+
+        // ④ type_id 不在 banned 里 ⇒ 目标/下一跳与「无限制」相同
+        assert!(sim.change_target_admissible(1, 2, 7), "车型 7 未被限行 ⇒ 目标可用");
+        assert!(sim.hop_admissible(1, 2, 7), "车型 7 未被限行 ⇒ 下一跳可用");
+        assert!(sim.lane_open(1, 2), "出发不受任何限行影响");
+    }
+
+    /// 验收 3 第 1 条（AC3-1）消费点 ①：关闭车道后 `try_spawn` 不再选它。
+    ///
+    /// 两条断言互为对照（单条都无法区分「接线了」与「恒不选」）：
+    /// - 关掉 3 条车道里的 2 条 ⇒ 仍能投放，且**落在唯一开着的那条**；
+    /// - 3 条全关 ⇒ 返回 `false`（顺延，不 panic、不死循环）。
+    #[test]
+    fn closed_lane_is_not_a_departure_lane() {
+        let mut sim = Simulator::new(predicate_net(), 0.1);
+        for lane in [1, 2] {
+            sim.lanes.set_open(1, lane, false);
+        }
+        assert!(sim.try_spawn(0, 1), "还有 lane3 可用 ⇒ 仍能投放");
+        let lanes: Vec<i32> = sim.vehicles.values().map(|v| v.lane).collect();
+        assert_eq!(lanes, vec![3], "只能落在唯一开放的车道上，实得 {lanes:?}");
+
+        // 全关 ⇒ 无可用出发车道
+        let mut sim = Simulator::new(predicate_net(), 0.1);
+        for lane in [1, 2, 3] {
+            sim.lanes.set_open(1, lane, false);
+        }
+        assert!(!sim.try_spawn(0, 1), "全部关闭 ⇒ 投放必须失败（顺延），不得 panic");
+        assert!(sim.vehicles.is_empty(), "受阻投放不得产生任何车辆");
+    }
+
+    /// 验收 3 第 2 条（AC3-2）消费点 ②：关闭车辆**所在**车道 ⇒ 两侧都不许换。
+    ///
+    /// 对照组（同 fixture、不关任何车道）必须**两侧都可用**，否则本测试的
+    /// 「红了」可能只是 fixture 造错（伪红）。
+    #[test]
+    fn closed_current_lane_blocks_both_change_directions() {
+        let mut sim = Simulator::new(predicate_net(), 0.1);
+        put_car(&mut sim, "v", 1, 2, 100.0);
+        let road = sim.net.roads.get(&1).cloned().expect("边 1 在网");
+
+        // 对照组：未关闭时左邻是想去的方向（无下一路段 ⇒ 两候选同优先级 ⇒ 左优先）
+        let open_pick = sim.preferred_change_lane(sim.vehicles.get("v").expect("车在网"), &road);
+        assert_eq!(open_pick, Some(1), "前置对照：当前车道开放时应能选到左邻 lane1");
+
+        // 关闭当前车道 ⇒ 一个方向都不许换
+        sim.lanes.set_open(1, 2, false);
+        let closed_pick = sim.preferred_change_lane(sim.vehicles.get("v").expect("车在网"), &road);
+        assert_eq!(
+            closed_pick, None,
+            "当前车道关闭 ⇒ 两侧都不可换（LaneDto.isLeftLaneChangeAllowed:114 判的是当前车道），实得 {closed_pick:?}"
+        );
+    }
+
+    /// 验收 3 第 3 条（AC3-3）消费点 ③：**关闭目标车道后仍能换进去**（复刻原版 O5 实测）。
+    ///
+    /// 这是本票最反直觉的一条。`LC2013ModelImpl.getTargetLane:324-500` 只调
+    /// `isVehicleTypeAllowed`（查限行列表），**根本不查目标车道的 `isAvailable`**。
+    ///
+    /// 同一条测试里有两条断言构成对照，证明消费点 ③ 的闸门**只查限行、不查开闭**：
+    /// - 关闭 lane1 ⇒ 仍选得到 lane1（若闸门也查 open 则变 lane3 ⇒ 红）；
+    /// - 限行 lane1 的车型 3 ⇒ 跳过去选 lane3（证明闸门真的在查限行，不是恒放行）。
+    #[test]
+    fn closed_target_lane_still_accepts_a_lane_change() {
+        let mut sim = Simulator::new(predicate_net(), 0.1);
+        put_car(&mut sim, "v", 1, 2, 100.0);
+        let road = sim.net.roads.get(&1).cloned().expect("边 1 在网");
+        let v = sim.vehicles.get("v").expect("车在网").clone();
+
+        sim.lanes.set_open(1, 1, false);
+        assert_eq!(
+            sim.preferred_change_lane(&v, &road),
+            Some(1),
+            "关闭目标车道 lane1 ⇒ 仍选得到它（O5 实测：关闭后 300 帧内仍有 6 辆车进入）"
+        );
+
+        // 对照：同一个目标车道改成「限该车型」⇒ 闸门必须把它滤掉，改选 lane3
+        sim.lanes.set_banned_types(1, 1, vec![3]);
+        assert_eq!(
+            sim.preferred_change_lane(&v, &road),
+            Some(3),
+            "目标车道限行车型 3 ⇒ 只能用 lane3（证明闸门查限行，不是恒放行）"
+        );
+    }
+
+    /// 验收 3 第 4 条（AC3-4）消费点 ④：关闭目标车道后 `next_conn` 不再返回通向它的连接器。
+    ///
+    /// 判据取自源码两处：`Init.java:212`（关闭车道从连接表剔除）+
+    /// `VehicleManagement.java:467`（`randomRoute` 查 `isAvailableForVehicleWithType`）。
+    ///
+    /// 两条分支都要盖到（`next_conn` 有「本车道直达」与「按目标路段兜底」两段）：
+    /// - 兜底段：两条连接器 `1-1→2-1` / `1-2→2-2`，关掉 `(2,1)` ⇒ 兜底只能选 `to_lane=2`；
+    /// - 唯一连接器：只有 `1-1→2-1` 时关掉 `(2,1)` ⇒ 返回 `None`。
+    #[test]
+    fn closed_lane_is_not_a_next_hop() {
+        let type_id = VehicleParams::default().type_id;
+        let mut net = Network::default();
+        for edge in [1, 2] {
+            net.roads.insert(edge, lc_road(edge, 300.0, 2));
+        }
+        for (from_lane, to_lane) in [(1, 1), (2, 2)] {
+            net.connectors.push(Connector {
+                from_edge: 1,
+                from_lane,
+                to_edge: 2,
+                to_lane,
+                node_id: 1,
+                speed: 30.0,
+                length: 20.0,
+                link_index: 0,
+                kind: ConnKind::Connection,
+            });
+        }
+        net.edge_order = vec![1, 2];
+        let mut sim = Simulator::new(net, 0.1);
+
+        // 对照：未关闭时本车道直达 lane1 的那条
+        assert_eq!(
+            sim.next_conn(1, 1, &[2], type_id).map(|c| (c.to_edge, c.to_lane)),
+            Some((2, 1)),
+            "前置对照：本车道直达 lane1 的连接器"
+        );
+
+        sim.lanes.set_open(2, 1, false);
+        assert_eq!(
+            sim.next_conn(1, 1, &[2], type_id).map(|c| (c.to_edge, c.to_lane)),
+            Some((2, 2)),
+            "关闭 (2,1) ⇒ 兜底只能走通向 lane2 的连接器，绝不再通向 lane1"
+        );
+
+        // 唯一连接器分支：关掉它就没有下一跳
+        let mut net = Network::default();
+        for edge in [1, 2] {
+            net.roads.insert(edge, lc_road(edge, 300.0, 2));
+        }
+        net.connectors.push(Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 2,
+            to_lane: 1,
+            node_id: 1,
+            speed: 30.0,
+            length: 20.0,
+            link_index: 0,
+            kind: ConnKind::Connection,
+        });
+        net.edge_order = vec![1, 2];
+        let mut sim = Simulator::new(net, 0.1);
+        sim.lanes.set_open(2, 1, false);
+        assert!(
+            sim.next_conn(1, 1, &[2], type_id).is_none(),
+            "唯一通向关闭车道的连接器必须被剔除 ⇒ 该车在此驶出路网（nextConnection == null）"
+        );
+    }
+
+    /// 验收 4（AC4）：空覆盖层时三谓词恒 `true` —— 这是 G1 逐字节的结构性前提。
+    ///
+    /// 逐条扫路网里**每一条**真实车道（不是抽样一条），断言三个谓词全 `true`；
+    /// 任何「默认把某类车道判成不可用」的实现（例如顺手加了紧急车道/加速车道判定）必红。
+    #[test]
+    fn empty_overlay_leaves_every_predicate_true_on_every_lane() {
+        let type_id = VehicleParams::default().type_id;
+        let sim = Simulator::new(highm_topology_net(true), 0.1);
+        assert!(sim.lanes.is_empty(), "前置：新实例覆盖层为空");
+        let mut checked = 0;
+        for (&edge, road) in &sim.net.roads {
+            for lane in 1..=road.lane_num as i32 {
+                assert!(sim.lane_open(edge, lane), "edge={edge} lane={lane} 必须可出发");
+                assert!(
+                    sim.change_target_admissible(edge, lane, type_id),
+                    "edge={edge} lane={lane} 必须可作换道目标"
+                );
+                assert!(
+                    sim.hop_admissible(edge, lane, type_id),
+                    "edge={edge} lane={lane} 必须可作下一跳"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 15, "fixture 共 15 条车道（5 路段 × 3 车道）");
+    }
+
+    /// 验收 7（AC7）Falsify：全部车道关闭时连续步进 —— 不 panic、不死循环、不产生车。
+    ///
+    /// 走的是生产路径 `step()`（不是直接调 `try_spawn`），因此同时盖住
+    /// `activate_vehicles` 的「入口全阻 ⇒ 顺延」分支。
+    #[test]
+    fn falsify_all_lanes_closed_spawns_nothing_without_hanging() {
+        let mut sim = Simulator::new(predicate_net(), 0.1);
+        // 造真实需求：整秒放行（`activate_vehicles` 用 `time.round()` 取桶，第 10 步
+        // 才跨到 time=1 ⇒ 消费桶 1）。给 1..=5 秒各 2 辆，确保 100 步（10 s）里有活干。
+        for sec in 1..=5 {
+            sim.demands[0].buckets.insert(sec, 2);
+        }
+        for lane in [1, 2, 3] {
+            sim.lanes.set_open(1, lane, false);
+        }
+        for _ in 0..100 {
+            sim.step();
+        }
+        assert!(sim.vehicles.is_empty(), "全部车道关闭 ⇒ 一辆车都投放不出去，实得 {:?}",
+            sim.vehicles.keys().collect::<Vec<_>>());
+        assert!(sim.deferred_total() > 0, "受阻投放必须记为顺延（不得静默丢弃）");
+    }
+
+    /// 验收 7（AC7）Falsify：车道号 0 / 负数 ⇒ 三谓词一律 `false`，不越界不 panic。
+    ///
+    /// 期望值来自语义（不存在车道 0 与负车道），不复用实现表达式。
+    #[test]
+    fn falsify_non_positive_lane_numbers_are_rejected() {
+        let type_id = VehicleParams::default().type_id;
+        let mut sim = Simulator::new(predicate_net(), 0.1);
+        // 覆盖层里显式写入「0 号车道是开的」，确保拒绝理由是「车道不存在」而非「恰好没写」
+        sim.lanes.set_open(1, 0, true);
+        sim.lanes.set_banned_types(1, -1, Vec::new());
+        for lane in [0, -1, -3, i32::MIN] {
+            assert!(!sim.lane_open(1, lane), "lane={lane} 不存在 ⇒ 不可出发");
+            assert!(!sim.change_target_admissible(1, lane, type_id), "lane={lane} 不存在 ⇒ 不可作目标");
+            assert!(!sim.hop_admissible(1, lane, type_id), "lane={lane} 不存在 ⇒ 不可作下一跳");
+        }
+        // 超出车道数的正数同样不存在
+        for lane in [4, 99, i32::MAX] {
+            assert!(!sim.lane_open(1, lane), "lane={lane} 超出 lane_num ⇒ 不可出发");
+            assert!(!sim.change_target_admissible(1, lane, type_id), "lane={lane} 超出 lane_num");
+            assert!(!sim.hop_admissible(1, lane, type_id), "lane={lane} 超出 lane_num");
+        }
+    }
+
+    /// 验收 7（AC7）Falsify：`edge` 不在 `net.roads` ⇒ 三谓词一律 `false`。
+    #[test]
+    fn falsify_unknown_edge_is_rejected_by_all_predicates() {
+        let type_id = VehicleParams::default().type_id;
+        let mut sim = Simulator::new(predicate_net(), 0.1);
+        // 覆盖层里给一条不存在的边写入「开的 + 无限行」，确保拒绝理由是「边不存在」
+        sim.lanes.set_open(99, 1, true);
+        for edge in [0, 2, 99, -1, i32::MIN, i32::MAX] {
+            assert!(!sim.lane_open(edge, 1), "edge={edge} 不在网 ⇒ 不可出发");
+            assert!(!sim.change_target_admissible(edge, 1, type_id), "edge={edge} 不在网 ⇒ 不可作目标");
+            assert!(!sim.hop_admissible(edge, 1, type_id), "edge={edge} 不在网 ⇒ 不可作下一跳");
+        }
+    }
+
+    /// 验收 7（AC7）Falsify：`banned` 含重复 / 负数 / `i32` 边界 ⇒ 行为确定（不受顺序与重复影响）。
+    #[test]
+    fn falsify_banned_types_with_duplicates_and_extremes_are_deterministic() {
+        let mut sim = Simulator::new(predicate_net(), 0.1);
+        sim.lanes.set_banned_types(1, 2, vec![3, 3, 3, -1, i32::MIN, i32::MAX]);
+        assert!(!sim.change_target_admissible(1, 2, 3), "重复值不得让判定摇摆");
+        assert!(!sim.change_target_admissible(1, 2, -1), "负车型 id 同样按成员判定");
+        assert!(!sim.change_target_admissible(1, 2, i32::MIN), "i32::MIN 成员判定");
+        assert!(!sim.change_target_admissible(1, 2, i32::MAX), "i32::MAX 成员判定");
+        assert!(sim.change_target_admissible(1, 2, 0), "0 不在列表 ⇒ 放行");
+        assert!(sim.change_target_admissible(1, 2, 4), "4 不在列表 ⇒ 放行");
+        // 幂等：同样的查询再来一次结果不变（无内部状态被读改写）
+        for type_id in [3, -1, i32::MIN, i32::MAX, 0, 4] {
+            let first = sim.change_target_admissible(1, 2, type_id);
+            let second = sim.change_target_admissible(1, 2, type_id);
+            assert_eq!(first, second, "type_id={type_id} 两次查询必须一致");
+        }
+    }
+
+    /// 验收 6（AC6）：关闭车道**不驱逐**已有车 —— 车辆继续沿原路径驶出。
+    ///
+    /// 源码依据 `ChangeEdgeState.java:34-44`（`setLaneOpen` 只写 `Lane.isAvailable`
+    /// 并重建连接表，**不碰** `laneVehicleNum`）+ O5 实测（`ids_original_surviving`
+    /// 在关闭后仍为 `["1_22_1"]`）。
+    #[test]
+    fn closing_a_lane_does_not_evict_its_vehicles() {
+        let mut sim = Simulator::new(predicate_net(), 0.1);
+        put_car(&mut sim, "stay", 1, 2, 50.0);
+        sim.lanes.set_open(1, 2, false);
+        sim.step();
+        let v = sim.vehicles.get("stay").expect("关闭车道不得删除在网车");
+        assert_eq!((v.edge, v.lane), (1, 2), "不得把车挪到别的车道");
+        assert!(v.pos > 50.0, "车辆必须继续沿原路径前进，实得 pos={}", v.pos);
     }
 }
