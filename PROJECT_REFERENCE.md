@@ -283,7 +283,16 @@ TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与�
    见 `CODE_WIKI.md` §9 的 `gating_stops_at_len_minus_5_5_when_red` / `zipper_ignores_red_connectors`）。
    本条的剩余差异与信号有关但**不属门控**：灯色上色（`lampChange()` GUI `Paint`）不做、
    `offset != 0` 的相位对齐不做（字段解析并保留）、行人相位 `pedPhaseState` 与左转区分支归 M3/M6。
-9. **`getSingleEdgeInfo.timeExitVehicleTravelTimeList` 恒空**（训练未用 `--throughput_edge` 时无影响）。
+9. **`getSingleEdgeInfo.timeExitVehicleTravelTimeList` 已实现（M3 收尾订正）**。
+   旧表述为「恒空（训练未用 `--throughput_edge` 时无影响）」，**该表述已于 M3 失效**：
+   T-303 在 `stat_leave_edge`（`src/sim.rs:3188-3202`）实现了 `exit_travel` 写入
+   （`travel = 离开时刻 − 进入时刻`，按 10 Hz 分桶 `push`），`reset()` 一并清空
+   （`src/sim.rs:1800`），并由 `exit_travel_time_equals_leave_minus_enter`（`src/sim.rs:8813`）
+   与「reset 后清空」两层测试锁定。
+   **剩余的实际差异**不是「空 vs 非空」，而是**值与键集合依赖车流**：本实现与原版的
+   `vehicleNumber` 类动态量同理，跨实现不可比 ⇒ `tools/m3_parity_diff.py` 把它的**键集合**归
+   `参考` 桶、**值形态**（键必须是 10 Hz 分桶文本、值必须是浮点数组）仍作 `shape` 判据。
+   该口径见 `CODE_WIKI.md` §2.8 与 `.scratch/m3-roads/spec.md` §5。
 10. **结果确定性**：本实现逐位可复现（sd = 0），原版 sd 1.22。这是能力差异不是缺陷，
     但意味着不能复现原版的运行间离散度（反过来可作"无噪声基座"）。
 11. **`maxSpeed` 的共享粒度按 `type_id`（原版按「车型实例」）**。原版写的是
