@@ -1,22 +1,24 @@
-//! 路段族的协议层：4 条命令的**唯一入口**（M3 骨架票 T-302）。
+//! 路段族的协议层：4 条命令的**唯一入口**（M3 T-304）。
 //!
 //! 与 `vehicle_api::dispatch` / `signal_api::dispatch` 同签名同语义：`None` = 这条命令
 //! 不归本模块，交回 `server::dispatch` 的 `请求失败：未实现 <func>`。
-//! 形状照抄 `src/signal_api.rs:24-35`（M2 已立好的「协议模块唯一入口」惯例）。
 //!
-//! **本票只做路由骨架**：认领的 4 条命令一律落到 [`todo_stub`]，返回带票号的占位串。
-//! 属性装配、Java List 文本、错误串全表是 T-304 的活（`spec.md` §7 票间文件范围）。
+//! 四条不变量：
+//! 1. **只读命令不写状态**：本模块 4 条全是读命令，绝不回写 `Simulator`。
+//! 2. **默认路径零影响**：不调用即零行为 ⇒ `traj_diag` 的 CSV 逐字节不变。
+//! 3. **失败只回错误串**：缺键 / 坏类型 / 越界 id ⇒ 错误串，不 panic、不越界索引、不断连接。
+//! 4. **串逐字照抄原版**：`spec.md` §6 错误串全表，含 `未知路段参数请求: x` 的**冒号 + 空格**。
 //!
-//! ## 为什么现在就要接线
+//! ## 与信号族相反的语义（不许抽公共 helper 抹平）
 //!
-//! `getEdgeIdList` / `getSingleEdgeInfo` 原先直接写在 `src/server.rs` 的分派表里，
-//! 且 `getSingleEdgeInfo` 的旧口径与本批要复刻的原版口径**不符**（`preflight.md` §8.1）。
-//! 与其在旧实现上打补丁，不如本票把两条命令**迁出**到本模块，让 T-304 在一个文件里
-//! 重写全部 4 条 ⇒ 分派表不再被逐条命令触碰（`CONSENSUS.md` §10）。
+//! `getMultipleEdgesInfo` 对不存在的 id **收集全部后统一报错**（`路段[99, 98]不存在`，
+//! **不做部分成功**），与 M2 `getMultipleTrafficLightsInfo` 的静默跳过**相反**
+//! （`CONSENSUS.md` §3.4；`tools/golden/m3_roads.json` 的 `negatives.multiple_edges_edge99`）。
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use crate::sim::Simulator;
+use crate::network::Road;
+use crate::sim::{Simulator, Vehicle};
 
 /// 本模块认领的路段族命令（`spec.md` §5.1 前两类）。
 ///
@@ -28,73 +30,1366 @@ const ROAD_COMMANDS: [&str; 4] = [
     "getAllEdgesInfo",
 ];
 
-/// 未实现占位串的票号标记（T-304 接手这 4 条命令）。
-const STUB_TICKET: &str = "T-304";
+/// 三条读取命令共用的失败前缀（`spec.md` §6：`获取路段信息失败：` + 内层串）。
+const PREFIX_GET: &str = "获取路段信息失败：";
+
+/// 停驶判定的速度阈值：`EdgeValueRetrieval.java:38` 的 `speed < 0.1`（**严格小于**）。
+const HALT_SPEED: f32 = 0.1;
+
+/// 路段属性白名单：**恰好 9 项**（`EdgeValueRetrieval.java:176-240` 的 switch 全集）。
+///
+/// 与车辆族 `AttrMode::Legacy`「空 = 全量、未知静默」相反：本族**未知键报错**，
+/// 且空数组不是全量（票面 AC1：`attributes: []` ⇒ `{}`）。
+const ROAD_ATTRS: [&str; 9] = [
+    "name",
+    "haltingNumber",
+    "vehicleNumber",
+    "vehicleAverageSpeed",
+    "laneNumber",
+    "timeEntranceVehicleCount",
+    "timeExitVehicleTravelTimeList",
+    "timeVehicleAverageSpeed",
+    "timeVehicleAverageAcceleration",
+];
 
 /// 路段族命令的**唯一入口**。
 ///
 /// 返回 `None` = 本模块不认这条命令，交回 `server::dispatch` 的既有分支
 /// （最终落到 `请求失败：未实现 <func>`）。
-///
-/// 参数名带下划线前缀是因为本票用不到它们（实体装配在 T-304）：
-/// 保留形参而非删掉，是为了让 T-304 只改函数体、不改签名与调用点。
-pub fn dispatch(func: &str, _params: &Value, _sim: &mut Simulator) -> Option<String> {
-    if ROAD_COMMANDS.contains(&func) {
-        Some(todo_stub(func))
-    } else {
-        None
+pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
+    // [`ROAD_COMMANDS`] 是「认领集合」的唯一登记处：先过这道闸再分派实现。
+    if !ROAD_COMMANDS.contains(&func) {
+        return None;
+    }
+    match func {
+        "getEdgeIdList" => Some(get_edge_id_list(sim)),
+        "getSingleEdgeInfo" => Some(get_single_edge_info(params, sim)),
+        "getMultipleEdgesInfo" => Some(get_multiple_edges_info(params, sim)),
+        "getAllEdgesInfo" => Some(get_all_edges_info(params, sim)),
+        // [`ROAD_COMMANDS`] 与上面四条分支由测试双向锁定；本分支不可达。
+        _ => None,
     }
 }
 
-/// 占位实现：认领但尚未实现的命令。
+// ---------------------------------------------------------------- 4 条读取命令
+
+/// `getEdgeIdList`：路网全部路段 id，**Java `List.toString()` 文本**（`[1, 2, 3, 4, 5]`）。
 ///
-/// 串形态 `请求失败：T-304 未实现 {func}` —— 与 `server::dispatch` 的既有兜底
-/// `请求失败：未实现 {func}` **不同**（多一段票号），于是「路由已通但未实现」与
-/// 「根本没认领」在响应上可区分，测试据此断言。
-fn todo_stub(func: &str) -> String {
-    format!("请求失败：{STUB_TICKET} 未实现 {func}")
+/// 两个口径（`spec.md` §5.1、票面 AC4）：
+/// - **无引号、逗号 + 一个空格**分隔，空路网 ⇒ 恰好 `[]`（训练端用 `strip("[]").split(",")`
+///   解析，带引号即脏）；
+/// - 键序：原版 `HashMap.keySet()` 无序，本实现给**升序**（确定可复现，对拍按集合比）。
+///
+/// 源码依据 `EdgeValueRetrieval.java:157-159` + `ClientRequest.java:1168-1187`。
+fn get_edge_id_list(sim: &Simulator) -> String {
+    let mut ids: Vec<i32> = sim.net.roads.keys().copied().collect();
+    ids.sort_unstable();
+    java_list(&ids)
+}
+
+/// `getSingleEdgeInfo`：查一个路段，只返回请求的属性。
+///
+/// **校验顺序即语义**（顺序写错就回错的串，票面 AC5）：
+/// ① `edgeId` 解析（数字类）⇒ 坏则 `请求失败：edgeId不是数字类型`
+///    （原版此处 `Integer.parseInt` 抛异常关连接，本实现不断连接 —— 同 M2 用户裁决 D3）
+/// → ② 路段存在 ⇒ `获取路段信息失败：路段{id}不存在`（**优先于 attributes 校验**）
+/// → ③ `attributes` 是列表 / 元素全字符串 / 逐个查白名单（[`road_attr_names`]）。
+///
+/// 源码依据 `EdgeValueRetrieval.java:161-242`（`edgeDto == null` 在最前）。
+fn get_single_edge_info(params: &Value, sim: &Simulator) -> String {
+    let edge = match int_param(params, "edgeId") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    let Some(road) = sim.net.roads.get(&edge) else {
+        return fail(format_args!("路段{edge}不存在"));
+    };
+    let names = match road_attr_names(params) {
+        Ok(n) => n,
+        Err(e) => return fail(e),
+    };
+    to_json(edge_attrs(sim, road, &names))
+}
+
+/// `getMultipleEdgesInfo`：`{edgeId: {attrs}}`，**任一 id 不存在 ⇒ 整体失败**。
+///
+/// 三段校验 + 「不做部分成功」（`EdgeValueRetrieval.java:244-270`）：
+/// ① `edgeIdList` 是列表 ⇒ 否则 `edgeIdList不是列表类型`；
+/// ② 元素全是数字 ⇒ 否则 `edgeIdList中包含非数字类型`；
+/// ③ 逐个 id：不存在 ⇒ 收入 `missing`；存在 ⇒ **就地装配**（原版就是循环里调
+///    `getSingleEdgeInfo`，因此坏 `attributes` 会在循环内先于「路段[x]不存在」报出来 ——
+///    `tools/golden/m3_roads.json` 的 `extra_probes.multiple_edges_both_missing` 实测坐实）；
+/// ④ `missing` 非空 ⇒ `路段[a, b]不存在`（Java `ArrayList.toString()` 形态，顺序保持请求序），
+///    此前装配的结果**全部丢弃**。
+///
+/// 与 M2 `getMultipleTrafficLightsInfo` 的静默跳过**相反**（`CONSENSUS.md` §3.4）：
+/// 同一「batch」词两种语义，不许抽公共 helper 抹平。
+fn get_multiple_edges_info(params: &Value, sim: &Simulator) -> String {
+    let ids = match int_list(params, "edgeIdList") {
+        Ok(v) => v,
+        Err(e) => return fail(e),
+    };
+    let mut out = Map::new();
+    let mut missing: Vec<i32> = Vec::new();
+    for id in ids {
+        let Some(road) = sim.net.roads.get(&id) else {
+            missing.push(id);
+            continue;
+        };
+        let names = match road_attr_names(params) {
+            Ok(n) => n,
+            Err(e) => return fail(e),
+        };
+        out.insert(id.to_string(), Value::Object(edge_attrs(sim, road, &names)));
+    }
+    if !missing.is_empty() {
+        return fail(format_args!("路段{}不存在", java_list(&missing)));
+    }
+    to_json(out)
+}
+
+/// `getAllEdgesInfo`：`{edgeId: {attrs}}`，键全来自路网表（无「不存在」分支）。
+///
+/// `attributes` 的三段校验**发生在循环内**（原版同，见 [`get_multiple_edges_info`] ③ 的同一理由）：
+/// 空路网时循环不执行 ⇒ 坏 `attributes` 不报错、直接回 `{}`。这是源码事实
+/// （`EdgeValueRetrieval.java:272-279`）；已有路网时等价于「缺失即报错」
+/// （`extra_probes.all_edges_missing_attributes` 实测 `attributes不是列表类型`）。
+///
+/// 键序取**升序**：原版 `HashMap.keySet()` 无序，本实现给确定序（同 `getEdgeIdList`）。
+fn get_all_edges_info(params: &Value, sim: &Simulator) -> String {
+    let mut ids: Vec<i32> = sim.net.roads.keys().copied().collect();
+    ids.sort_unstable();
+    let mut out = Map::new();
+    for id in ids {
+        let Some(road) = sim.net.roads.get(&id) else {
+            continue;
+        };
+        let names = match road_attr_names(params) {
+            Ok(n) => n,
+            Err(e) => return fail(e),
+        };
+        out.insert(id.to_string(), Value::Object(edge_attrs(sim, road, &names)));
+    }
+    to_json(out)
+}
+
+// ---------------------------------------------------------------- 属性装配
+/// `attributes` 参数的三段校验，返回**保持请求顺序**的属性名。
+///
+/// 顺序照抄原版（`EdgeValueRetrieval.java:166-173`），**两遍扫描**：
+/// ① 不是数组 ⇒ `attributes不是列表类型`；
+/// ② **先**整表查「有没有非字符串元素」⇒ `attributes中包含非字符串类型`；
+/// ③ **再**逐个查白名单 ⇒ `未知路段参数请求: <attr>`（末尾**冒号 + 空格**）。
+///
+/// ②③ 的先后是语义：`["bogus", 1]` 必须报「包含非字符串」（原版 `allMatch` 在 `switch` 之前），
+/// 合并成一遍就会错报成 `未知路段参数请求: bogus`。
+fn road_attr_names(params: &Value) -> Result<Vec<String>, String> {
+    let Some(arr) = params.get("attributes").and_then(|v| v.as_array()) else {
+        return Err("attributes不是列表类型".to_string());
+    };
+    if arr.iter().any(|item| !item.is_string()) {
+        return Err("attributes中包含非字符串类型".to_string());
+    }
+    let mut names = Vec::with_capacity(arr.len());
+    for item in arr {
+        // 上一段已确认全是字符串，`as_str` 的 `None` 分支不可达（保留是为了不 unwrap）。
+        let Some(name) = item.as_str() else {
+            return Err("attributes中包含非字符串类型".to_string());
+        };
+        if !ROAD_ATTRS.contains(&name) {
+            return Err(format!("未知路段参数请求: {name}"));
+        }
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+/// 一个路段的属性装配（3 条读取命令共用**唯一实现点**）。
+///
+/// 9 项逐条对齐 `EdgeValueRetrieval.getSingleEdgeInfo` 的 switch：
+/// - `name` = XML `<route name="">`。**本路网实测空串**（T-301 开放项 O3：
+///   `open_items.O3.name_raw` = `{"name":""}`），而本实现的 [`Road`] 结构不保留 `name`
+///   字段（`network.rs` 的解析未存它）⇒ 恒回 `""`。这是**依据实测的定值**，不是占位。
+/// - `haltingNumber` / `vehicleNumber` / `vehicleAverageSpeed` 的车源口径见 [`edge_cars`]。
+/// - `laneNumber` 见 [`lane_number`]；4 个时间序列属性见 [`time_series_attr`]。
+fn edge_attrs(sim: &Simulator, road: &Road, names: &[String]) -> Map<String, Value> {
+    let mut out = Map::new();
+    for name in names {
+        let value = match name.as_str() {
+            "name" => Value::from(""),
+            "haltingNumber" => Value::from(edge_halting_number(sim, road.edge)),
+            "vehicleNumber" => Value::from(edge_vehicle_number(sim, road.edge)),
+            "vehicleAverageSpeed" => float_attr(edge_average_speed(sim, road.edge)),
+            "laneNumber" => Value::from(lane_number(road)),
+            // 白名单已在 `road_attr_names` 挡住其它键，剩下的都是 4 个时间序列属性。
+            other => time_series_attr(sim, road.edge, other),
+        };
+        out.insert(name.clone(), value);
+    }
+    out
+}
+
+/// 该边上的**非 transfer** 车（`CONSENSUS.md` §3.1 的车源口径）。
+///
+/// 原版三项统计都取 `VehicleContainer.laneVehicleNum[edge]`，而车辆进入连接器时
+/// `UpdateVehicleLocation:213` 会把它从该表 `remove` 并移入 `intersectionVehicleNum`。
+/// 本实现没有这张表，用「`v.edge == edge` 且 `v.pos >= 0`」等价过滤
+/// （`pos < 0` 即连接器相位，见 `CODE_WIKI.md` §2.6 与 `sim.rs::conn_progress`）。
+fn edge_cars<'a>(sim: &'a Simulator, edge: i32) -> impl Iterator<Item = &'a Vehicle> {
+    sim.vehicles
+        .values()
+        .filter(move |v| v.edge == edge && v.pos >= 0.0)
+}
+
+/// `haltingNumber`：该边非 transfer 车中 `speed < 0.1` 的数量（**严格小于**）。
+///
+/// 比较按 `f32` 做：原版 `vehicleDto.getSpeed().floatValue() < 0.1`
+/// （`EdgeValueRetrieval.java:38`）。
+fn edge_halting_number(sim: &Simulator, edge: i32) -> i32 {
+    edge_cars(sim, edge)
+        .filter(|v| (v.speed as f32) < HALT_SPEED)
+        .count() as i32
+}
+
+/// `vehicleNumber`：该边非 transfer 车的数量。
+fn edge_vehicle_number(sim: &Simulator, edge: i32) -> i32 {
+    edge_cars(sim, edge).count() as i32
+}
+
+/// `vehicleAverageSpeed`：算术均值，**无车 ⇒ `-1`**（不是 0，`EdgeValueRetrieval.java:107-110`）。
+///
+/// 累加按 `f32` 做：原版 `float speed = 0.0f; speed += getSpeed().floatValue()`，
+/// 用 `f64` 累加会在大样本上偏离原版末位。除法也在 `f32` 下做（`speed / (float)num`）。
+///
+/// 与 `timeVehicleAverageSpeed` 的**无车 ⇒ `0.0`** 是**相反口径**（后者是时间序列的单点
+/// 采样值，`VehicleStatistics.edgeStatistic` 明确写 0），不许统一（票面语义要点 8）。
+fn edge_average_speed(sim: &Simulator, edge: i32) -> f32 {
+    let mut sum = 0.0_f32;
+    let mut n = 0_u32;
+    for v in edge_cars(sim, edge) {
+        sum += v.speed as f32;
+        n += 1;
+    }
+    if n == 0 {
+        -1.0
+    } else {
+        sum / n as f32
+    }
+}
+
+/// `laneNumber` = **车道表大小**（`edgeDtoToLaneDto.get(e).size()`），不是 XML `laneNum` 属性。
+///
+/// 回退分支的必要性：测试 fixture 常只填 `lane_num` 而留空 `lanes`（原版不可能出现——
+/// `Init.initEdgeDto` 必然建表）。真实路网经 `network.rs` 解析后两者一致，故回退只为
+/// fixture 可测，不影响生产口径；由 `lane_number_is_lane_table_size_with_fixture_fallback` 锁。
+fn lane_number(road: &Road) -> i32 {
+    if road.lanes.is_empty() {
+        road.lane_num as i32
+    } else {
+        road.lanes.len() as i32
+    }
+}
+
+// ---------------------------------------------------------------- 时间序列（T-303 数据源）
+
+/// 4 个时间序列属性的装配（唯一实现点）。
+///
+/// 数据源是 T-303 交付的四个访问器（[`Simulator::time_entrance_vehicle_count`] /
+/// [`Simulator::time_exit_vehicle_travel_time`] / [`Simulator::time_vehicle_speed_accel`]）。
+/// 键与值都过 `roundFloat`（`EdgeValueRetrieval.java:199-237` 的 4 个 case 全部
+/// `Utils.roundFloat(.., 4)`，**含键**——故内部桶 `112` 折成键 `"11.2"`）。
+///
+/// **无车口径与 `vehicleAverageSpeed` 相反**（票面语义要点 8）：时间序列的空指标是
+/// 「该桶没有采样」，原版那 4 张表在没有车的时候**根本不写键** ⇒ 空表序列化成 `{}`；
+/// 而 `timeVehicleAverageSpeed` 一旦有键，其值就是 `VehicleStatistics` 写入的
+/// **`0.0`**（无车时明确写 0，见 `sim.rs::EdgeTimeStats::speed_accel` 的文档）。
+fn time_series_attr(sim: &Simulator, edge: i32, name: &str) -> Value {
+    match name {
+        "timeEntranceVehicleCount" => {
+            let mut out = Map::new();
+            for (bucket, n) in sim.time_entrance_vehicle_count(edge) {
+                out.insert(bucket_key(*bucket), Value::from(*n));
+            }
+            Value::Object(out)
+        }
+        "timeExitVehicleTravelTimeList" => {
+            let mut out = Map::new();
+            for (bucket, list) in sim.time_exit_vehicle_travel_time(edge) {
+                let arr: Vec<Value> = list.iter().map(|v| float_attr(*v as f32)).collect();
+                out.insert(bucket_key(*bucket), Value::Array(arr));
+            }
+            Value::Object(out)
+        }
+        "timeVehicleAverageSpeed" => speed_or_accel(sim, edge, |(s, _)| *s),
+        "timeVehicleAverageAcceleration" => speed_or_accel(sim, edge, |(_, a)| *a),
+        // 白名单已在 `road_attr_names` 挡住其它键，这里只是防御性兜底（不会出现在响应里）。
+        _ => Value::Object(Map::new()),
+    }
+}
+
+/// `timeVehicleAverageSpeed` / `timeVehicleAverageAcceleration`：同一张表的两个投影。
+///
+/// T-303 把两者合并成 `BTreeMap<i64, (f64, f64)>`（同点同源、桶键必然一致，
+/// 见 `sim.rs::EdgeTimeStats::speed_accel`），本函数按 `pick` 取其中一列。
+fn speed_or_accel(
+    sim: &Simulator,
+    edge: i32,
+    pick: impl Fn(&(f64, f64)) -> f64,
+) -> Value {
+    let mut out = Map::new();
+    for (bucket, pair) in sim.time_vehicle_speed_accel(edge) {
+        out.insert(bucket_key(*bucket), float_attr(pick(pair) as f32));
+    }
+    Value::Object(out)
+}
+
+/// 时间序列的 JSON 键：T-303 的 10 Hz 整数桶号 → `roundFloat(秒)` 的 Java `Float.toString()` 文本。
+///
+/// 桶号 `i64` 先转回秒（`bucket / 10`，**按 f64 做除法**再折到 `f32`），再走
+/// [`round4_f32`]。例：桶 `90` ⇒ `9.0` ⇒ 键 `"9.0"`；桶 `112` ⇒ `11.2` ⇒ 键 `"11.2"`
+/// （与 `open_items.O2` 实测的 300 个键形态逐字一致）。
+///
+/// **`roundFloat` 的 int 饱和**在这里是安全边界：桶号最大 `i64::MAX/10`（`time_bucket`
+/// 对 `f64::MAX` 饱和到 `i64::MAX`），转 `f32` 后远超 `2^31` ⇒ 键被折成
+/// `"214748.36"`，不会溢出、也不会 panic。
+fn bucket_key(bucket: i64) -> String {
+    f32_text(round4_f32((bucket as f64 / 10.0) as f32))
+}
+
+// ---------------------------------------------------------------- 舍入与数值格式
+
+/// 4 位四舍五入，复刻原版 `Utils.roundFloat(x, 4)`（**`int` 饱和**）。
+///
+/// `Utils.java:7-13`：`(float)Math.round(v * 1e4f) / 1e4f`，而 `Math.round(float)` 返回 **`int`**
+/// ⇒ 饱和点 `2147483647`（`spec.md` §5.4 实测坐实）。**这不是** `vehicle_api::round4`
+/// 的 long 饱和（那是 `Math.round(double)`）；两者在 `1e9` 上差三个数量级：
+/// `round4_f32(1e9)` = `214748.359375`（原版输出串 `214748.36`），long 饱和给 `1e9`。
+///
+/// ## 为什么这里没有显式的饱和分支
+///
+/// Rust 的 `as i32` 强转对 `f32` **已经是饱和语义**（Rust 参考：float→int 转换
+/// 在越界时给目标类型的极值、`NaN` 给 0），与 Java `Math.round` 的规范**逐条等价**：
+///
+/// | 输入 | `Math.round(float)`（Java） | `(x + 0.5).floor() as i32`（Rust） |
+/// |---|---|---|
+/// | `NaN` | `0` | `0` |
+/// | `+∞` / 超出上界 | `Integer.MAX_VALUE` | `i32::MAX` |
+/// | `-∞` / 低于下界 | `Integer.MIN_VALUE` | `i32::MIN` |
+/// | 其余 | `floor(x + 0.5)` | `floor(x + 0.5) as i32` |
+///
+/// 本文件曾写过三条显式分支（`NaN` / `>= 2^31` / `<= i32::MIN`），突变实验证明
+/// 删掉它们**没有任何测试变红** ⇒ 那是死代码，已删除。饱和行为本身仍由
+/// `round4_f32_saturates_at_int_max_not_long_max`（int vs long 饱和点区分）
+/// 与 `round4_f32_matches_java_math_round_semantics`（NaN/±∞ 三条）锁定。
+fn round4_f32(x: f32) -> f32 {
+    // `floor(x + 0.5)` 与 `Math.round` 等价（含半值向 +∞）；`as i32` 承担饱和与 NaN⇒0。
+    ((x * 1e4_f32) + 0.5_f32).floor() as i32 as f32 / 1e4_f32
+}
+
+/// 协议侧的 `Float` 数值 → JSON 数字（`roundFloat` + Java `Float.toString()` 形态）。
+///
+/// 与 `vehicle_api` 的 double 口径不同处在**输出文本**：原版这些字段是 `Float`，Gson 用
+/// `Float.toString` 打「能回读成同一 float 的最短十进制」（`20.3`、`214748.36`）；
+/// 若把 `f32` 拓宽成 `f64` 直接序列化会打成 `20.299999237060547`，与实测语料不符。
+fn float_attr(x: f32) -> Value {
+    let rounded = round4_f32(x);
+    // `round4_f32` 的输出恒为有限值（NaN / ±∞ 都在饱和分支被折成整数），
+    // 故 `unwrap_or` 的 `null` 分支不可达。
+    serde_json::from_str(&f32_text(rounded)).unwrap_or(Value::Null)
+}
+
+/// `f32` 的 Java `Float.toString()` 文本：最短可回读表示，且整数值必须带 `.0`。
+///
+/// Rust 的 `{}` 对 `f32` 也是最短表示，但整数值给 `-1` / `9` 而 Java 给 `-1.0` / `9.0`
+/// （实测语料要那个尾巴：`vehicleAverageSpeed:-1.0`、时间键 `"9.0"`）。
+fn f32_text(x: f32) -> String {
+    let mut text = format!("{x}");
+    if !text.contains(['.', 'e', 'E']) {
+        text.push_str(".0");
+    }
+    text
+}
+
+// ---------------------------------------------------------------- 参数解析 / 文本形态
+
+/// 整数参数（原版 `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))`）。
+///
+/// `1` 与 `1.0` 都接受（原版吃掉 `.0` 尾巴）；缺键 / 非数字 / 非整数 / 超 `i32` 范围 ⇒ `Err`。
+/// 越界**一律按类型错误**：Rust 的 `as` 会静默截断（`2³²+3` 曾被截成 3，见
+/// `signal_api::int_param` 的同一条注释）。与 `signal_api` 写法一致（模块内私有 helper，
+/// 两族各持一份是既有惯例，不跨模块借私有函数）。
+fn int_param(params: &Value, key: &str) -> Result<i32, String> {
+    let err = || format!("{key}不是数字类型");
+    let Some(v) = params.get(key) else { return Err(err()) };
+    if let Some(i) = v.as_i64() {
+        return i32::try_from(i).map_err(|_| err());
+    }
+    if let Some(f) = v.as_f64() {
+        if f.is_finite() && f.fract() == 0.0 && f.abs() <= i32::MAX as f64 {
+            return Ok(f as i32);
+        }
+    }
+    Err(err())
+}
+
+/// Java `List.toString()` 形态：`[a, b]`（逗号 + 空格、**无引号**），空 `[]`。
+///
+/// 训练端 `interface_socket` 用 `strip("[]").split(",")` 解析这类响应，带引号即错。
+/// 形态必须**显式拼**：旧实现用 `format!("{:?}", edges)`（Rust Debug）在本例上恰好同形，
+/// 那是巧合而不是契约（票面 AC4）。
+fn java_list(items: &[i32]) -> String {
+    let parts: Vec<String> = items.iter().map(|i| i.to_string()).collect();
+    format!("[{}]", parts.join(", "))
+}
+
+/// 整数列表参数：列表类型 → 元素类型两段校验（`edgeIdList` 用）。
+///
+/// 元素走 [`number_as_i32`]（原版 `((Number) edgeId).intValue()`）。
+fn int_list(params: &Value, key: &str) -> Result<Vec<i32>, String> {
+    let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
+        return Err(format!("{key}不是列表类型"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        match number_as_i32(item) {
+            Some(i) => out.push(i),
+            None => return Err(format!("{key}中包含非数字类型")),
+        }
+    }
+    Ok(out)
+}
+
+/// `Number.intValue()` 的复刻：有限数字 ⇒ 向零截断到 `i32`；其余 ⇒ `None`。
+///
+/// 一处**有意不与 Java 一致**（票面语义要点 5 明令）：越 `i32` 范围按**类型错误**处理，
+/// 而不是 Java 的静默饱和。`1.5` 保留原版语义（`intValue()` 向零截断成 `1`）。
+fn number_as_i32(v: &Value) -> Option<i32> {
+    if let Some(i) = v.as_i64() {
+        return i32::try_from(i).ok();
+    }
+    let f = v.as_f64().filter(|x| x.is_finite())?;
+    (f >= i32::MIN as f64 && f <= i32::MAX as f64).then(|| f as i32)
+}
+
+/// 失败串的唯一构造点：`获取路段信息失败：` + 内层串。
+fn fail(body: impl std::fmt::Display) -> String {
+    format!("{PREFIX_GET}{body}")
+}
+
+/// JSON 对象 → 响应串（`serde_json` 失败时回 `{}`：顶层只有字符串键与 JSON 值，不会失败）。
+fn to_json(obj: Map<String, Value>) -> String {
+    serde_json::to_string(&Value::Object(obj)).unwrap_or_else(|_| "{}".to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::Network;
+    use crate::network::{LaneInfo, Network, Road};
+    use crate::sim::{RouteEdge, Vehicle, VehicleParams};
     use serde_json::json;
 
-    fn empty_sim() -> Simulator {
-        Simulator::new(Network::default(), 0.1)
-    }
+    // ============ 测试夹具 ============
+    //
+    // 期望值来源分三类，各自在用例注释里标注：
+    //  `tools/golden/m3_roads.json`（原版在线实测语料）、
+    //  `EdgeValueRetrieval.java` / `Utils.java`（源码字面）、
+    //  手算示例（合成路网上的期望值，与实现表达式无关）。
 
-    /// 验收 5（AC5，认领侧）：4 条路段命令全部 `Some(..)`，且**不是**
-    /// `server::dispatch` 的既有兜底串 `请求失败：未实现 {func}`。
-    ///
-    /// 判别式用「不等于兜底串」而不是「不含『未实现』子串」：占位串按票面 §2 的指定
-    /// 形态必须带「未实现」字样，两者对子串的要求互相矛盾，故取**等于/不等于整串**
-    /// 这个可同时满足的口径（本票 concern：票面 §2 与 §5 测试节的措辞冲突已按此消解）。
-    #[test]
-    fn dispatch_claims_all_four_road_commands() {
-        let mut sim = empty_sim();
-        for func in ROAD_COMMANDS {
-            let resp = dispatch(func, &json!({}), &mut sim);
-            let resp = resp.unwrap_or_else(|| panic!("{func} 必须被认领"));
-            assert_ne!(
-                resp,
-                format!("请求失败：未实现 {func}"),
-                "{func} 不得落到既有兜底串（那说明没被认领）"
-            );
-            assert!(resp.contains(STUB_TICKET), "{func} 的占位串须带票号：{resp:?}");
-            assert!(resp.contains(func), "{func} 的占位串须带上命令名：{resp:?}");
+    /// 一条多车道的路段（`lanes` 与 `lane_num` 都有值，等价真实路网的解析结果）。
+    fn road(edge: i32, lanes: usize) -> Road {
+        Road {
+            edge,
+            length: 300.0,
+            lane_num: lanes,
+            width: 3.5,
+            points: vec![(0.0, 0.0), (300.0, 0.0)],
+            lane_widths: vec![3.5; lanes],
+            lane_numbers: (1..=lanes as i32).collect(),
+            lanes: (1..=lanes as i32)
+                .map(|no| LaneInfo {
+                    no,
+                    width: 3.5,
+                    speed: 30.0,
+                    acceleration: false,
+                    solid_left: Vec::new(),
+                    solid_right: Vec::new(),
+                })
+                .collect(),
+            speed_limit: 30.0,
         }
-        assert_eq!(ROAD_COMMANDS.len(), 4, "认领集合必须恰好 4 条");
     }
 
-    /// 验收 5（AC5，交叉不认领侧）：车道族命令与未知命令一律 `None`。
+    /// 只填 `lane_num`、`lanes` 留空的 fixture（锁 `lane_number` 的回退分支）。
+    fn road_without_lanes(edge: i32, lane_num: usize) -> Road {
+        Road {
+            lanes: Vec::new(),
+            ..road(edge, lane_num)
+        }
+    }
+
+    fn net_with(roads: Vec<Road>) -> Network {
+        let mut net = Network::default();
+        for r in roads {
+            net.edge_order.push(r.edge);
+            net.roads.insert(r.edge, r);
+        }
+        net
+    }
+
+    fn sim_with(net: Network) -> Simulator {
+        Simulator::new(net, 0.1)
+    }
+
+    /// 摆一辆车（口径同 `sim.rs` 测试：直接摆车等价自然车，不延迟加速）。
+    fn put_car(sim: &mut Simulator, id: &str, edge: i32, lane: i32, pos: f64, speed: f64) {
+        let v = Vehicle {
+            id: id.to_string(),
+            edge,
+            lane,
+            pos,
+            conn: None,
+            conn_t0: 0.0,
+            speed,
+            accel: 0.0,
+            last_speed: speed,
+            distance: 0.0,
+            edge_enter_time: 0.0,
+            route: Vec::new(),
+            params: VehicleParams::default(),
+            change: None,
+            left_speed_gain: 0.0,
+            left_space_gain: 0.0,
+            right_speed_gain: 0.0,
+            right_space_gain: 0.0,
+            willing: false,
+            mandatory: false,
+            inject_next_speed: None,
+            final_target_lane: None,
+            route_map: Default::default(),
+            route_edge: RouteEdge::Unset,
+            inject_spawn_steps: 0,
+            frozen: false,
+        };
+        sim.vehicles.insert(id.to_string(), v);
+    }
+
+    /// 9 属性名（保持白名单原序）。
+    fn all_attrs() -> Vec<&'static str> {
+        ROAD_ATTRS.to_vec()
+    }
+
+    /// `1e9` 的 `f32` 常量（手算基线），仅用于「int 饱和必然改变量级」的判别式。
+    const ONE_GIGA_F32: f32 = 1.0e9;
+
+    /// 走 `dispatch` 这条**公共 seam**，`None` 视为失败（4 条命令必须全部认领）。
+    fn ask(func: &str, params: &Value, sim: &mut Simulator) -> String {
+        dispatch(func, params, sim).unwrap_or_else(|| panic!("{func} 必须被本模块认领"))
+    }
+
+    // ============ AC4：getEdgeIdList（Java List 文本） ============
+
+    /// AC4 主断言：**逐字** `[1, 2, 3, 4, 5]`（期望串取自 `commands.getEdgeIdList` 实测语料）。
     ///
-    /// 六个车道命令逐条断言——「认领集合恰好 4 条」的可失败判据在这里：
-    /// 若有人把 `getLaneIdList` 也塞进本模块，这条立刻红。
+    /// 同时锁三个形态性质：`[` 开头 / `]` 结尾 / 分隔符恰好 `", "`。
     #[test]
-    fn dispatch_does_not_claim_lane_or_unknown_commands() {
-        let mut sim = empty_sim();
+    fn edge_id_list_is_java_list_text_verbatim() {
+        let mut sim = sim_with(net_with((1..=5).map(|e| road(e, 2)).collect()));
+        let resp = ask("getEdgeIdList", &json!({}), &mut sim);
+        assert_eq!(resp, "[1, 2, 3, 4, 5]", "期望串取自 tools/golden/m3_roads.json");
+        assert!(resp.starts_with('[') && resp.ends_with(']'));
+        assert_eq!(resp.split(", ").count(), 5, "分隔符必须是 `, `（不是 `,`）");
+        assert!(!resp.contains('"'), "Java List 文本无引号：{resp}");
+    }
+
+    /// AC4 空路网 ⇒ **恰好** `[]`（不是错误串、不是 `null`）。
+    #[test]
+    fn edge_id_list_empty_network_is_exactly_empty_brackets() {
+        let mut sim = sim_with(Network::default());
+        assert_eq!(ask("getEdgeIdList", &json!({}), &mut sim), "[]");
+    }
+
+    /// 键序：与插入序无关的**升序**（原版 `HashMap.keySet()` 无序，本实现取确定序）。
+    ///
+    /// 反例守卫：按插入序输出会得到 `[5, 3, 1]` ⇒ 本用例红。
+    #[test]
+    fn edge_id_list_is_sorted_ascending_regardless_of_insertion_order() {
+        let mut sim = sim_with(net_with(vec![road(5, 1), road(3, 1), road(1, 1)]));
+        assert_eq!(ask("getEdgeIdList", &json!({}), &mut sim), "[1, 3, 5]");
+    }
+
+    /// 无参数命令：附带任何非法参数都不得改变结果、不得 panic。
+    #[test]
+    fn edge_id_list_ignores_extra_params() {
+        let mut sim = sim_with(net_with(vec![road(1, 2), road(2, 2)]));
+        for params in [
+            json!({"edgeId": "x"}),
+            json!({"attributes": "not-a-list"}),
+            json!({"edgeIdList": null}),
+            json!(null),
+            json!([1, 2]),
+            json!("a string"),
+        ] {
+            assert_eq!(
+                ask("getEdgeIdList", &params, &mut sim),
+                "[1, 2]",
+                "参数 {params} 不得影响 id 列表"
+            );
+        }
+    }
+
+    // ============ AC1 / AC2 / AC5：getSingleEdgeInfo 的校验链 ============
+
+    /// AC1：`attributes: []` ⇒ 响应 **`{}`**（空对象）。
+    ///
+    /// 期望值来源：票面 AC1 的判据 + 源码 `EdgeValueRetrieval.java:174-241` 的 `switch` 循环
+    /// （空列表 ⇒ 循环体不执行 ⇒ 原版 `HashMap` 经 Gson 序列化成 `{}`）。
+    /// 反例守卫：任何「空 = 全量」的实现会给出 9 键 ⇒ 本用例红。
+    #[test]
+    fn single_edge_info_empty_attributes_yields_empty_object() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": []}),
+                &mut sim
+            ),
+            "{}"
+        );
+    }
+
+    /// AC2：三条 attributes 错误串**逐字**（期望串取自 `tools/golden/m3_roads.json`：
+    /// `negatives.single_edge_missing_attributes` 与 `extra_probes.single_edge_unknown_attr_full`）。
+    ///
+    /// `attributes` 缺失与非列表给同一条串——原版 `!(attributes instanceof List)` 一个分支。
+    #[test]
+    fn single_edge_info_attribute_errors_verbatim() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        for (params, want) in [
+            // negatives.single_edge_missing_attributes（缺键）
+            (json!({"edgeId": 1}), "获取路段信息失败：attributes不是列表类型"),
+            // 同一条串：显式 null 与对象都不是 List
+            (
+                json!({"edgeId": 1, "attributes": null}),
+                "获取路段信息失败：attributes不是列表类型",
+            ),
+            (
+                json!({"edgeId": 1, "attributes": {"name": true}}),
+                "获取路段信息失败：attributes不是列表类型",
+            ),
+            (
+                json!({"edgeId": 1, "attributes": "name"}),
+                "获取路段信息失败：attributes不是列表类型",
+            ),
+            // 元素含非字符串（null 也算非字符串：Java `String.class::isInstance` 对 null 为 false）
+            (
+                json!({"edgeId": 1, "attributes": [null]}),
+                "获取路段信息失败：attributes中包含非字符串类型",
+            ),
+            (
+                json!({"edgeId": 1, "attributes": [123]}),
+                "获取路段信息失败：attributes中包含非字符串类型",
+            ),
+            // extra_probes.single_edge_unknown_attr_full（**冒号 + 空格**）
+            (
+                json!({"edgeId": 1, "attributes": ["bogus"]}),
+                "获取路段信息失败：未知路段参数请求: bogus",
+            ),
+        ] {
+            assert_eq!(
+                ask("getSingleEdgeInfo", &params, &mut sim),
+                want,
+                "参数 {params}"
+            );
+        }
+    }
+
+    /// AC2 补：**先**判「含非字符串」**再**查白名单（原版 `allMatch` 在 `switch` 之前）。
+    ///
+    /// 反例守卫：合并成一遍扫描的实现会把 `["bogus", 1]` 报成 `未知路段参数请求: bogus`。
+    #[test]
+    fn single_edge_info_checks_all_strings_before_whitelist() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": ["bogus", 1]}),
+                &mut sim
+            ),
+            "获取路段信息失败：attributes中包含非字符串类型"
+        );
+    }
+
+    /// AC5：**路段存在性校验优先于 attributes 校验**（校验顺序即语义）。
+    ///
+    /// `{"edgeId": 99}`（无 attributes）⇒ `路段99不存在`，**不是** attributes 错误。
+    /// 期望串取自 `negatives.single_edge_edge99`（原版实测该串带 `attributes: []`，
+    /// 缺键时同样先撞 `edgeDto == null`，见 `EdgeValueRetrieval.java:162-165` 的语句顺序）。
+    #[test]
+    fn single_edge_info_missing_edge_precedes_attribute_errors() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        for params in [
+            json!({"edgeId": 99}),
+            json!({"edgeId": 99, "attributes": []}),
+            json!({"edgeId": 99, "attributes": "not-a-list"}),
+            json!({"edgeId": 99, "attributes": ["bogus"]}),
+        ] {
+            assert_eq!(
+                ask("getSingleEdgeInfo", &params, &mut sim),
+                "获取路段信息失败：路段99不存在",
+                "参数 {params}：路段校验必须在 attributes 之前"
+            );
+        }
+    }
+
+    /// `edgeId` 缺键 / 非数字 / 超 i32 范围 ⇒ **参数层**错误串（不带 `获取路段信息失败：` 前缀）。
+    ///
+    /// 原版此处 `Integer.parseInt` 抛 `NumberFormatException` 直接关连接（无串可抄，
+    /// `negatives` 里三条 `socket_closed: true` 就是这么来的）；本实现按 M2 用户裁决
+    /// D3/D4 回 `请求失败：<键名>不是数字类型`，不断连接。
+    #[test]
+    fn single_edge_info_bad_edge_id_is_request_level_error() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        for (params, want) in [
+            (json!({"attributes": ["name"]}), "请求失败：edgeId不是数字类型"),
+            (
+                json!({"edgeId": "1", "attributes": ["name"]}),
+                "请求失败：edgeId不是数字类型",
+            ),
+            (
+                json!({"edgeId": 1.5, "attributes": ["name"]}),
+                "请求失败：edgeId不是数字类型",
+            ),
+            (
+                json!({"edgeId": 3_000_000_000_i64, "attributes": ["name"]}),
+                "请求失败：edgeId不是数字类型",
+            ),
+            (
+                json!({"edgeId": null, "attributes": ["name"]}),
+                "请求失败：edgeId不是数字类型",
+            ),
+        ] {
+            assert_eq!(
+                ask("getSingleEdgeInfo", &params, &mut sim),
+                want,
+                "参数 {params}"
+            );
+        }
+    }
+
+    /// `edgeId` 接受 `1` 与 `1.0`（原版 `replaceAll("\\.0*$", "")` 吃掉 `.0` 尾巴）。
+    #[test]
+    fn single_edge_info_accepts_integral_float_edge_id() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        let want = ask(
+            "getSingleEdgeInfo",
+            &json!({"edgeId": 1, "attributes": ["laneNumber"]}),
+            &mut sim,
+        );
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1.0, "attributes": ["laneNumber"]}),
+                &mut sim
+            ),
+            want,
+            "`1.0` 必须与 `1` 等价"
+        );
+    }
+
+    /// O3（`open_items.O3.name_raw` = `{"name":""}`）：本路网 `name` 是**空串**。
+    ///
+    /// 本实现的 [`Road`] 结构不保留 XML `name` 属性（`network.rs` 解析未存它），
+    /// 故恒回 `""` —— 与本路网实测一致（XML 五个 `<route name="">` 全为空）。
+    #[test]
+    fn name_is_empty_string_verbatim() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": ["name"]}),
+                &mut sim
+            ),
+            r#"{"name":""}"#
+        );
+    }
+
+    // ============ AC1：统计三项的车源口径与 laneNumber ============
+
+    /// `laneNumber` = **车道表大小**（`lanes.len()`），**不是** XML `lane_num` 属性。
+    ///
+    /// 期望值 2 来自 fixture 的 2 条车道（手算）。
+    /// ⚠️ 本用例的 fixture 里 `lane_num == lanes.len()`，**无法**区分两种实现
+    /// （突变实验 M3 在此条件下存活）；真正锁口径的是下一条
+    /// `lane_number_prefers_lane_table_over_lane_num_attr`。
+    #[test]
+    fn lane_number_is_lane_table_size() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": ["laneNumber"]}),
+                &mut sim
+            ),
+            r#"{"laneNumber":2}"#
+        );
+    }
+
+    /// `laneNumber` **优先取车道表**：`lane_num` 与 `lanes.len()` 不一致时必须前者赢。
+    ///
+    /// 源码依据 `EdgeValueRetrieval.getLaneNumber:139-145`：返回
+    /// `laneVehicleNum.get(edgeId).size()`（车道表大小），与 XML `laneNum` 属性无关。
+    ///
+    /// fixture：`lane_num = 5` 但 `lanes` 只有 2 条 ⇒ 期望 `2`。
+    /// **反例守卫**：读 `lane_num` 的实现会给 `5` ⇒ 红（突变实验 M3 的判据）。
+    #[test]
+    fn lane_number_prefers_lane_table_over_lane_num_attr() {
+        let mut sim = sim_with(net_with(vec![Road {
+            lane_num: 5,
+            ..road(1, 2)
+        }]));
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": ["laneNumber"]}),
+                &mut sim
+            ),
+            r#"{"laneNumber":2}"#,
+            "车道表 2 条 vs lane_num 5 ⇒ 取车道表 2"
+        );
+    }
+
+    /// `laneNumber` 的 **fixture 回退**：`lanes` 为空 ⇒ 回 `lane_num`（票面语义要点 7）。
+    ///
+    /// 原版不可能出现这个状态（`Init.initEdgeDto` 必然建表），本回退只为测试 fixture 可测。
+    #[test]
+    fn lane_number_is_lane_table_size_with_fixture_fallback() {
+        let mut sim = sim_with(net_with(vec![road_without_lanes(1, 3)]));
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": ["laneNumber"]}),
+                &mut sim
+            ),
+            r#"{"laneNumber":3}"#,
+            "lanes 为空时必须回退到 lane_num"
+        );
+    }
+
+    /// `haltingNumber` 阈值是 **`speed < 0.1`（严格小于）**，`speed == 0.1` **不计入**。
+    ///
+    /// 手算：三辆车 speed = 0.0 / 0.0999 / 0.1 ⇒ 停驶 2 辆（第 3 辆恰在阈值上不计）。
+    /// 反例守卫：把比较写成 `<=` 的实现会给 3 ⇒ 红。
+    #[test]
+    fn halting_number_is_strictly_less_than_threshold() {
+        let mut sim = sim_with(net_with(vec![road(1, 3)]));
+        put_car(&mut sim, "a", 1, 1, 10.0, 0.0);
+        put_car(&mut sim, "b", 1, 2, 10.0, 0.0999);
+        put_car(&mut sim, "c", 1, 3, 10.0, 0.1);
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": ["haltingNumber", "vehicleNumber"]}),
+                &mut sim
+            ),
+            r#"{"haltingNumber":2,"vehicleNumber":3}"#
+        );
+    }
+
+    /// 车源口径：**只算 `edge` 匹配且 `pos >= 0` 的车**（连接器相位车 `pos < 0` 排除）。
+    ///
+    /// 手算：边 1 上有 2 辆正常车 + 1 辆 `pos = -5`（连接器相位）+ 边 2 上 1 辆
+    /// ⇒ `vehicleNumber(1)` = 2（不是 3、也不是 4）。
+    /// 源码依据 `UpdateVehicleLocation:213`（车进连接器即从 `laneVehicleNum` 移除，
+    /// `CONSENSUS.md` §3.1）。
+    #[test]
+    fn vehicle_number_excludes_connector_phase_and_other_edges() {
+        let mut sim = sim_with(net_with(vec![road(1, 2), road(2, 2)]));
+        put_car(&mut sim, "on1", 1, 1, 10.0, 20.0);
+        put_car(&mut sim, "on1b", 1, 2, 10.0, 20.0);
+        put_car(&mut sim, "conn", 1, 1, -5.0, 20.0);
+        put_car(&mut sim, "on2", 2, 1, 10.0, 20.0);
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": ["vehicleNumber", "haltingNumber"]}),
+                &mut sim
+            ),
+            r#"{"haltingNumber":0,"vehicleNumber":2}"#
+        );
+    }
+
+    /// AC6 前半：**`vehicleAverageSpeed` 无车 ⇒ `-1`**（不是 0）。
+    ///
+    /// 期望串 `-1.0` 取自实测语料（`open_items.O1.evidence_all_attrs` 的
+    /// `"vehicleAverageSpeed":-1.0`）——Java `Float.toString(-1.0f)` 带 `.0` 尾巴。
+    #[test]
+    fn vehicle_average_speed_without_cars_is_minus_one() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": ["vehicleAverageSpeed"]}),
+                &mut sim
+            ),
+            r#"{"vehicleAverageSpeed":-1.0}"#
+        );
+        // 反例守卫：有连接器相位车也算「无车」（车源口径同 vehicleNumber）
+        put_car(&mut sim, "conn", 1, 1, -5.0, 20.0);
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": ["vehicleAverageSpeed"]}),
+                &mut sim
+            ),
+            r#"{"vehicleAverageSpeed":-1.0}"#,
+            "连接器相位车不算该边的车"
+        );
+    }
+
+    /// `vehicleAverageSpeed` 是**算术均值**，且输出用 Java `Float.toString` 的最短形态。
+    ///
+    /// 手算：(20 + 30) / 2 = **25.0** ⇒ `"25.0"`（不是 `25`、不是 `25.0_f64` 的长尾）。
+    /// 另一手算：(10 + 20 + 33) / 3 = 21.0 ⇒ 边界外的用例保证均值不是整数时形态也对：
+    /// (20 + 30 + 30) / 3 = 26.666666... ⇒ `roundFloat(..,4)` ⇒ `26.6667`。
+    #[test]
+    fn vehicle_average_speed_is_mean_and_uses_float_shortest_form() {
+        let mut sim = sim_with(net_with(vec![road(1, 3)]));
+        put_car(&mut sim, "a", 1, 1, 10.0, 20.0);
+        put_car(&mut sim, "b", 1, 2, 10.0, 30.0);
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": ["vehicleAverageSpeed"]}),
+                &mut sim
+            ),
+            r#"{"vehicleAverageSpeed":25.0}"#
+        );
+
+        put_car(&mut sim, "c", 1, 3, 10.0, 30.0);
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": ["vehicleAverageSpeed"]}),
+                &mut sim
+            ),
+            r#"{"vehicleAverageSpeed":26.6667}"#,
+            "(20+30+30)/3 = 26.666… ⇒ 4 位舍入"
+        );
+    }
+
+    // ============ AC1：4 个时间序列属性（T-303 数据源接线） ============
+
+    /// 4 个时间序列属性的**键形态与值形态**（`open_items.O2` / `commands.getSingleEdgeInfo`）。
+    ///
+    /// 期望值来源是实测语料的结构（非重算实现）：
+    /// - `O2` 键是 10 Hz 浮点键，`"9.0"` / `"11.2"` 各是一个键；
+    /// - `commands.getSingleEdgeInfo.raw` 里 `timeEntranceVehicleCount` 是 `{时间: int}`、
+    ///   `timeExitVehicleTravelTimeList` 是 `{时间: [float]}`、另两项是 `{时间: float}`。
+    ///
+    /// 桶号直接写进 `edge_time_stats`（T-303 的写入点，`pub` 字段）；桶 90 ⇒ 9.0 s。
+    #[test]
+    fn time_series_attrs_shape_matches_golden() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        {
+            let stats = sim.edge_time_stats.entry(1).or_default();
+            stats.entrance_count.insert(90, 1);
+            stats.entrance_count.insert(112, 2);
+            stats.exit_travel.insert(90, vec![8.4]);
+            stats.speed_accel.insert(90, (20.3, 0.0));
+            stats.speed_accel.insert(112, (0.0, 4.666_666_7));
+        }
+        let resp = ask(
+            "getSingleEdgeInfo",
+            &json!({"edgeId": 1, "attributes": [
+                "timeEntranceVehicleCount",
+                "timeExitVehicleTravelTimeList",
+                "timeVehicleAverageSpeed",
+                "timeVehicleAverageAcceleration",
+            ]}),
+            &mut sim,
+        );
+        let v: Value = serde_json::from_str(&resp).expect("合法 JSON");
+        assert_eq!(
+            v["timeEntranceVehicleCount"],
+            json!({"9.0": 1, "11.2": 2}),
+            "`{{时间: int}}`，键是带一位小数的浮点文本"
+        );
+        assert_eq!(
+            v["timeExitVehicleTravelTimeList"],
+            json!({"9.0": [8.4]}),
+            "`{{时间: [float]}}`，元素 4 位舍入"
+        );
+        assert_eq!(
+            v["timeVehicleAverageSpeed"],
+            json!({"9.0": 20.3, "11.2": 0.0}),
+            "`{{时间: float}}` 两个键都舍入"
+        );
+        assert_eq!(
+            v["timeVehicleAverageAcceleration"],
+            json!({"9.0": 0.0, "11.2": 4.6667}),
+            "加速度侧同一张表的另一列，4 位舍入"
+        );
+        // 键必须**恰好**是上面这些（不允许出现 `"90"` 这类原始桶号）
+        assert_eq!(
+            v["timeEntranceVehicleCount"].as_object().expect("对象").len(),
+            2,
+            "不得出现重复键或原始桶号键：{resp}"
+        );
+    }
+
+    /// AC6 后半：**`timeVehicleAverageSpeed` 无车是 `0.0`**（与 `vehicleAverageSpeed` 的 `-1` 相反）。
+    ///
+    /// 两半必须**同时**被断言（票面 AC6 要求「两条测试断言」，此处两条互相独立：
+    /// `vehicle_average_speed_without_cars_is_minus_one` 与这一条）。
+    /// 期望值 `0.0` 来源：源码 `VehicleStatistics.edgeStatistic` 无车时写 `0.0f` 字面量
+    /// （`sim.rs::EdgeTimeStats::speed_accel` 注释与 T-303 的测试同一出处）。
+    #[test]
+    fn time_average_speed_without_cars_is_zero_not_minus_one() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        {
+            let stats = sim.edge_time_stats.entry(1).or_default();
+            stats.speed_accel.insert(90, (0.0, 0.0));
+        }
+        let v: Value = serde_json::from_str(&ask(
+            "getSingleEdgeInfo",
+            &json!({"edgeId": 1, "attributes": [
+                "timeVehicleAverageSpeed",
+                "vehicleAverageSpeed",
+            ]}),
+            &mut sim,
+        ))
+        .expect("合法 JSON");
+        assert_eq!(
+            v["timeVehicleAverageSpeed"],
+            json!({"9.0": 0.0}),
+            "时间序列无车 ⇒ 0.0"
+        );
+        assert_eq!(
+            v["vehicleAverageSpeed"],
+            json!(-1.0),
+            "边均值无车 ⇒ -1.0（两个口径相反，不许统一）"
+        );
+    }
+
+    /// 空时间序列表 ⇒ 4 个属性都是 `{}`（**不是**错误、**不是** `null`、**不是** `-1`）。
+    ///
+    /// 源码依据：原版这 4 个键一定存在（空 `HashMap` 经 `Gson.toJson` 给 `{}`）；
+    /// 实测语料里 `open_items.O3.name_raw` 的单键响应同样走「键必须出现」。
+    ///
+    /// 比较用**解析后的值**而不是原始文本：JSON 对象的键序不属于契约
+    /// （原版是 `HashMap` 迭代序，本实现是 `BTreeMap` 序，实测语料里两者都是乱序）。
+    #[test]
+    fn time_series_attrs_are_empty_objects_when_no_data() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        let resp = ask(
+            "getSingleEdgeInfo",
+            &json!({"edgeId": 1, "attributes": [
+                "timeEntranceVehicleCount",
+                "timeExitVehicleTravelTimeList",
+                "timeVehicleAverageSpeed",
+                "timeVehicleAverageAcceleration",
+            ]}),
+            &mut sim,
+        );
+        let v: Value = serde_json::from_str(&resp).expect("合法 JSON");
+        let obj = v.as_object().expect("顶层对象");
+        assert_eq!(obj.len(), 4, "4 个键必须全部出现：{resp}");
+        for key in [
+            "timeEntranceVehicleCount",
+            "timeExitVehicleTravelTimeList",
+            "timeVehicleAverageSpeed",
+            "timeVehicleAverageAcceleration",
+        ] {
+            assert_eq!(
+                obj[key],
+                json!({}),
+                "{key} 无数据时必须是空对象（不是 null / 不是 -1）：{resp}"
+            );
+        }
+    }
+
+    /// 时间序列的值走 **`roundFloat`（int 饱和）**：`1e9` ⇒ `214748.36` 而非 `1e9`。
+    ///
+    /// 这是 §5.4 的第二处落点——与桶键同一路径（`time*` 的键值在原版都是 `Float`）。
+    /// 期望值来源：`open_items.O4` 实测的原版 `Float.toString` 输出 `214748.36`。
+    #[test]
+    fn time_series_values_use_int_saturating_rounding() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        {
+            let stats = sim.edge_time_stats.entry(1).or_default();
+            stats.speed_accel.insert(90, (1e9, -1e9));
+        }
+        let resp = ask(
+            "getSingleEdgeInfo",
+            &json!({"edgeId": 1, "attributes": [
+                "timeVehicleAverageSpeed",
+                "timeVehicleAverageAcceleration",
+            ]}),
+            &mut sim,
+        );
+        let v: Value = serde_json::from_str(&resp).expect("合法 JSON");
+        // 判别式：long 饱和会给 1e9 原值 ⇒ 下面两条都会红
+        assert_eq!(
+            v["timeVehicleAverageSpeed"]["9.0"],
+            json!(214_748.36),
+            "int 饱和：{resp}"
+        );
+        assert_eq!(
+            v["timeVehicleAverageAcceleration"]["9.0"],
+            json!(-214_748.36),
+            "负侧同样 int 饱和：{resp}"
+        );
+    }
+
+    /// Falsify：桶号取极值（`i64::MAX` / `i64::MIN` / 0 / 负数）⇒ 键不 panic、不溢出。
+    ///
+    /// `i64::MAX` 是 T-303 对 `f64::MAX` 的饱和值（`time_bucket` 的饱和语义），本层必须接住。
+    #[test]
+    fn falsify_extreme_bucket_keys_do_not_panic() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        {
+            let stats = sim.edge_time_stats.entry(1).or_default();
+            for (i, bucket) in [0_i64, -10, i64::MAX, i64::MIN, 1].iter().enumerate() {
+                stats.entrance_count.insert(*bucket, i as u32);
+            }
+        }
+        let resp = ask(
+            "getSingleEdgeInfo",
+            &json!({"edgeId": 1, "attributes": ["timeEntranceVehicleCount"]}),
+            &mut sim,
+        );
+        let v: Value = serde_json::from_str(&resp).expect("合法 JSON");
+        let obj = v["timeEntranceVehicleCount"].as_object().expect("对象");
+        assert_eq!(obj.len(), 5, "5 个不同桶 ⇒ 5 个键（无 panic、无丢弃）：{resp}");
+        assert!(obj.contains_key("0.0"), "桶 0 ⇒ `0.0`");
+        assert!(obj.contains_key("-1.0"), "桶 -10 ⇒ `-1.0`");
+        // int 饱和把极大的桶号折成同一个键 ⇒ 键会相互覆盖（这是原版饱和语义的必然结果，
+        // 不是 bug：原版 `Float` 同样装不下这么大的秒数）
+        assert!(
+            obj.keys().any(|k| k == "214748.36"),
+            "极大桶号饱和后的键形态：{resp}"
+        );
+    }
+
+    // ============ AC3：getMultipleEdgesInfo（不做部分成功） ============
+
+    /// AC3 主断言：`[1, 99]` ⇒ **逐字** `路段[99]不存在`，且响应**不含** `"1"` 键。
+    ///
+    /// 期望串取自 `negatives.multiple_edges_edge99` 的实测 `raw`。
+    /// 「不含 `"1"` 键」是「不做部分成功」的可失败判据——静默跳过式实现（M2 信号族那种）
+    /// 会返回 `{"1": {...}}` ⇒ 本用例红。
+    #[test]
+    fn multiple_edges_missing_id_fails_whole_command() {
+        let mut sim = sim_with(net_with(vec![road(1, 2), road(2, 2)]));
+        put_car(&mut sim, "a", 1, 1, 10.0, 20.0);
+        let resp = ask(
+            "getMultipleEdgesInfo",
+            &json!({"edgeIdList": [1, 99], "attributes": ["vehicleNumber"]}),
+            &mut sim,
+        );
+        assert_eq!(resp, "获取路段信息失败：路段[99]不存在");
+        assert!(!resp.contains("\"1\""), "不做部分成功：不得含已成功装配的边 1：{resp}");
+        assert!(!resp.contains("vehicleNumber"), "整体失败时不得泄漏任何属性：{resp}");
+    }
+
+    /// AC3 续：多个不存在的 id ⇒ **顺序保持请求序**、Java `ArrayList.toString()` 形态。
+    ///
+    /// 票面给的判据是 `[99, 98]` ⇒ `路段[99, 98]不存在`（请求序，不是升序）。
+    #[test]
+    fn multiple_edges_missing_ids_keep_request_order() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        assert_eq!(
+            ask(
+                "getMultipleEdgesInfo",
+                &json!({"edgeIdList": [99, 98], "attributes": []}),
+                &mut sim
+            ),
+            "获取路段信息失败：路段[99, 98]不存在"
+        );
+        // 反例守卫：排序过的实现会给 `[98, 99]`
+        assert_eq!(
+            ask(
+                "getMultipleEdgesInfo",
+                &json!({"edgeIdList": [98, 99, 100], "attributes": []}),
+                &mut sim
+            ),
+            "获取路段信息失败：路段[98, 99, 100]不存在"
+        );
+    }
+
+    /// 全部 id 存在 ⇒ `{edgeId: {attrs}}`，每个 id 都只含请求的属性。
+    ///
+    /// 手算：边 1 / 边 2 各 2 车道、各 1 辆车 ⇒ `laneNumber` 都是 2。
+    #[test]
+    fn multiple_edges_all_present_returns_each_requested_attr() {
+        let mut sim = sim_with(net_with(vec![road(1, 2), road(2, 2), road(3, 1)]));
+        assert_eq!(
+            ask(
+                "getMultipleEdgesInfo",
+                &json!({"edgeIdList": [3, 1], "attributes": ["laneNumber"]}),
+                &mut sim
+            ),
+            r#"{"1":{"laneNumber":2},"3":{"laneNumber":1}}"#,
+            "顶层是 `{{edgeId: {{attrs}}}}`，键序取升序（原版 HashMap 无序）"
+        );
+    }
+
+    /// `edgeIdList` 的两条类型错误串（`negatives.multiple_edges_string_list` 实测）。
+    ///
+    /// 非列表 ⇒ `edgeIdList不是列表类型`；含非数字 ⇒ `edgeIdList中包含非数字类型`。
+    #[test]
+    fn multiple_edges_rejects_bad_edge_id_list() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        for (params, want) in [
+            // 实测：negatives.multiple_edges_string_list
+            (
+                json!({"edgeIdList": "1,2", "attributes": []}),
+                "获取路段信息失败：edgeIdList不是列表类型",
+            ),
+            (
+                json!({"attributes": []}),
+                "获取路段信息失败：edgeIdList不是列表类型",
+            ),
+            (
+                json!({"edgeIdList": null, "attributes": []}),
+                "获取路段信息失败：edgeIdList不是列表类型",
+            ),
+            (
+                json!({"edgeIdList": 1, "attributes": []}),
+                "获取路段信息失败：edgeIdList不是列表类型",
+            ),
+            (
+                json!({"edgeIdList": [1, "2"], "attributes": []}),
+                "获取路段信息失败：edgeIdList中包含非数字类型",
+            ),
+            (
+                json!({"edgeIdList": [null], "attributes": []}),
+                "获取路段信息失败：edgeIdList中包含非数字类型",
+            ),
+            (
+                json!({"edgeIdList": [true], "attributes": []}),
+                "获取路段信息失败：edgeIdList中包含非数字类型",
+            ),
+            (
+                // 票面语义要点 5：越 i32 范围 ⇒ 按类型错误（不是 Java 的静默饱和）
+                json!({"edgeIdList": [3_000_000_000_i64], "attributes": []}),
+                "获取路段信息失败：edgeIdList中包含非数字类型",
+            ),
+        ] {
+            assert_eq!(
+                ask("getMultipleEdgesInfo", &params, &mut sim),
+                want,
+                "参数 {params}"
+            );
+        }
+    }
+
+    /// `edgeIdList` 接受 `1` 与 `1.0`（原版 `Number.intValue()`），`1.5` 向零截断成 `1`。
+    ///
+    /// 这是**原版语义的忠实复刻**（`((Number) edgeId).intValue()`），不是本实现的发挥；
+    /// 与 `int_param`（`edgeId` 单值）的「非整数即类型错误」**不同**——两条路径的
+    /// 原版写法本来就不同（单值走 `Integer.parseInt`，列表元素走 `Number.intValue()`）。
+    #[test]
+    fn multiple_edges_accepts_integral_and_truncates_fractional_numbers() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        assert_eq!(
+            ask(
+                "getMultipleEdgesInfo",
+                &json!({"edgeIdList": [1.0, 1.5], "attributes": ["laneNumber"]}),
+                &mut sim
+            ),
+            r#"{"1":{"laneNumber":2}}"#,
+            "`1.0` 与 `1.5` 都落到边 1（`intValue()` 向零截断）"
+        );
+    }
+
+    /// Falsify（票面 AC8 第 3 条）：`edgeIdList: []` ⇒ **`{}`**（空对象）。
+    ///
+    /// 依据是源码事实而不是猜测：`EdgeValueRetrieval.getMultipleEdgesInfo:254-270` 的循环
+    /// 对空列表不执行 ⇒ `result` 空、`fail` 空 ⇒ 返回空 `HashMap` ⇒ Gson 给 `{}`。
+    /// T-301 在线探针未单独跑这一条（`negatives` 里没有），故以源码语句顺序为唯一依据；
+    /// 该假设已在证据文件里显式登记。
+    #[test]
+    fn falsify_empty_edge_id_list_never_errors() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        for attrs in [json!([]), json!(["laneNumber"])] {
+            assert_eq!(
+                ask(
+                    "getMultipleEdgesInfo",
+                    &json!({"edgeIdList": [], "attributes": attrs}),
+                    &mut sim
+                ),
+                "{}",
+                "空 id 列表 ⇒ 空对象（不是 `路段[]不存在`、不是报错）"
+            );
+        }
+    }
+
+    /// 校验顺序：**`attributes` 错误先于「路段[x]不存在」**（`extra_probes.multiple_edges_both_missing`）。
+    ///
+    /// 实测：`{"edgeIdList": [1, 99]}`（缺 attributes）⇒ `attributes不是列表类型`，
+    /// **不是** `路段[99]不存在`。原因：原版在循环内先对存在的边 1 调
+    /// `getSingleEdgeInfo`，那一步先撞 `attributes` 校验。
+    #[test]
+    fn multiple_edges_attribute_error_wins_over_missing_id() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        assert_eq!(
+            ask(
+                "getMultipleEdgesInfo",
+                &json!({"edgeIdList": [1, 99]}),
+                &mut sim
+            ),
+            "获取路段信息失败：attributes不是列表类型"
+        );
+        assert_eq!(
+            ask(
+                "getMultipleEdgesInfo",
+                &json!({"edgeIdList": [1, 99], "attributes": ["bogus"]}),
+                &mut sim
+            ),
+            "获取路段信息失败：未知路段参数请求: bogus"
+        );
+        // 边界：**所有** id 都不存在 ⇒ 循环里从不调 `getSingleEdgeInfo` ⇒
+        // 走不到 attributes 校验，直接报 missing（源码语句顺序的必然结论）。
+        assert_eq!(
+            ask(
+                "getMultipleEdgesInfo",
+                &json!({"edgeIdList": [99]}),
+                &mut sim
+            ),
+            "获取路段信息失败：路段[99]不存在",
+            "全部 id 不存在时不会触到 attributes 校验"
+        );
+    }
+
+    // ============ AC7：路由认领（4 条全 `Some`） ============
+
+    /// AC7：4 条路段命令全部 `Some(..)`，且**不是** `server::dispatch` 的兜底串。
+    ///
+    /// 判别式用「不等于兜底串 `请求失败：未实现 {func}`」+「是合法 JSON 或 Java List 文本」，
+    /// 而不是断言具体内容：内容正确性由上面各条单测覆盖，这条只锁**路由**。
+    #[test]
+    fn dispatch_claims_exactly_the_four_road_commands() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        let cases = [
+            ("getEdgeIdList", json!({}), "[1]".to_string()),
+            (
+                "getSingleEdgeInfo",
+                json!({"edgeId": 1, "attributes": []}),
+                "{}".to_string(),
+            ),
+            (
+                "getMultipleEdgesInfo",
+                json!({"edgeIdList": [], "attributes": []}),
+                "{}".to_string(),
+            ),
+            ("getAllEdgesInfo", json!({"attributes": []}), r#"{"1":{}}"#.to_string()),
+        ];
+        for (func, params, want) in cases {
+            assert_eq!(ask(func, &params, &mut sim), want, "{func}");
+            assert_eq!(ROAD_COMMANDS.len(), 4, "认领集合必须恰好 4 条");
+        }
+        // 反向断言：**不**认领车道族与既有命令（那些归 lane_api / signal_api / vehicle_api）
         for func in [
             "getLaneIdList",
             "getSingleLaneInfo",
@@ -102,11 +1397,318 @@ mod tests {
             "setLaneSpeedLimit",
             "setLaneOpen",
             "setLaneVehicleTypeRestriction",
+            "getAllVehiclesInfo",
+            "getTrafficLightIdList",
+            "getSimulationTime",
+            "",
         ] {
-            assert_eq!(dispatch(func, &json!({}), &mut sim), None, "{func} 属于 lane_api");
-        }
-        for func in ["getAllVehiclesInfo", "getSimulationTime", "start", "不存在的命令", ""] {
             assert_eq!(dispatch(func, &json!({}), &mut sim), None, "{func} 不归本模块");
+        }
+    }
+
+    // ============ AC1 / AC8：all-9 属性全量与 Falsify ============
+
+    /// AC1 主断言：9 属性全量请求 ⇒ 键集合恰好 9 项，且**每项值都是预期形态**。
+    ///
+    /// 手算（不重算实现）：边 1 有 2 车道、两辆车 speed 20 / 30 ⇒
+    /// - `vehicleNumber` = 2、`haltingNumber` = 0（都 ≥ 0.1）
+    /// - `vehicleAverageSpeed` = (20+30)/2 = **25.0**
+    /// - `laneNumber` = 2、`name` = `""`（O3 实测）
+    /// - 4 个时间序列无数据 ⇒ `{}`（原版空 `HashMap`）
+    #[test]
+    fn single_edge_info_all_nine_attrs() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        put_car(&mut sim, "a", 1, 1, 10.0, 20.0);
+        put_car(&mut sim, "b", 1, 2, 90.0, 30.0);
+
+        let resp = ask(
+            "getSingleEdgeInfo",
+            &json!({"edgeId": 1, "attributes": all_attrs()}),
+            &mut sim,
+        );
+        let v: Value = serde_json::from_str(&resp).expect("合法 JSON");
+        let obj = v.as_object().expect("顶层是对象");
+        assert_eq!(obj.len(), 9, "9 属性全部出现：{resp}");
+        for key in all_attrs() {
+            assert!(obj.contains_key(key), "{key} 必须出现：{resp}");
+        }
+        assert_eq!(obj["name"], json!(""), "O3 实测空串");
+        assert_eq!(obj["haltingNumber"], json!(0));
+        assert_eq!(obj["vehicleNumber"], json!(2));
+        assert_eq!(obj["vehicleAverageSpeed"], json!(25.0), "(20+30)/2");
+        assert_eq!(obj["laneNumber"], json!(2), "车道表大小");
+    }
+
+    /// AC8 Falsify ①：`attributes: null` ⇒ attributes 错误串，**不 panic**。
+    ///
+    /// 已并入 `single_edge_info_attribute_errors_verbatim`，此处保留独立用例是为了让
+    /// 「票面 AC8 的 3 条手写失败输入」在测试名上可逐条核对（AC8 是本票的验收条）。
+    #[test]
+    fn falsify_attributes_null_and_null_element() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": null}),
+                &mut sim
+            ),
+            "获取路段信息失败：attributes不是列表类型",
+            "null 不是 List"
+        );
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": [null]}),
+                &mut sim
+            ),
+            "获取路段信息失败：attributes中包含非字符串类型",
+            "null 元素不是 String"
+        );
+    }
+
+    /// AC8 Falsify ②：`edgeId` 负数 / 极大值 / 极小值 ⇒ 错误串，**不 panic、不越界**。
+    ///
+    /// 负数与极小值走「路段不存在」分支（`HashMap::get` 对任意键都安全）；
+    /// 极大值超 `i32` 走参数层错误串。
+    #[test]
+    fn falsify_bad_edge_id_is_an_error_string() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        for (edge, want) in [
+            (-1_i64, "获取路段信息失败：路段-1不存在"),
+            (0, "获取路段信息失败：路段0不存在"),
+            (i32::MIN as i64, "获取路段信息失败：路段-2147483648不存在"),
+            (i32::MAX as i64, "获取路段信息失败：路段2147483647不存在"),
+        ] {
+            assert_eq!(
+                ask(
+                    "getSingleEdgeInfo",
+                    &json!({"edgeId": edge, "attributes": []}),
+                    &mut sim
+                ),
+                want,
+                "edgeId = {edge}"
+            );
+        }
+        // 超 i32 范围 ⇒ 参数层（不是「路段x不存在」）
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": i64::MAX, "attributes": []}),
+                &mut sim
+            ),
+            "请求失败：edgeId不是数字类型"
+        );
+    }
+
+    /// AC8 Falsify ③：极长属性名 / 空字符串属性名 ⇒ 未知参数错误串（不 panic）。
+    ///
+    /// 空串不是白名单成员 ⇒ `未知路段参数请求: `（**冒号+空格后为空**）。
+    /// 这是原版的真实形态（`"..." + attribute`，`attribute` 为空串时尾部只有那个空格）。
+    #[test]
+    fn falsify_weird_attribute_names_still_report_unknown() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": [""]}),
+                &mut sim
+            ),
+            "获取路段信息失败：未知路段参数请求: ",
+            "空串属性名 ⇒ 尾部只有一个空格"
+        );
+        let long = "x".repeat(10_000);
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": [long.clone()]}),
+                &mut sim
+            ),
+            format!("获取路段信息失败：未知路段参数请求: {long}"),
+            "超长属性名不 panic、原样回显"
+        );
+    }
+
+    // ============ getAlLEdgesInfo ============
+
+    /// `getAllEdgesInfo`：`{edgeId: {attrs}}`，键 = 路网全部路段（升序）。
+    ///
+    /// 手算：三条边 1/2/3，车道数 2/2/1 ⇒ `laneNumber` 依次 2/2/1。
+    #[test]
+    fn all_edges_info_returns_every_edge() {
+        let mut sim = sim_with(net_with(vec![road(3, 1), road(1, 2), road(2, 2)]));
+        assert_eq!(
+            ask(
+                "getAllEdgesInfo",
+                &json!({"attributes": ["laneNumber"]}),
+                &mut sim
+            ),
+            r#"{"1":{"laneNumber":2},"2":{"laneNumber":2},"3":{"laneNumber":1}}"#
+        );
+    }
+
+    /// `getAllEdgesInfo` 的 attributes 校验：**缺失即报错**
+    /// （`extra_probes.all_edges_missing_attributes` 实测 `attributes不是列表类型`）。
+    ///
+    /// 与 `getAllVehiclesInfo` 的「缺失 = 全量」**相反**（票面语义要点 1）。
+    #[test]
+    fn all_edges_info_requires_attribute_list() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        for (params, want) in [
+            (json!({}), "获取路段信息失败：attributes不是列表类型"),
+            (
+                json!({"attributes": null}),
+                "获取路段信息失败：attributes不是列表类型",
+            ),
+            (
+                json!({"attributes": [1]}),
+                "获取路段信息失败：attributes中包含非字符串类型",
+            ),
+            (
+                json!({"attributes": ["bogus"]}),
+                "获取路段信息失败：未知路段参数请求: bogus",
+            ),
+        ] {
+            assert_eq!(ask("getAllEdgesInfo", &params, &mut sim), want, "参数 {params}");
+        }
+    }
+
+    /// 空路网 ⇒ `{}`（无键可装配；**不是**报错）。
+    ///
+    /// 注意：空路网 + 坏 attributes 也回 `{}` —— 源码 `EdgeValueRetrieval.java:272-279`
+    /// 的校验在循环内，循环不执行就碰不到。这是**源码事实**，已在证据文件登记。
+    #[test]
+    fn all_edges_info_empty_network_is_empty_object() {
+        let mut sim = sim_with(Network::default());
+        assert_eq!(
+            ask("getAllEdgesInfo", &json!({"attributes": ["name"]}), &mut sim),
+            "{}"
+        );
+        assert_eq!(
+            ask("getAllEdgesInfo", &json!({}), &mut sim),
+            "{}",
+            "空路网时循环体不执行 ⇒ 触不到 attributes 校验（源码语句顺序）"
+        );
+    }
+
+    // ============ AC2 交叉：read 命令不写状态 ============
+
+    /// 4 条命令全部**只读**：调用前后 `Simulator` 的时间序列表、车表、`time` 均不变。
+    ///
+    /// 这是「默认路径零影响」在协议层的直接判据（G1 逐字节的最强前置）。
+    #[test]
+    fn read_commands_do_not_mutate_state() {
+        let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        put_car(&mut sim, "a", 1, 1, 10.0, 20.0);
+        {
+            let stats = sim.edge_time_stats.entry(1).or_default();
+            stats.entrance_count.insert(0, 3);
+        }
+        let before_vehicles = sim.vehicles.len();
+        let before_time = sim.time;
+        let before_entrance = sim.time_entrance_vehicle_count(1).clone();
+        for (func, params) in [
+            ("getEdgeIdList", json!({})),
+            (
+                "getSingleEdgeInfo",
+                json!({"edgeId": 1, "attributes": all_attrs()}),
+            ),
+            (
+                "getMultipleEdgesInfo",
+                json!({"edgeIdList": [1], "attributes": all_attrs()}),
+            ),
+            (
+                "getAllEdgesInfo",
+                json!({"attributes": all_attrs()}),
+            ),
+        ] {
+            let _ = ask(func, &params, &mut sim);
+        }
+        assert_eq!(sim.vehicles.len(), before_vehicles, "车表不得变化");
+        assert_eq!(sim.time, before_time, "时钟不得推进");
+        assert_eq!(
+            sim.time_entrance_vehicle_count(1).clone(),
+            before_entrance,
+            "时间序列表不得变化"
+        );
+    }
+
+
+    /// **锁死两条饱和点不同的舍入路径**（`spec.md` §5.4）。
+    ///
+    /// 期望值来源是 **O4 原版实测**（`open_items.O4.results` 第 3 条：
+    /// 输入 `1e9` ⇒ 回读 `{"speedLimit":214748.36}`）：
+    /// `1e9_f32 * 1e4 = 9999999827968.0`（f32 乘积）⇒ `Math.round(float)` 饱和到
+    /// `i32::MAX = 2147483647` ⇒ `/1e4 = 214748.359375` ⇒ `Float.toString` = `214748.36`。
+    ///
+    /// **反例守卫**：若误用 `vehicle_api::round4`（long 饱和），`1e9` 会原样返回 ⇒ 红。
+    #[test]
+    fn round4_f32_saturates_at_int_max_not_long_max() {
+        assert_eq!(round4_f32(1e9), 214_748.359_375, "int 饱和点（O4 实测）");
+        assert_eq!(round4_f32(-1e9), -214_748.359_375, "负侧同样 int 饱和");
+        assert_eq!(
+            f32_text(round4_f32(1e9)),
+            "214748.36",
+            "原版输出串（O4 实测 214748.36）"
+        );
+        // 判别式：int 饱和必然**改变**量级（1e9 → 2.1e5）；long 饱和会原样返回 1e9。
+        // 这条断言把「饱和」与「4 位舍入恰好等于原值」区分开，防止误用 long 饱和实现。
+        assert!(
+            round4_f32(1e9) < ONE_GIGA_F32,
+            "int 饱和必须把 1e9 压到 2.1e5 量级，实得 {}",
+            round4_f32(1e9)
+        );
+    }
+
+    /// `round4_f32` 复刻 Java `Math.round` 的**半值向 +∞**（不是 Rust `f32::round` 的远离零）。
+    ///
+    /// 期望值**独立来源**：numpy 按 IEEE-754 单精度逐位算出的 `Utils.java:12` 结果
+    /// （`(float)Math.round(x * 1e4f) / 1e4f`，`Math.round(float)` 返回 `int`）。
+    /// 手算示例（`0.00045_f32 * 1e4f` 恰为 `4.5`）：
+    /// - `0.00045` ⇒ `4.5` ⇒ `floor(5.0)` ⇒ `5` ⇒ **`0.0005`**（半值向 +∞）
+    /// - `-0.00045` ⇒ `-4.5` ⇒ `floor(-4.0)` ⇒ `-4` ⇒ **`-0.0004`**（向 +∞，即向零靠）
+    /// - `0.00025` ⇒ `2.5` ⇒ `3` ⇒ `0.0003`
+    ///
+    /// ⚠️ 不要用 `0.00035` 当半值样例：`0.00035_f32` 的实际值是 `0.0003499999875`，
+    /// 乘 `1e4f` 得 `3.4999998`（不是 `3.5`）⇒ 舍入到 `0.0003`。这是 f32 表示误差，
+    /// 不是「远离零」语义（本文件曾把这条写成 `0.0004`，被真实算术推翻）。
+    #[test]
+    fn round4_f32_matches_java_math_round_semantics() {
+        for (raw, want) in [
+            (0.0_f32, 0.0_f32),
+            (5.0, 5.0),
+            (28.57, 28.57),
+            (1.234_567_9, 1.2346),
+            (-1.234_567_9, -1.2346),
+            // 半值向 +∞（正负两侧）
+            (0.00045, 0.0005),
+            (-0.00045, -0.0004),
+            (0.00025, 0.0003),
+            (0.00125, 0.0013),
+            // f32 表示误差导致 scaled 略小于 .5 的情形（**不进位**）
+            (0.00035, 0.0003),
+            (-0.00035, -0.0003),
+            (f32::NAN, 0.0),
+            (f32::INFINITY, 214_748.359_38),
+            (f32::NEG_INFINITY, -214_748.359_38),
+        ] {
+            assert_eq!(round4_f32(raw), want, "round4_f32({raw})");
+        }
+    }
+
+    /// `f32_text` 的 Java `Float.toString()` 形态：整数值必须带 `.0`。
+    ///
+    /// 期望值取自实测语料：`vehicleAverageSpeed:-1.0`、时间键 `"9.0"` / `"11.2"`。
+    #[test]
+    fn f32_text_keeps_java_float_to_string_shape() {
+        for (raw, want) in [
+            (-1.0_f32, "-1.0"),
+            (9.0, "9.0"),
+            (0.0, "0.0"),
+            (11.2, "11.2"),
+            (20.3, "20.3"),
+            (214_748.359_375, "214748.36"),
+        ] {
+            assert_eq!(f32_text(raw), want, "f32_text({raw})");
         }
     }
 }
