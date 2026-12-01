@@ -3,7 +3,8 @@
 
 用途
 ----
-把「23 条车辆命令在真实 socket 上可用、且返回形态符合客户端契约」变成一条可 CI 化的命令：
+把「车辆 / 信号 / 路段车道三族命令在真实 socket 上可用、且返回形态符合客户端契约」
+变成一条可 CI 化的命令（**112 条断言** = 车辆类 35 + signal 节 32 + road 节 45）：
 
 1. 自起 `target/release/liikesim-rs.exe serve --net <路网> --port <端口>`（独立端口，不碰 7000/7021）；
 2. 就绪探测（连上 + 一次 `getSimulationTime`）；
@@ -15,7 +16,13 @@
    List 文本、`getMultipleTrafficLightsInfo` 的**部分成功**语义（`[1, 99]` ⇒ 只回 `1`、不报错）；
    随后发 **17 条信号族负例**（前缀 + 冒号逐字，含原版自身的冒号不对称）与一条 **D3 续活**断言
    （负例全表后 `getSimulationTime` 仍回可解析 Float 文本 ⇒ 没有任何一条失败命令弄断会话）；
-6. 按 PID 树杀进程（`taskkill /F /T /PID`），再用 `netstat -ano | findstr <端口>` 复核端口已释放。
+6. **road 节（T-307）**：再发 **10 条路段/车道命令** —— 4 条路段读 + 3 条车道读 + 3 条车道写。
+   写入是「写 → 回读 → 复原 → 回读」4 步、每步一条断言（只对成功串不算验证）；
+   随后发 **21 条负例/契约项**（每条命令 ≥1 条，错误串逐字；含 3 条「缺必填键 ⇒ 回错误串、
+   不断连接」的本实现 D3 契约）与一条 road 侧的 D3 续活断言。静态量（`name` / `laneNumber` /
+   `laneLength` / `isOpen` / `speedLimit` / `vehicleTypeRestriction` 与全部错误串）**逐字**
+   取自 `tools/golden/m3_roads.json`（原版 jar 实测），车流派生的动态量不进本节断言；
+7. 按 PID 树杀进程（`taskkill /F /T /PID`），再用 `netstat -ano | findstr <端口>` 复核端口已释放。
 
 期望值都有独立来源（`CONSENSUS.md` §1 的串原文、路网 XML 的车道宽 `3.5`、Java `List.toString()`
 形态），不是「拿实现重算一遍」——所以它能抓到契约漂移；成功串一律**相等**比较，不用「包含」代替。
@@ -60,6 +67,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 __all__ = ["Check", "Fixture", "ProtoSocket", "Smoke", "main"]
+
 # 22 个车辆属性名（`CONSENSUS.md` §1.4 原文，与 `src/vehicle_api.rs::VEHICLE_ATTRS` 同源）。
 ALL_ATTRS: list[str] = [
     "speed", "lastSpeed", "acceleration", "isTransfer", "edgeId", "laneId", "position",
@@ -214,6 +222,58 @@ def _parse_java_int_list(text: str) -> list[int] | None:
             return None
         out.append(int(item))
     return out
+
+
+def _json_type_strict_equal(expected: Any, actual: Any, path: str = "$") -> str:
+    """逐层比两棵 JSON 树：**类型严格**（`1` / `1.0` / `true` 互不相等），键序无关。
+
+    返回空串 = 相等；否则返回第一条差异的人类可读描述。
+
+    为什么需要它：`{"isOpen":1}` 与 `{"isOpen":true}` 在 `json.loads` 之后分别是
+    `int` 与 `bool`，`==` 会把它们判成相等（`True == 1`）——那是 Python 的相等语义，
+    不是 JSON 的。契约漂移恰好就长这样（AC6 的灵敏度自检就打在这一点上），
+    所以类型必须单独比一次。
+
+    >>> _json_type_strict_equal({"a": 1}, {"a": 1})
+    ''
+    >>> _json_type_strict_equal({"a": 1}, {"a": True})
+    '$.a: 类型 int → bool（1 vs True）'
+    >>> _json_type_strict_equal({"a": 1}, {"a": 1.0})[:18]
+    '$.a: 类型 int → floa'
+    """
+    if isinstance(expected, bool) != isinstance(actual, bool):
+        return (f"{path}: 类型 {type(expected).__name__} → {type(actual).__name__}"
+                f"（{expected!r} vs {actual!r}）")
+    if isinstance(expected, dict):
+        if not isinstance(actual, dict):
+            return f"{path}: 类型 dict → {type(actual).__name__}"
+        missing = sorted(set(expected) - set(actual))
+        extra = sorted(set(actual) - set(expected))
+        if missing:
+            return f"{path}: 缺键 {missing}"
+        if extra:
+            return f"{path}: 多键 {extra}"
+        for key in sorted(expected):
+            why = _json_type_strict_equal(expected[key], actual[key], f"{path}.{key}")
+            if why:
+                return why
+        return ""
+    if isinstance(expected, list):
+        if not isinstance(actual, list):
+            return f"{path}: 类型 list → {type(actual).__name__}"
+        if len(expected) != len(actual):
+            return f"{path}: 长度 {len(expected)} → {len(actual)}"
+        for index, (exp_item, act_item) in enumerate(zip(expected, actual)):
+            why = _json_type_strict_equal(exp_item, act_item, f"{path}[{index}]")
+            if why:
+                return why
+        return ""
+    if type(expected) is not type(actual):
+        return (f"{path}: 类型 {type(expected).__name__} → {type(actual).__name__}"
+                f"（{expected!r} vs {actual!r}）")
+    if expected != actual:
+        return f"{path}: 值 {expected!r} → {actual!r}"
+    return ""
 
 
 def _at(value: Any, path: str) -> tuple[bool, Any]:
@@ -1126,6 +1186,302 @@ class Smoke:
         ok = isinstance(parsed, dict) and len(parsed) > 0
         self._assert("S14", "getAllVehiclesInfo(隔离性)", expected, resp, ok)
 
+    # ============================================================ road 节（T-307）
+    def run_roads(self) -> None:
+        """road 节：M3 路段/车道族 **10 条命令**（4 路段读 + 3 车道读 + 3 车道写）。
+
+        顺序是契约的一部分，与 signal 节同构：
+
+        1. **前置锚点**：先把车道 3/1 钉回路网构型（限速 30 / 开 / 无禁行），
+           否则写节的前后值取决于前一个跑过什么；
+        2. **4 条路段读 + 3 条车道读**：响应形态按 spec §5.1 四类分别断言；
+        3. **3 条车道写**：每条都是「写 → 回读 → 复原 → 回读」4 步，每步一条断言
+           —— 只对成功串不算验证（串相同但状态没变同样是 bug）；
+        4. **16 条负例**：每条命令 ≥1 条，错误串**逐字**相等（含全角冒号、
+           `路段[99]不存在` 的 Java `ArrayList.toString()` 形态）；
+        5. **D3 续活**：负例全表之后 `getSimulationTime` 仍可解析（本实现契约：
+           缺必填键回错误串、不断连接 —— 原版在同类输入上直接关 socket）。
+
+        **期望值来源**（全部独立于本实现）：静态量（`name` / `laneNumber` / `laneLength` /
+        `isOpen` / `speedLimit` / `vehicleTypeRestriction` 与全部错误串）逐字取自
+        `tools/golden/m3_roads.json`（T-301 用**原版 jar** 实测采的逐字响应）。
+        车流派生的动态量（`vehicleNumber` / `vehicleAverageSpeed` / 时间序列）**不进**
+        本节断言 —— 那是 `tools/m3_parity_diff.py` 的 `参考` 桶职责，此处不重复。
+
+        **逐字口径的实现细节**：文本型响应（id 列表 / 成功串 / 错误串）走 [`Smoke._exact`]，
+        两端**逐字相等**；JSON 型响应里「一个属性」的那几种也走 `_exact`（响应只有一个键，
+        键序无歧义）；只有 `getMultipleEdgesInfo` / `getAllEdgesInfo` / `getAllLanesInfo`
+        这种**多对象**响应走 [`Smoke._json_exact`]——它要求解析后**严格相等**
+        （键集合 + 值 + 类型，`1` 与 `1.0`、`1` 与 `true` 都判不等），只放宽「对象键序」这一项，
+        因为键序是原版 `HashMap` / serde `BTreeMap` 的实现细节，spec §5.1 未把它纳入契约
+        （冻死键序会让一个无害改动变红，那才是坏测试）。
+        """
+        self.note("--- road 节：10 条路段/车道命令（T-307）---")
+        self._road_baseline()
+        self._road_reads()
+        self._lane_reads()
+        self._lane_writes()
+        self.run_road_negatives()
+        self._road_connection_alive()
+
+    def _road_baseline(self) -> None:
+        """把车道 3/1 钉回路网构型（写节的「复原」值有确定期望）。
+
+        3/1 是 `m3_roads.json` 三条写入命令统一锚定的车道；三属性默认值取自该语料
+        （`laneLength=112.34` 所在路段、`speedLimit=30.0`、`isOpen=1`、禁行表 `[]`）。
+        """
+        self.fixture("F9", "setLaneSpeedLimit",
+                     {"edgeId": 3, "laneId": 1, "speedLimit": 30.0}, "设置车道限速成功")
+        self.fixture("F10", "setLaneOpen",
+                     {"edgeId": 3, "laneId": 1, "isOpen": 1}, "设置车道开闭状态成功")
+        self.fixture("F11", "setLaneVehicleTypeRestriction",
+                     {"edgeId": 3, "laneId": 1, "vehicleTypeRestriction": []},
+                     "设置车道限行类型成功")
+
+    def _road_reads(self) -> None:
+        """4 条路段读命令（`m3_roads.json` 的 `commands` 段逐字取值）。
+
+        | 命令 | 断言 |
+        |---|---|
+        | `getEdgeIdList` | Java List 文本逐字 `[1, 2, 3, 4, 5]` |
+        | `getSingleEdgeInfo` | 单层 JSON，逐属性单发 ⇒ 每个响应只有一个键，逐字可比 |
+        | `getMultipleEdgesInfo` | 多对象 JSON，严格相等（键序以外全等） |
+        | `getAllEdgesInfo` | 同上，5 个路段全覆盖 |
+
+        单属性单发（而不是一次请求 9 个属性）是刻意的：9 属性响应里的 4 个时间序列
+        是**车流函数**（每桶一项、值随轨迹变），逐字比必然红 —— 那是动态量，不是契约漂移。
+        """
+        self._exact("R1", "getEdgeIdList", {}, "[1, 2, 3, 4, 5]")
+
+        # 单层：`{attr: value}` 每次只有一个键 ⇒ 可以逐字比
+        self._exact("R2", "getSingleEdgeInfo", {"edgeId": 1, "attributes": ["name"]},
+                    '{"name":""}')
+        self._exact("R3", "getSingleEdgeInfo", {"edgeId": 1, "attributes": ["laneNumber"]},
+                    '{"laneNumber":2}')
+
+        # 多对象：严格相等（键序无关）
+        self._json_exact("R4", "getMultipleEdgesInfo",
+                         {"edgeIdList": [1, 2], "attributes": ["laneNumber"]},
+                         {"1": {"laneNumber": 2}, "2": {"laneNumber": 3}},
+                         '{"1":{"laneNumber":2},"2":{"laneNumber":3}}')
+        self._json_exact("R5", "getAllEdgesInfo", {"attributes": ["laneNumber"]},
+                         {"1": {"laneNumber": 2}, "2": {"laneNumber": 3},
+                          "3": {"laneNumber": 3}, "4": {"laneNumber": 2},
+                          "5": {"laneNumber": 1}},
+                         '{"1":{"laneNumber":2},"2":{"laneNumber":3},"3":{"laneNumber":3},'
+                         '"4":{"laneNumber":2},"5":{"laneNumber":1}}')
+        self._json_exact("R6", "getAllEdgesInfo", {"attributes": ["name"]},
+                         {e: {"name": ""} for e in ("1", "2", "3", "4", "5")},
+                         "5 个路段全部 \"\"（XML `<route name=\"\">`）")
+
+    def _lane_reads(self) -> None:
+        """3 条车道读命令（`m3_roads.json` 的 `commands` 段逐字取值）。
+
+        `getAllLanesInfo` 的 `laneLength` 是本节唯一逐**值**断言全表的地方（11 条车道）：
+        它来自 `roundDouble(几何折线长, 4)`，与车流无关，逐字可比（AC4 的冒烟侧镜像）。
+        """
+        self._exact("R7", "getLaneIdList", {"edgeId": 1}, "[1, 2]")
+
+        # 单层车道 JSON：逐属性单发
+        self._exact("R8", "getSingleLaneInfo",
+                    {"edgeId": 1, "laneId": 1, "attributes": ["laneLength"]},
+                    '{"laneLength":209.2325}')
+        self._exact("R9", "getSingleLaneInfo",
+                    {"edgeId": 1, "laneId": 1, "attributes": ["isOpen"]}, '{"isOpen":1}')
+        self._exact("R10", "getSingleLaneInfo",
+                    {"edgeId": 1, "laneId": 1, "attributes": ["speedLimit"]},
+                    '{"speedLimit":30.0}')
+        self._exact("R11", "getSingleLaneInfo",
+                    {"edgeId": 1, "laneId": 1, "attributes": ["vehicleTypeRestriction"]},
+                    '{"vehicleTypeRestriction":[]}')
+
+        # 全表 `laneLength`（11 条车道，取自 `m3_roads.json` 的 getAllLanesInfo 原始串）
+        self._json_exact("R12", "getAllLanesInfo", {"attributes": ["laneLength"]},
+                         {"1": {"1": {"laneLength": 209.2325}, "2": {"laneLength": 209.2325}},
+                          "2": {"1": {"laneLength": 112.54}, "2": {"laneLength": 112.54},
+                                "3": {"laneLength": 112.54}},
+                          "3": {"1": {"laneLength": 112.34}, "2": {"laneLength": 112.34},
+                                "3": {"laneLength": 112.34}},
+                          "4": {"1": {"laneLength": 300.0}, "2": {"laneLength": 300.0}},
+                          "5": {"1": {"laneLength": 150.0036}}},
+                         "11 条车道 laneLength 全表（几何折线长，roundDouble 4 位）")
+
+    def _lane_writes(self) -> None:
+        """3 条车道写入：每条「写 → 回读 → 复原 → 回读」4 步，每步一条断言。
+
+        锚定车道 3/1（与 `m3_roads.json` 的三条写入请求同一目标）。「回读」用
+        `getSingleLaneInfo` 单属性请求 —— 响应只有一个键，回读值可**逐字**比对，
+        而不是靠「包含」判断有没有变（AC5 的冒烟侧镜像）。
+        """
+        lane = {"edgeId": 3, "laneId": 1}
+
+        # ---- setLaneSpeedLimit ----
+        self._exact("W1", "setLaneSpeedLimit", {**lane, "speedLimit": 22.5}, "设置车道限速成功")
+        self._exact("W2", "getSingleLaneInfo", {**lane, "attributes": ["speedLimit"]},
+                    '{"speedLimit":22.5}')
+        self._exact("W3", "setLaneSpeedLimit", {**lane, "speedLimit": 30.0}, "设置车道限速成功")
+        self._exact("W4", "getSingleLaneInfo", {**lane, "attributes": ["speedLimit"]},
+                    '{"speedLimit":30.0}')
+
+        # ---- setLaneOpen：Integer 1/0（不是 bool —— 见 AC6 的灵敏度判据） ----
+        self._exact("W5", "setLaneOpen", {**lane, "isOpen": 0}, "设置车道开闭状态成功")
+        self._exact("W6", "getSingleLaneInfo", {**lane, "attributes": ["isOpen"]},
+                    '{"isOpen":0}')
+        self._exact("W7", "setLaneOpen", {**lane, "isOpen": 1}, "设置车道开闭状态成功")
+        self._exact("W8", "getSingleLaneInfo", {**lane, "attributes": ["isOpen"]},
+                    '{"isOpen":1}')
+
+        # ---- setLaneVehicleTypeRestriction：元素被提升为 Double（O1 实测） ----
+        self._exact("W9", "setLaneVehicleTypeRestriction",
+                    {**lane, "vehicleTypeRestriction": [1, 2]}, "设置车道限行类型成功")
+        self._exact("W10", "getSingleLaneInfo",
+                    {**lane, "attributes": ["vehicleTypeRestriction"]},
+                    '{"vehicleTypeRestriction":[1.0,2.0]}')
+        self._exact("W11", "setLaneVehicleTypeRestriction",
+                    {**lane, "vehicleTypeRestriction": []}, "设置车道限行类型成功")
+        self._exact("W12", "getSingleLaneInfo",
+                    {**lane, "attributes": ["vehicleTypeRestriction"]},
+                    '{"vehicleTypeRestriction":[]}')
+
+    def run_road_negatives(self) -> None:
+        """16 条路段/车道族负例：错误串**逐字**相等（含全角冒号与 Java 列表形态）。
+
+        期望串逐字来自 `tools/golden/m3_roads.json` 的 `negatives` + `extra_probes`
+        （原版实测）。三条原版会**关连接**的负例（缺必填键）不在本表：它们没有可抄的串，
+        由 [`Smoke._road_missing_key_paths`] 单独按本实现的 D3 契约断言。
+        """
+        self.note("--- road 负例：16 条（错误串逐字）---")
+
+        # getSingleEdgeInfo（3 条）
+        self._exact("err_edge_no_attrs", "getSingleEdgeInfo", {"edgeId": 1},
+                    "获取路段信息失败：attributes不是列表类型")
+        self._exact("err_edge_99", "getSingleEdgeInfo", {"edgeId": 99, "attributes": []},
+                    "获取路段信息失败：路段99不存在")
+        self._exact("err_edge_unknown_attr", "getSingleEdgeInfo",
+                    {"edgeId": 1, "attributes": ["bogus"]},
+                    "获取路段信息失败：未知路段参数请求: bogus")
+
+        # getMultipleEdgesInfo（3 条）
+        self._exact("err_multi_99", "getMultipleEdgesInfo",
+                    {"edgeIdList": [1, 99], "attributes": []},
+                    "获取路段信息失败：路段[99]不存在")
+        self._exact("err_multi_not_list", "getMultipleEdgesInfo",
+                    {"edgeIdList": "1,2", "attributes": []},
+                    "获取路段信息失败：edgeIdList不是列表类型")
+        self._exact("err_multi_both_missing", "getMultipleEdgesInfo", {"edgeIdList": [1, 99]},
+                    "获取路段信息失败：attributes不是列表类型")
+
+        # getAllEdgesInfo（1 条；`attributes` 缺失即报错，spec §5.2）
+        self._exact("err_all_edges_no_attrs", "getAllEdgesInfo", {},
+                    "获取路段信息失败：attributes不是列表类型")
+
+        # getLaneIdList（1 条；**前缀是「获取车道列表」**，与 getSingleLaneInfo 的「获取车道信息」不同）
+        self._exact("err_lane_id_list_99", "getLaneIdList", {"edgeId": 99},
+                    "获取车道列表失败：路段99不存在")
+
+        # getSingleLaneInfo（3 条）
+        self._exact("err_lane_99", "getSingleLaneInfo",
+                    {"edgeId": 1, "laneId": 99, "attributes": []},
+                    "获取车道信息失败：车道99不存在")
+        self._exact("err_lane_no_attrs", "getSingleLaneInfo", {"edgeId": 1, "laneId": 1},
+                    "获取车道信息失败：attributes不是列表类型")
+        self._exact("err_lane_attr_non_string", "getSingleLaneInfo",
+                    {"edgeId": 1, "laneId": 1, "attributes": [123]},
+                    "获取车道信息失败：attributes中包含非字符串类型")
+
+        # getAllLanesInfo（1 条）
+        self._exact("err_all_lanes_no_attrs", "getAllLanesInfo", {},
+                    "获取车道信息失败：attributes不是列表类型")
+
+        # 3 条写入的失败前缀（各 1 条）
+        self._exact("err_set_speed_99", "setLaneSpeedLimit",
+                    {"edgeId": 99, "laneId": 1, "speedLimit": 22.5},
+                    "设置车道限速失败：路段99不存在")
+        self._exact("err_set_open_lane_99", "setLaneOpen",
+                    {"edgeId": 3, "laneId": 99, "isOpen": 0},
+                    "设置车道开闭状态失败：车道99不存在")
+        self._exact("err_set_restriction_not_list", "setLaneVehicleTypeRestriction",
+                    {"edgeId": 3, "laneId": 1, "vehicleTypeRestriction": "1,2"},
+                    "设置车道限行类型失败：vehicleTypeRestriction不是列表类型")
+        # 第 16 条：三条写入里只有限速那条能打到 `路段` 这一层（另两条先校验车道），
+        # 故补一条「开闭写入的 路段不存在」把该前缀也钉住（前缀与成功串不对称是原版特征）。
+        self._exact("err_set_open_edge_99", "setLaneOpen",
+                    {"edgeId": 99, "laneId": 1, "isOpen": 0},
+                    "设置车道开闭状态失败：路段99不存在")
+
+        # `getEdgeIdList` **没有错误路径**（源码 `EdgeValueRetrieval.getEdgeIdList` 不读参数，
+        # 直接回全网段 id；T-301 也从未采到它的负例）。此处用一条**正向**断言把这件事钉住：
+        # 传任意参数仍回全集且形态不变 —— 于是「它没有负例」是被验证的契约，而不是覆盖缺口。
+        self._exact("err_edge_id_list_ignores_params", "getEdgeIdList", {"bogus": "x"},
+                    "[1, 2, 3, 4, 5]")
+
+        self._road_missing_key_paths()
+
+    def _road_missing_key_paths(self) -> None:
+        """3 条「缺必填键」输入：本实现回错误串且**不断连接**（M2 裁决 D3 的 M3 延伸）。
+
+        原版在同样输入上 NPE 并关闭 socket（T-301 实测 3 条负例 `socket_closed=true`、
+        `raw=null`）⇒ **无黄金串可抄**，故这里断的是**本实现自己的契约**（不是原版事实）：
+
+        - 路段族缺 `edgeId` ⇒ `请求失败：edgeId不是数字类型`（`src/road_api.rs` 的解析层）；
+        - 车道族缺 `edgeId` ⇒ `获取车道信息失败：edgeId不是数字类型`（沿用该族前缀）；
+        - 写入族缺 `edgeId` ⇒ `设置车道限行类型失败：edgeId不是数字类型`。
+
+        三条串都带 `<族前缀>：` + `edgeId不是数字类型`，句式与 `src/signal_api.rs` 的
+        `请求失败：<键名>不是数字类型` 一致 —— 这是**代码事实**，不是猜测。
+        """
+        self.note("--- road 缺必填键 3 条（原版关连接 ⇒ 断本实现 D3 契约，不断黄金）---")
+        self._exact("err_missing_edge_single", "getSingleEdgeInfo", {"attributes": ["bogus"]},
+                    "请求失败：edgeId不是数字类型")
+        self._exact("err_missing_edge_lane", "getSingleLaneInfo", {"attributes": [123]},
+                    "获取车道信息失败：edgeId不是数字类型")
+        self._exact("err_missing_edge_restriction", "setLaneVehicleTypeRestriction",
+                    {"vehicleTypeRestriction": "1,2"},
+                    "设置车道限行类型失败：edgeId不是数字类型")
+
+    def _road_connection_alive(self) -> None:
+        """D3 续活：19 条负例之后 `getSimulationTime` 仍返回可解析 Float 文本。
+
+        与 signal 节的 `err_conn_alive` 同构、但**不重复其覆盖面**：那一条在 signal 负例
+        之后跑，这一条在 road 负例之后跑 —— 两条分别证明「各自那一族的失败命令没弄断会话」。
+        本实现契约是永不主动关连接；若任何一条 road 负例把会话弄断，`_send` 会抛
+        `ConnectionError`（归退出码 2），而本断言在「回的不是 Float 文本」时红。
+        """
+        resp = self._send("getSimulationTime")
+        expected = "可解析 Float 文本（≥0）：road 19 条负例之后会话仍活（D3）"
+        ok, why = False, ""
+        try:
+            value = float(resp)
+        except ValueError:
+            why = f"不是 Float 文本：{resp!r}"
+        else:
+            if value < 0.0:
+                why = f"时间为负：{value}"
+            else:
+                ok = True
+        self._assert("err_road_conn_alive", "getSimulationTime",
+                     expected if ok else f"{expected}；原因={why}", resp, ok)
+
+    def _json_exact(self, seq: str, func: str, params: dict[str, Any],
+                    expected: Any, expected_text: str) -> str:
+        """多对象 JSON 响应：解析后与 `expected` **严格相等**（键集合 + 值 + 类型）。
+
+        与 [`Smoke._exact`] 的唯一差别是放宽「对象键序」：键序由原版 `HashMap` / serde
+        `BTreeMap` 决定，spec §5.1 未把它纳入契约。类型仍然严格 ——
+        `1` / `1.0` / `true` 三者互不相等（`_json_type_strict_equal` 逐层比类型），
+        所以「`isOpen` 变成 bool」这类漂移照样判红，不会因为放宽键序而漏掉。
+        """
+        resp = self._send(func, params)
+        parsed = _json_or_none(resp)
+        if parsed is None:
+            why = f"响应不是 JSON：{_clip(resp)}"
+            ok = False
+        else:
+            why = _json_type_strict_equal(expected, parsed)
+            ok = not why
+        self._assert(seq, func, expected_text if ok else f"{expected_text}；原因={why}", resp, ok)
+        return resp
+
     # ---------------------------------------------------------------- 小工具
     def _int_attr(self, vid: str, key: str) -> int:
         """读一个整数属性（用作期望串的组成部分，例如 `车辆所在路段{edge}中不存在车道…`）。"""
@@ -1167,7 +1523,8 @@ class Smoke:
         total, passed = len(self.checks), len(self.checks) - len(failed)
         self.note("================ 汇总 ================")
         self.note(f"通过 {passed}/{total}（车辆 23 条命令 + 后置断言 + 负例；"
-                  f"signal 节 7 条命令 + 17 条负例 + D3 续活 + 隔离性）")
+                  f"signal 节 7 条命令 + 17 条负例 + D3 续活 + 隔离性；"
+                  f"road 节 10 条命令 + 3 条写入的写/读/复原/读 + 21 条负例/契约项）")
         self.note("ALL GREEN" if not failed else f"FAILED {self.fail_count()}")
         self.write_log()
         return EXIT_OK if not failed else EXIT_FAILED
@@ -1280,6 +1637,7 @@ def main(argv: list[str] | None = None) -> int:
         smoke.run_commands(fx)
         smoke.run_negatives(fx)
         smoke.run_signals()
+        smoke.run_roads()
         smoke.run_post_signal_vehicle_probe()
         exit_code = smoke.report()
     except (RuntimeError, ConnectionError, OSError) as exc:
