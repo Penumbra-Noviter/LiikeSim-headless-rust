@@ -405,6 +405,7 @@ mod tests {
             lane_numbers: (1..=n).collect(),
             lanes: Vec::new(),
             speed_limit: 30.0,
+            name: String::new(),
         }
     }
 

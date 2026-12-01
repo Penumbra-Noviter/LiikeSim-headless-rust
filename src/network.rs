@@ -104,6 +104,16 @@ pub struct Road {
     pub lanes: Vec<LaneInfo>,
     /// 自由流速度（从 lanes/lane speed 取，常规 30.0 m/s）
     pub speed_limit: f64,
+    /// 路线名（XML `<route name="...">` 属性值，缺属性 ⇒ 空串）。
+    ///
+    /// 源码依据：`RdSection.java:49` 的 `this.name = route.getName()` —— 原版把路网
+    /// `<route name>` 存进路段对象，`EdgeValueRetrieval.java:179-182` 的 `case "name"`
+    /// 再原样返回它。此前本结构不保留该属性，`name` 属性只能恒回 `""`（真实缺口，
+    /// 见 T-310）；本路网五个 `<route name="">` 恰好全空，掩盖了这个缺口。
+    ///
+    /// 取值为属性字节的 UTF-8 解码结果，与其它属性同口径：本解析器**不做 XML 实体反转义**，
+    /// 故 `&amp;` 之类会原样保留（见 T-310 证据「顺带报告」）。
+    pub name: String,
 }
 
 impl Road {
@@ -364,6 +374,7 @@ fn handle_element(
                     lane_widths: Vec::new(), lane_numbers: Vec::new(),
                     lanes: Vec::new(),
                     speed_limit: 30.0,
+                    name: attr_val(&attrs, "name").unwrap_or_default(),
                 });
             }
         }
@@ -649,6 +660,42 @@ mod tests {
     #[test]
     fn decodes_base64_and_parses_roads() {
         let _ = SAMPLE;
+    }
+
+    /// `<route name="...">` 的 `name` 属性必须被保留到 [`Road::name`]（原版
+    /// `RdSection.name = route.getName()`）。
+    ///
+    /// 本路网五个 `<route name="">` 恰好全为空串，所以只测本路网无法区分
+    /// 「解析并保留」与「恒空串」——这条用**带非空 name 的合成 XML** 才能区分。
+    /// 期望值 `"主路A"` / `"主路B"` 是 XML 字面量原文，非实现重算。
+    #[test]
+    fn route_name_attribute_is_preserved_per_road() {
+        let xml = r#"<root>
+  <routes>
+    <route roadNo="1" laneNum="2" length="100.0" width="7.0" name="主路A" geom="[0,0,0;100,0,0]"/>
+    <route roadNo="2" laneNum="1" length="50.0" width="3.5" name="主路B" geom="[100,0,0;150,0,0]"/>
+  </routes>
+</root>"#;
+        let net = parse_xml(xml).expect("合成 XML 应能解析");
+        assert_eq!(net.roads.len(), 2, "两条 <route> 都该入表");
+        assert_eq!(net.roads[&1].name, "主路A", "roadNo=1 的 <route name>");
+        assert_eq!(net.roads[&2].name, "主路B", "roadNo=2 的 <route name>");
+    }
+
+    /// 缺 `name` 属性的 `<route>` ⇒ [`Road::name`] 回落空串（不 panic、不串相邻路段的值）。
+    ///
+    /// 本路网是 `<route name="">` 显式空串，与「属性缺失」两条路径都该得到 `""`。
+    #[test]
+    fn route_name_defaults_to_empty_when_attribute_absent() {
+        let xml = r#"<root>
+  <routes>
+    <route roadNo="1" laneNum="1" length="100.0" width="3.5" geom="[0,0,0;100,0,0]"/>
+    <route roadNo="2" laneNum="1" length="50.0" width="3.5" name="" geom="[100,0,0;150,0,0]"/>
+  </routes>
+</root>"#;
+        let net = parse_xml(xml).expect("合成 XML 应能解析");
+        assert_eq!(net.roads[&1].name, "", "缺 name 属性 ⇒ 空串");
+        assert_eq!(net.roads[&2].name, "", "name=\"\" 原样空串");
     }
 
     // ---------------- 位置边界（`pos` 是否落在路段 `[0, length]` 上） ----------------

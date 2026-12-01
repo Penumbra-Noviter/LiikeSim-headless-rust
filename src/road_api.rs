@@ -207,16 +207,17 @@ fn road_attr_names(params: &Value) -> Result<Vec<String>, String> {
 /// 一个路段的属性装配（3 条读取命令共用**唯一实现点**）。
 ///
 /// 9 项逐条对齐 `EdgeValueRetrieval.getSingleEdgeInfo` 的 switch：
-/// - `name` = XML `<route name="">`。**本路网实测空串**（T-301 开放项 O3：
-///   `open_items.O3.name_raw` = `{"name":""}`），而本实现的 [`Road`] 结构不保留 `name`
-///   字段（`network.rs` 的解析未存它）⇒ 恒回 `""`。这是**依据实测的定值**，不是占位。
+/// - `name` = XML `<route name="...">` 原样（原版 `RdSection.name = route.getName()`）。
+///   本路网五个 `<route name="">` 恰好全为空串（T-301 开放项 O3：
+///   `open_items.O3.name_raw` = `{"name":""}`），但实现取 [`Road::name`] 的真实解析值，
+///   非空 `name` 的路网同样正确。
 /// - `haltingNumber` / `vehicleNumber` / `vehicleAverageSpeed` 的车源口径见 [`edge_cars`]。
 /// - `laneNumber` 见 [`lane_number`]；4 个时间序列属性见 [`time_series_attr`]。
 fn edge_attrs(sim: &Simulator, road: &Road, names: &[String]) -> Map<String, Value> {
     let mut out = Map::new();
     for name in names {
         let value = match name.as_str() {
-            "name" => Value::from(""),
+            "name" => Value::from(road.name.clone()),
             "haltingNumber" => Value::from(edge_halting_number(sim, road.edge)),
             "vehicleNumber" => Value::from(edge_vehicle_number(sim, road.edge)),
             "vehicleAverageSpeed" => float_attr(edge_average_speed(sim, road.edge)),
@@ -516,6 +517,15 @@ mod tests {
                 })
                 .collect(),
             speed_limit: 30.0,
+            name: String::new(),
+        }
+    }
+
+    /// 同 [`road`]，但 XML 路线名非空（锁 `name` 属性取自 `Road::name` 而非定值）。
+    fn road_named(edge: i32, lanes: usize, name: &str) -> Road {
+        Road {
+            name: name.to_string(),
+            ..road(edge, lanes)
         }
     }
 
@@ -798,8 +808,9 @@ mod tests {
 
     /// O3（`open_items.O3.name_raw` = `{"name":""}`）：本路网 `name` 是**空串**。
     ///
-    /// 本实现的 [`Road`] 结构不保留 XML `name` 属性（`network.rs` 解析未存它），
-    /// 故恒回 `""` —— 与本路网实测一致（XML 五个 `<route name="">` 全为空）。
+    /// 本路网五个 `<route name="">` 全为空（XML 事实）⇒ 解析出的 [`Road::name`] 是空串
+    /// ⇒ 属性回 `""`。这条锁的是「空 name 原样回空串」，与下面的非空用例合起来
+    /// 才能区分「透传 `Road::name`」与「恒回 `""`」。
     #[test]
     fn name_is_empty_string_verbatim() {
         let mut sim = sim_with(net_with(vec![road(1, 2)]));
@@ -813,7 +824,95 @@ mod tests {
         );
     }
 
+    /// `name` 属性**透传** [`Road::name`]（原版 `RdSection.name = route.getName()`）。
+    ///
+    /// 修复前该属性硬编码 `""`，任何 `name` 非空的路网都会答错；本路网恰好全空串，
+    /// 所以旧测试是绿的。期望值 `"主路A"` 是 fixture 的字面量 —— 独立于实现。
+    #[test]
+    fn name_is_passthrough_of_route_name_attribute() {
+        let mut sim = sim_with(net_with(vec![road_named(1, 2, "主路A")]));
+        assert_eq!(
+            ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": ["name"]}),
+                &mut sim
+            ),
+            r#"{"name":"主路A"}"#
+        );
+    }
+
+    /// `getMultipleEdgesInfo` / `getAllEdgesInfo` 的 `name` 同样是逐路段透传，
+    /// 不是全局定值 —— 两条路取**不同** name 才能区分。
+    #[test]
+    fn name_is_per_edge_in_multiple_and_all_queries() {
+        let mut sim = sim_with(net_with(vec![
+            road_named(1, 2, "主路A"),
+            road_named(2, 2, "主路B"),
+        ]));
+        assert_eq!(
+            ask(
+                "getMultipleEdgesInfo",
+                &json!({"edgeIdList": [1, 2], "attributes": ["name"]}),
+                &mut sim
+            ),
+            r#"{"1":{"name":"主路A"},"2":{"name":"主路B"}}"#,
+            "逐路段各自的 name"
+        );
+        assert_eq!(
+            ask(
+                "getAllEdgesInfo",
+                &json!({"attributes": ["name"]}),
+                &mut sim
+            ),
+            r#"{"1":{"name":"主路A"},"2":{"name":"主路B"}}"#,
+            "All 查询同样逐路段透传"
+        );
+    }
+
     // ============ AC1：统计三项的车源口径与 laneNumber ============
+
+    /// Falsify：`name` 含 JSON 元字符时响应仍必须是**合法 JSON**，且解析回来逐字相等。
+    ///
+    /// `Road::name` 现在来自 XML 外部数据（任意 UTF-8），装配路径若用字符串拼接而非
+    /// 序列化器，引号/反斜杠/换行会直接产出坏 JSON 或注入额外键。这条同时覆盖
+    /// 「转义正确」与「值未被改写」两面：先断言响应可被 `serde_json` 解析，再断言
+    /// 解析出的值等于 fixture 的字面量（独立于实现的期望值）。
+    #[test]
+    fn name_with_json_metacharacters_stays_valid_and_verbatim() {
+        // 引号、反斜杠、换行、制表符、非 ASCII —— 足以打坏任何拼接式序列化。
+        let raw = "主\"路\\A\nB\tC";
+        let mut sim = sim_with(net_with(vec![road_named(1, 2, raw)]));
+        let resp = ask(
+            "getSingleEdgeInfo",
+            &json!({"edgeId": 1, "attributes": ["name"]}),
+            &mut sim,
+        );
+        let v: Value = serde_json::from_str(&resp).expect("响应必须是合法 JSON");
+        assert_eq!(v["name"], Value::from(raw), "值须逐字保留，不得被转义吞掉");
+        assert_eq!(
+            v.as_object().expect("顶层是对象").len(),
+            1,
+            "元字符不得撑出额外的键：{resp}"
+        );
+    }
+
+    /// Falsify：极端 `name`（空串 / 超长 / 纯空白）都不 panic 且逐字回传。
+    ///
+    /// 空白名尤其要锁 —— 若某处用 `trim` 或 `is_empty` 判空改写值，这里会红。
+    #[test]
+    fn name_edge_values_are_not_trimmed_or_dropped() {
+        let long = "路".repeat(2000);
+        for raw in ["", "   ", "\u{3000}", long.as_str()] {
+            let mut sim = sim_with(net_with(vec![road_named(1, 2, raw)]));
+            let resp = ask(
+                "getSingleEdgeInfo",
+                &json!({"edgeId": 1, "attributes": ["name"]}),
+                &mut sim,
+            );
+            let v: Value = serde_json::from_str(&resp).expect("合法 JSON");
+            assert_eq!(v["name"], Value::from(raw), "name={raw:?} 必须逐字回传");
+        }
+    }
 
     /// `laneNumber` = **车道表大小**（`lanes.len()`），**不是** XML `lane_num` 属性。
     ///

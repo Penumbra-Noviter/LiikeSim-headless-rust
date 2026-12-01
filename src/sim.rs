@@ -4468,6 +4468,7 @@ mod tests {
             lane_numbers: vec![1, 2],
             lanes: Vec::new(),
             speed_limit: 30.0,
+            name: String::new(),
         }
     }
 
@@ -4513,6 +4514,7 @@ mod tests {
             lane_numbers: vec![1, 2],
             lanes: Vec::new(),
             speed_limit: 30.0,
+            name: String::new(),
         }
     }
 
@@ -5101,6 +5103,7 @@ mod tests {
             lane_numbers: (1..=lanes as i32).collect(),
             lanes: Vec::new(),
             speed_limit: 30.0,
+            name: String::new(),
         }
     }
 

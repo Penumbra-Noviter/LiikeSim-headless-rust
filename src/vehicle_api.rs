@@ -1316,6 +1316,7 @@ mod tests {
             lane_numbers: (1..=lanes as i32).collect(),
             lanes: Vec::new(),
             speed_limit: 30.0,
+            name: String::new(),
         });
         net.car_inputs.push(CarInput {
             road_no: edge,
@@ -1780,6 +1781,7 @@ mod tests {
                 })
                 .collect(),
             speed_limit: 30.0,
+            name: String::new(),
         }
     }
 

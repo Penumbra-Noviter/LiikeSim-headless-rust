@@ -652,6 +652,7 @@ mod tests {
                     lane_numbers: (1..=lane_num).collect(),
                     lanes,
                     speed_limit: 30.0,
+                    name: String::new(),
                 },
             );
         }
@@ -761,6 +762,7 @@ mod tests {
                 lane_numbers: Vec::new(),
                 lanes: Vec::new(),
                 speed_limit: 30.0,
+                name: String::new(),
             },
         );
         let mut sim = Simulator::new(net, 0.1);
