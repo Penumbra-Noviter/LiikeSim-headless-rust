@@ -39,7 +39,12 @@ src/
                  连接器灯色查询 `light_of`）；纯逻辑，可脱离仿真单测
   signal_api.rs  M2 信号族 7 条命令装配（参数解析 → `IntersectionTable` 调用 → 响应串）；
                  协议侧只经 `dispatch` 一个入口，`server.rs` 用与 `vehicle_api` 并列的 `Option` 链尝试
-  server.rs      socket 兼容层（13 条既有命令的分派、响应写帧、`{vehicle_api, signal_api}::dispatch` 兜底前的两次尝试）
+  lane_state.rs  M3 车道动态覆盖层 `LaneOverlay`（限速/开闭/限行）；**旁挂**而非就地改 `Network`，
+                 `reset()` 清空即恢复 XML 默认；三个惰性访问器不复制默认值
+  road_api.rs    M3 路段族 4 条命令装配（参数解析 → `Simulator` 读 → 响应串）；协议侧只经自己
+                 的 `dispatch`（与 `lane_api` **平级**的第二个钩子，不是内层转发）
+  lane_api.rs    M3 车道族 6 条命令装配（3 读 + 3 写 → `LaneOverlay`）；协议侧只经自己的 `dispatch`
+  server.rs      socket 兼容层（13 条既有命令的分派、响应写帧、四个 `*_api::dispatch` 的 `or_else` 兜底链）
   main.rs        CLI（serve / diag）
   lib.rs         库入口，只做 `pub mod` 声明
   bin/
@@ -59,16 +64,19 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/bin/parse_diag.rs` | 37 |
 | `src/bin/sim_diag.rs` | 23 |
 | `src/bin/traj_diag.rs` | 57 |
-| `src/geom.rs` | 823 |
-| `src/lib.rs` | 9 |
-| `src/main.rs` | 71 |
-| `src/network.rs` | 857 |
-| `src/server.rs` | 651 |
+| `src/geom.rs` | 824 |
+| `src/lane_api.rs` | 1622 |
+| `src/lane_state.rs` | 348 |
+| `src/lib.rs` | 12 |
+| `src/main.rs` | 79 |
+| `src/network.rs` | 904 |
+| `src/road_api.rs` | 1813 |
+| `src/server.rs` | 654 |
 | `src/signal.rs` | 2296 |
-| `src/signal_api.rs` | 1609 |
-| `src/sim.rs` | 8338 |
-| `src/vehicle_api.rs` | 3605 |
-| **合计** | **18376** |
+| `src/signal_api.rs` | 1610 |
+| `src/sim.rs` | 9483 |
+| `src/vehicle_api.rs` | 3607 |
+| **合计** | **23369** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -81,19 +89,30 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `signal.rs` | 相位构型建表（`phases` / `phase_time` / `phase_light` / `now_light`）、相位环重走与时钟平移、整秒 `phase_change`、`light_of` 连接器灯色查询 | 不做 socket I/O、不推进车辆、不改 `Network` |
 | `signal_api.rs` | M2 信号族 7 条命令的参数解析与响应串、`dispatch` 唯一入口 | 不改仿真语义（只调 `IntersectionTable` 公有方法与 `Simulator` 公有方法） |
 | `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、22 属性装配、`dispatch` 唯一入口、协议文本格式化（`java_list` / `java_double`） | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数） |
-| `server.rs` | 既有 13 条命令的请求分派、响应序列化与写帧；`vehicle_api::dispatch` / `signal_api::dispatch` 返回 `None` 时的兜底 | 不含 M1/M2 命令逻辑（新增能力一律在对应 `*_api` 加 arm） |
+| `server.rs` | 既有 13 条命令的请求分派、响应序列化与写帧；四个 `*_api::dispatch`（`vehicle_api` / `signal_api` / `road_api` / `lane_api`）返回 `None` 时的兜底 | 不含 M1/M2/M3 命令逻辑（新增能力一律在对应 `*_api` 加 arm） |
+| `lane_state.rs` | M3 车道动态覆盖层的**唯一存储**（`LaneOverlay`）与三个惰性访问器：`speed_limit` / `is_open` / `is_banned`；`reset()` 清空 | 不做协议 I/O、不拼响应串、不改 `Network`（旁挂）、不复制 XML 默认值 |
+| `road_api.rs` | M3 路段族 4 条命令的参数解析与响应串、9 属性白名单、`dispatch`（**平级钩子**） | 不改仿真语义（只调 `Simulator` 公有读方法与 `round4_f32`）；**不转发到 `lane_api`** |
+| `lane_api.rs` | M3 车道族 6 条命令（3 读 + 3 写）的参数解析与响应串、7 属性白名单、3 条写入 → `LaneOverlay`、`dispatch`（**平级钩子**） | 不改仿真语义（只调 `Simulator` 公有方法与 `LaneOverlay` 写方法） |
 | `main.rs` | CLI 参数解析、起服务或跑诊断 | 不含业务逻辑 |
 
-依赖方向单向：`main → server → {vehicle_api, signal_api, sim} → {geom, signal} → network`。
+依赖方向单向：`main → server → {vehicle_api, signal_api, road_api, lane_api, sim} → {geom, signal, lane_state} → network`。
 `network.rs` 与 `geom.rs` **不依赖任何上层模块**（`geom` 只依赖 `network` 的类型）；
-`vehicle_api` 不反被 `sim` 依赖（方向永远是"协议层调内核"）。
+`vehicle_api` / `road_api` / `lane_api` 不反被 `sim` 依赖（方向永远是"协议层调内核"）；
+`road_api` 与 `lane_api` **互不依赖**（两个平级钩子，见 `CONSENSUS.md` §10 的订正）。
 
 ---
 
 ## 2. 已实现的 socket 接口
 
-**共 43 条 = 13 条既有 + 23 条 M1 车辆实体族 + 7 条 M2 信号族**
-（M1 于 2026-11-27 交付、M2 于 2026-11-30 交付，批次总结均见 `DEV_LOG.md`）。
+**共 51 条 = 13 条既有 + 23 条 M1 车辆实体族 + 7 条 M2 信号族 + 8 条 M3 路段/车道族**
+（M1 于 2026-11-27 交付、M2 于 2026-11-30 交付、M3 于 2026-12-02 交付，批次总结均见 `DEV_LOG.md`）。
+
+> **M3 的算术（`43 + 8 = 51`，不是 53）**：M3 从路线图的 31 条里取 **8** 条新增
+> （`getMultipleEdgesInfo` / `getAllEdgesInfo` / `getLaneIdList` / `getSingleLaneInfo` /
+> `getAllLanesInfo` / `setLaneSpeedLimit` / `setLaneOpen` / `setLaneVehicleTypeRestriction`）。
+> 另 **2 条是口径校正**（`getEdgeIdList` / `getSingleEdgeInfo`）——它们**本来就在既有 13 条里**，
+> 校正不增条数，**不能额外 +2**。权威算式见 `TO-TICKETS.md`〈数量闭合〉。
+> 历史注记：`spec.md` AC-B9 与 T-308 票面初版都曾写成 **53**，是算术错，2026-12-02 已订正。
 协议为 TCP **单行 JSON**：`{"clientRequestFunction": ..., "clientRequestParameter": {...}}\n`。
 
 ### 2.1 既有 13 条（`src/server.rs`）
@@ -121,7 +140,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 逐条的参数、语义与**成功串/失败串原文**以 `.scratch/parity-m1/CONSENSUS.md` §1 为规格、
 以原版在线实测（`tools/orig_cmd_probe.py` 的黄金响应 + `tools/m1_parity_diff.py` 的逐字段 diff）为仲裁；
 协议冒烟 `tools/proto_smoke.py` 逐字断言这 23 条 + 5 条负例（M1 阶段 35 项断言；
-M2 追加 signal 节后该工具共 **67 项断言覆盖 30 条命令**，见 §7.6）。
+M2 追加 signal 节、M3 追加 road 节后该工具共 **112 项断言覆盖 40 条命令**，见 §7.6）。
 `dispatch` 返回 `None` = 不认领，交回 `server.rs` 的既有分支（最终落 `请求失败：未实现 <func>`）。
 
 ### 2.3 M2 新增 7 条（`src/signal_api.rs::dispatch`，唯一入口）
@@ -227,6 +246,73 @@ M2 追加 signal 节后该工具共 **67 项断言覆盖 30 条命令**，见 §
 不变**：`Planned(e)` ⇒ `e`、`Exhausted` ⇒ `-1`、`Unset` ⇒ 继续按上表回落到
 `routeMap[当前边]` / 自然终点边。
 
+### 2.8 M3 新增 10 条（`src/road_api.rs::dispatch` / `src/lane_api.rs::dispatch`，**两个平级钩子**）
+
+> **「10 条」≠「+10 条」**：其中 8 条是新增，`getEdgeIdList` / `getSingleEdgeInfo` 2 条是
+> **口径校正**（已属既有 13 条）；协议总数因此 43 → **51**（见 §2 顶部算术块）。
+
+**路段读 4 条（`road_api.rs`）**
+
+| 命令 | 参数 | 返回形态 |
+|---|---|---|
+| `getEdgeIdList` | 无 | Java List 文本 `[1, 2, 3, 4, 5]`（**既有命令校正**：旧实现的 `format!("{:?}")` 与 Java 文本恰好同形不等于等价） |
+| `getSingleEdgeInfo` | `edgeId:int` + `attributes:List<String>` | 单层 JSON `{attrs}`（**既有命令校正**） |
+| `getMultipleEdgesInfo` | `edgeIdList:List<int>` + `attributes` | JSON `{edgeId: {attrs}}` |
+| `getAllEdgesInfo` | `attributes` | JSON `{edgeId: {attrs}}` |
+
+**车道读 3 条（`lane_api.rs`）**
+
+| 命令 | 参数 | 返回形态 |
+|---|---|---|
+| `getLaneIdList` | 无 | Java List 文本 `[1, 2]` |
+| `getSingleLaneInfo` | `edgeId:int` + `laneId:int` + `attributes` | 单层 JSON `{attrs}` |
+| `getAllLanesInfo` | `attributes` | 两层嵌套 JSON `{edge: {lane: {attrs}}}` |
+
+**车道写 3 条（`lane_api.rs`，全都写 `LaneOverlay`）**
+
+| 命令 | 参数 | 成功串 |
+|---|---|---|
+| `setLaneSpeedLimit` | `edgeId` + `laneId` + `speedLimit` | `设置车道限速成功` |
+| `setLaneOpen` | `edgeId` + `laneId` + `isOpen` | `设置车道开闭状态成功` |
+| `setLaneVehicleTypeRestriction` | `edgeId` + `laneId` + `vehicleTypeRestriction:List<int>` | `设置车道限行类型成功` |
+
+#### 属性白名单（逐字，与车辆族 22 项、信号族 3 项**三套不混用**）
+
+**路段 9 项**（`road_api.rs` 的 `ROAD_ATTRS`）：
+`name` `haltingNumber` `vehicleNumber` `vehicleAverageSpeed` `laneNumber`
+`timeEntranceVehicleCount` `timeExitVehicleTravelTimeList` `timeVehicleAverageSpeed`
+`timeVehicleAverageAcceleration`
+
+**车道 7 项**（`lane_api.rs`）：
+`haltingNumber` `vehicleNumber` `vehicleTypeRestriction` `isOpen` `vehicleAverageSpeed`
+`laneLength` `speedLimit`
+
+未知键 ⇒ **报错**（`未知路段参数请求: {a}` / `未知车道参数请求: {a}`，**冒号 + 空格**）。
+这与车辆族的 `AttrMode::Legacy`「空 = 全量、未知静默」**相反**，与信号族「报错」同族。
+
+#### 三处必须知道的形态细节
+
+1. **`vehicleTypeRestriction` 是 JSON 数组、且元素被提升为 Double**：`[1.0,2.0]`（不是 `[1,2]`，
+   也不是 Java List 文本）。依据 T-301 原版在线实测（`open_items.O1`）：
+   `setLaneVehicleTypeRestriction(3,1,[1,2])` 后 `getSingleLaneInfo` 的原串是
+   `{"vehicleTypeRestriction":[1.0,2.0]}`。机理：写入侧存的是 Gson 反序列化后的 `Double`，
+   读侧 `ArrayList<Integer>` 再经 Gson 序列化 ⇒ 元素带 `.0`。空表回读是 `[]`。
+2. **`isOpen` 是 Integer `1`/`0`**（`lane.isAvailable() ? 1 : 0`），**不是 bool**；
+   训练端 `bool(value)` 安全，但**逐字断言要求 `1`/`0`**。
+3. **多条读的语义与 M2 相反**：`getMultipleEdgesInfo` 对不存在的 id **先收集全部再统一报错**
+   （`路段[9, 99]不存在`，Java `ArrayList.toString()` 形态 = 逗号 + 空格），**不做部分成功**；
+   而 M2 的 `getMultipleTrafficLightsInfo` 是**静默跳过**。同一个 "batch" 词两种语义，
+   **不许抽公共 helper 抹平**。
+
+> `attributes` 缺失 / 非列表 / 含非字符串 ⇒ 三条不同错误串（`attributes不是列表类型` /
+> `attributes中包含非字符串类型`），且除 `getLaneIdList` / `getEdgeIdList` 外
+> **缺失即报错**（不是「缺失视为全量」）。`getAllLanesInfo` 的校验是**惰性**的
+> （在原版 `EdgeValueRetrieval:347-359` 的 `getSingleLaneInfo` 内）⇒ **空路网返回 `{}`、不报错**；
+> `getAllEdgesInfo` 同理（`EdgeValueRetrieval:272-279`）。
+>
+> 逐字串、负例表与逐字段对拍记录的出处：`tools/golden/m3_roads.json`（T-301 原版在线实测）、
+> `.scratch/m3-roads/evidence/T-304.md` / `T-305.md`、`tools/m3_parity_diff.py`（§7.6）。
+
 ---
 
 ## 3. 关键实现约束（踩过的坑）
@@ -279,6 +365,35 @@ M2 追加 signal 节后该工具共 **67 项断言覆盖 30 条命令**，见 §
     由 `conn_index_matches_linear_scan_on_real_network` 与 `conn_index_first_wins_on_duplicate_quadruple`
     两条测试锁定）。注意 `net.connectors.iter()` 在 `sim.rs` 仍有**合法**用途
     （建索引自身、`next_conn` 的下一跳候选选择、拓扑遍历），约束只针对「由 `Conn` 反查本体」这一种。
+14. **车道动态覆盖层的唯一入口是 `LaneOverlay`（`src/lane_state.rs`），默认值不复制**（T-302/T-305）。
+    三条写入（`setLaneSpeedLimit` / `setLaneOpen` / `setLaneVehicleTypeRestriction`）全部落在
+    `Simulator::lanes: LaneOverlay`，**旁挂**而非就地改 `Network`：
+    `LaneState` 的三个字段都是 `Option`（`speed_limit` / `open` / `banned_types`，`None` = 用 XML 默认），
+    读侧三个访问器惰性求值（有覆盖用覆盖、否则回 `Network` 现值）⇒ **不存第二份默认值**。
+    `Simulator::reset()` 必须清空覆盖层（原版 `simulationRestart` → `clear()` → `initSprite()`
+    从 XML 模型重建 `Lane` ⇒ 三条写入全部丢失，`CONSENSUS.md` §3.7）。
+    空表有 `is_empty()` 快路径 ⇒ 默认路径开销可忽略，G1 逐字节不变由此背书。
+15. **车道可用性判定收敛为三个组合谓词，不是单一 `lane_usable`**（T-306，`src/sim.rs:2158-2201`）。
+    原版的三个消费点判据**不同质**，一个函数无法同时服务：
+
+    | 谓词 | 该查什么 | 消费点 | 源码依据 |
+    |---|---|---|---|
+    | `lane_open(edge, lane)` | **只查开闭** | 出发车道选择、换道方向的**当前**车道 | `LaneDto.isAvailableDepartureForVehicle:90-103`；`LC2013ModelImpl.isAllowLeftLaneChange:1232-1238` 传给 `isLeftLaneChangeAllowed:113-126` 的是**当前**车道 |
+    | `change_target_admissible(edge, lane, type_id)` | **只查限行** | 换道目标限定 | `LC2013ModelImpl.getTargetLane:324-500` 只调 `isVehicleTypeAllowed:1240-1245`，**根本不查**目标车道 `isAvailable` |
+    | `hop_admissible(edge, lane, type_id)` | **开闭 + 限行都查**（= 前两者之**组合**，不重写任一判定） | 下一跳连接器过滤 | `Init.initConnection:212` 剔除关闭车道的连接器 + `randomRoute:459-494` 的 `isAvailableForVehicleWithType:109-111` |
+
+    ⇒ **禁止新增第四个判定函数**；三者均共享 `lane_exists` 与覆盖层单一数据源，
+    `hop_admissible` 的**函数体只有一行** = `lane_open(...) && change_target_admissible(...)`。
+    组合关系不得拆散各写一份（那会变成三份会漂移的开闭/限行判定副本）。
+    全量依据（4 个消费点 × 3 个限行消费点的逐行源码表）见 `.scratch/m3-roads/CONSENSUS.md` §5
+    的**订正表**——该节初版的「唯一 `lane_usable` 单一闸门」已被 T-301 的 O5 原版在线探针否证
+    （关闭 `(3,1)` 后 300 帧内仍有 6 辆车进入，全部 `origin=same_edge`）。
+    **默认路径**：全开 + 无限行 ⇒ 三个谓词恒 `true` ⇒ 轨迹逐字节不变。
+16. **时间序列属性的分桶口径是 `(t * 10.0).round() as i64`，不是截断**（T-303）。
+    原版 `VehicleStatistics.edgeStatistic:432` 每步写 `currentTime = time + timeStep`，
+    键是 10 Hz 浮点 ⇒ 本实现用整数桶 `round(t*10)` 表示。`round` 而非截断在两处会分裂：
+    **累加浮点**（`0.1+0.1+0.1`）与 **`dt ≠ 0.1`**。对精确的 `i/10.0` 两者结果相同（0–60000 全扫描 mismatch = 0），
+    故只测精确值会得到伪测试（T-303 的 F3 首版就是如此，已被突变测试抓出）。
 
 ---
 
@@ -458,6 +573,11 @@ M2 追加 signal 节后该工具共 **67 项断言覆盖 30 条命令**，见 §
 
 ## 7. 诊断工具全表
 
+> **工具数口径**（M3 收尾实测，勿混用）：`doc_sync` 的 `tools()` 计 **35** =
+> `tools/` **顶层** `*.py`（**34** 个）+ `*.ps1`（1 个），**不含** `tools/shadow/`；
+> 若按「`tools/*.py` **递归**」数则是 34（`shadow/src` 下的辅助文件不计）。
+> 本文件 §7 登记数与 `doc_sync` 的 **35** 对齐（机械标记见 §7 末）。
+
 **连接器样本口径（贯穿所有轨迹对照工具）**：原版 `is_transfer=1` 时**保留 `from_edge/from_lane`
 （上游）**，`position` 是**连接器进度**（正数，0–40 m）；本实现记 `pos < 0`，而 `edge` 是
 **`to_edge`（下游）**。只按 `is_transfer` 过滤会造成「原版剔了、本实现没剔」的隐式双口径。
@@ -537,10 +657,12 @@ M2 追加 signal 节后该工具共 **67 项断言覆盖 30 条命令**，见 §
 
 | 工具 | 用途 |
 |---|---|
-| `tools/proto_smoke.py` | **协议冒烟（真 socket，自起自停）**：**67 项断言，覆盖 30 条命令**（M1 车辆节 35 项 + M2 signal 节 32 项 = 13 条正向 + 1 条隔离性 + 18 条负例），成功串**逐字相等**、JSON 断键集合、文本断 `^\[.*\]$` 且不含 `"`。子进程**剔除继承的 `LS_*`**（验默认构建）；退出码 `0` 全绿 / `1` 有失败 / `2` 环境错误。默认端口 7033 |
+| `tools/proto_smoke.py` | **协议冒烟（真 socket，自起自停）**：**112 项断言，覆盖 40 条命令**（M1 车辆节 35 项 + M2 signal 节 32 项 + M3 road 节 45 项）；成功串**逐字相等**、JSON 断键集合、文本断 `^\[.*\]$` 且不含 `"`。子进程**剔除继承的 `LS_*`**（验默认构建）；退出码 `0` 全绿 / `1` 有失败 / `2` 环境错误。默认端口 7033 |
 | `tools/orig_cmd_probe.py` | **原版黄金响应采集**：起 `simapp-socket.jar`（端口 7000）→ warm-up `start` 重试 → 逐 phase 发同一批命令并把 `raw + 解析值 + 哨兵状态` 落 `tools/golden/m1_cmds/`（**受版本控制**，见 §7.6 下方）。每步用 `getEdgeIdList` 做哨兵；环境不可用时退出码 `3` + 落 `UNAVAILABLE.log`/`ASSUMPTIONS_PENDING.md`（**不静默跳过**） |
 | `tools/m1_parity_diff.py` | **逐字段 diff**：原版黄金响应 vs 本实现响应，7 桶分类（`一致` / `容差内` / `不一致` / `预期不一致` / `参考（动态量）` / `原版未确认` / `本实现未实现`），浮点容差 1e-3；退出码 `0` 无不一致 / `1` 有 / `3` 环境不可用。**可用「原版 vs 原版」自比做可重复性对照**（M1 实测 177 项：一致 165 / 容差内 3 / 不一致 0），再用「原版 vs 本实现」判平价 |
 | `tools/m2_parity_diff.py` | **M2 信号族 7 条命令的黄金响应对拍**（默认端口 7034）：读**版本控制内**的黄金语料 `tools/golden/m2_signals.json`（37 个 case：15 成功项 + 22 负例，机械搬运自 `evidence/probe-signals.json`，未新增任何未测值），按每 case 的 `setup` + 复位序列重放后逐项比对。比对口径由语料的 `mode` 决定：`exact`（写入成功串 + 全部错误串）/ `json_semantic`（键集 + 值，**键序无关**，`1`→`1.0` 判不一致）/ `set_text`（Java List 形态 + **按集合**比）。6 桶分类（`一致` / `容差内` / `不一致` / `预期不一致` / `本实现未实现` / `未覆盖`）；**只有 `不一致` 会判失败**。退出码 `0` 全绿（结尾 `ALL GREEN`）/ `1` 有 `不一致` / `2` 环境失败。`--self-test` 可只跑工具内自检；白名单 `EXPECTED_DIFFS` **只含 D2/D3 两键**，D3 只放行「`请求失败：` 前缀」这一条自定契约（原版 NPE 关连接、无串可抄），D2 在默认路网不可触发 ⇒ 标 `untriggerable` 归「未覆盖」。M2 实测：**一致 32 / 不一致 0 / 预期不一致 4 / 未覆盖 1** |
+| `tools/m3_probe.py` | **M3 原版在线探针**：起 `simapp-socket.jar`（7000）→ warm-up `start` 重试 → 发 10 条路段/车道命令 + 9 条负例，并把 6 个开放项（O1–O6）实测结论一并落盘到 `tools/golden/m3_roads.json`。内置三条常设常量门禁：形态自检（AC2/AC3/AC4）、`check_write_readbacks`（写→回读必须一致，写入回读时序错位会报）、`parse_geom_length` 几何长交叉验证。环境不可用（`--attach` 端口不通）⇒ 退出码 `3` + `unavailable` 文档，**不伪造数据** |
+| `tools/m3_parity_diff.py` | **M3 路段/车道族 10 条命令的黄金响应对拍**（默认端口 7024）：读入库的 `tools/golden/m3_roads.json`，按 `kind` 策略表决定比较口径（`text` 逐字 / `json_semantic` 键集+值 / `num` 容差 / `shape` 形态 / `list_set` 集合），浮点容差 `1e-4`。计数分 `一致` / `容差内` / `不一致` / `预期不一致` / `参考`（车流函数类动态量，按属性名分组核对过**无静态量混入**）/ 合计。**只有 `不一致` 会判失败**。白名单 `EXPECTED_DIFFS` **只含 D3 一键**，脚本内有断言自守该集合恰等于 `{"D3"}`。另有 `--self-test`（工具内自检）与 AC4/AC5 内建段（`laneLength` 逐 11 车道 `delta < 1e-4`、3 条写入的写后回读）。M3 实测：**一致 153 / 不一致 0 / 预期不一致 3 / 参考 76 / 合计 232** |
 
 > **黄金语料两代同域、分文件落点**：两代都在 `tools/golden/`（**入库、可 diff、CI 可复现**）——
 > M1 在 `tools/golden/m1_cmds/` 子目录（**24 份 json** = 23 条命令文档 + `_meta.json`；
@@ -581,7 +703,7 @@ M2 追加 signal 节后该工具共 **67 项断言覆盖 30 条命令**，见 §
 > 别在别处另抄一份。`m2_parity_diff.py` **不启动 jar**（只读入库的黄金语料）。
 
 <!-- doc_sync:begin tools_count -->
-`tools/` 下脚本共 **33** 个，本文件 §7 登记 **33** 个。
+`tools/` 下脚本共 **35** 个，本文件 §7 登记 **35** 个。
 
 登记完整。
 <!-- doc_sync:end -->
@@ -635,6 +757,33 @@ sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
 **第二个数是「每秒重试」的累计**（会出现 878,052 这种量级），**不是被拒车辆数**；
 真正没投出去的是 `deferred` 与本轮注入总数之差。
 
+### 8.5 `laneLength` = 车道几何折线长 ≠ `Road.length` 属性（**两套长度同时存在，是刻意的**）
+
+`getSingleLaneInfo` / `getAllLanesInfo` 的 `laneLength` 返回的是**车道几何折线长**
+（`Utils.roundDouble(road.getLength(), 4)`，而原版的 `Road` 是**sprite 层几何对象**：
+`Road.java:83-96` 构造时逐段累加 `p1.distance(p2)`），**不是** XML 的 `length` 属性值。
+
+本路网 road 1 的实例：
+
+| 口径 | 值 | 来源 |
+|---|---|---|
+| XML `length` 属性 | `209.24` | `<route length="209.24">` |
+| **几何折线长** | `209.232535` | `<route geom>` 逐段累加（差 **0.0075**） |
+
+11 条车道逐条比对：原版实测 `laneLength` 与 `<route geom>` 折线长残差 ≤ **3.5e-05**（纯 4 位舍入）
+（`tools/m3_parity_diff.py` 实测 `max|delta| = 0`，11/11 在 `1e-4` 内）。
+
+⇒ **本实现同时存在两套长度，这是刻意的**：
+
+| 用途 | 用哪个长度 | 为什么 |
+|---|---|---|
+| 协议 `laneLength` | **几何折线长**（`lane_api::lane_polyline_len`） | 复刻原版返回值的真实口径 |
+| 动力学（`pos` 上界、换道位置边界、zipper 的 `road_len - pos`） | **XML `length` 属性**（`Road.length`） | 已按属性值标定过；改动即改轨迹 `pos` 列 ⇒ **必破 G1** |
+
+> 原版两侧用的是**同一个**几何值；本实现的动力学侧因为已按属性值标定，
+> 直接改成几何长会整体位移 `pos` 列。故协议侧单独算几何长、内部不动 `Road.length`（TD-38 的内部口径
+> 问题维持候选区，需独立批次 + 全量 7 项验收重跑）。**改 `laneLength` 前必读本节。**
+
 ---
 
 ## 9. 测试基线与验证命令
@@ -648,46 +797,153 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 > 历史上这两行曾同时留着 `124`/`125` 两个过期数字，而 `--check` 一直是绿的（技术债 TD-36）。
 > 测试数唯一可信来源 = 下方 `test_list` 机械标记区。
 
+### 覆盖率口径：**替代证据，不是机器百分比**（M3 立的口径）
+
+本仓库**没有**常驻覆盖率工具（`cargo llvm-cov` / `cargo tarpaulin` 均未安装），
+而硬门「零新增依赖」排除了为覆盖率装工具链。⇒ **覆盖率的替代证据是三条并集**：
+
+1. **突变实验全杀**（每票先证判据能红，再收实现）：T-303 15/15、T-304 15/15、T-305 7/7，
+   M2 的 T-210 突变红 6 条、M1 的 T-106 抓出伪测试；
+2. **全量测试绿**（数量以下方 `test_list` 机械标记为准）；
+3. **G1 轨迹逐字节**（默认路径未被改动的结构性证据）。
+
+> 这不是「凑数字」：本仓历史上多次出现「机器覆盖率达标但灵敏度为零」的伪测试
+> （T-303 的 F3 首版、T-205 的 `isCyclePoint` 写死常量仍全绿、T-208 自查出 2 处零灵敏度）。
+> 突变实验能抓到这类问题，百分比覆盖率不能。
+
 ### 机械标记：测试清单
 
 <!-- doc_sync:begin test_list -->
 | 测试 | 位置 |
 |---|---|
-| `forward_path_points_on_single_segment_road` | `src/geom.rs:453` |
-| `forward_path_points_collects_vertices_then_one_crossing_point` | `src/geom.rs:468` |
-| `real_network_lane_midpoints_project_back_to_themselves` | `src/geom.rs:486` |
-| `forward_path_points_rejects_non_positive_distance_and_degenerate_input` | `src/geom.rs:510` |
-| `lane_boundary_distance_of_own_lane_is_half_width` | `src/geom.rs:528` |
-| `lane_boundary_distance_uses_vehicle_position_and_side_sign` | `src/geom.rs:546` |
-| `lane_boundary_distance_picks_segment_by_vehicle_position` | `src/geom.rs:561` |
-| `lane_boundary_distance_rejects_unknown_lane_and_non_finite` | `src/geom.rs:584` |
-| `project_to_connector_reports_progress_inside_corridor` | `src/geom.rs:607` |
-| `project_to_connector_clamps_progress_to_corridor_ends` | `src/geom.rs:625` |
-| `project_to_connector_skips_unresolvable_connectors` | `src/geom.rs:637` |
-| `project_to_lane_returns_projection_without_clamping_to_declared_length` | `src/geom.rs:664` |
-| `project_to_lane_boundary_between_lanes_belongs_to_no_lane` | `src/geom.rs:680` |
-| `project_to_lane_breaks_cross_edge_overlaps_by_distance_then_ids` | `src/geom.rs:701` |
-| `project_to_lane_rejects_points_outside_network_and_non_finite` | `src/geom.rs:724` |
-| `project_to_lane_handles_degenerate_geometry_without_panicking` | `src/geom.rs:737` |
-| `lane_center_offset_places_lane_centers_symmetrically` | `src/geom.rs:771` |
-| `lane_center_offset_survives_degenerate_roads` | `src/geom.rs:785` |
-| `java_float_matches_ticket_literals` | `src/geom.rs:799` |
-| `java_float_keeps_non_finite_readable` | `src/geom.rs:815` |
-| `decodes_base64_and_parses_roads` | `src/network.rs:649` |
-| `pos_within_road_covers_closed_interval_boundaries` | `src/network.rs:661` |
-| `pos_within_road_treats_nan_as_outside` | `src/network.rs:674` |
-| `parse_connector_records_link_index_and_kind` | `src/network.rs:715` |
-| `highm_connectors_expose_link_index_and_kind` | `src/network.rs:741` |
-| `signal_phase_records_offset_and_int_duration` | `src/network.rs:774` |
-| `connector_and_signal_timing_fall_back_on_missing_or_malformed_values` | `src/network.rs:793` |
-| `real_network_connector_signal_facts_match_sample` | `src/network.rs:829` |
-| `server_routes_signal_command_to_signal_api` | `src/server.rs:423` |
-| `response_newlines_do_not_break_framing` | `src/server.rs:448` |
-| `oversized_request_line_disconnects_and_service_keeps_accepting` | `src/server.rs:472` |
-| `idle_client_is_disconnected_by_read_timeout_without_failing_the_server` | `src/server.rs:526` |
-| `well_formed_request_still_gets_its_exact_bytes_over_the_socket` | `src/server.rs:558` |
-| `line_limit_boundary_accepts_exactly_at_limit_and_rejects_one_byte_more` | `src/server.rs:588` |
-| `frame_response_is_exactly_one_line` | `src/server.rs:639` |
+| `forward_path_points_on_single_segment_road` | `src/geom.rs:454` |
+| `forward_path_points_collects_vertices_then_one_crossing_point` | `src/geom.rs:469` |
+| `real_network_lane_midpoints_project_back_to_themselves` | `src/geom.rs:487` |
+| `forward_path_points_rejects_non_positive_distance_and_degenerate_input` | `src/geom.rs:511` |
+| `lane_boundary_distance_of_own_lane_is_half_width` | `src/geom.rs:529` |
+| `lane_boundary_distance_uses_vehicle_position_and_side_sign` | `src/geom.rs:547` |
+| `lane_boundary_distance_picks_segment_by_vehicle_position` | `src/geom.rs:562` |
+| `lane_boundary_distance_rejects_unknown_lane_and_non_finite` | `src/geom.rs:585` |
+| `project_to_connector_reports_progress_inside_corridor` | `src/geom.rs:608` |
+| `project_to_connector_clamps_progress_to_corridor_ends` | `src/geom.rs:626` |
+| `project_to_connector_skips_unresolvable_connectors` | `src/geom.rs:638` |
+| `project_to_lane_returns_projection_without_clamping_to_declared_length` | `src/geom.rs:665` |
+| `project_to_lane_boundary_between_lanes_belongs_to_no_lane` | `src/geom.rs:681` |
+| `project_to_lane_breaks_cross_edge_overlaps_by_distance_then_ids` | `src/geom.rs:702` |
+| `project_to_lane_rejects_points_outside_network_and_non_finite` | `src/geom.rs:725` |
+| `project_to_lane_handles_degenerate_geometry_without_panicking` | `src/geom.rs:738` |
+| `lane_center_offset_places_lane_centers_symmetrically` | `src/geom.rs:772` |
+| `lane_center_offset_survives_degenerate_roads` | `src/geom.rs:786` |
+| `java_float_matches_ticket_literals` | `src/geom.rs:800` |
+| `java_float_keeps_non_finite_readable` | `src/geom.rs:816` |
+| `dispatch_claims_all_six_lane_commands` | `src/lane_api.rs:686` |
+| `dispatch_does_not_claim_road_or_unknown_commands` | `src/lane_api.rs:702` |
+| `lane_id_list_is_java_list_text` | `src/lane_api.rs:723` |
+| `lane_id_list_uses_its_own_prefix` | `src/lane_api.rs:738` |
+| `lane_id_list_handles_empty_table_and_float_edge_id` | `src/lane_api.rs:750` |
+| `lane_id_list_rejects_bad_edge_ids_without_panicking` | `src/lane_api.rs:781` |
+| `fixture_matches_real_lane_counts` | `src/lane_api.rs:803` |
+| `round4_f32_saturates_at_java_int_max` | `src/lane_api.rs:820` |
+| `round4_f64_saturates_at_java_long_max` | `src/lane_api.rs:837` |
+| `speed_limit_one_billion_reads_back_as_214748_36` | `src/lane_api.rs:849` |
+| `empty_attributes_yield_empty_object` | `src/lane_api.rs:868` |
+| `lane_length_is_geometry_for_all_eleven_lanes` | `src/lane_api.rs:885` |
+| `lane_length_differs_from_road_length_attribute` | `src/lane_api.rs:925` |
+| `all_seven_lane_attributes_are_present` | `src/lane_api.rs:956` |
+| `is_open_is_integer_not_bool` | `src/lane_api.rs:987` |
+| `vehicle_type_restriction_is_double_array` | `src/lane_api.rs:1022` |
+| `vehicle_stats_exclude_transfer_and_use_strict_threshold` | `src/lane_api.rs:1077` |
+| `empty_lane_reports_minus_one_average_speed` | `src/lane_api.rs:1109` |
+| `error_strings_match_golden_verbatim` | `src/lane_api.rs:1128` |
+| `validation_order_is_edge_then_lane_then_attributes` | `src/lane_api.rs:1177` |
+| `all_lanes_info_is_two_level_nested` | `src/lane_api.rs:1198` |
+| `all_lanes_info_error_strings` | `src/lane_api.rs:1242` |
+| `all_lanes_info_attributes_error_is_lazy` | `src/lane_api.rs:1271` |
+| `write_success_strings_match_golden` | `src/lane_api.rs:1291` |
+| `write_failure_prefixes_match_golden` | `src/lane_api.rs:1313` |
+| `writes_validate_edge_before_lane` | `src/lane_api.rs:1336` |
+| `set_lane_open_accepts_int_and_float_forms` | `src/lane_api.rs:1355` |
+| `restriction_rejects_non_numeric_elements` | `src/lane_api.rs:1375` |
+| `writes_round_trip_through_the_overlay` | `src/lane_api.rs:1399` |
+| `falsify_speed_limit_hostile_values` | `src/lane_api.rs:1443` |
+| `falsify_is_open_two_means_open` | `src/lane_api.rs:1495` |
+| `falsify_is_open_fractional_is_rejected` | `src/lane_api.rs:1532` |
+| `falsify_non_string_attribute_element` | `src/lane_api.rs:1558` |
+| `falsify_closing_lane_does_not_evict_vehicles` | `src/lane_api.rs:1573` |
+| `falsify_hostile_params_never_panic` | `src/lane_api.rs:1599` |
+| `empty_overlay_returns_caller_defaults` | `src/lane_state.rs:196` |
+| `set_speed_limit_round_trips_and_isolates_lanes` | `src/lane_state.rs:208` |
+| `set_open_round_trips_and_isolates_lanes` | `src/lane_state.rs:220` |
+| `clear_restores_default_after_set_open` | `src/lane_state.rs:234` |
+| `banned_types_and_is_banned_semantics` | `src/lane_state.rs:248` |
+| `speed_limit_stores_hostile_values_verbatim` | `src/lane_state.rs:270` |
+| `clear_restores_all_three_fields` | `src/lane_state.rs:290` |
+| `partial_write_keeps_other_fields_on_caller_defaults` | `src/lane_state.rs:313` |
+| `hostile_keys_do_not_collide` | `src/lane_state.rs:332` |
+| `decodes_base64_and_parses_roads` | `src/network.rs:660` |
+| `route_name_attribute_is_preserved_per_road` | `src/network.rs:671` |
+| `route_name_defaults_to_empty_when_attribute_absent` | `src/network.rs:688` |
+| `pos_within_road_covers_closed_interval_boundaries` | `src/network.rs:708` |
+| `pos_within_road_treats_nan_as_outside` | `src/network.rs:721` |
+| `parse_connector_records_link_index_and_kind` | `src/network.rs:762` |
+| `highm_connectors_expose_link_index_and_kind` | `src/network.rs:788` |
+| `signal_phase_records_offset_and_int_duration` | `src/network.rs:821` |
+| `connector_and_signal_timing_fall_back_on_missing_or_malformed_values` | `src/network.rs:840` |
+| `real_network_connector_signal_facts_match_sample` | `src/network.rs:876` |
+| `edge_id_list_is_java_list_text_verbatim` | `src/road_api.rs:604` |
+| `edge_id_list_empty_network_is_exactly_empty_brackets` | `src/road_api.rs:615` |
+| `edge_id_list_is_sorted_ascending_regardless_of_insertion_order` | `src/road_api.rs:624` |
+| `edge_id_list_ignores_extra_params` | `src/road_api.rs:631` |
+| `single_edge_info_empty_attributes_yields_empty_object` | `src/road_api.rs:657` |
+| `single_edge_info_attribute_errors_verbatim` | `src/road_api.rs:674` |
+| `single_edge_info_checks_all_strings_before_whitelist` | `src/road_api.rs:719` |
+| `single_edge_info_missing_edge_precedes_attribute_errors` | `src/road_api.rs:737` |
+| `single_edge_info_bad_edge_id_is_request_level_error` | `src/road_api.rs:759` |
+| `single_edge_info_accepts_integral_float_edge_id` | `src/road_api.rs:790` |
+| `name_is_empty_string_verbatim` | `src/road_api.rs:814` |
+| `name_is_passthrough_of_route_name_attribute` | `src/road_api.rs:831` |
+| `name_is_per_edge_in_multiple_and_all_queries` | `src/road_api.rs:846` |
+| `name_with_json_metacharacters_stays_valid_and_verbatim` | `src/road_api.rs:880` |
+| `name_edge_values_are_not_trimmed_or_dropped` | `src/road_api.rs:902` |
+| `lane_number_is_lane_table_size` | `src/road_api.rs:923` |
+| `lane_number_prefers_lane_table_over_lane_num_attr` | `src/road_api.rs:943` |
+| `lane_number_is_lane_table_size_with_fixture_fallback` | `src/road_api.rs:963` |
+| `halting_number_is_strictly_less_than_threshold` | `src/road_api.rs:981` |
+| `vehicle_number_excludes_connector_phase_and_other_edges` | `src/road_api.rs:1003` |
+| `vehicle_average_speed_without_cars_is_minus_one` | `src/road_api.rs:1024` |
+| `vehicle_average_speed_is_mean_and_uses_float_shortest_form` | `src/road_api.rs:1053` |
+| `time_series_attrs_shape_matches_golden` | `src/road_api.rs:1089` |
+| `time_average_speed_without_cars_is_zero_not_minus_one` | `src/road_api.rs:1145` |
+| `time_series_attrs_are_empty_objects_when_no_data` | `src/road_api.rs:1180` |
+| `time_series_values_use_int_saturating_rounding` | `src/road_api.rs:1214` |
+| `falsify_extreme_bucket_keys_do_not_panic` | `src/road_api.rs:1246` |
+| `multiple_edges_missing_id_fails_whole_command` | `src/road_api.rs:1280` |
+| `multiple_edges_missing_ids_keep_request_order` | `src/road_api.rs:1297` |
+| `multiple_edges_all_present_returns_each_requested_attr` | `src/road_api.rs:1322` |
+| `multiple_edges_rejects_bad_edge_id_list` | `src/road_api.rs:1339` |
+| `multiple_edges_accepts_integral_and_truncates_fractional_numbers` | `src/road_api.rs:1391` |
+| `falsify_empty_edge_id_list_never_errors` | `src/road_api.rs:1411` |
+| `multiple_edges_attribute_error_wins_over_missing_id` | `src/road_api.rs:1432` |
+| `dispatch_claims_exactly_the_four_road_commands` | `src/road_api.rs:1470` |
+| `single_edge_info_all_nine_attrs` | `src/road_api.rs:1517` |
+| `falsify_attributes_null_and_null_element` | `src/road_api.rs:1545` |
+| `falsify_bad_edge_id_is_an_error_string` | `src/road_api.rs:1572` |
+| `falsify_weird_attribute_names_still_report_unknown` | `src/road_api.rs:1606` |
+| `all_edges_info_returns_every_edge` | `src/road_api.rs:1635` |
+| `all_edges_info_requires_attribute_list` | `src/road_api.rs:1652` |
+| `all_edges_info_empty_network_is_empty_object` | `src/road_api.rs:1678` |
+| `read_commands_do_not_mutate_state` | `src/road_api.rs:1697` |
+| `round4_f32_saturates_at_int_max_not_long_max` | `src/road_api.rs:1743` |
+| `round4_f32_matches_java_math_round_semantics` | `src/road_api.rs:1773` |
+| `f32_text_keeps_java_float_to_string_shape` | `src/road_api.rs:1800` |
+| `server_routes_signal_command_to_signal_api` | `src/server.rs:388` |
+| `server_routes_road_and_lane_commands_to_their_modules` | `src/server.rs:416` |
+| `response_newlines_do_not_break_framing` | `src/server.rs:451` |
+| `oversized_request_line_disconnects_and_service_keeps_accepting` | `src/server.rs:475` |
+| `idle_client_is_disconnected_by_read_timeout_without_failing_the_server` | `src/server.rs:529` |
+| `well_formed_request_still_gets_its_exact_bytes_over_the_socket` | `src/server.rs:561` |
+| `line_limit_boundary_accepts_exactly_at_limit_and_rejects_one_byte_more` | `src/server.rs:591` |
+| `frame_response_is_exactly_one_line` | `src/server.rs:642` |
 | `build_intersection_from_real_network` | `src/signal.rs:894` |
 | `all_six_connectors_are_green_on_default_network` | `src/signal.rs:926` |
 | `state_chars_map_by_one_based_link_index` | `src/signal.rs:955` |
@@ -731,224 +987,247 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `apply_duration_rejects_all_three_ring_breaks_with_zero_state_change` | `src/signal.rs:2232` |
 | `broken_chain_reports_command_phase_not_break_site` | `src/signal.rs:2262` |
 | `apply_duration_on_empty_phases_returns_no_phase` | `src/signal.rs:2281` |
-| `id_list_is_all_nodes_not_only_tl` | `src/signal_api.rs:99` |
-| `id_list_is_java_list_text_not_json` | `src/signal_api.rs:114` |
-| `id_list_empty_network_returns_empty_brackets` | `src/signal_api.rs:127` |
-| `dispatch_claims_only_signal_commands` | `src/signal_api.rs:134` |
-| `id_list_ignores_extra_or_invalid_params` | `src/signal_api.rs:150` |
-| `single_info_all_attrs_matches_original` | `src/signal_api.rs:175` |
-| `single_info_partial_attrs_returns_only_requested` | `src/signal_api.rs:211` |
-| `is_cycle_point_is_computed_not_constant_zero` | `src/signal_api.rs:245` |
-| `single_info_rejects_missing_attributes` | `src/signal_api.rs:281` |
-| `single_info_rejects_non_string_attr` | `src/signal_api.rs:299` |
-| `single_info_rejects_unknown_attribute` | `src/signal_api.rs:314` |
-| `single_info_unknown_intersection` | `src/signal_api.rs:342` |
-| `single_info_rejects_bad_traffic_light_id` | `src/signal_api.rs:364` |
-| `multiple_info_two_ids_matches_original` | `src/signal_api.rs:402` |
-| `multiple_info_skips_missing_ids` | `src/signal_api.rs:431` |
-| `multiple_info_rejects_non_list_and_non_numeric` | `src/signal_api.rs:450` |
-| `multiple_info_attr_error_fails_whole_command` | `src/signal_api.rs:473` |
-| `all_info_requires_attribute_list` | `src/signal_api.rs:492` |
-| `all_info_returns_every_intersection` | `src/signal_api.rs:511` |
-| `multi_and_all_survive_hostile_input` | `src/signal_api.rs:536` |
-| `err_message_colon_asymmetry_matches_original` | `src/signal_api.rs:583` |
-| `phase_not_found_messages` | `src/signal_api.rs:608` |
-| `set_phase_state_validates_length_then_chars` | `src/signal_api.rs:631` |
-| `write_commands_return_success_strings_verbatim` | `src/signal_api.rs:658` |
-| `set_current_phase_updates_read_surface_immediately` | `src/signal_api.rs:678` |
-| `set_phase_state_takes_effect_on_next_tick` | `src/signal_api.rs:714` |
-| `write_commands_do_not_touch_vehicles` | `src/signal_api.rs:757` |
-| `write_commands_survive_hostile_params` | `src/signal_api.rs:835` |
-| `write_commands_accept_integral_floats` | `src/signal_api.rs:950` |
-| `set_phase_duration_rejects_non_positive` | `src/signal_api.rs:983` |
-| `set_phase_duration_error_messages` | `src/signal_api.rs:1004` |
-| `set_phase_duration_rebuilds_cycle` | `src/signal_api.rs:1039` |
-| `set_phase_duration_preserves_cycle_clock` | `src/signal_api.rs:1081` |
-| `set_phase_duration_does_not_hang_on_broken_chain` | `src/signal_api.rs:1112` |
-| `set_phase_duration_keeps_lights` | `src/signal_api.rs:1140` |
-| `set_phase_duration_survives_hostile_params` | `src/signal_api.rs:1174` |
-| `connector_position_extrapolates_upstream` | `src/sim.rs:4145` |
-| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:4155` |
-| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:4164` |
-| `interpolate_follows_per_segment_normal_on_multi_segment_road` | `src/sim.rs:4198` |
-| `interpolate_uses_true_last_segment_when_tail_vertex_reappears_mid_polyline` | `src/sim.rs:4228` |
-| `interpolate_skips_zero_length_segments_and_handles_empty_geometry` | `src/sim.rs:4240` |
-| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:4262` |
-| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:4288` |
-| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:4326` |
-| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:4358` |
-| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:4375` |
-| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:4407` |
-| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:4421` |
-| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:4435` |
-| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:4447` |
-| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:4458` |
-| `first_seen_candidates_carry_no_vehicle_count` | `src/sim.rs:4468` |
-| `fewer_vehicles_treats_unknown_count_as_most_crowded` | `src/sim.rs:4492` |
-| `leftmost_lane_has_no_left_direction` | `src/sim.rs:4553` |
-| `rightmost_lane_has_no_right_direction` | `src/sim.rs:4562` |
-| `middle_lane_has_both_directions` | `src/sim.rs:4571` |
-| `solid_line_at_position_blocks_only_that_side` | `src/sim.rs:4580` |
-| `solid_line_within_lookahead_blocks_even_when_position_is_clear` | `src/sim.rs:4590` |
-| `solid_line_behind_position_does_not_block` | `src/sim.rs:4600` |
-| `road_length_bound_none_falls_back_to_solid_line_semantics` | `src/sim.rs:4610` |
-| `road_length_bound_blocks_both_directions_outside_road` | `src/sim.rs:4636` |
-| `single_lane_road_disables_both_directions` | `src/sim.rs:4653` |
-| `solid_directions_ignore_road_bound_while_final_directions_apply_it` | `src/sim.rs:4666` |
-| `road_bound_field_requires_an_actually_vetoed_direction` | `src/sim.rs:4685` |
-| `line_bound_off_leaves_final_directions_equal_to_solid` | `src/sim.rs:4701` |
-| `accel_escape_moves_away_from_occupied_right_acceleration_lane` | `src/sim.rs:4729` |
-| `accel_escape_moves_away_from_occupied_left_acceleration_lane` | `src/sim.rs:4735` |
-| `accel_escape_checks_left_neighbour_first_when_both_sides_occupied` | `src/sim.rs:4743` |
-| `accel_escape_does_not_trigger_without_occupied_acceleration_lane` | `src/sim.rs:4749` |
-| `new_simulator_has_inert_extensions` | `src/sim.rs:4809` |
-| `set_inject_speed_writes_next_frame_speed` | `src/sim.rs:4827` |
-| `set_final_target_lane_writes_and_accepts_none` | `src/sim.rs:4846` |
-| `set_route_plan_writes_plan_and_preserves_route_edge` | `src/sim.rs:4867` |
-| `set_route_edge_writes_three_states` | `src/sim.rs:4892` |
-| `freeze_is_idempotent_and_keeps_speed` | `src/sim.rs:4911` |
-| `reset_gives_round_two_the_same_trajectory_as_a_fresh_sim` | `src/sim.rs:4936` |
-| `write_methods_are_order_independent` | `src/sim.rs:4987` |
-| `reset_clears_extensions` | `src/sim.rs:5015` |
-| `reset_leaves_no_command_written_state_for_next_round` | `src/sim.rs:5065` |
-| `step_clears_departed_tick` | `src/sim.rs:5100` |
-| `veh_stats_records_entrance_and_sample` | `src/sim.rs:5111` |
-| `arrived_tick_only_on_exit` | `src/sim.rs:5130` |
-| `interpolate_uses_geom_lane_center_offset` | `src/sim.rs:5156` |
-| `controlled_vehicle_ignores_target_lane_for_one_step` | `src/sim.rs:5169` |
-| `frozen_vehicle_keeps_position_and_speed` | `src/sim.rs:5191` |
-| `frozen_vehicle_applies_injected_speed_without_moving` | `src/sim.rs:5215` |
-| `unfrozen_vehicle_with_injection_still_moves` | `src/sim.rs:5252` |
-| `veh_stats_samples_once_per_step` | `src/sim.rs:5268` |
-| `lane_speed_cap_matches_type_cap_at_default` | `src/sim.rs:5329` |
-| `classify_forced_lc_matches_source_semantics` | `src/sim.rs:5449` |
-| `no_final_target_leaves_mandatory_decision_untouched` | `src/sim.rs:5469` |
-| `final_target_lane_hook_moves_one_neighbour_per_step` | `src/sim.rs:5487` |
-| `final_target_lane_survives_edge_change` | `src/sim.rs:5517` |
-| `arrived_target_suppresses_lane_change` | `src/sim.rs:5547` |
-| `route_between_prefers_fewest_hops_and_is_deterministic` | `src/sim.rs:5589` |
-| `route_between_handles_degenerate_nets_without_panic` | `src/sim.rs:5625` |
-| `refresh_route_applies_only_when_plan_hits_current_edge` | `src/sim.rs:5649` |
-| `route_edge_distinguishes_planned_minus_one_from_exhausted` | `src/sim.rs:5697` |
-| `route_plan_takes_effect_on_edge_entry_and_survives_plan_exhaustion` | `src/sim.rs:5737` |
-| `plan_with_unknown_edges_never_fires` | `src/sim.rs:5789` |
-| `internal_id_generation_skips_ids_taken_by_external_vehicles` | `src/sim.rs:5817` |
-| `blocked_target_keeps_mandatory_without_changing_side` | `src/sim.rs:5851` |
-| `env_flag_tristate_semantics` | `src/sim.rs:5901` |
-| `env_flag_default_on_tristate_semantics` | `src/sim.rs:5932` |
-| `env_switches_wire_to_correct_polarity` | `src/sim.rs:5973` |
-| `injected_vehicle_keeps_initial_speed_for_four_steps` | `src/sim.rs:6173` |
-| `naturally_spawned_vehicle_accelerates_from_step_one` | `src/sim.rs:6214` |
-| `injected_vehicles_hold_speed_independently` | `src/sim.rs:6248` |
-| `reinjected_vehicle_restarts_hold_counter` | `src/sim.rs:6281` |
-| `sim_stats_field_names_and_order_match_pre_macro_declaration` | `src/sim.rs:6344` |
-| `add_assign_is_equivalent_to_hand_written_fieldwise_sum` | `src/sim.rs:6389` |
-| `merge_stats_accumulates_like_add_assign` | `src/sim.rs:6459` |
-| `esc_prob_drop_stays_zero_when_escape_switch_is_off` | `src/sim.rs:6505` |
-| `esc_prob_drop_ignores_non_escape_probability_drops` | `src/sim.rs:6542` |
-| `esc_prob_drop_counts_escape_attempts_discarded_by_probability_gate` | `src/sim.rs:6565` |
-| `esc_start_and_prob_drop_are_disjoint` | `src/sim.rs:6590` |
-| `krauss_stop_speed_reproduces_documented_gap10_solution` | `src/sim.rs:6635` |
-| `krauss_follow_speed_at_rest_uses_closed_form_over_gap_minus_min_gap` | `src/sim.rs:6661` |
-| `krauss_follow_speed_emergency_branch_clamps_to_max_decel` | `src/sim.rs:6699` |
-| `krauss_follow_speed_boundaries_stay_finite_and_non_negative` | `src/sim.rs:6727` |
-| `lc_probability_normal_branch_matches_source_closed_form` | `src/sim.rs:6760` |
-| `lc_probability_with_zero_gap2pred_skips_division_and_stays_finite` | `src/sim.rs:6787` |
-| `lc_probability_exp_overflow_saturates_without_nan` | `src/sim.rs:6824` |
-| `lc_probability_floor_clamps_small_probability_to_half` | `src/sim.rs:6867` |
-| `conn_progress_maps_negative_position_to_clamped_progress` | `src/sim.rs:6899` |
-| `conn_progress_survives_malformed_connector_length` | `src/sim.rs:6924` |
-| `conn_progress_round_trips_within_connector` | `src/sim.rs:6938` |
-| `zipper_constraints_order_by_remaining_distance_to_merge_point` | `src/sim.rs:7003` |
-| `zipper_constraints_tie_breaks_by_id_not_hashmap_order` | `src/sim.rs:7033` |
-| `phase_flips_on_21st_whole_second_tick` | `src/sim.rs:7112` |
-| `new_simulator_builds_signal_table` | `src/sim.rs:7142` |
-| `phase_cycle_wraps_at_cycle_time` | `src/sim.rs:7165` |
-| `duration_unit_is_sim_seconds_not_steps` | `src/sim.rs:7191` |
-| `reset_rebuilds_signal_table` | `src/sim.rs:7219` |
-| `phase_change_is_inert_on_default_network` | `src/sim.rs:7247` |
-| `gating_stops_at_len_minus_5_5_when_red` | `src/sim.rs:7362` |
-| `gating_blocks_crossing_when_red` | `src/sim.rs:7392` |
-| `gating_releases_when_green` | `src/sim.rs:7408` |
-| `gating_is_inert_when_all_green` | `src/sim.rs:7437` |
-| `gating_skips_connector_vehicles_and_non_leaders` | `src/sim.rs:7459` |
-| `green_light_lookahead_only_when_under_3s` | `src/sim.rs:7527` |
-| `gating_survives_node_without_signal_timing` | `src/sim.rs:7571` |
-| `gating_with_negative_gap_stops_without_panic` | `src/sim.rs:7599` |
-| `gating_survives_absurdly_short_lane` | `src/sim.rs:7629` |
-| `gating_treats_yellow_like_red` | `src/sim.rs:7660` |
-| `zipper_ignores_red_connectors` | `src/sim.rs:7760` |
-| `zipper_keeps_all_when_green` | `src/sim.rs:7792` |
-| `zipper_skips_when_filter_leaves_one` | `src/sim.rs:7844` |
-| `zipper_ignores_red_connector_vehicles` | `src/sim.rs:7874` |
-| `zipper_inert_on_default_network` | `src/sim.rs:7959` |
-| `conn_index_matches_linear_scan_on_real_network` | `src/sim.rs:8026` |
-| `conn_index_first_wins_on_duplicate_quadruple` | `src/sim.rs:8094` |
-| `zipper_gate_filter_is_safe_on_unmapped_lights` | `src/sim.rs:8145` |
-| `zipper_prunes_every_non_green_and_survives_all_red` | `src/sim.rs:8248` |
-| `green_lookahead_does_not_overflow_on_huge_duration` | `src/sim.rs:8308` |
-| `all_22_attributes_present` | `src/vehicle_api.rs:1378` |
-| `is_transfer_is_integer` | `src/vehicle_api.rs:1393` |
-| `transfer_edge_is_upstream` | `src/vehicle_api.rs:1408` |
-| `max_speed_reads_shared_type_value` | `src/vehicle_api.rs:1429` |
-| `route_edge_id_vs_next_edge_id` | `src/vehicle_api.rs:1451` |
-| `unknown_attribute_errors_on_new_command` | `src/vehicle_api.rs:1490` |
-| `get_multiple_vehicles_info_fails_whole_on_missing_id` | `src/vehicle_api.rs:1520` |
-| `legacy_attributes_unchanged_except_a_half` | `src/vehicle_api.rs:1553` |
-| `acceleration_overflow_is_clamped_not_null` | `src/vehicle_api.rs:1580` |
-| `round4_large_finite_values_keep_precision` | `src/vehicle_api.rs:1624` |
-| `round4_regular_values_keep_four_decimals` | `src/vehicle_api.rs:1647` |
-| `round4_clamps_overflow_like_java_math_round` | `src/vehicle_api.rs:1682` |
-| `round4_applies_to_protocol_values_only` | `src/vehicle_api.rs:1705` |
-| `constant_and_derived_attributes` | `src/vehicle_api.rs:1721` |
-| `segment_angle_handles_unknown_edge` | `src/vehicle_api.rs:1741` |
-| `set_single_vehicle_speed_one_step_semantics` | `src/vehicle_api.rs:1854` |
-| `set_single_vehicle_speed_rejects_unknown_id_and_clamps_at_application` | `src/vehicle_api.rs:1871` |
-| `set_multiple_vehicles_speed_validation_and_no_rollback` | `src/vehicle_api.rs:1889` |
-| `set_single_vehicle_acceleration_adds_a_dt` | `src/vehicle_api.rs:1924` |
-| `set_single_vehicle_max_speed_is_shared` | `src/vehicle_api.rs:1949` |
-| `empty_list_semantics_differ_per_command` | `src/vehicle_api.rs:1981` |
-| `controlled_vehicle_skips_lane_change_decisions` | `src/vehicle_api.rs:1999` |
-| `controlled_vehicle_skips_zip_and_following` | `src/vehicle_api.rs:2018` |
-| `write_commands_reject_non_finite_values` | `src/vehicle_api.rs:2039` |
-| `set_single_vehicle_target_lane_writes_field_without_teleport` | `src/vehicle_api.rs:2066` |
-| `set_single_vehicle_target_lane_rejects_bad_lane_and_missing_id` | `src/vehicle_api.rs:2085` |
-| `set_multiple_vehicles_target_lane_implements_intent` | `src/vehicle_api.rs:2118` |
-| `set_single_vehicle_route_writes_plan_and_refreshes_on_hit` | `src/vehicle_api.rs:2206` |
-| `set_single_vehicle_route_refresh_uses_plan_shortcut` | `src/vehicle_api.rs:2231` |
-| `set_single_vehicle_route_no_ops_below_two_tokens` | `src/vehicle_api.rs:2248` |
-| `set_single_vehicle_route_checks_vehicle_before_parsing` | `src/vehicle_api.rs:2283` |
-| `set_single_vehicle_route_reports_java_parse_message` | `src/vehicle_api.rs:2333` |
-| `set_single_vehicle_route_accepts_unknown_edges_without_effect` | `src/vehicle_api.rs:2362` |
-| `route_hit_with_unknown_target_echoes_the_planned_edge` | `src/vehicle_api.rs:2382` |
-| `route_plan_fires_only_after_entering_the_planned_edge` | `src/vehicle_api.rs:2413` |
-| `set_multiple_vehicles_route_batch_semantics` | `src/vehicle_api.rs:2448` |
-| `add_vehicle_places_car_in_active_table` | `src/vehicle_api.rs:2525` |
-| `add_vehicle_validation_order_is_type_id_edge_lane` | `src/vehicle_api.rs:2568` |
-| `add_vehicle_does_not_write_edge_entrance_time` | `src/vehicle_api.rs:2617` |
-| `add_vehicle_xy_resolves_geometry` | `src/vehicle_api.rs:2693` |
-| `move_single_vehicle_freezes_at_target` | `src/vehicle_api.rs:2791` |
-| `moved_vehicle_accepts_speed_write_without_displacing` | `src/vehicle_api.rs:2856` |
-| `moved_vehicle_extreme_speed_writes_stay_pinned` | `src/vehicle_api.rs:2915` |
-| `move_multiple_vehicles_validates_all_lists` | `src/vehicle_api.rs:2967` |
-| `remove_vehicle_keeps_stats_but_not_arrived` | `src/vehicle_api.rs:3017` |
-| `tick_lists_are_step_deltas` | `src/vehicle_api.rs:3042` |
-| `statistics_cover_every_seen_vehicle` | `src/vehicle_api.rs:3087` |
-| `lane_boundary_distances_three_flavors` | `src/vehicle_api.rs:3177` |
-| `forward_path_points_semantics` | `src/vehicle_api.rs:3223` |
-| `text_replies_are_java_lists_not_json` | `src/vehicle_api.rs:3277` |
-| `empty_vehicle_id_is_rejected` | `src/vehicle_api.rs:3322` |
-| `acceleration_is_computed_on_read` | `src/vehicle_api.rs:3351` |
-| `acceleration_of_natural_vehicle_matches_kernel_cache` | `src/vehicle_api.rs:3371` |
-| `integer_params_reject_out_of_range_values` | `src/vehicle_api.rs:3387` |
-| `other_numeric_entries_do_not_truncate` | `src/vehicle_api.rs:3440` |
-| `round4_overflow_keeps_a_number` | `src/vehicle_api.rs:3478` |
-| `fail_with_joins_prefix_and_body_verbatim` | `src/vehicle_api.rs:3521` |
-| `fail_with_accepts_any_display_body` | `src/vehicle_api.rs:3536` |
-| `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3553` |
-| `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3573` |
+| `id_list_is_all_nodes_not_only_tl` | `src/signal_api.rs:100` |
+| `id_list_is_java_list_text_not_json` | `src/signal_api.rs:115` |
+| `id_list_empty_network_returns_empty_brackets` | `src/signal_api.rs:128` |
+| `dispatch_claims_only_signal_commands` | `src/signal_api.rs:135` |
+| `id_list_ignores_extra_or_invalid_params` | `src/signal_api.rs:151` |
+| `single_info_all_attrs_matches_original` | `src/signal_api.rs:176` |
+| `single_info_partial_attrs_returns_only_requested` | `src/signal_api.rs:212` |
+| `is_cycle_point_is_computed_not_constant_zero` | `src/signal_api.rs:246` |
+| `single_info_rejects_missing_attributes` | `src/signal_api.rs:282` |
+| `single_info_rejects_non_string_attr` | `src/signal_api.rs:300` |
+| `single_info_rejects_unknown_attribute` | `src/signal_api.rs:315` |
+| `single_info_unknown_intersection` | `src/signal_api.rs:343` |
+| `single_info_rejects_bad_traffic_light_id` | `src/signal_api.rs:365` |
+| `multiple_info_two_ids_matches_original` | `src/signal_api.rs:403` |
+| `multiple_info_skips_missing_ids` | `src/signal_api.rs:432` |
+| `multiple_info_rejects_non_list_and_non_numeric` | `src/signal_api.rs:451` |
+| `multiple_info_attr_error_fails_whole_command` | `src/signal_api.rs:474` |
+| `all_info_requires_attribute_list` | `src/signal_api.rs:493` |
+| `all_info_returns_every_intersection` | `src/signal_api.rs:512` |
+| `multi_and_all_survive_hostile_input` | `src/signal_api.rs:537` |
+| `err_message_colon_asymmetry_matches_original` | `src/signal_api.rs:584` |
+| `phase_not_found_messages` | `src/signal_api.rs:609` |
+| `set_phase_state_validates_length_then_chars` | `src/signal_api.rs:632` |
+| `write_commands_return_success_strings_verbatim` | `src/signal_api.rs:659` |
+| `set_current_phase_updates_read_surface_immediately` | `src/signal_api.rs:679` |
+| `set_phase_state_takes_effect_on_next_tick` | `src/signal_api.rs:715` |
+| `write_commands_do_not_touch_vehicles` | `src/signal_api.rs:758` |
+| `write_commands_survive_hostile_params` | `src/signal_api.rs:836` |
+| `write_commands_accept_integral_floats` | `src/signal_api.rs:951` |
+| `set_phase_duration_rejects_non_positive` | `src/signal_api.rs:984` |
+| `set_phase_duration_error_messages` | `src/signal_api.rs:1005` |
+| `set_phase_duration_rebuilds_cycle` | `src/signal_api.rs:1040` |
+| `set_phase_duration_preserves_cycle_clock` | `src/signal_api.rs:1082` |
+| `set_phase_duration_does_not_hang_on_broken_chain` | `src/signal_api.rs:1113` |
+| `set_phase_duration_keeps_lights` | `src/signal_api.rs:1141` |
+| `set_phase_duration_survives_hostile_params` | `src/signal_api.rs:1175` |
+| `connector_position_extrapolates_upstream` | `src/sim.rs:4475` |
+| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:4485` |
+| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:4494` |
+| `interpolate_follows_per_segment_normal_on_multi_segment_road` | `src/sim.rs:4529` |
+| `interpolate_uses_true_last_segment_when_tail_vertex_reappears_mid_polyline` | `src/sim.rs:4559` |
+| `interpolate_skips_zero_length_segments_and_handles_empty_geometry` | `src/sim.rs:4571` |
+| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:4593` |
+| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:4619` |
+| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:4657` |
+| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:4689` |
+| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:4706` |
+| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:4738` |
+| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:4752` |
+| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:4766` |
+| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:4778` |
+| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:4789` |
+| `first_seen_candidates_carry_no_vehicle_count` | `src/sim.rs:4799` |
+| `fewer_vehicles_treats_unknown_count_as_most_crowded` | `src/sim.rs:4823` |
+| `leftmost_lane_has_no_left_direction` | `src/sim.rs:4884` |
+| `rightmost_lane_has_no_right_direction` | `src/sim.rs:4893` |
+| `middle_lane_has_both_directions` | `src/sim.rs:4902` |
+| `solid_line_at_position_blocks_only_that_side` | `src/sim.rs:4911` |
+| `solid_line_within_lookahead_blocks_even_when_position_is_clear` | `src/sim.rs:4921` |
+| `solid_line_behind_position_does_not_block` | `src/sim.rs:4931` |
+| `road_length_bound_none_falls_back_to_solid_line_semantics` | `src/sim.rs:4941` |
+| `road_length_bound_blocks_both_directions_outside_road` | `src/sim.rs:4967` |
+| `single_lane_road_disables_both_directions` | `src/sim.rs:4984` |
+| `solid_directions_ignore_road_bound_while_final_directions_apply_it` | `src/sim.rs:4997` |
+| `road_bound_field_requires_an_actually_vetoed_direction` | `src/sim.rs:5016` |
+| `line_bound_off_leaves_final_directions_equal_to_solid` | `src/sim.rs:5032` |
+| `accel_escape_moves_away_from_occupied_right_acceleration_lane` | `src/sim.rs:5060` |
+| `accel_escape_moves_away_from_occupied_left_acceleration_lane` | `src/sim.rs:5066` |
+| `accel_escape_checks_left_neighbour_first_when_both_sides_occupied` | `src/sim.rs:5074` |
+| `accel_escape_does_not_trigger_without_occupied_acceleration_lane` | `src/sim.rs:5080` |
+| `new_simulator_has_inert_extensions` | `src/sim.rs:5141` |
+| `set_inject_speed_writes_next_frame_speed` | `src/sim.rs:5159` |
+| `set_final_target_lane_writes_and_accepts_none` | `src/sim.rs:5178` |
+| `set_route_plan_writes_plan_and_preserves_route_edge` | `src/sim.rs:5199` |
+| `set_route_edge_writes_three_states` | `src/sim.rs:5224` |
+| `freeze_is_idempotent_and_keeps_speed` | `src/sim.rs:5243` |
+| `reset_gives_round_two_the_same_trajectory_as_a_fresh_sim` | `src/sim.rs:5268` |
+| `write_methods_are_order_independent` | `src/sim.rs:5319` |
+| `reset_clears_extensions` | `src/sim.rs:5347` |
+| `reset_leaves_no_command_written_state_for_next_round` | `src/sim.rs:5397` |
+| `step_clears_departed_tick` | `src/sim.rs:5432` |
+| `veh_stats_records_entrance_and_sample` | `src/sim.rs:5443` |
+| `arrived_tick_only_on_exit` | `src/sim.rs:5462` |
+| `interpolate_uses_geom_lane_center_offset` | `src/sim.rs:5488` |
+| `controlled_vehicle_ignores_target_lane_for_one_step` | `src/sim.rs:5501` |
+| `frozen_vehicle_keeps_position_and_speed` | `src/sim.rs:5523` |
+| `frozen_vehicle_applies_injected_speed_without_moving` | `src/sim.rs:5547` |
+| `unfrozen_vehicle_with_injection_still_moves` | `src/sim.rs:5584` |
+| `veh_stats_samples_once_per_step` | `src/sim.rs:5600` |
+| `lane_speed_cap_matches_type_cap_at_default` | `src/sim.rs:5661` |
+| `classify_forced_lc_matches_source_semantics` | `src/sim.rs:5781` |
+| `no_final_target_leaves_mandatory_decision_untouched` | `src/sim.rs:5801` |
+| `final_target_lane_hook_moves_one_neighbour_per_step` | `src/sim.rs:5819` |
+| `final_target_lane_survives_edge_change` | `src/sim.rs:5849` |
+| `arrived_target_suppresses_lane_change` | `src/sim.rs:5879` |
+| `route_between_prefers_fewest_hops_and_is_deterministic` | `src/sim.rs:5921` |
+| `route_between_handles_degenerate_nets_without_panic` | `src/sim.rs:5957` |
+| `refresh_route_applies_only_when_plan_hits_current_edge` | `src/sim.rs:5981` |
+| `route_edge_distinguishes_planned_minus_one_from_exhausted` | `src/sim.rs:6029` |
+| `route_plan_takes_effect_on_edge_entry_and_survives_plan_exhaustion` | `src/sim.rs:6069` |
+| `plan_with_unknown_edges_never_fires` | `src/sim.rs:6121` |
+| `internal_id_generation_skips_ids_taken_by_external_vehicles` | `src/sim.rs:6149` |
+| `blocked_target_keeps_mandatory_without_changing_side` | `src/sim.rs:6183` |
+| `env_flag_tristate_semantics` | `src/sim.rs:6233` |
+| `env_flag_default_on_tristate_semantics` | `src/sim.rs:6264` |
+| `env_switches_wire_to_correct_polarity` | `src/sim.rs:6305` |
+| `injected_vehicle_keeps_initial_speed_for_four_steps` | `src/sim.rs:6505` |
+| `naturally_spawned_vehicle_accelerates_from_step_one` | `src/sim.rs:6546` |
+| `injected_vehicles_hold_speed_independently` | `src/sim.rs:6580` |
+| `reinjected_vehicle_restarts_hold_counter` | `src/sim.rs:6613` |
+| `sim_stats_field_names_and_order_match_pre_macro_declaration` | `src/sim.rs:6676` |
+| `add_assign_is_equivalent_to_hand_written_fieldwise_sum` | `src/sim.rs:6721` |
+| `merge_stats_accumulates_like_add_assign` | `src/sim.rs:6791` |
+| `esc_prob_drop_stays_zero_when_escape_switch_is_off` | `src/sim.rs:6837` |
+| `esc_prob_drop_ignores_non_escape_probability_drops` | `src/sim.rs:6874` |
+| `esc_prob_drop_counts_escape_attempts_discarded_by_probability_gate` | `src/sim.rs:6897` |
+| `esc_start_and_prob_drop_are_disjoint` | `src/sim.rs:6922` |
+| `krauss_stop_speed_reproduces_documented_gap10_solution` | `src/sim.rs:6967` |
+| `krauss_follow_speed_at_rest_uses_closed_form_over_gap_minus_min_gap` | `src/sim.rs:6993` |
+| `krauss_follow_speed_emergency_branch_clamps_to_max_decel` | `src/sim.rs:7031` |
+| `krauss_follow_speed_boundaries_stay_finite_and_non_negative` | `src/sim.rs:7059` |
+| `lc_probability_normal_branch_matches_source_closed_form` | `src/sim.rs:7092` |
+| `lc_probability_with_zero_gap2pred_skips_division_and_stays_finite` | `src/sim.rs:7119` |
+| `lc_probability_exp_overflow_saturates_without_nan` | `src/sim.rs:7156` |
+| `lc_probability_floor_clamps_small_probability_to_half` | `src/sim.rs:7199` |
+| `conn_progress_maps_negative_position_to_clamped_progress` | `src/sim.rs:7231` |
+| `conn_progress_survives_malformed_connector_length` | `src/sim.rs:7256` |
+| `conn_progress_round_trips_within_connector` | `src/sim.rs:7270` |
+| `zipper_constraints_order_by_remaining_distance_to_merge_point` | `src/sim.rs:7335` |
+| `zipper_constraints_tie_breaks_by_id_not_hashmap_order` | `src/sim.rs:7365` |
+| `phase_flips_on_21st_whole_second_tick` | `src/sim.rs:7444` |
+| `new_simulator_builds_signal_table` | `src/sim.rs:7474` |
+| `phase_cycle_wraps_at_cycle_time` | `src/sim.rs:7497` |
+| `duration_unit_is_sim_seconds_not_steps` | `src/sim.rs:7523` |
+| `reset_rebuilds_signal_table` | `src/sim.rs:7551` |
+| `phase_change_is_inert_on_default_network` | `src/sim.rs:7579` |
+| `gating_stops_at_len_minus_5_5_when_red` | `src/sim.rs:7694` |
+| `gating_blocks_crossing_when_red` | `src/sim.rs:7724` |
+| `gating_releases_when_green` | `src/sim.rs:7740` |
+| `gating_is_inert_when_all_green` | `src/sim.rs:7769` |
+| `gating_skips_connector_vehicles_and_non_leaders` | `src/sim.rs:7791` |
+| `green_light_lookahead_only_when_under_3s` | `src/sim.rs:7859` |
+| `gating_survives_node_without_signal_timing` | `src/sim.rs:7903` |
+| `gating_with_negative_gap_stops_without_panic` | `src/sim.rs:7931` |
+| `gating_survives_absurdly_short_lane` | `src/sim.rs:7961` |
+| `gating_treats_yellow_like_red` | `src/sim.rs:7992` |
+| `zipper_ignores_red_connectors` | `src/sim.rs:8092` |
+| `zipper_keeps_all_when_green` | `src/sim.rs:8124` |
+| `zipper_skips_when_filter_leaves_one` | `src/sim.rs:8176` |
+| `zipper_ignores_red_connector_vehicles` | `src/sim.rs:8206` |
+| `zipper_inert_on_default_network` | `src/sim.rs:8291` |
+| `conn_index_matches_linear_scan_on_real_network` | `src/sim.rs:8358` |
+| `conn_index_first_wins_on_duplicate_quadruple` | `src/sim.rs:8426` |
+| `zipper_gate_filter_is_safe_on_unmapped_lights` | `src/sim.rs:8477` |
+| `zipper_prunes_every_non_green_and_survives_all_red` | `src/sim.rs:8580` |
+| `green_lookahead_does_not_overflow_on_huge_duration` | `src/sim.rs:8640` |
+| `new_simulator_has_empty_time_series_and_overlay` | `src/sim.rs:8742` |
+| `entrance_count_counts_spawns_per_edge_and_bucket` | `src/sim.rs:8760` |
+| `entrance_count_ignores_entering_a_new_edge` | `src/sim.rs:8782` |
+| `exit_travel_time_equals_leave_minus_enter` | `src/sim.rs:8812` |
+| `time_average_speed_is_zero_for_empty_edge_and_mean_for_loaded_edge` | `src/sim.rs:8860` |
+| `speed_accel_written_every_step_including_all_zero` | `src/sim.rs:8905` |
+| `reset_clears_all_three_time_series_tables` | `src/sim.rs:8928` |
+| `reset_clears_lane_overlay` | `src/sim.rs:8959` |
+| `falsify_spawn_at_time_zero_lands_in_bucket_zero` | `src/sim.rs:8988` |
+| `falsify_extreme_times_do_not_overflow_or_panic` | `src/sim.rs:9005` |
+| `falsify_same_second_buckets_merge_despite_float_error` | `src/sim.rs:9043` |
+| `falsify_unknown_edge_returns_empty_without_panic` | `src/sim.rs:9120` |
+| `lane_availability_predicates_have_three_distinct_truth_tables` | `src/sim.rs:9180` |
+| `closed_lane_is_not_a_departure_lane` | `src/sim.rs:9219` |
+| `closed_current_lane_blocks_both_change_directions` | `src/sim.rs:9242` |
+| `closed_target_lane_still_accepts_a_lane_change` | `src/sim.rs:9269` |
+| `closed_lane_is_not_a_next_hop` | `src/sim.rs:9300` |
+| `empty_overlay_leaves_every_predicate_true_on_every_lane` | `src/sim.rs:9366` |
+| `falsify_all_lanes_closed_spawns_nothing_without_hanging` | `src/sim.rs:9393` |
+| `falsify_non_positive_lane_numbers_are_rejected` | `src/sim.rs:9415` |
+| `falsify_unknown_edge_is_rejected_by_all_predicates` | `src/sim.rs:9436` |
+| `falsify_banned_types_with_duplicates_and_extremes_are_deterministic` | `src/sim.rs:9450` |
+| `closing_a_lane_does_not_evict_its_vehicles` | `src/sim.rs:9473` |
+| `all_22_attributes_present` | `src/vehicle_api.rs:1379` |
+| `is_transfer_is_integer` | `src/vehicle_api.rs:1394` |
+| `transfer_edge_is_upstream` | `src/vehicle_api.rs:1409` |
+| `max_speed_reads_shared_type_value` | `src/vehicle_api.rs:1430` |
+| `route_edge_id_vs_next_edge_id` | `src/vehicle_api.rs:1452` |
+| `unknown_attribute_errors_on_new_command` | `src/vehicle_api.rs:1491` |
+| `get_multiple_vehicles_info_fails_whole_on_missing_id` | `src/vehicle_api.rs:1521` |
+| `legacy_attributes_unchanged_except_a_half` | `src/vehicle_api.rs:1554` |
+| `acceleration_overflow_is_clamped_not_null` | `src/vehicle_api.rs:1581` |
+| `round4_large_finite_values_keep_precision` | `src/vehicle_api.rs:1625` |
+| `round4_regular_values_keep_four_decimals` | `src/vehicle_api.rs:1648` |
+| `round4_clamps_overflow_like_java_math_round` | `src/vehicle_api.rs:1683` |
+| `round4_applies_to_protocol_values_only` | `src/vehicle_api.rs:1706` |
+| `constant_and_derived_attributes` | `src/vehicle_api.rs:1722` |
+| `segment_angle_handles_unknown_edge` | `src/vehicle_api.rs:1742` |
+| `set_single_vehicle_speed_one_step_semantics` | `src/vehicle_api.rs:1856` |
+| `set_single_vehicle_speed_rejects_unknown_id_and_clamps_at_application` | `src/vehicle_api.rs:1873` |
+| `set_multiple_vehicles_speed_validation_and_no_rollback` | `src/vehicle_api.rs:1891` |
+| `set_single_vehicle_acceleration_adds_a_dt` | `src/vehicle_api.rs:1926` |
+| `set_single_vehicle_max_speed_is_shared` | `src/vehicle_api.rs:1951` |
+| `empty_list_semantics_differ_per_command` | `src/vehicle_api.rs:1983` |
+| `controlled_vehicle_skips_lane_change_decisions` | `src/vehicle_api.rs:2001` |
+| `controlled_vehicle_skips_zip_and_following` | `src/vehicle_api.rs:2020` |
+| `write_commands_reject_non_finite_values` | `src/vehicle_api.rs:2041` |
+| `set_single_vehicle_target_lane_writes_field_without_teleport` | `src/vehicle_api.rs:2068` |
+| `set_single_vehicle_target_lane_rejects_bad_lane_and_missing_id` | `src/vehicle_api.rs:2087` |
+| `set_multiple_vehicles_target_lane_implements_intent` | `src/vehicle_api.rs:2120` |
+| `set_single_vehicle_route_writes_plan_and_refreshes_on_hit` | `src/vehicle_api.rs:2208` |
+| `set_single_vehicle_route_refresh_uses_plan_shortcut` | `src/vehicle_api.rs:2233` |
+| `set_single_vehicle_route_no_ops_below_two_tokens` | `src/vehicle_api.rs:2250` |
+| `set_single_vehicle_route_checks_vehicle_before_parsing` | `src/vehicle_api.rs:2285` |
+| `set_single_vehicle_route_reports_java_parse_message` | `src/vehicle_api.rs:2335` |
+| `set_single_vehicle_route_accepts_unknown_edges_without_effect` | `src/vehicle_api.rs:2364` |
+| `route_hit_with_unknown_target_echoes_the_planned_edge` | `src/vehicle_api.rs:2384` |
+| `route_plan_fires_only_after_entering_the_planned_edge` | `src/vehicle_api.rs:2415` |
+| `set_multiple_vehicles_route_batch_semantics` | `src/vehicle_api.rs:2450` |
+| `add_vehicle_places_car_in_active_table` | `src/vehicle_api.rs:2527` |
+| `add_vehicle_validation_order_is_type_id_edge_lane` | `src/vehicle_api.rs:2570` |
+| `add_vehicle_does_not_write_edge_entrance_time` | `src/vehicle_api.rs:2619` |
+| `add_vehicle_xy_resolves_geometry` | `src/vehicle_api.rs:2695` |
+| `move_single_vehicle_freezes_at_target` | `src/vehicle_api.rs:2793` |
+| `moved_vehicle_accepts_speed_write_without_displacing` | `src/vehicle_api.rs:2858` |
+| `moved_vehicle_extreme_speed_writes_stay_pinned` | `src/vehicle_api.rs:2917` |
+| `move_multiple_vehicles_validates_all_lists` | `src/vehicle_api.rs:2969` |
+| `remove_vehicle_keeps_stats_but_not_arrived` | `src/vehicle_api.rs:3019` |
+| `tick_lists_are_step_deltas` | `src/vehicle_api.rs:3044` |
+| `statistics_cover_every_seen_vehicle` | `src/vehicle_api.rs:3089` |
+| `lane_boundary_distances_three_flavors` | `src/vehicle_api.rs:3179` |
+| `forward_path_points_semantics` | `src/vehicle_api.rs:3225` |
+| `text_replies_are_java_lists_not_json` | `src/vehicle_api.rs:3279` |
+| `empty_vehicle_id_is_rejected` | `src/vehicle_api.rs:3324` |
+| `acceleration_is_computed_on_read` | `src/vehicle_api.rs:3353` |
+| `acceleration_of_natural_vehicle_matches_kernel_cache` | `src/vehicle_api.rs:3373` |
+| `integer_params_reject_out_of_range_values` | `src/vehicle_api.rs:3389` |
+| `other_numeric_entries_do_not_truncate` | `src/vehicle_api.rs:3442` |
+| `round4_overflow_keeps_a_number` | `src/vehicle_api.rs:3480` |
+| `fail_with_joins_prefix_and_body_verbatim` | `src/vehicle_api.rs:3523` |
+| `fail_with_accepts_any_display_body` | `src/vehicle_api.rs:3538` |
+| `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3555` |
+| `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3575` |
 
-共 **294** 个测试，分布在 `src/geom.rs`, `src/network.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **410** 个测试，分布在 `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
