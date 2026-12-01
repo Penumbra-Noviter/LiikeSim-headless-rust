@@ -59,6 +59,7 @@ mod tests {
                 lane_numbers: vec![1],
                 lanes: Vec::new(),
                 speed_limit: 30.0,
+                name: String::new(),
             });
         }
         for (node_id, from_edge, to_edge) in [(1, 1, 2), (2, 3, 4)] {
