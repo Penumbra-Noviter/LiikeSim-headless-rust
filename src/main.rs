@@ -11,6 +11,12 @@ use std::path::Path;
 
 mod geom;
 mod lane_api;
+// bin target 目前只经 `sim.lanes` 用到 `clear()`；读访问器（`speed_limit` /
+// `is_open` / `banned_types` / `is_empty`）的消费点是 T-306 的 `lane_open` /
+// `lane_admissible`，尚未接线。lib target 侧 `lane_state` 是 `pub mod`，故只有
+// bin target 会报 dead_code —— 这里显式标注（与 `signal.rs` 既有做法同型）。
+#[allow(dead_code)]
+mod lane_state;
 mod network;
 mod road_api;
 mod server;

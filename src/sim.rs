@@ -728,6 +728,48 @@ pub struct VehStats {
     pub edges: BTreeMap<i32, EdgeStat>,
 }
 
+/// 单条边的**时间序列**统计：路段族 4 个 `time*` 属性的数据源。
+///
+/// 三张表都以**整数时间桶**为键（见 [`Simulator::time_bucket`]），不用浮点键：
+/// 原版键是 `Float.valueOf(currentTime)`，而 `currentTime = time + timeStep` 是逐帧
+/// 累加的 `float`（`Director.getCurrentSimulationTime`）⇒ `0.1` 累加十次不等于 `1.0`，
+/// 用浮点做 map 键会产生「本该同一个桶却分裂成两个」的重复桶。这是本项目已踩过的
+/// 坑族（`DEV_LOG.md` 各轮否证清单），故内部一律 `i64`，输出时再转回一位小数的浮点文本
+/// （转换属协议层，不在本模块）。
+///
+/// **桶粒度 = 10 Hz**（不是整秒）：开放项 O2 由 T-301 原版在线实测钉死 ——
+/// `timeVehicleAverageSpeed` 30 s 产生 **300 个键、0 个整秒键**，键值形如
+/// `0.2 / 0.7 / 3.6 / 19.2`（`tools/golden/m3_roads.json` 的 `open_items.O2`）。
+/// 因为 `currentTime` 在步内取值，10 Hz 步长下每步一个键。
+///
+/// **体量事实（如实记录，本票不做裁剪）**：三张表都**全量累积、不淘汰**——原版就是如此
+/// （`EdgeStatisticsDto` 的三个 `HashMap` 从不 remove）。10 Hz ⇒ 每小时每边 36,000 个键，
+/// 3700 s 训练约 **37,000 键/边**（本路网 5 条边 ≈ 18.5 万条记录）。`traj_diag` 是离线
+/// 诊断工具、不通过 socket 查询，不受影响；`serve` 模式下客户端**确实请求**这几个属性时
+/// 才付出序列化代价。限流/裁剪不属本票范围（原版无此行为）。
+#[derive(Debug, Default, Clone, PartialEq)]
+pub struct EdgeTimeStats {
+    /// `timeEntranceVehicleCount`：时间桶 → 该桶内**投放**到本边的车辆数。
+    ///
+    /// 源码 `VehicleManagement.departVehicle:327-331`（写入时机是「投放」，**不是**
+    /// 「驶入新边」）。`u32` 计数：原版累加 `Integer`，同桶多次投放逐次 +1。
+    pub entrance_count: BTreeMap<i64, u32>,
+    /// `timeExitVehicleTravelTimeList`：时间桶 → 该桶内**驶离**本边的各车通行时间（秒）。
+    ///
+    /// 源码 `UpdateVehicleLocation:191-201`：`travelTime = currentTime − edgeEntranceTime`，
+    /// 按桶 `add` 进 `ArrayList`（**同桶多车 ⇒ 一个键多个值**，不是求和也不是覆盖）。
+    pub exit_travel: BTreeMap<i64, Vec<f64>>,
+    /// `timeVehicleAverageSpeed` + `timeVehicleAverageAcceleration`：时间桶 → (速度均值, 加速度均值)。
+    ///
+    /// 源码 `VehicleStatistics.edgeStatistic:413-438`：**每步**写一次，统计该边在网
+    /// `isActive` 车的算术均值。两张表同点同源、桶键必然一致，故合并成一对，
+    /// 不建两张仅值不同的 `BTreeMap`（Data Clumps）。
+    ///
+    /// **无车时写 `(0.0, 0.0)` 而不是 `-1.0`**（源码 `:436-437` 字面 `0.0f`）——
+    /// 与 `vehicleAverageSpeed` 的「无车 ⇒ `-1`」口径**相反**，两者不可「统一」。
+    pub speed_accel: BTreeMap<i64, (f64, f64)>,
+}
+
 
 pub struct Simulator {
     pub net: Network,
@@ -886,6 +928,25 @@ pub struct Simulator {
     pub veh_stats: BTreeMap<String, VehStats>,
     /// 车型 id → 车型中文名（`vehicleType` 属性）。静态路网数据，构造时建一次。
     pub type_class_name: HashMap<i32, String>,
+    /// 路段族 4 个 `time*` 属性的数据源：边号 → 三张时间桶表。
+    ///
+    /// **只读协议副产物**：本表整条链路只被写统计、不被任何动力学判定读取 ⇒
+    /// 默认路径（无人请求这些属性）的轨迹逐字节不变（G1 护栏）。
+    ///
+    /// 键是边号而非 `EdgeDto` 对象：本实现无 `edgeDtoHashMap`，边号即唯一身份
+    /// （`net.roads` 的键）。只用**已存在**的边做键——投放/驶离/每步统计三处写入点
+    /// 都已持有合法边号，非法边号会落到「访问器查不到 ⇒ 返回空」而不是 panic。
+    pub edge_time_stats: BTreeMap<i32, EdgeTimeStats>,
+    /// 车道动态覆盖层（`setLaneSpeedLimit` / `setLaneOpen` /
+    /// `setLaneVehicleTypeRestriction` 三条命令的写入落点，T-302 交付的数据结构）。
+    ///
+    /// **旁挂而非就地改 `net`**：原版 `simulationRestart` → `Scene.clear()` →
+    /// `Directory.clear()` 会丢掉全部写入，`reset()` 必须同样清空（[`Self::reset`]），
+    /// 因此默认值不能存两份（`CONSENSUS.md` §3.7 / §4）。默认空表 ⇒ `LaneOverlay`
+    /// 的三个读访问器走 `is_empty()` 快路径，一次 map 查找都不做 ⇒ 不进动力学、
+    /// 不改轨迹（G1 护栏）。运行时接线（`lane_open` / `lane_admissible` 消费本表）
+    /// 是 T-306 的活，本票只负责「持有 + 复位」。
+    pub lanes: crate::lane_state::LaneOverlay,
 }
 
 /// 一个合流点（多条进口车道汇入同一目标车道）
@@ -1534,6 +1595,8 @@ impl Simulator {
             arrived_tick: Vec::new(),
             veh_stats: BTreeMap::new(),
             type_class_name: HashMap::new(),
+            edge_time_stats: BTreeMap::new(),
+            lanes: crate::lane_state::LaneOverlay::default(),
         };
         sim.rebuild_demands();
         sim.build_vsl_zone();
@@ -1635,6 +1698,13 @@ impl Simulator {
     /// 第 2 回合起的自由流上限（**既有 bug 的修复**，不是 M1 引入）。现在统一走
     /// `build_vsl_zone()` 重建车型上限表，并清空 M1 的三张新表。
     /// `traj_diag` 不调用 `reset()`，故默认轨迹 hash 不受影响。
+    ///
+    /// **M3 补全（T-303，`CONSENSUS.md` §3.7）**：清空路段时间序列表
+    /// （[`Self::edge_time_stats`]）与车道覆盖层（[`Self::lanes`]）。源码依据
+    /// `SimulationScene.simulationRestart → clear() → Director.clear()` 清掉
+    /// `edgeDtoHashMap`/`edgeDtoToLaneDto`，`initSprite()` 从 XML 模型重建 entity `Lane`
+    /// ⇒ 三条写入命令（改限速/开闭/限行）的效果**全部丢失**、时间序列也随 `EdgeDto`
+    /// 重建而归零。漏清覆盖层会让「重启后限速还在」，那是与原版不符的可观测行为。
     pub fn reset(&mut self) {
         self.time = 0.0;
         self.time_step = 0.0;
@@ -1655,6 +1725,9 @@ impl Simulator {
         self.vsl_latched.clear();
         self.stats = SimStats::default();
         self.merge_area_occupied = false;
+        // M3 新增状态（T-303）：时间序列表 + 车道覆盖层
+        self.edge_time_stats.clear();
+        self.lanes.clear();
         self.rebuild_demands();
         // 静态拓扑索引（`merges` / `conn_index`）**不重建**：两者只由 `net` 推导，本函数不改 `net`
         // 重建 VSL 区与按车型共享的速度上限（`type_max_speed` / `type_base_max_speed`）
@@ -1673,6 +1746,134 @@ impl Simulator {
         let steps = (self.time_step / self.dt).round() as i64;
         let total_steps = (self.time * (1.0 / self.dt)).round() as i64 + steps;
         (total_steps as f64 * self.dt * 1e4).round() / 1e4
+    }
+
+    /// 时间序列属性的**时间桶**（内部键）。
+    ///
+    /// 原版键是 `Float.valueOf(currentTime)`，`currentTime = time + timeStep`
+    /// （`Director.getCurrentSimulationTime`）。开放项 O2 由 T-301 原版在线实测钉死：
+    /// 键是 **10 Hz 浮点**（30 s ⇒ 300 键、0 个整秒键，键值形如 `0.2 / 0.7 / 19.2`）⇒
+    /// 桶号 = `round(current_time * 10)`。
+    ///
+    /// 为什么内部不用浮点键：`currentTime` 是逐帧浮点累加，`0.1` 累加十次 ≠ `1.0`，
+    /// 同一物理时刻可能落到 `2.2999999` 与 `2.3000001` 两个键上（本项目已踩过的坑族）。
+    /// 取整后同一桶必然合并；输出时再转回一位小数的浮点文本（协议层的活，不在本模块）。
+    ///
+    /// **饱和**：`1e9 s` 之类的极端时刻 `* 10` 后仍远小于 `i64::MAX`（≈9.2e18），
+    /// 但 Rust 的浮点→整数 `as` 本身就是**饱和转换**（不 UB、不 panic、不回绕），
+    /// 因此超大输入只会退化成「所有时刻落进同一个极值桶」。`NaN` 显式归 0：
+    /// `NaN as i64 == 0`，不显式处理会与「时刻 0 投放」混淆。
+    pub fn time_bucket(t: f64) -> i64 {
+        let v = (t * 10.0).round();
+        if v.is_nan() { 0 } else { v as i64 }
+    }
+
+    /// 读取某条边的时间序列统计（路段族 4 个 `time*` 属性的数据源）。
+    ///
+    /// 返回 `None` = 该边从未被写过。协议层据此输出空对象 `{}`；**不要**把它与
+    /// 「有条目但值为 0」混为一谈——后者是「跑到该步时该边无车」，其速度/加速度
+    /// 均值是 `0.0`（不是 `-1`）。边号不存在时同样返回 `None`（只查表、不校验路网）。
+    pub fn edge_time_stats(&self, edge: i32) -> Option<&EdgeTimeStats> {
+        self.edge_time_stats.get(&edge)
+    }
+
+    /// `timeEntranceVehicleCount` 的原始桶表：桶号 → 该桶内投放到 `edge` 的车辆数。
+    ///
+    /// 边不存在 / 尚无投放 ⇒ 空表（返回静态空表的引用，调用方无需判 `Option`）。
+    /// 键是 [`Self::time_bucket`] 的整数桶号，协议层负责转回 `0.2 / 0.7` 这类浮点文本。
+    pub fn time_entrance_vehicle_count(&self, edge: i32) -> &BTreeMap<i64, u32> {
+        static EMPTY: BTreeMap<i64, u32> = BTreeMap::new();
+        self.edge_time_stats
+            .get(&edge)
+            .map(|s| &s.entrance_count)
+            .unwrap_or(&EMPTY)
+    }
+
+    /// `timeExitVehicleTravelTimeList` 的原始桶表：桶号 → 该桶内驶离 `edge` 的各车通行时间。
+    ///
+    /// 一个桶里可以有**多个**值（同桶多车驶离），原版是 `ArrayList` 逐条 `add`，
+    /// 因此不是求和也不是覆盖。边不存在 / 尚无驶离 ⇒ 空表。
+    pub fn time_exit_vehicle_travel_time(&self, edge: i32) -> &BTreeMap<i64, Vec<f64>> {
+        static EMPTY: BTreeMap<i64, Vec<f64>> = BTreeMap::new();
+        self.edge_time_stats
+            .get(&edge)
+            .map(|s| &s.exit_travel)
+            .unwrap_or(&EMPTY)
+    }
+
+    /// `timeVehicleAverageSpeed` 与 `timeVehicleAverageAcceleration` 的原始桶表：
+    /// 桶号 → (该边在网车速度算术均值, 加速度算术均值)。
+    ///
+    /// **无车时值为 `(0.0, 0.0)`**（源码 `VehicleStatistics.java:436-437` 的字面 `0.0f`），
+    /// 与 `vehicleAverageSpeed` 的「无车 ⇒ `-1`」口径**相反**——两处不可统一。
+    ///
+    /// 两张属性表同点同源、桶键必然一致，故返回同一张表的一对值，而不是两个访问器
+    /// （避免调用方自行拼装两个可能不同步的 map）。
+    pub fn time_vehicle_speed_accel(&self, edge: i32) -> &BTreeMap<i64, (f64, f64)> {
+        static EMPTY: BTreeMap<i64, (f64, f64)> = BTreeMap::new();
+        self.edge_time_stats
+            .get(&edge)
+            .map(|s| &s.speed_accel)
+            .unwrap_or(&EMPTY)
+    }
+
+    /// 记一次「投放」到某边（`timeEntranceVehicleCount`，源码 `VehicleManagement.java:327-331`）。
+    ///
+    /// **只在投放时调用**（自然投放 `try_spawn`）；「驶入新边」是另一个时机，不记这里
+    /// （工单「已知陷阱 2」）。同桶再次投放逐次 +1。
+    fn stat_entrance_count(&mut self, edge: i32, t: f64) {
+        let b = Self::time_bucket(t);
+        let n = self
+            .edge_time_stats
+            .entry(edge)
+            .or_default()
+            .entrance_count
+            .entry(b)
+            .or_insert(0);
+        // 饱和累加：原版是 `Integer + 1`（会溢出回绕成负数），本实现选择饱和
+        // （一个桶里堆 43 亿辆车的输入不存在；饱和比回绕更安全，且不改变任何真实输入）。
+        *n = n.saturating_add(1);
+    }
+
+    /// 每步写 `timeVehicleAverageSpeed` / `timeVehicleAverageAcceleration`
+    /// （源码 `VehicleStatistics.edgeStatistic:413-438`）。
+    ///
+    /// 口径（与 `CONSENSUS.md` §3.1 同源）：
+    /// - 统计**每条已存在的边**（原版遍历 `edgeDtoHashMap.keySet()`）；
+    /// - 分子是**在网 `isActive` 车**：本实现用 `v.pos >= 0` 过滤（`pos < 0` 即连接器
+    ///   相位，原版那类车已被移出 `laneVehicleNum`）；
+    /// - 无车 ⇒ 写 `(0.0, 0.0)`（**不是 `-1`**）。
+    ///
+    /// 每步都写（不分整秒）⇒ 桶按 10 Hz 键累积、不淘汰（原版同样不淘汰）。
+    ///
+    /// **不进任何动力学判定**：本函数只读车辆状态、只写本表，因此默认路径的轨迹
+    /// 逐字节不变（G1 护栏）。
+    fn stat_edge_time_series(&mut self) {
+        let b = Self::time_bucket(self.current_time());
+        // 一遍遍历车辆表、按边分流累加（避免对每条边各扫一遍车表 ⇒ O(E×V)）。
+        // `BTreeMap` 而非 `HashMap`：写入顺序确定，不依赖 `HashMap` 迭代序。
+        let mut acc: BTreeMap<i32, (f64, f64, u32)> = BTreeMap::new();
+        for v in self.vehicles.values() {
+            if v.pos < 0.0 {
+                continue;
+            }
+            let e = acc.entry(v.edge).or_insert((0.0, 0.0, 0));
+            e.0 += v.speed;
+            e.1 += v.accel;
+            e.2 += 1;
+        }
+        for road_no in self.net.roads.keys() {
+            let (mean_speed, mean_accel) = match acc.get(road_no) {
+                Some(&(sp, ac, n)) if n > 0 => (sp / n as f64, ac / n as f64),
+                // 无车（以及只有连接器相位车的边）⇒ 0.0，不是 -1
+                _ => (0.0, 0.0),
+            };
+            self.edge_time_stats
+                .entry(*road_no)
+                .or_default()
+                .speed_accel
+                .insert(b, (mean_speed, mean_accel));
+        }
     }
 
     /// 推进一个物理步（docs/03 §1）。
@@ -1697,6 +1898,10 @@ impl Simulator {
         }
         self.update_vehicles();
         self.emit_bsms();
+        // 最后一步写每步的速度/加速度时间序列（原版 `SimulationScene.simulationStep:157`
+        // 在 `director.vehicleCalculate()` 之后调 `vehicleCountStatistics()`，顺序同此）。
+        // 放在 `update_vehicles` 之后：统计的是**本步位移后**的在网车状态。
+        self.stat_edge_time_series();
     }
 
     // ---------------------------------------------------------------- 需求层
@@ -1813,6 +2018,9 @@ impl Simulator {
             .entry(road_no)
             .or_default()
             .entrance_t = Some(t);
+        // `timeEntranceVehicleCount` 的唯一写入点（源码 `VehicleManagement.departVehicle:327-331`）。
+        // **只在投放时记**：车辆后续「驶入新边」不记（工单「已知陷阱 2」——两个不同时机）。
+        self.stat_entrance_count(road_no, t);
         true
     }
 
@@ -2863,13 +3071,26 @@ impl Simulator {
             .entrance_t = Some(t);
     }
 
-    /// 记一次「离开某条边」：`edgeTravelTime = 离开时刻 − 进入时刻`。
+    /// 记一次「驶离某边」：`edgeTravelTime = 离开时刻 − 进入时刻`。
     /// 没有进入时刻（外部添加车辆的首条边）时不写，与原版一致。
+    ///
+    /// **T-303 追加**：同一时点、同一个 `travelTime` 也追加进
+    /// `timeExitVehicleTravelTimeList` 的当前时间桶（源码 `UpdateVehicleLocation:191-201`
+    /// 两件事写在同一段代码里：先写该车 `edgeTravelTime`，再往边的
+    /// `timeExitVehicleTravelTimeList` 按其 `ArrayList.add` 追加）。
     fn stat_leave_edge(&mut self, id: &str, edge: i32, t: f64) {
         let Some(stat) = self.veh_stats.get_mut(id).and_then(|s| s.edges.get_mut(&edge)) else { return };
-        if let Some(t0) = stat.entrance_t {
-            stat.travel_t = Some(t - t0);
-        }
+        let Some(t0) = stat.entrance_t else { return };
+        let travel = t - t0;
+        stat.travel_t = Some(travel);
+        let b = Self::time_bucket(t);
+        self.edge_time_stats
+            .entry(edge)
+            .or_default()
+            .exit_travel
+            .entry(b)
+            .or_default()
+            .push(travel);
     }
 
     /// 连接器相位下车辆的已推进里程（0 = 刚进连接器，`len` = 已驶出）。
@@ -8334,5 +8555,478 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
             sim.signal_stop_gap(&index, &v), None,
             "绿灯剩余时间为极大值 ⇒ 必须 ≥ 3 s ⇒ 不设停线（旧实现会溢出/回绕成负数而误设停线）"
         );
+    }
+
+    // ============ T-303 时间序列属性（10 Hz 整数分桶）+ reset 清覆盖层 ============
+    //
+    // 期望值来源（不复用实现表达式）：
+    // - 桶粒度 = 10 Hz：开放项 O2 的 T-301 原版在线实测（`tools/golden/m3_roads.json`
+    //   `open_items.O2`：30 s ⇒ 300 键、0 个整秒键，键值 `0.2 / 0.7 / 3.6 / 19.2`）；
+    // - 写入时机与取值：`VehicleManagement.java:327-331`（投放）、
+    //   `UpdateVehicleLocation.java:191-201`（驶离）、`VehicleStatistics.java:413-438`（每步，无车 0.0）；
+    // - 复位语义：`CONSENSUS.md` §3.7（`simulationRestart → clear() → initSprite()` 从 XML 重建）。
+
+    /// 时空网状 fixture：两条直线路 + 每条路一个投放源（`volume = 0` ⇒ 不自动发车，
+    /// 投放时机由测试用 `try_spawn` 精确控制）。
+    ///
+    /// 两路**不建连接器** ⇒ 车辆留在本路上（供 AC5「不同边各自独立」与 AC7「无车边」用）。
+    fn two_disjoint_roads_net() -> Network {
+        let mut net = Network::default();
+        net.roads.insert(1, straight_road_t102(1, 300.0, 2));
+        net.roads.insert(2, straight_road_t102(2, 300.0, 2));
+        for edge in [1, 2] {
+            net.car_inputs.push(CarInput {
+                road_no: edge,
+                start_time: 0.0,
+                end_time: 10.0,
+                volume: 0.0,
+                cino: 0,
+                vehicle_types: vec![VehicleType::default()],
+            });
+        }
+        net.end_time = 10.0;
+        net.edge_order = vec![1, 2];
+        net
+    }
+
+    /// 短边 + 连接器的两路段网：边 1 长 `20 m` ⇒ 车几十步内就跨到边 2（供 AC6 与
+    /// 「驶入不算投放」用）。`volume = 0` ⇒ 不发自然车，投放由测试精确控制。
+    fn short_two_edge_net() -> Network {
+        let mut net = Network::default();
+        net.roads.insert(1, straight_road_t102(1, 20.0, 2));
+        net.roads.insert(2, straight_road_t102(2, 300.0, 2));
+        net.connectors.push(Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 2,
+            to_lane: 1,
+            node_id: 1,
+            speed: 20.0,
+            length: 10.0,
+            link_index: 0,
+            kind: ConnKind::Connection,
+        });
+        net.edge_order = vec![1, 2];
+        net.car_inputs.push(CarInput {
+            road_no: 1,
+            start_time: 0.0,
+            end_time: 10.0,
+            volume: 0.0,
+            cino: 0,
+            vehicle_types: vec![VehicleType::default()],
+        });
+        net.end_time = 10.0;
+        net
+    }
+
+    /// 短边 + 连接器 + **有自然需求**的两路段网：边 1 长 `20 m` ⇒ 车几十步内跨到边 2。
+    /// 供「驶入不算投放」用（需要自然投放 + 真实跨边）。
+    fn short_two_edge_net_with_demand(volume: f64) -> Network {
+        let mut net = short_two_edge_net();
+        net.car_inputs[0].volume = volume;
+        net
+    }
+
+    /// AC1 + AC3 前置：新 `Simulator` 的三张时间序列表全空、覆盖层为空。
+    #[test]
+    fn new_simulator_has_empty_time_series_and_overlay() {
+        let sim = Simulator::new(two_disjoint_roads_net(), 0.1);
+        assert!(sim.edge_time_stats.is_empty(), "新实例的时间序列表必须为空");
+        assert!(sim.lanes.is_empty(), "新实例的车道覆盖层必须为空");
+        // 访问器对「从未写过的边」给空表而不是 panic（AC1 的可失败判据之一）
+        for edge in [1, 2, 99, -1, i32::MAX] {
+            assert!(sim.time_entrance_vehicle_count(edge).is_empty(), "edge {edge}");
+            assert!(sim.time_exit_vehicle_travel_time(edge).is_empty(), "edge {edge}");
+            assert!(sim.time_vehicle_speed_accel(edge).is_empty(), "edge {edge}");
+            assert_eq!(sim.edge_time_stats(edge), None, "edge {edge} 无记录");
+        }
+    }
+
+    /// AC5：投放 1 辆 ⇒ 该边该桶计数 1；再投放 1 辆 ⇒ 2；不同边各自独立。
+    ///
+    /// 期望值 `1` / `2` 是票面 AC5 的字面量。桶 0 对应 `current_time == 0`
+    /// （未步进时 `time = 0, time_step = 0`）。
+    #[test]
+    fn entrance_count_counts_spawns_per_edge_and_bucket() {
+        let mut sim = Simulator::new(two_disjoint_roads_net(), 0.1);
+        assert!(sim.try_spawn(0, 1), "前置：边 1 入口空，投放应成功");
+        assert_eq!(sim.time_entrance_vehicle_count(1).get(&0), Some(&1), "第 1 辆 ⇒ 计数 1");
+
+        assert!(sim.try_spawn(0, 1), "第 2 辆也应投放成功（不同车道）");
+        assert_eq!(sim.time_entrance_vehicle_count(1).get(&0), Some(&2), "第 2 辆 ⇒ 计数 2");
+
+        assert!(sim.try_spawn(1, 2), "前置：边 2 入口空");
+        assert_eq!(sim.time_entrance_vehicle_count(2).get(&0), Some(&1), "边 2 独立计数");
+        assert_eq!(
+            sim.time_entrance_vehicle_count(1).get(&0),
+            Some(&2),
+            "边 2 的投放不得影响边 1"
+        );
+    }
+
+    /// AC5（续，工单「已知陷阱 2」）：**只看投放**，车辆「驶入新边」不记。
+    ///
+    /// 构造：车从边 1 自然驶入边 2。若实现错把 `stat_enter_edge`（进新边）也当成
+    /// 投放、或把投放记到「驶入」的边，则边 2 也会出现非零计数 —— 本测试即红。
+    #[test]
+    fn entrance_count_ignores_entering_a_new_edge() {
+        let mut sim = Simulator::new(short_two_edge_net_with_demand(220.0), 0.1);
+        // 跑到有车跨到边 2
+        let mut crossed = false;
+        for _ in 0..1200 {
+            sim.step();
+            if sim.vehicles.values().any(|v| v.edge == 2) {
+                crossed = true;
+                break;
+            }
+        }
+        assert!(crossed, "前置：1200 步内应有车驶入边 2");
+        assert!(
+            sim.time_entrance_vehicle_count(2).is_empty(),
+            "边 2 从未投放 ⇒ `timeEntranceVehicleCount` 必须为空（驶入不算投放），实得 {:?}",
+            sim.time_entrance_vehicle_count(2)
+        );
+        assert!(
+            !sim.time_entrance_vehicle_count(1).is_empty(),
+            "边 1 是投放源 ⇒ 必须有计数"
+        );
+    }
+
+    /// AC6：车从 e1 驶到 e2 后，e1 的时间桶里出现 1 个 travel time，
+    /// 值 == `驶离时刻 − 进入 e1 时刻`（误差 < 1e-9）。
+    ///
+    /// 期望值的独立来源：两个时刻都取**公共接口** `current_time()` 的读数
+    /// （投放后那一步的读数 = 进入时刻；跨入连接器那一步的读数 = 驶离时刻），
+    /// 不复用 `stat_leave_edge` 的表达式。
+    #[test]
+    fn exit_travel_time_equals_leave_minus_enter() {
+        let mut sim = Simulator::new(short_two_edge_net(), 0.1);
+        assert!(sim.try_spawn(0, 1), "前置：边 1 入口空");
+        let enter_t = sim.current_time();
+        assert!(
+            sim.time_entrance_vehicle_count(1).contains_key(&Simulator::time_bucket(enter_t)),
+            "前置：投放时刻所在桶必须有计数（AC5）"
+        );
+
+        // 记录唯一那辆车的 id（`volume = 0` ⇒ 全程只有这一辆）
+        let id = {
+            let mut ids: Vec<String> = sim.vehicles.keys().cloned().collect();
+            ids.sort();
+            ids.into_iter().next().expect("前置：刚投放了一辆")
+        };
+
+        // 推进到它离开边 1（进入连接器相位或直接落到边 2）
+        let mut leave_t = None;
+        for _ in 0..1200 {
+            sim.step();
+            let Some(v) = sim.vehicles.get(&id) else { break };
+            if v.conn.is_some() || v.edge != 1 {
+                leave_t = Some(sim.current_time());
+                break;
+            }
+        }
+        let leave_t = leave_t.expect("前置：车必须在 1200 步内离开边 1");
+
+        let buckets = sim.time_exit_vehicle_travel_time(1);
+        assert_eq!(buckets.len(), 1, "只有一次驶离 ⇒ 恰好 1 个时间桶，实得 {buckets:?}");
+        let travel = buckets
+            .get(&Simulator::time_bucket(leave_t))
+            .unwrap_or_else(|| panic!("驶离时刻 {leave_t} 所在的桶必须有值，实得 {buckets:?}"));
+        assert_eq!(travel.len(), 1, "一辆车驶离 ⇒ 该桶恰好 1 个 travel time");
+        let expected = leave_t - enter_t;
+        assert!(
+            (travel[0] - expected).abs() < 1e-9,
+            "travel time 必须 == 驶离时刻 − 进入时刻 = {leave_t} − {enter_t} = {expected}，实得 {}",
+            travel[0]
+        );
+    }
+
+    /// AC7：**同时**断言两个相反口径 —— 时间序列「无车 ⇒ `0.0`」，
+    /// 而 `vehicleAverageSpeed` 是「无车 ⇒ `-1`」。
+    ///
+    /// 有车边的期望值来自**独立读数**：两张车速分别从 `sim.vehicles` 读出来再手算均值。
+    /// 这条测试防的是「顺手把两个口径统一成一个」（票面 AC7 明写的失效模式）。
+    #[test]
+    fn time_average_speed_is_zero_for_empty_edge_and_mean_for_loaded_edge() {
+        let mut sim = Simulator::new(two_disjoint_roads_net(), 0.1);
+        // 边 1 放两辆速度不同的车；边 2 空着
+        put_car(&mut sim, "a", 1, 1, 10.0);
+        put_car(&mut sim, "b", 1, 2, 10.0);
+        sim.vehicles.get_mut("a").expect("车在网").speed = 12.0;
+        sim.vehicles.get_mut("a").expect("车在网").last_speed = 12.0;
+        sim.vehicles.get_mut("b").expect("车在网").speed = 24.0;
+        sim.vehicles.get_mut("b").expect("车在网").last_speed = 24.0;
+
+        sim.step();
+
+        // 独立读数：从车辆本体取**步后**速度再手算算术均值
+        let sa = sim.vehicles["a"].speed;
+        let sb = sim.vehicles["b"].speed;
+        let expected_mean = (sa + sb) / 2.0;
+        let bucket = Simulator::time_bucket(sim.current_time());
+
+        let got = sim
+            .time_vehicle_speed_accel(1)
+            .get(&bucket)
+            .unwrap_or_else(|| panic!("边 1 该桶必须有值：{bucket}"));
+        assert!(
+            (got.0 - expected_mean).abs() < 1e-12,
+            "有车边必须是算术均值 ({sa} + {sb}) / 2 = {expected_mean}，实得 {}",
+            got.0
+        );
+        assert_ne!(got.0, -1.0, "有车边不得是 -1");
+
+        // 无车边：0.0，**不是** -1（与 `vehicleAverageSpeed` 口径相反）
+        let empty = sim
+            .time_vehicle_speed_accel(2)
+            .get(&bucket)
+            .unwrap_or_else(|| panic!("边 2 无车也必须写桶（每步写、无车写 0）"));
+        assert_eq!(empty.0, 0.0, "无车边的 timeVehicleAverageSpeed 必须是 0.0");
+        assert_eq!(empty.1, 0.0, "无车边的 timeVehicleAverageAcceleration 必须是 0.0");
+        assert_ne!(
+            empty.0, -1.0,
+            "无车边**不得**返回 -1（那是 `vehicleAverageSpeed` 的口径，两者相反不可统一）"
+        );
+    }
+
+    /// AC7（续）：无车的**全新**边在第一次 `step()` 后就有 `(0.0, 0.0)` 桶 ——
+    /// 「每步写」而非「有车才写」，且只统计非 transfer 车（`pos >= 0`）。
+    #[test]
+    fn speed_accel_written_every_step_including_all_zero() {
+        let mut sim = Simulator::new(two_disjoint_roads_net(), 0.1);
+        // 三条：车辆在边 1 的车道上，但把它摆成连接器相位（pos < 0）⇒ 不算在网车
+        put_car(&mut sim, "conn", 1, 1, -5.0);
+        sim.step();
+        let bucket = Simulator::time_bucket(sim.current_time());
+        assert_eq!(
+            sim.time_vehicle_speed_accel(1).get(&bucket),
+            Some(&(0.0, 0.0)),
+            "只有连接器相位车（pos < 0）⇒ 该边视为无车 ⇒ (0.0, 0.0)"
+        );
+        assert_eq!(
+            sim.time_vehicle_speed_accel(2).get(&bucket),
+            Some(&(0.0, 0.0)),
+            "完全无车的边也每步写 (0.0, 0.0)"
+        );
+    }
+
+    /// AC3：三张表**写完 → `reset()` → 访问器返回空**。
+    ///
+    /// 用真实流程把三张表都填满（投放写 `entrance_count`、每步写 `speed_accel`、
+    /// 跨边写 `exit_travel`），再复位 —— 不是直接往表里塞值（那样测不到写入点）。
+    #[test]
+    fn reset_clears_all_three_time_series_tables() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 220.0), 0.1);
+        for _ in 0..120 {
+            sim.step();
+        }
+        // 前置：三张表都非空（否则「reset 清空了」是空话）
+        assert!(!sim.time_entrance_vehicle_count(1).is_empty(), "前置：有投放记录");
+        assert!(!sim.time_vehicle_speed_accel(1).is_empty(), "前置：有每步记录");
+        assert!(
+            !sim.time_exit_vehicle_travel_time(1).is_empty(),
+            "前置：有驶离记录（车在终点边走到头后驶出路网也会记）"
+        );
+
+        sim.reset();
+
+        assert!(sim.edge_time_stats.is_empty(), "reset() 必须清空整张时间序列表");
+        assert!(sim.time_entrance_vehicle_count(1).is_empty(), "entrance_count 已清空");
+        assert!(sim.time_exit_vehicle_travel_time(1).is_empty(), "exit_travel 已清空");
+        assert!(sim.time_vehicle_speed_accel(1).is_empty(), "speed_accel 已清空");
+
+        // 幂等：空表上再 reset 一次不得 panic
+        sim.reset();
+        assert!(sim.edge_time_stats.is_empty());
+    }
+
+    /// AC4：**覆盖层在 `reset()` 里被清空** —— 真实行为测试，不是 `is_empty()` 断言。
+    ///
+    /// `set_open(1,1,false)` → `reset()` → `is_open(1,1) == true`。
+    /// 源码依据 `SimulationScene.simulationRestart → clear() → Director.clear()` +
+    /// `initSprite()` 从 XML 重建（`CONSENSUS.md` §3.7）。
+    #[test]
+    fn reset_clears_lane_overlay() {
+        let mut sim = Simulator::new(two_disjoint_roads_net(), 0.1);
+        sim.lanes.set_open(1, 1, false);
+        sim.lanes.set_speed_limit(1, 1, 12.5);
+        sim.lanes.set_banned_types(1, 1, vec![1, 2]);
+        // 前置：三条写入都生效
+        assert!(!sim.lanes.is_open(1, 1), "前置：关闭生效");
+        assert_eq!(sim.lanes.speed_limit(1, 1, 30.0), 12.5, "前置：限速生效");
+        assert_eq!(sim.lanes.banned_types(1, 1), Some(&[1_i32, 2][..]), "前置：限行生效");
+
+        sim.reset();
+
+        assert!(
+            sim.lanes.is_open(1, 1),
+            "reset() 后车道必须回到 XML 默认（开放）—— 原版重启会重建 entity Lane"
+        );
+        assert_eq!(
+            sim.lanes.speed_limit(1, 1, 30.0),
+            30.0,
+            "reset() 后限速必须回到 XML 默认"
+        );
+        assert_eq!(sim.lanes.banned_types(1, 1), None, "reset() 后限行必须回到默认");
+        assert!(sim.lanes.is_empty(), "复位后覆盖层必须为空");
+    }
+
+    // ---------------------------------- Falsify（失败输入/状态，全部不得 panic）
+
+    /// Falsify ①：`current_time == 0` 时投放 ⇒ 键 `0` 存在（不是「空桶」也不是 `None`）。
+    #[test]
+    fn falsify_spawn_at_time_zero_lands_in_bucket_zero() {
+        assert_eq!(Simulator::time_bucket(0.0), 0, "时刻 0 ⇒ 桶 0");
+        let mut sim = Simulator::new(two_disjoint_roads_net(), 0.1);
+        assert_eq!(sim.current_time(), 0.0, "前置：未步进时为 0");
+        assert!(sim.try_spawn(0, 1));
+        assert!(
+            sim.time_entrance_vehicle_count(1).contains_key(&0),
+            "时刻 0 投放必须落进桶 0，实得 {:?}",
+            sim.time_entrance_vehicle_count(1)
+        );
+    }
+
+    /// Falsify ②：极长时间（`1e9 s`、`f64::MAX`、`NaN`、负数）⇒ 键不溢出、不 panic。
+    ///
+    /// `1e9 * 10 = 1e10` 远小于 `i64::MAX`；`f64::MAX * 10` 溢出成 `inf`，
+    /// `inf as i64` 在 Rust 里饱和到 `i64::MAX`（不是 UB、不是回绕）。
+    #[test]
+    fn falsify_extreme_times_do_not_overflow_or_panic() {
+        assert_eq!(Simulator::time_bucket(1e9), 10_000_000_000, "1e9 s ⇒ 桶 1e10");
+        assert_eq!(
+            Simulator::time_bucket(f64::MAX),
+            i64::MAX,
+            "f64::MAX 必须饱和到 i64::MAX，不得回绕成负数"
+        );
+        assert_eq!(Simulator::time_bucket(f64::INFINITY), i64::MAX, "∞ 饱和");
+        assert_eq!(Simulator::time_bucket(f64::NEG_INFINITY), i64::MIN, "−∞ 饱和");
+        assert_eq!(Simulator::time_bucket(f64::NAN), 0, "NaN 显式归 0，不与真实时刻混淆");
+        assert_eq!(Simulator::time_bucket(-1.0), -10, "负时刻给出负桶（不 panic）");
+
+        // 端到端：把时钟拨到极长再步进，不得 panic、键不得回绕
+        let mut sim = Simulator::new(two_disjoint_roads_net(), 0.1);
+        sim.time = 1e9;
+        sim.try_spawn(0, 1);
+        sim.step();
+        let buckets = sim.time_vehicle_speed_accel(1);
+        assert!(!buckets.is_empty(), "极长时间下仍应写桶");
+        assert!(
+            buckets.keys().all(|&k| k > 0),
+            "极长时刻的桶必须为正（未回绕），实得 {:?}",
+            buckets.keys().collect::<Vec<_>>()
+        );
+    }
+
+    /// Falsify ③：同一秒内多步 ⇒ 桶正确合并，**不因浮点误差分裂成两个键**。
+    ///
+    /// 这是本表用整数键的**唯一理由**。两条独立的失效路径都必须被拦住：
+    ///
+    /// 1. **累加误差**（工单「已知陷阱 1」）：`0.1` 累加 8 次得 `0.79999999999999993`，
+    ///    `×10` 得 `7.9999999999999991` ⇒ 直接 `as i64` **截断成 7**，而正确桶是 8。
+    ///    仓库实测：0.1 累加 300 次里有 **145 次** 截断与取整不一致 —— 故 `round` 不可省。
+    /// 2. **dt 非 0.1 时**（`dt = 0.05` / `0.25` / `1/3`）：`k × dt × 10` 的乘积普遍
+    ///    落在整数值下方一点点，截断同样错桶（实测 5000 个时刻里 2500 / 2500 / 1666 次不一致）。
+    ///
+    /// 期望值全部来自**手算**（`i as f64 / 10.0` 对应桶 `i`），不复用实现表达式。
+    #[test]
+    fn falsify_same_second_buckets_merge_despite_float_error() {
+        // ---- 失效路径 1：累加误差（0.1 累加 8 次 ≠ 0.8） ----
+        let mut acc = 0.0_f64;
+        for _ in 0..8 {
+            acc += 0.1;
+        }
+        assert_ne!(acc, 0.8, "前置：0.1 累加八次 != 0.8（浮点误差真实存在）");
+        assert!(
+            (acc * 10.0) < 8.0,
+            "前置：acc × 10 = {} 必须 < 8 ⇒ 截断会错成 7",
+            acc * 10.0
+        );
+        assert_eq!(
+            Simulator::time_bucket(acc),
+            8,
+            "累加出的 0.7999999999999999 必须进桶 8（截断会错成 7）"
+        );
+
+        // 累加 10 次（1 s 边界）与 11 次同样不得错桶
+        let mut acc = 0.0_f64;
+        for _ in 0..10 {
+            acc += 0.1;
+        }
+        assert_eq!(Simulator::time_bucket(acc), 10, "累加 10 次 ⇒ 桶 10");
+        acc += 0.1;
+        assert_eq!(Simulator::time_bucket(acc), 11, "累加 11 次 ⇒ 桶 11");
+
+        // ---- 失效路径 2：dt = 0.05（非 0.1 步长） ----
+        for k in 0..400_i64 {
+            let t = k as f64 * 0.05;
+            let prod = t * 10.0;
+            // 前置：确实存在截断会错的时刻（否则这条循环是空测）
+            let exact_half = k % 2 == 1;
+            if exact_half && prod < prod.round() {
+                assert_ne!(
+                    prod as i64,
+                    prod.round() as i64,
+                    "前置：k = {k} 时 t×10 = {prod} 的截断与取整必须不同"
+                );
+            }
+            let expected = (k as f64 * 0.5).round() as i64;
+            assert_eq!(
+                Simulator::time_bucket(t),
+                expected,
+                "dt = 0.05、k = {k}、t = {t} ⇒ 桶必须是 {expected}"
+            );
+        }
+
+        // ---- 一位小数的全部取值都不得分裂（手算期望 i） ----
+        for i in 0..=30_i64 {
+            let t = i as f64 / 10.0;
+            assert_eq!(Simulator::time_bucket(t), i, "t = {t} 必须落进桶 {i}");
+        }
+
+        // ---- 端到端：一条无车路跑 10 步（1 s）⇒ 恰好 10 个不同桶，无重复、无缺口 ----
+        let mut sim = Simulator::new(two_disjoint_roads_net(), 0.1);
+        for _ in 0..10 {
+            sim.step();
+        }
+        let keys: Vec<i64> = sim.time_vehicle_speed_accel(2).keys().copied().collect();
+        assert_eq!(
+            keys,
+            (1..=10).collect::<Vec<i64>>(),
+            "1 s 内 10 步 ⇒ 桶必须是 1..=10 各一个（桶 0 由构造时未写入，故从 1 起）"
+        );
+        assert_eq!(
+            sim.time_vehicle_speed_accel(2).len(),
+            10,
+            "10 步必须恰 10 个桶（分裂会得到 >10）"
+        );
+    }
+
+    /// Falsify ④：边 id 不存在 ⇒ 访问器返回空而不是 panic（含 `i32::MIN`/`MAX`）。
+    ///
+    /// 与 `new_simulator_has_empty_time_series_and_overlay` 的区别：这里表**非空**
+    /// （边 1 有数据），证明「查不存在的边」不会误命中、也不会因表非空而 panic。
+    #[test]
+    fn falsify_unknown_edge_returns_empty_without_panic() {
+        let mut sim = Simulator::new(two_disjoint_roads_net(), 0.1);
+        sim.try_spawn(0, 1);
+        sim.step();
+        assert!(!sim.edge_time_stats.is_empty(), "前置：表非空");
+
+        for edge in [0, 3, 99, -1, i32::MIN, i32::MAX] {
+            assert!(
+                sim.time_entrance_vehicle_count(edge).is_empty(),
+                "边 {edge} 不存在 ⇒ 空表"
+            );
+            assert!(
+                sim.time_exit_vehicle_travel_time(edge).is_empty(),
+                "边 {edge} 不存在 ⇒ 空表"
+            );
+            assert!(
+                sim.time_vehicle_speed_accel(edge).is_empty(),
+                "边 {edge} 不存在 ⇒ 空表"
+            );
+            assert_eq!(sim.edge_time_stats(edge), None, "边 {edge} 无记录");
+        }
     }
 }
