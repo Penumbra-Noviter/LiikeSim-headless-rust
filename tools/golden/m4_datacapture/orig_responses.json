@@ -1,0 +1,864 @@
+[
+  {
+    "phase": "start",
+    "ok": true,
+    "attempts": [
+      {
+        "function": "start",
+        "params": {
+          "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+          "signalTimingXmlFilePath": "",
+          "timeStep": 0.1
+        },
+        "raw": "开启仿真失败：null",
+        "error": null
+      },
+      {
+        "function": "start",
+        "params": {
+          "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+          "signalTimingXmlFilePath": "",
+          "timeStep": 0.1
+        },
+        "raw": "开启仿真成功",
+        "error": null
+      }
+    ]
+  },
+  {
+    "phase": "baseline_no_dcp",
+    "calls": [
+      {
+        "function": "getDataCaptureIdList",
+        "params": null,
+        "raw": "[]",
+        "error": null
+      },
+      {
+        "function": "getAllDataCapturesInfo",
+        "params": {
+          "interval": 5,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "{}",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 5,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：数据采集点7不存在",
+        "error": null
+      },
+      {
+        "function": "getMultipleDataCapturesInfo",
+        "params": {
+          "dataCaptureIdList": [
+            7,
+            8
+          ],
+          "interval": 5,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：数据采集点[7, 8]不存在",
+        "error": null
+      }
+    ]
+  },
+  {
+    "phase": "start_with_dcp",
+    "ok": true,
+    "attempts": [
+      {
+        "function": "start",
+        "params": {
+          "roadNetworkXmlFilePath": "runs\\m4_with_dcp.xml",
+          "signalTimingXmlFilePath": "",
+          "timeStep": 0.1
+        },
+        "raw": "开启仿真成功",
+        "error": null
+      }
+    ]
+  },
+  {
+    "phase": "with_dcp",
+    "calls": [
+      {
+        "function": "getDataCaptureIdList",
+        "params": null,
+        "raw": "[7, 8, 9]",
+        "error": null
+      },
+      {
+        "function": "getAllDataCapturesInfo",
+        "params": {
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "{}",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 8,
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 9,
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 0,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：时间间隔0非正整数",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": -1,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：时间间隔-1非正整数",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 999999,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：时间间隔999999大于当前仿真时间0，数据尚未统计",
+        "error": null
+      },
+      {
+        "function": "getMultipleDataCapturesInfo",
+        "params": {
+          "dataCaptureIdList": [
+            7,
+            8
+          ],
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：数据采集点[7, 8]不存在",
+        "error": null
+      },
+      {
+        "function": "getMultipleDataCapturesInfo",
+        "params": {
+          "dataCaptureIdList": [
+            7,
+            999
+          ],
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：数据采集点[7, 999]不存在",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            "nope"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：未知数据采集点参数请求: nope",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 1,
+          "attributes": "edgeId"
+        },
+        "raw": "获取数据采集点信息失败：attributes不是列表类型",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            "laneId"
+          ]
+        },
+        "raw": "{\"edgeId\":1,\"laneId\":1}",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 1,
+          "attributes": [
+            "laneId",
+            "edgeId"
+          ]
+        },
+        "raw": "{\"laneId\":1,\"edgeId\":1}",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 1,
+          "attributes": [
+            "vehicleNumber",
+            "laneId"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 1,
+          "attributes": [
+            "laneId",
+            "vehicleNumber"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 1,
+          "attributes": [
+            "vehicleAverageSpeed",
+            "edgeId"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 1,
+          "attributes": [
+            "edgeId"
+          ]
+        },
+        "raw": "{\"edgeId\":1}",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 1,
+          "attributes": []
+        },
+        "raw": "{}",
+        "error": null
+      }
+    ],
+    "timeline": [
+      {
+        "step": 0,
+        "time": "0.1000",
+        "dc7": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+        "dc8": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+        "dc9": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计"
+      },
+      {
+        "step": 20,
+        "time": "2.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 40,
+        "time": "4.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 60,
+        "time": "6.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 80,
+        "time": "8.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 100,
+        "time": "10.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 120,
+        "time": "12.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 140,
+        "time": "14.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 160,
+        "time": "16.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 180,
+        "time": "18.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 200,
+        "time": "20.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 220,
+        "time": "22.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 240,
+        "time": "24.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 260,
+        "time": "26.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 280,
+        "time": "28.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 300,
+        "time": "30.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 320,
+        "time": "32.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 340,
+        "time": "34.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":25.2456,\"vehicleNumber\":1}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 360,
+        "time": "36.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":30.0,\"vehicleNumber\":1}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 380,
+        "time": "38.1000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "step": 399,
+        "time": "40.0000",
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      }
+    ],
+    "interval_sweep": [
+      {
+        "time": "40.0000"
+      },
+      {
+        "interval": 1,
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "interval": 2,
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "interval": 3,
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "interval": 5,
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":28.9114,\"vehicleNumber\":2}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":-1.0,\"vehicleNumber\":0}"
+      },
+      {
+        "interval": 10,
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":27.6228,\"vehicleNumber\":2}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":29.1321,\"vehicleNumber\":3}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":30.0,\"vehicleNumber\":1}"
+      },
+      {
+        "interval": 30,
+        "dc7": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":28.5195,\"vehicleNumber\":7}",
+        "dc8": "{\"edgeId\":1,\"laneId\":1,\"vehicleAverageSpeed\":29.317,\"vehicleNumber\":7}",
+        "dc9": "{\"edgeId\":1,\"laneId\":2,\"vehicleAverageSpeed\":29.1673,\"vehicleNumber\":6}"
+      },
+      {
+        "all": "{}"
+      },
+      {
+        "attrs_order": [
+          "vehicleNumber",
+          "laneId"
+        ],
+        "raw": "{\"laneId\":2,\"vehicleNumber\":6}"
+      },
+      {
+        "attrs_order": [
+          "laneId",
+          "vehicleNumber"
+        ],
+        "raw": "{\"laneId\":2,\"vehicleNumber\":6}"
+      },
+      {
+        "attrs_order": [
+          "vehicleAverageSpeed",
+          "edgeId"
+        ],
+        "raw": "{\"edgeId\":1,\"vehicleAverageSpeed\":29.1673}"
+      },
+      {
+        "attrs_order": [
+          "vehicleNumber"
+        ],
+        "raw": "{\"vehicleNumber\":6}"
+      },
+      {
+        "attrs_order": [],
+        "raw": "{}"
+      }
+    ],
+    "edge_cases": [
+      {
+        "function": "getMultipleDataCapturesInfo",
+        "params": {
+          "dataCaptureIdList": [],
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "{}",
+        "error": null
+      },
+      {
+        "function": "getMultipleDataCapturesInfo",
+        "params": {
+          "dataCaptureIdList": "7",
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：dataCaptureIdList不是列表类型",
+        "error": null
+      },
+      {
+        "function": "getMultipleDataCapturesInfo",
+        "params": {
+          "dataCaptureIdList": [
+            "a"
+          ],
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：dataCaptureIdList中包含非数字类型",
+        "error": null
+      },
+      {
+        "function": "getAllDataCapturesInfo",
+        "params": {
+          "interval": 0,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "{}",
+        "error": null
+      },
+      {
+        "function": "getAllDataCapturesInfo",
+        "params": {
+          "interval": 5,
+          "attributes": "edgeId"
+        },
+        "raw": "{}",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 999,
+          "interval": -5,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：数据采集点999不存在",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": -5,
+          "attributes": "edgeId"
+        },
+        "raw": "获取数据采集点信息失败：attributes不是列表类型",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 1,
+          "attributes": [
+            7
+          ]
+        },
+        "raw": "获取数据采集点信息失败：attributes中包含非字符串类型",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            7
+          ]
+        },
+        "raw": "获取数据采集点信息失败：attributes中包含非字符串类型",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": -5,
+          "attributes": [
+            "vehicleNumber",
+            7
+          ]
+        },
+        "raw": "获取数据采集点信息失败：attributes中包含非字符串类型",
+        "error": null
+      },
+      {
+        "function": "getSingleDataCaptureInfo",
+        "params": {
+          "dataCaptureId": 7,
+          "interval": -5,
+          "attributes": [
+            "vehicleNumber",
+            "edgeId"
+          ]
+        },
+        "raw": "获取数据采集点信息失败：时间间隔-5非正整数",
+        "error": null
+      },
+      {
+        "function": "getMultipleDataCapturesInfo",
+        "params": {
+          "dataCaptureIdList": [
+            7
+          ],
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": null,
+        "error": "ConnectionError('socket 关闭')"
+      }
+    ]
+  },
+  {
+    "phase": "sparse_ids",
+    "ok": true,
+    "attempts": [
+      {
+        "function": "start",
+        "params": {
+          "roadNetworkXmlFilePath": "runs\\m4_with_dcp_sparse.xml",
+          "signalTimingXmlFilePath": "",
+          "timeStep": 0.1
+        },
+        "raw": "开启仿真成功",
+        "error": null
+      }
+    ],
+    "calls": [
+      {
+        "function": "getDataCaptureIdList",
+        "params": null,
+        "raw": "[5, 7, 8, 9, 30]",
+        "error": null
+      },
+      {
+        "function": "getAllDataCapturesInfo",
+        "params": {
+          "interval": 1,
+          "attributes": [
+            "edgeId",
+            "laneId",
+            "vehicleNumber",
+            "vehicleAverageSpeed"
+          ]
+        },
+        "raw": "{}",
+        "error": null
+      },
+      {
+        "function": "simulationRestart",
+        "params": null,
+        "raw": "重启仿真成功",
+        "error": null
+      },
+      {
+        "function": "getDataCaptureIdList",
+        "params": null,
+        "raw": "[5, 7, 8, 9, 30]",
+        "error": null
+      }
+    ]
+  },
+  {
+    "phase": "cross_insert_17_then_5",
+    "ok": true,
+    "attempts": [
+      {
+        "function": "start",
+        "params": {
+          "roadNetworkXmlFilePath": "runs\\m4_dcp_17_5.xml",
+          "signalTimingXmlFilePath": "",
+          "timeStep": 0.1
+        },
+        "raw": "开启仿真成功",
+        "error": null
+      }
+    ],
+    "calls": [
+      {
+        "function": "getDataCaptureIdList",
+        "params": null,
+        "raw": "[17, 5, 7, 8, 9, 30]",
+        "error": null
+      }
+    ]
+  },
+  {
+    "phase": "cross_insert_5_then_17",
+    "ok": true,
+    "attempts": [
+      {
+        "function": "start",
+        "params": {
+          "roadNetworkXmlFilePath": "runs\\m4_dcp_5_17.xml",
+          "signalTimingXmlFilePath": "",
+          "timeStep": 0.1
+        },
+        "raw": "开启仿真成功",
+        "error": null
+      }
+    ],
+    "calls": [
+      {
+        "function": "getDataCaptureIdList",
+        "params": null,
+        "raw": "[17, 5, 7, 8, 9, 30]",
+        "error": null
+      }
+    ]
+  }
+]

@@ -1,0 +1,107 @@
+{
+  "meta": {
+    "title": "T-416 黄金响应对拍：M4 检测器族 4 条命令（无数据采集点路网 · 真 socket）",
+    "feature": "M4 检测器族 4 条命令的黄金响应语料（空采集点表：训练程序 ramp_merge_2_zadao_highM.xml）",
+    "ticket": "T-416",
+    "source_of_truth": "tools/golden/m4_datacapture/orig_responses.json（同上）；取自 phase=baseline_no_dcp 的 4 条实测",
+    "generated_from": "tools/golden/m4_datacapture/derive_corpus.py（机械搬运 phase=baseline_no_dcp 全部 4 条，未手工改写任何 raw）",
+    "net": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+    "net_note": "**逐字沿用证据里 `start` 的入参路径**（该路网无 <dataCapturePoints> ⇒ 采集点表为空）。与 M2 语料同一份训练程序资产，故本语料不自带副本（不把外部资产复制进仓库）；base64 包装。",
+    "step": 0.1,
+    "port": 7037,
+    "log": "runs/m4_parity_diff_empty.log",
+    "commands": [
+      "getDataCaptureIdList",
+      "getSingleDataCaptureInfo",
+      "getMultipleDataCapturesInfo",
+      "getAllDataCapturesInfo"
+    ],
+    "required_covers": [
+      "id_list_empty",
+      "all_always_empty",
+      "single_missing_dcp",
+      "multiple_missing_dcp"
+    ],
+    "min_negatives": 2,
+    "require_success_per_command": false,
+    "coverage_note": "空采集点表下 `getSingle` / `getMultiple` **结构上不可能**有成功路径（任何 id 都不存在）⇒ 各只剩错误串；`getMultiple` 的空列表 ⇒ `{}` 已由 `m4_dcp.json` 的 `dcp_multiple_empty_list` 覆盖。"
+  },
+  "cases": [
+    {
+      "id": "empty_id_list",
+      "cmd": "getDataCaptureIdList",
+      "params": {},
+      "mode": "set_text",
+      "kind": "success",
+      "expected": "[]",
+      "covers": [
+        "id_list_empty"
+      ],
+      "note": "无 <dataCapturePoints> ⇒ 空表 ⇒ `[]`"
+    },
+    {
+      "id": "empty_all_returns_empty_object",
+      "cmd": "getAllDataCapturesInfo",
+      "params": {
+        "interval": 5,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": "{}",
+      "covers": [
+        "all_always_empty"
+      ],
+      "note": "interval=5、time=0 也照常 `{}`：退化命令循环前 0 段校验"
+    },
+    {
+      "id": "empty_single_dc7_missing",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 5,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：数据采集点7不存在",
+      "covers": [
+        "single_missing_dcp"
+      ],
+      "note": "**存在性校验在时间校验之前**（interval=5 > time=0 却报「不存在」）"
+    },
+    {
+      "id": "empty_multiple_7_8_missing",
+      "cmd": "getMultipleDataCapturesInfo",
+      "params": {
+        "dataCaptureIdList": [
+          7,
+          8
+        ],
+        "interval": 5,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：数据采集点[7, 8]不存在",
+      "covers": [
+        "multiple_missing_dcp"
+      ]
+    }
+  ]
+}
