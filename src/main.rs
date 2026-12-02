@@ -14,6 +14,7 @@ use std::path::Path;
 // 既有做法标注（lib target 侧是 `pub mod`，无此问题）。
 #[allow(dead_code)]
 mod detector;
+mod detector_api;
 mod geom;
 mod lane_api;
 // bin target 目前只经 `sim.lanes` 用到 `clear()`；读访问器（`speed_limit` /
@@ -23,6 +24,7 @@ mod lane_api;
 #[allow(dead_code)]
 mod lane_state;
 mod network;
+mod proto_util;
 mod road_api;
 mod server;
 mod signal;
