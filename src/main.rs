@@ -65,6 +65,16 @@ fn main() {
                     if let Some(r) = &net.rsu {
                         println!("rsu={} @ ({:.1},{:.1}) r={:.1}", r.name, r.x, r.y, r.radius);
                     }
+                    // 采集点定义（`<dataCapturePoints>` 下的 `<capturePoint>`）：默认路网
+                    // 无该段 ⇒ 0 条。六个字段全部打印 —— 既是解析诊断，也是本票的
+                    // 真实运行核对口径（统计状态在 `detector` 侧，不在路网里）。
+                    println!("capture_points={}", net.capture_points.len());
+                    for cp in &net.capture_points {
+                        println!(
+                            "capturePoint dcNo={} name={} roadNo={} laneNo={} location={:.3} nodeId={}",
+                            cp.dc_no, cp.dc_name, cp.road_no, cp.lane_no, cp.location, cp.node_id
+                        );
+                    }
                 }
                 Err(e) => { eprintln!("解析失败: {e}"); std::process::exit(1); }
             }
