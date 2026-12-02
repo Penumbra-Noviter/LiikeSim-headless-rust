@@ -143,7 +143,8 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 逐条的参数、语义与**成功串/失败串原文**以 `.scratch/parity-m1/CONSENSUS.md` §1 为规格、
 以原版在线实测（`tools/orig_cmd_probe.py` 的黄金响应 + `tools/m1_parity_diff.py` 的逐字段 diff）为仲裁；
 协议冒烟 `tools/proto_smoke.py` 逐字断言这 23 条 + 5 条负例（M1 阶段 35 项断言；
-M2 追加 signal 节、M3 追加 road 节后该工具共 **112 项断言覆盖 40 条命令**，见 §7.6）。
+M2 追加 signal 节、M3 追加 road 节、M4 追加 detector 节后该工具共 **129 项断言覆盖 44 条命令**，
+见 §7.6）。
 `dispatch` 返回 `None` = 不认领，交回 `server.rs` 的既有分支（最终落 `请求失败：未实现 <func>`）。
 
 ### 2.3 M2 新增 7 条（`src/signal_api.rs::dispatch`，唯一入口）
@@ -693,7 +694,7 @@ M2 追加 signal 节、M3 追加 road 节后该工具共 **112 项断言覆盖 4
 
 | 工具 | 用途 |
 |---|---|
-| `tools/proto_smoke.py` | **协议冒烟（真 socket，自起自停）**：**112 项断言，覆盖 40 条命令**（M1 车辆节 35 项 + M2 signal 节 32 项 + M3 road 节 45 项）；成功串**逐字相等**、JSON 断键集合、文本断 `^\[.*\]$` 且不含 `"`。子进程**剔除继承的 `LS_*`**（验默认构建）；退出码 `0` 全绿 / `1` 有失败 / `2` 环境错误。默认端口 7033 |
+| `tools/proto_smoke.py` | **协议冒烟（真 socket，自起自停）**：**129 项断言，覆盖 44 条命令**（M1 车辆节 35 项 + M2 signal 节 32 项 + M3 road 节 45 项 + **M4 detector 节 17 项**）；成功串**逐字相等**、JSON 断键集合、文本断 `^\[.*\]$` 且不含 `"`。子进程**剔除继承的 `LS_*`**（验默认构建）；退出码 `0` 全绿 / `1` 有失败 / `2` 环境错误。**两个服务实例**（T-417）：既有三节 + detector 空表侧在 `--port`（默认 7033，`--net` 默认训练程序路网），detector 带采集点侧在第二实例 `--port-dcp`（默认 7036，`--net-dcp` 默认 `tools/golden/m4_datacapture/m4_with_dcp.xml`）—— 中间**串行**执行「停第一实例 → 复核端口释放 → 换网重起 → 重连」，两端口各复核一次；`--net-dcp` 缺文件即 exit 2（不静默跳过该节） |
 | `tools/orig_cmd_probe.py` | **原版黄金响应采集**：起 `simapp-socket.jar`（端口 7000）→ warm-up `start` 重试 → 逐 phase 发同一批命令并把 `raw + 解析值 + 哨兵状态` 落 `tools/golden/m1_cmds/`（**受版本控制**，见 §7.6 下方）。每步用 `getEdgeIdList` 做哨兵；环境不可用时退出码 `3` + 落 `UNAVAILABLE.log`/`ASSUMPTIONS_PENDING.md`（**不静默跳过**） |
 | `tools/m1_parity_diff.py` | **逐字段 diff**：原版黄金响应 vs 本实现响应，7 桶分类（`一致` / `容差内` / `不一致` / `预期不一致` / `参考（动态量）` / `原版未确认` / `本实现未实现`），浮点容差 1e-3；退出码 `0` 无不一致 / `1` 有 / `3` 环境不可用。**可用「原版 vs 原版」自比做可重复性对照**（M1 实测 177 项：一致 165 / 容差内 3 / 不一致 0），再用「原版 vs 本实现」判平价 |
 | `tools/m2_parity_diff.py` | **逐命令族的黄金响应对拍**（M2 信号族 7 条，T-212 起步；**M4 检测器族 4 条由 T-416 复用同一份**，默认端口 7034，M4 用 7036/7037）：读**版本控制内**的黄金语料（M2 = `tools/golden/m2_signals.json` 37 个 case；M4 = `tools/golden/m4_datacapture/m4_dcp.json` 与 `tools/golden/m4_datacapture/m4_empty.json`），按每 case 的 `setup` + 复位序列重放后逐项比对。**语料驱动**：`meta.title` / `commands` / `required_covers` / `min_negatives` / `require_success_per_command` / `port` / `net` / `log` 全部由语料自述，**缺键时退回 M2 基线常量**（⇒ M2 语料行为与 T-212 基线一致）。比对口径由语料的 `mode` 决定：`exact`（写入成功串 + 全部错误串）/ `json_semantic`（键集 + 值，**键序无关**，`1`→`1.0` 判不一致）/ `set_text`（Java List 形态 + **按集合**比）。6 桶分类（`一致` / `容差内` / `不一致` / `预期不一致` / `本实现未实现` / `未覆盖`）；**只有 `不一致` 与 `本实现未实现` 会判失败**。退出码 `0` 全绿（结尾 `ALL GREEN`）/ `1` 有 `不一致` / `2` 环境失败。`--self-test` 可只跑工具内自检；白名单 `EXPECTED_DIFFS` **只含 D2/D3/M4A 三键**（D3 只放行「`请求失败：` 前缀」这一条自定契约；D2 在默认路网不可触发 ⇒ 标 `untriggerable` 归「未覆盖」；M4A = 跨 `start` 累积残留 + `HashMap` 桶序，spec §10.1 列为 Out of Scope）。M2 实测：**一致 32 / 不一致 0 / 预期不一致 4 / 未覆盖 1**；M4 实测：**带采集点 一致 31 / 不一致 0 / 预期不一致 1；空采集点表 一致 4 / 不一致 0** |
