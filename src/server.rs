@@ -241,6 +241,7 @@ fn dispatch(req: &str, sim: &SharedSim) -> String {
                     .or_else(|| crate::signal_api::dispatch(func, &params, &mut guard))
                     .or_else(|| crate::road_api::dispatch(func, &params, &mut guard))
                     .or_else(|| crate::lane_api::dispatch(func, &params, &mut guard))
+                    .or_else(|| crate::detector_api::dispatch(func, &params, &mut guard))
             };
             handled.unwrap_or_else(|| format!("请求失败：未实现 {func}"))
         }
@@ -650,5 +651,57 @@ mod tests {
         );
         assert_eq!(String::from_utf8(framed).expect("utf8"), "{\"a\":\"x\\ny\"}\n", "JSON 原样保留");
         assert_eq!(String::from_utf8(frame_response("a\r\nb")).expect("utf8"), "a  b\n");
+    }
+
+    // ============ T-413：第 5 个钩子（检测器族）============
+
+    /// T-413 验收 7（AC7）第 1 条：检测器族命令经 `server::dispatch` **端到端可达**。
+    ///
+    /// 判别式两层（缺一不可）：
+    /// 1. **不是**兜底串 `请求失败：未实现 …` —— 证明被第 5 个 `.or_else` 认领（接线生效）；
+    /// 2. **逐字等于 `[7, 8, 9]`** —— 证明路由到的是**检测器族**，而不是被别的族误认领
+    ///    后给出了形态碰巧相似的响应（例如 `getEdgeIdList` 也返回 Java List 文本）。
+    ///
+    /// 内容正确性归 `detector_api` 的单测；这条只锁**路由**，故用逐字断言而非「非空」。
+    #[test]
+    fn server_routes_detector_command_to_detector_api() {
+        let mut net = Network::default();
+        net.capture_points = [(7, 1, 1, 50.0), (8, 1, 1, 150.0), (9, 1, 2, 100.0)]
+            .into_iter()
+            .map(|(dc_no, road_no, lane_no, location)| crate::network::CapturePointSpec {
+                dc_no,
+                dc_name: format!("cp{dc_no}"),
+                location,
+                node_id: 1,
+                road_no,
+                lane_no,
+            })
+            .collect();
+        let sim: SharedSim = Arc::new(Mutex::new(Simulator::new(net, 0.1)));
+
+        let resp = ask(&sim, "getDataCaptureIdList", "null");
+        assert!(
+            !resp.contains("未实现"),
+            "检测器族命令必须已被第 5 个钩子认领，实际得到 {resp:?}"
+        );
+        assert_eq!(resp, "[7, 8, 9]", "必须路由到检测器族并返回采集点 id 列表");
+    }
+
+    /// T-413 验收 7（AC7）第 2 条：本文件对检测器族入口的**字面命中数必须恰好为 1**。
+    ///
+    /// 口径同 M2 T-204（「本文件对信号族入口的字面命中数必须恰好为 1」）：
+    /// 防有人为了「确保生效」再补一个钩子/分支，导致同族入口两处并存。
+    ///
+    /// needle 用 `concat!` 在编译期拼出来 ⇒ 源码里**不出现**该完整字面量，
+    /// 否则本测试会把**自己**数成第 2 处（假命中）。
+    #[test]
+    fn detector_family_entry_appears_exactly_once_in_this_file() {
+        let needle = concat!("detector_api", "::dispatch");
+        let src = include_str!("server.rs");
+        assert_eq!(
+            src.matches(needle).count(),
+            1,
+            "本文件对检测器族入口的字面命中数必须恰好为 1（M2 T-204 同口径）"
+        );
     }
 }
