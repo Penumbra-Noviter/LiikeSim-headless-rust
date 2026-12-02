@@ -1,5 +1,29 @@
 #!/usr/bin/env python
-"""m2_parity_diff.py —— M2 信号族 7 条命令的**黄金响应对拍**（T-212 硬验收）。
+"""m2_parity_diff.py —— 逐命令族的**黄金响应对拍**（M2 信号族 T-212 起步，M4 检测器族 T-416 复用）。
+
+为什么 M4 复用本文件而不是再写一份
+--------------------------------
+M3 已经交过一次学费（`m1_parity_diff.py` → `m3_parity_diff.py` 是第 2 份几乎同构的实现，
+成了 `TECH_DEBT.md` TD-51「第 N 份重复实现」的样本）。本文件的比对原语三模式
+（`exact` / `json_semantic` / `set_text`）、白名单机制、端口清理、逐 case 复位逻辑
+与命令族无关；M4 需要的差异只有**命令清单 / 必覆盖标签 / 报告标题**（以及两份语料
+天然不同的负例下限与「每条命令是否必须有成功样本」）。故 T-416 做的是**把这几处从硬编码
+改成 `meta` 驱动**，而不是新建 `m4_parity_diff.py`（票面 AC5：复用受阻才允许新建）。
+
+语料驱动的键（T-416 AC5；**缺任何一个键时逐字退回 M2 基线常量**）
+------------------------------------------------------------------
+| `meta` 键 | 缺省（= M2 基线，等价性由 AC4 判：`--self-test` + 完整 run 全绿） |
+|---|---|
+| `title` | `DEFAULT_TITLE`（原 M2 报告抬头串） |
+| `commands` | `SIGNAL_COMMANDS`（M2 的 7 条） |
+| `required_covers` | `REQUIRED_COVERS`（M2 的 10 个标签） |
+| `min_negatives` | 11（M2 验收 1 的原文下限） |
+| `require_success_per_command` | `True`（M2「7 条各 ≥1 成功项」） |
+| `port` / `log` / `net` / `step` | `DEFAULT_PORT`(7034) / `runs/m2_parity_diff.log` / 无 / 0.1 |
+| `reset` | 无（每个 case 前不重放复位） |
+
+另一条与 M2 无关、但任何语料都成立的新判据：**`meta.commands` 里每条命令必须至少有一条
+case**（防止语料与它自称覆盖的命令集脱节）。M2 满足该判据 ⇒ 不改变 M2 的判定结果。
 
 工作原理
 --------
@@ -36,6 +60,11 @@
     python tools/m2_parity_diff.py --port 7035 --net <其它路网.xml>
     python tools/m2_parity_diff.py --attach            # 连一个已在跑的本实现（不负责起停）
     python tools/m2_parity_diff.py --golden <语料>      # 换一份黄金语料（默认 tools/golden/m2_signals.json）
+    python tools/m2_parity_diff.py --golden tools/golden/m4_datacapture/m4_dcp.json    # M4 带采集点
+    python tools/m2_parity_diff.py --golden tools/golden/m4_datacapture/m4_empty.json  # M4 空采集点表
+
+M4 两条命令不需要 `--port` / `--net` / `--log`：端口、日志名、路网都写在语料 `meta` 里
+（两份 M4 语料的端口是 7036 / 7037，互不冲突）。
 
 退出码
 ------
@@ -81,7 +110,9 @@ __all__ = [
     "CAT_OURS_MISSING",
     "CAT_UNCOVERED",
     "EXPECTED_DIFFS",
+    "DEFAULT_MIN_NEGATIVES",
     "DEFAULT_PORT",
+    "DEFAULT_TITLE",
     "Case",
     "Row",
     "ProtoSocket",
@@ -94,16 +125,26 @@ __all__ = [
 # --------------------------------------------------------------------------- 常量
 DEFAULT_PORT = 7034
 
+#: 报告抬头默认串（M2 基线原文；语料 `meta.title` 存在时以语料为准）。
+DEFAULT_TITLE = "T-212 黄金响应对拍：M2 信号族 7 条命令（真 socket）"
+
+#: 负例数下限的默认值（M2 验收 1 原文：负例 ≥ 11；语料 `meta.min_negatives` 可覆盖）。
+DEFAULT_MIN_NEGATIVES = 11
+
 #: **预期不一致白名单**（`expected_diff` 标签 → 理由）。
-#: 只放本批两处**刻意偏离**（原版无对应黄金值，已由用户裁决登记）：
-#:   D2 = `setPhaseDuration` 环断裂的错误串（原版挂死/NPE，无串可抄）
-#:   D3 = 缺必填键的错误串（原版 NPE 关连接，无串可抄）
-#: **不允许**把未定论差异塞进来当门禁放行 —— 新增条目必须同时有文档登记。
+#: 三键 = M2 的两处**刻意偏离**（原版无对应黄金值，已由用户裁决登记）+ M4 的一处
+#: **不可观测场景**（T-416 AC6 明令登记）。**不允许**把未定论差异塞进来当门禁放行 ——
+#: 新增条目必须同时有文档登记，`run_self_test` 对键集合做精确相等断言（防走私）。
 EXPECTED_DIFFS: dict[str, str] = {
     "D2": "共识 §10-D2：`setPhaseDuration` 相位环断裂时原版死循环/NPE，无串可抄；"
           "本实现返回 `设置信号灯相位持续时间失败：相位配置错误：相位{id}的下一相位不存在`",
     "D3": "共识 §10-D3：缺必填键时原版 NPE 直接关闭 socket 连接，无串可抄；"
           "本实现返回 `请求失败：<键名>不是数字类型`（不 panic、不断连接）",
+    "M4A": "spec §10.1 把「跨 `start` 累积」列为 Out of Scope + 共识 §2.2「本架构无路网重载 ⇒ "
+           "该场景不可观测」：原版 `[17, 5, 7, 8, 9, 30]` 是前三个路网 dcNo 的**累积残留**"
+           "（`7/8/9` 来自 with_dcp 路网，见 orig_responses.json 的 cross_insert 相位），"
+           "且顺序是 Java `HashMap` 桶序（共识 §4.2：容量依赖、非契约）；本实现按当前路网"
+           "返回 `[7, 8, 9]` —— 两条理由（累积残留 + 桶序）缺一都不能解释该差异。",
 }
 
 CAT_CONSISTENT = "一致"
@@ -213,7 +254,12 @@ class Row:
 
 @dataclass
 class Golden:
-    """整份黄金语料：`meta`（复位序列 + 路网）与 `cases`。"""
+    """整份黄金语料：`meta`（复位序列 + 路网 + 语料驱动键）与 `cases`。
+
+    下面几个 `meta` 访问器就是 T-416 AC5 的「语料驱动入口」：**键缺失时逐字退回 M2
+    基线常量**（M2 语料没有这些键 ⇒ 行为与 T-212 基线相同，等价性由 AC4 判定）；
+    键存在时以语料为准（M4 的两份语料各自声明命令集、覆盖标签、端口、路网）。
+    """
 
     meta: dict[str, Any]
     cases: list[Case]
@@ -222,6 +268,70 @@ class Golden:
     def reset(self) -> list[dict[str, Any]]:
         """每个 case 之前要重放的复位序列（回到 XML 构型，消除时序抖动）。"""
         return list(self.meta.get("reset") or [])
+
+    @property
+    def title(self) -> str:
+        """报告抬头（`meta.title`，缺省 = M2 基线串 `DEFAULT_TITLE`）。"""
+        return str(self.meta.get("title") or DEFAULT_TITLE)
+
+    @property
+    def commands(self) -> tuple[str, ...]:
+        """本语料自称覆盖的命令集（`meta.commands`，缺省 = M2 的 `SIGNAL_COMMANDS`）。"""
+        raw = self.meta.get("commands")
+        if not isinstance(raw, list) or not raw:
+            return SIGNAL_COMMANDS
+        return tuple(str(name) for name in raw)
+
+    @property
+    def required_covers(self) -> tuple[str, ...]:
+        """必须出现的覆盖标签（`meta.required_covers`，缺省 = M2 的 `REQUIRED_COVERS`）。"""
+        raw = self.meta.get("required_covers")
+        if not isinstance(raw, list) or not raw:
+            return REQUIRED_COVERS
+        return tuple(str(tag) for tag in raw)
+
+    @property
+    def min_negatives(self) -> int:
+        """负例条数下限（`meta.min_negatives`，缺省 11 = M2 验收 1 原文）。"""
+        try:
+            return int(self.meta.get("min_negatives"))
+        except (TypeError, ValueError):
+            return DEFAULT_MIN_NEGATIVES
+
+    @property
+    def require_success_per_command(self) -> bool:
+        """是否要求「每条命令 ≥1 条成功项」（`meta` 缺省 `True` = M2 验收 1 原文）。
+
+        M4 的 `m4_empty.json` 显式设 `False`：空采集点表下 `getSingle` / `getMultiple`
+        **结构上不可能**有成功路径，这不是放宽而是把语料的事实写清楚。
+        """
+        raw = self.meta.get("require_success_per_command")
+        return True if raw is None else bool(raw)
+
+    @property
+    def port(self) -> int:
+        """服务端口（`meta.port`，缺省 7034；两份 M4 语料用 7036 / 7037 互不撞端口）。"""
+        try:
+            value = int(self.meta.get("port"))
+        except (TypeError, ValueError):
+            return DEFAULT_PORT
+        return value if 1 <= value <= 65535 else DEFAULT_PORT
+
+    def net_path(self, root: Path) -> Path:
+        """路网路径（`meta.net`；相对路径按**仓库根**解析 ⇒ 语料可带着路网一起 clone）。"""
+        raw = str(self.meta.get("net") or "")
+        if not raw:
+            return Path("")
+        path = Path(raw)
+        return path if path.is_absolute() else root / path
+
+    def log_path(self, root: Path) -> Path:
+        """日志路径（`meta.log`；相对路径按仓库根解析，缺省 `runs/m2_parity_diff.log`）。"""
+        raw = str(self.meta.get("log") or "")
+        if not raw:
+            return root / "runs" / "m2_parity_diff.log"
+        path = Path(raw)
+        return path if path.is_absolute() else root / path
 
 
 # --------------------------------------------------------------------------- 比较原语
@@ -441,13 +551,18 @@ def load_golden(path: Path) -> Golden:
 
 
 def validate_golden(golden: Golden) -> list[str]:
-    """验收 1 的机器校验：7 条命令各 ≥1 成功项 + 负例 ≥11 + 必备覆盖标签 + mode 合法。
+    """语料的机器校验：**每 case 合法 + 每条命令有 case + 负例下限 + 覆盖标签 + mode 合法**。
 
     返回问题清单（空 = 通过）。**纯静态检查**，不起服务也能跑。
+
+    T-416 起判据由语料自述（`meta.commands` / `meta.required_covers` /
+    `meta.min_negatives` / `meta.require_success_per_command`）；缺键时退回 M2 基线常量，
+    因此 M2 语料的判定结果与 T-212 基线一致（AC4）。
     """
     problems: list[str] = []
     modes = {"exact", "json_semantic", "set_text"}
     kkinds = {"success", "negative"}
+    commands = golden.commands
 
     for case in golden.cases:
         if not case.id:
@@ -461,23 +576,30 @@ def validate_golden(golden: Golden) -> list[str]:
         if not case.expected_diff and not case.untriggerable and case.expected is None:
             problems.append(f"{case.id}: 无 expected 且非白名单项（黄金值缺失）")
 
-    for cmd in SIGNAL_COMMANDS:
-        n = sum(1 for c in golden.cases if c.cmd == cmd and c.kind == "success")
-        if n < 1:
-            problems.append(f"命令 {cmd} 缺成功路径黄金项（验收 1：7 条各 ≥1）")
+    # 任何语料都成立的判据：自称覆盖的命令集不许有一条没有 case（防「语料与自述脱节」）。
+    for cmd in commands:
+        if not any(c.cmd == cmd for c in golden.cases):
+            problems.append(f"命令 {cmd} 没有任何 case（与语料 meta.commands 自述不符）")
+
+    if golden.require_success_per_command:
+        for cmd in commands:
+            n = sum(1 for c in golden.cases if c.cmd == cmd and c.kind == "success")
+            if n < 1:
+                problems.append(f"命令 {cmd} 缺成功路径黄金项（验收 1：{len(commands)} 条各 ≥1）")
 
     negatives = [c for c in golden.cases if c.kind == "negative"]
-    if len(negatives) < 11:
-        problems.append(f"负例仅 {len(negatives)} 项 < 11（验收 1）")
+    if len(negatives) < golden.min_negatives:
+        problems.append(
+            f"负例仅 {len(negatives)} 项 < {golden.min_negatives}（语料 meta.min_negatives）")
 
     covered = {tag for c in golden.cases for tag in c.covers}
-    for tag in REQUIRED_COVERS:
+    for tag in golden.required_covers:
         if tag not in covered:
-            problems.append(f"负例覆盖缺 {tag!r}（验收 1 必备项）")
+            problems.append(f"负例覆盖缺 {tag!r}（语料 meta.required_covers 必备项）")
 
-    unknown = sorted({c.cmd for c in golden.cases} - set(SIGNAL_COMMANDS))
+    unknown = sorted({c.cmd for c in golden.cases} - set(commands))
     if unknown:
-        problems.append(f"语料含非本族命令：{unknown}")
+        problems.append(f"语料含非本族命令：{unknown}（与语料 meta.commands 自述不符）")
 
     return problems
 
@@ -539,9 +661,52 @@ def run_self_test(golden: Golden | None = None, log: Any = print) -> int:
     ok, why = compare_json_semantic('{"a":1}', "不是 JSON")
     check("json_semantic/非 JSON 判不一致", not ok and "不是合法 JSON" in why, why)
 
-    # --- 白名单纪律：只有 D2/D3，未登记的标签走私即不一致 ---
-    check("白名单只含 D2/D3 两键", set(EXPECTED_DIFFS) == {"D2", "D3"},
+    # --- 白名单纪律：只有 D2/D3/M4A，未登记的标签走私即不一致 ---
+    # （T-416 把这条从「只含两键」升级为「只含三键」：新增的一键是 AC6 明令登记的 M4A，
+    #  仍是**精确相等**断言 ⇒ 强度不变，任何人再塞第 4 键都会红。）
+    check("白名单只含 D2/D3/M4A 三键", set(EXPECTED_DIFFS) == {"D2", "D3", "M4A"},
           f"实际 {sorted(EXPECTED_DIFFS)}")
+    check("每条白名单理由都非空（不得空放行）",
+          all(reason.strip() for reason in EXPECTED_DIFFS.values()),
+          str(sorted(k for k, v in EXPECTED_DIFFS.items() if not v.strip())))
+    check("M4A 理由同时给出「累积残留」与「桶序」两条依据（AC6 明令）",
+          "累积" in EXPECTED_DIFFS["M4A"] and ("桶序" in EXPECTED_DIFFS["M4A"]
+                                              or "HashMap" in EXPECTED_DIFFS["M4A"]),
+          EXPECTED_DIFFS["M4A"][:60])
+
+    # --- 语料驱动入口（T-416 AC5）：键缺失 ⇒ 逐字退回 M2 基线；键存在 ⇒ 以语料为准 ---
+    bare = Golden(meta={}, cases=[])
+    check("语料无 meta.commands ⇒ 退回 M2 的 7 条命令", bare.commands == SIGNAL_COMMANDS,
+          str(bare.commands))
+    check("语料无 meta.required_covers ⇒ 退回 M2 的 10 个标签",
+          bare.required_covers == REQUIRED_COVERS, str(bare.required_covers))
+    check("语料无 meta.title ⇒ 报告抬头与 M2 基线逐字相同", bare.title == DEFAULT_TITLE,
+          bare.title)
+    check("语料无 meta.min_negatives / require_success_per_command ⇒ 11 / True",
+          bare.min_negatives == DEFAULT_MIN_NEGATIVES and bare.require_success_per_command,
+          f"{bare.min_negatives} / {bare.require_success_per_command}")
+    check("语料无 meta.port / log / net ⇒ 7034 / runs/m2_parity_diff.log / 空",
+          bare.port == DEFAULT_PORT
+          and bare.log_path(_repo_root()).name == "m2_parity_diff.log"
+          and str(bare.net_path(_repo_root())) == ".")
+    driven = Golden(meta={"title": "X 族", "commands": ["cmdA"], "required_covers": ["tagA"],
+                          "min_negatives": 2, "require_success_per_command": False,
+                          "port": 7100, "log": "runs/x.log", "net": "tools/golden/x.xml"},
+                    cases=[])
+    check("meta 键存在时以语料为准（ports/log/net/commands/covers 全驱动）",
+          driven.title == "X 族" and driven.commands == ("cmdA",)
+          and driven.required_covers == ("tagA",) and driven.min_negatives == 2
+          and not driven.require_success_per_command and driven.port == 7100
+          and driven.log_path(_repo_root()).name == "x.log"
+          and driven.net_path(_repo_root()).as_posix().endswith("tools/golden/x.xml"),
+          f"{driven.title}/{driven.commands}/{driven.port}")
+    # 驱动必须**双向**：语料少声明一条命令 ⇒ 该命令缺 case 即报错（不是「少声明就免检」）。
+    starved = Golden(meta={"commands": ["cmdA", "cmdB"], "require_success_per_command": False},
+                     cases=[Case(id="a", cmd="cmdA", params={}, mode="exact", kind="negative",
+                                 expected="x", covers=["tagA"])])
+    check("自述命令集里缺 case 的命令必须报问题（驱动不得变成免检）",
+          any("cmdB" in p for p in validate_golden(starved)), str(validate_golden(starved)))
+
     smuggled = Case(id="x", cmd="setPhaseState", params={}, mode="exact", kind="negative",
                     expected="甲", expected_diff="D9")
     row = compare_case(smuggled, "乙")
@@ -821,7 +986,7 @@ class ParityRun:
         counts = self.summary(self.rows)
         self.note()
         self.note("【按命令统计】")
-        for cmd in SIGNAL_COMMANDS:
+        for cmd in self._golden.commands:
             sub = [r for r in self.rows if r.cmd == cmd]
             c = self.summary(sub)
             self.note(
@@ -914,8 +1079,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     ap.add_argument("--net", default="",
                     help="路网 XML（默认取黄金语料 meta.net，保证两侧同一份）")
-    ap.add_argument("--port", type=_port_arg, default=DEFAULT_PORT,
-                    help=f"服务端口（默认 {DEFAULT_PORT}；避开 proto_smoke 的 7033 等）")
+    ap.add_argument("--port", type=_port_arg, default=None,
+                    help=f"服务端口（默认取黄金语料 meta.port，缺省 {DEFAULT_PORT}；"
+                         "避开 proto_smoke 的 7033 等）")
     ap.add_argument("--dt", type=float, default=0.0,
                     help="仿真步长（默认取黄金语料 meta.step，缺省 0.1）")
     ap.add_argument("--exe", default="",
@@ -936,16 +1102,17 @@ def main(argv: list[str] | None = None) -> int:
     root = _repo_root()
     golden_path = Path(args.golden) if args.golden else default_golden_path()
 
-    print("=" * 78)
-    print("T-212 黄金响应对拍：M2 信号族 7 条命令（真 socket）")
-    print(f"golden={golden_path}")
-    print("=" * 78)
-
     try:
         golden = load_golden(golden_path)
     except RuntimeError as exc:
         print(f"[env] {exc}", file=sys.stderr)
         return EXIT_ENV
+
+    print("=" * 78)
+    # 抬头由语料自述（`meta.title`）；M2 语料没有该键 ⇒ 打印的仍是 M2 基线原文
+    print(golden.title)
+    print(f"golden={golden_path}")
+    print("=" * 78)
 
     # 自检默认执行（验收 4/5 的「工具内自检」落点），亦可 --self-test 单独跑
     self_rc = run_self_test(golden)
@@ -958,15 +1125,16 @@ def main(argv: list[str] | None = None) -> int:
 
     problems = validate_golden(golden)
     if problems:
-        print("[env] 黄金语料不完整（验收 1）：", file=sys.stderr)
+        print("[env] 黄金语料不完整（语料自述的判据）：", file=sys.stderr)
         for p in problems:
             print(f"      {p}", file=sys.stderr)
         return EXIT_ENV
 
     exe = Path(args.exe) if args.exe else root / "target" / "release" / "liikesim-rs.exe"
-    net = Path(args.net) if args.net else Path(str(golden.meta.get("net") or ""))
+    net = Path(args.net) if args.net else golden.net_path(root)
     dt = args.dt if args.dt > 0 else float(golden.meta.get("step") or 0.1)
-    log_path = Path(args.log) if args.log else root / "runs" / "m2_parity_diff.log"
+    port = args.port if args.port is not None else golden.port
+    log_path = Path(args.log) if args.log else golden.log_path(root)
     server_log = log_path.with_name(f"{log_path.stem}_server{log_path.suffix}")
 
     if not args.attach:
@@ -977,16 +1145,16 @@ def main(argv: list[str] | None = None) -> int:
         if not net or not str(net) or not net.exists():
             print(f"[env] 找不到路网文件：{net}（可用 --net 指定）", file=sys.stderr)
             return EXIT_ENV
-        busy = _port_report(args.port)
+        busy = _port_report(port)
         if busy:
-            print(f"[env] 端口 {args.port} 已被占用（换 --port，或先停掉占用进程）：", file=sys.stderr)
+            print(f"[env] 端口 {port} 已被占用（换 --port，或先停掉占用进程）：", file=sys.stderr)
             for line in busy:
                 print(f"      {line}", file=sys.stderr)
             return EXIT_ENV
 
     print(f"net={net}")
     print(f"exe={exe}")
-    print(f"port={args.port}  dt={dt}  log={log_path}")
+    print(f"port={port}  dt={dt}  log={log_path}")
     dropped = sorted(k for k in os.environ if k.startswith("LS_"))
     if dropped and not args.attach:
         print(f"[env] 已剔除继承的开关环境变量：{dropped}（验默认构建行为）")
@@ -999,11 +1167,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         server_log.parent.mkdir(parents=True, exist_ok=True)
         if args.attach:
-            client = _connect(args.port)
+            client = _connect(port)
         else:
             sink = open(server_log, "w", encoding="utf-8")  # noqa: SIM115 - 跨整个 run 生命周期
-            proc = _start_server(exe, net, args.port, dt, sink)
-            client = _connect(args.port)
+            proc = _start_server(exe, net, port, dt, sink)
+            client = _connect(port)
         run = ParityRun(client, golden, log_path)
         run.prepare()
         run.run_all()
@@ -1030,9 +1198,9 @@ def main(argv: list[str] | None = None) -> int:
                     proc.kill()
             if client is not None:
                 client.close()
-            released, busy_lines = _wait_port_free(args.port)
+            released, busy_lines = _wait_port_free(port)
             print(f"[cleanup] taskkill /F /T /PID {proc.pid if proc else '?'} 已执行；"
-                  f"netstat 复核本地端口 {args.port}：{'已释放' if released else '仍被占用'}")
+                  f"netstat 复核本地端口 {port}：{'已释放' if released else '仍被占用'}")
             if not released:
                 for line in busy_lines:
                     print(f"          {line}")

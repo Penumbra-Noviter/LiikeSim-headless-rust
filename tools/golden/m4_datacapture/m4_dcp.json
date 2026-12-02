@@ -1,0 +1,645 @@
+{
+  "meta": {
+    "title": "T-416 黄金响应对拍：M4 检测器族 4 条命令（带数据采集点路网 · 真 socket）",
+    "feature": "M4 检测器族 4 条命令的黄金响应语料（带采集点路网 m4_with_dcp.xml）",
+    "ticket": "T-416",
+    "source_of_truth": "tools/golden/m4_datacapture/orig_responses.json（= .scratch/m4-datacapture/evidence/orig_m4_probe.json 的逐字节副本，SHA256 相等；全部 raw 为原版 jar 在线实测）",
+    "generated_from": "tools/golden/m4_datacapture/derive_corpus.py（机械搬运 phase=with_dcp 的 calls 全 20 条 + edge_cases 前 11 条 + cross_insert_17_then_5 的 1 条；未新增任何未实测值、未手工改写任何 raw）",
+    "net": "tools/golden/m4_datacapture/m4_with_dcp.xml",
+    "net_note": "base64 包装（原版 `start` 只吃 base64，E11）；入库副本来自 runs/m4_with_dcp.xml",
+    "step": 0.1,
+    "port": 7036,
+    "log": "runs/m4_parity_diff_dcp.log",
+    "commands": [
+      "getDataCaptureIdList",
+      "getSingleDataCaptureInfo",
+      "getMultipleDataCapturesInfo",
+      "getAllDataCapturesInfo"
+    ],
+    "required_covers": [
+      "id_list_nonempty",
+      "all_always_empty",
+      "single_interval_gt_time",
+      "single_interval_non_positive",
+      "multiple_nonempty_always_error",
+      "multiple_empty_list_empty_obj",
+      "multiple_idlist_not_list",
+      "multiple_idlist_non_number",
+      "all_zero_precheck",
+      "single_unknown_attribute",
+      "single_attributes_not_list",
+      "single_attributes_non_string",
+      "single_missing_dcp",
+      "single_lazy_eval",
+      "single_key_order",
+      "single_attributes_empty",
+      "single_full_precheck_before_interval",
+      "accumulation_residue"
+    ],
+    "min_negatives": 22,
+    "coverage_note": "`with_dcp.edge_cases[11]`（`interval` 缺失）**排除**：原版 NPE 关连接、本实现返错误串 ⇒ 不可比，不作为负例（共识 §2.2 / 交接 §2.7）。`sparse_ids` 相位的 `[5, 7, 8, 9, 30]` 与 `M4A` 同类（跨 start 累积），但与 AC6「预期不一致只允许一条」冲突 ⇒ 不进语料，原样留在 orig_responses.json。`timeline` / `interval_sweep` 是随步数变化的实测记录 ⇒ 一律不进语料（AC2）。"
+  },
+  "cases": [
+    {
+      "id": "dcp_id_list",
+      "cmd": "getDataCaptureIdList",
+      "params": {},
+      "mode": "set_text",
+      "kind": "success",
+      "expected": "[7, 8, 9]",
+      "covers": [
+        "id_list_nonempty"
+      ],
+      "note": "原版顺序来自 HashMap.keySet()（容量依赖，非契约）⇒ 只按集合比"
+    },
+    {
+      "id": "dcp_all_returns_empty_object",
+      "cmd": "getAllDataCapturesInfo",
+      "params": {
+        "interval": 1,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": "{}",
+      "covers": [
+        "all_always_empty"
+      ],
+      "note": "退化命令恒 `{}`（spec §8.4：表恒空 + 循环前 0 段校验）"
+    },
+    {
+      "id": "dcp_single_dc7_interval1_time0",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 1,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+      "covers": [
+        "single_interval_gt_time"
+      ]
+    },
+    {
+      "id": "dcp_single_dc8_interval1_time0",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 8,
+        "interval": 1,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+      "covers": [
+        "single_interval_gt_time"
+      ]
+    },
+    {
+      "id": "dcp_single_dc9_interval1_time0",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 9,
+        "interval": 1,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+      "covers": [
+        "single_interval_gt_time"
+      ]
+    },
+    {
+      "id": "dcp_single_dc7_interval0",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 0,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：时间间隔0非正整数",
+      "covers": [
+        "single_interval_non_positive"
+      ]
+    },
+    {
+      "id": "dcp_single_dc7_interval_negative",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": -1,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：时间间隔-1非正整数",
+      "covers": [
+        "single_interval_non_positive"
+      ]
+    },
+    {
+      "id": "dcp_single_dc7_interval1_time0_repeat",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 1,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+      "covers": [
+        "single_interval_gt_time"
+      ],
+      "note": "原版重复探针（与下标 2 同入参）⇒ 机械保留，作为「未挑拣」的证据"
+    },
+    {
+      "id": "dcp_single_dc7_interval_huge",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 999999,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：时间间隔999999大于当前仿真时间0，数据尚未统计",
+      "covers": [
+        "single_interval_gt_time"
+      ]
+    },
+    {
+      "id": "dcp_multiple_7_8",
+      "cmd": "getMultipleDataCapturesInfo",
+      "params": {
+        "dataCaptureIdList": [
+          7,
+          8
+        ],
+        "interval": 1,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：数据采集点[7, 8]不存在",
+      "covers": [
+        "multiple_nonempty_always_error"
+      ],
+      "note": "两个 id 都真实存在也照样报「不存在」（spec §6.3 退化语义）"
+    },
+    {
+      "id": "dcp_multiple_7_999",
+      "cmd": "getMultipleDataCapturesInfo",
+      "params": {
+        "dataCaptureIdList": [
+          7,
+          999
+        ],
+        "interval": 1,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：数据采集点[7, 999]不存在",
+      "covers": [
+        "multiple_nonempty_always_error"
+      ]
+    },
+    {
+      "id": "dcp_single_unknown_attribute",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 1,
+        "attributes": [
+          "edgeId",
+          "nope"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：未知数据采集点参数请求: nope",
+      "covers": [
+        "single_unknown_attribute"
+      ],
+      "note": "冒号后**一个空格**（`未知数据采集点参数请求: nope`）"
+    },
+    {
+      "id": "dcp_single_attributes_not_list",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 1,
+        "attributes": "edgeId"
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：attributes不是列表类型",
+      "covers": [
+        "single_attributes_not_list"
+      ]
+    },
+    {
+      "id": "dcp_single_edge_lane",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 1,
+        "attributes": [
+          "edgeId",
+          "laneId"
+        ]
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": "{\"edgeId\":1,\"laneId\":1}",
+      "covers": [
+        "single_lazy_eval"
+      ],
+      "note": "time=0 也照常返回：edgeId/laneId 不查 interval（惰性求值）"
+    },
+    {
+      "id": "dcp_single_lane_edge_key_order",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 1,
+        "attributes": [
+          "laneId",
+          "edgeId"
+        ]
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": "{\"laneId\":1,\"edgeId\":1}",
+      "covers": [
+        "single_key_order"
+      ],
+      "note": "入参属性换序 ⇒ 输出键序换序；键序不参与比较（json_semantic）"
+    },
+    {
+      "id": "dcp_single_vehicle_number_first",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 1,
+        "attributes": [
+          "vehicleNumber",
+          "laneId"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+      "covers": [
+        "single_lazy_eval"
+      ],
+      "note": "先 vehicleNumber 后 laneId ⇒ 触发段5（惰性只跳过 edgeId/laneId）"
+    },
+    {
+      "id": "dcp_single_lane_vehicle_number",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 1,
+        "attributes": [
+          "laneId",
+          "vehicleNumber"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+      "covers": [
+        "single_lazy_eval"
+      ]
+    },
+    {
+      "id": "dcp_single_avg_speed_edge",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 1,
+        "attributes": [
+          "vehicleAverageSpeed",
+          "edgeId"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计",
+      "covers": [
+        "single_lazy_eval"
+      ]
+    },
+    {
+      "id": "dcp_single_edge_only",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 1,
+        "attributes": [
+          "edgeId"
+        ]
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": "{\"edgeId\":1}",
+      "covers": [
+        "single_lazy_eval"
+      ]
+    },
+    {
+      "id": "dcp_single_attributes_empty",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 1,
+        "attributes": []
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": "{}",
+      "covers": [
+        "single_attributes_empty"
+      ],
+      "note": "空属性表 ⇒ `{}`（不是错误串）"
+    },
+    {
+      "id": "dcp_multiple_empty_list",
+      "cmd": "getMultipleDataCapturesInfo",
+      "params": {
+        "dataCaptureIdList": [],
+        "interval": 1,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": "{}",
+      "covers": [
+        "multiple_empty_list_empty_obj"
+      ],
+      "note": "`[]` ⇒ `{}`：`getMultipleDataCapturesInfo` 的**唯一成功路径**（非空恒报错）"
+    },
+    {
+      "id": "dcp_multiple_idlist_not_list",
+      "cmd": "getMultipleDataCapturesInfo",
+      "params": {
+        "dataCaptureIdList": "7",
+        "interval": 1,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：dataCaptureIdList不是列表类型",
+      "covers": [
+        "multiple_idlist_not_list"
+      ]
+    },
+    {
+      "id": "dcp_multiple_idlist_non_number",
+      "cmd": "getMultipleDataCapturesInfo",
+      "params": {
+        "dataCaptureIdList": [
+          "a"
+        ],
+        "interval": 1,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：dataCaptureIdList中包含非数字类型",
+      "covers": [
+        "multiple_idlist_non_number"
+      ]
+    },
+    {
+      "id": "dcp_all_interval_zero",
+      "cmd": "getAllDataCapturesInfo",
+      "params": {
+        "interval": 0,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": "{}",
+      "covers": [
+        "all_zero_precheck"
+      ],
+      "note": "interval=0 也 `{}`：退化命令**循环前 0 段校验**（若复用 getSingle 的校验链会报错）"
+    },
+    {
+      "id": "dcp_all_attributes_not_list",
+      "cmd": "getAllDataCapturesInfo",
+      "params": {
+        "interval": 5,
+        "attributes": "edgeId"
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": "{}",
+      "covers": [
+        "all_zero_precheck"
+      ],
+      "note": "attributes 是字符串也 `{}`：同一条 0 段校验"
+    },
+    {
+      "id": "dcp_single_missing_dc_first",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 999,
+        "interval": -5,
+        "attributes": [
+          "edgeId",
+          "laneId",
+          "vehicleNumber",
+          "vehicleAverageSpeed"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：数据采集点999不存在",
+      "covers": [
+        "single_missing_dcp"
+      ],
+      "note": "interval=-5 也先报「不存在」⇒ **存在性校验在 interval 校验之前**"
+    },
+    {
+      "id": "dcp_single_attrs_not_list_negative_interval",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": -5,
+        "attributes": "edgeId"
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：attributes不是列表类型",
+      "covers": [
+        "single_attributes_not_list"
+      ]
+    },
+    {
+      "id": "dcp_single_attrs_non_string_one",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 1,
+        "attributes": [
+          7
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：attributes中包含非字符串类型",
+      "covers": [
+        "single_attributes_non_string"
+      ]
+    },
+    {
+      "id": "dcp_single_attrs_non_string_mixed",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": 1,
+        "attributes": [
+          "edgeId",
+          7
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：attributes中包含非字符串类型",
+      "covers": [
+        "single_attributes_non_string"
+      ]
+    },
+    {
+      "id": "dcp_single_full_precheck_before_interval",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": -5,
+        "attributes": [
+          "vehicleNumber",
+          7
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：attributes中包含非字符串类型",
+      "covers": [
+        "single_full_precheck_before_interval"
+      ],
+      "note": "R-c 判别对①：`[\"vehicleNumber\", 7]` + interval=-5 ⇒ **非字符串先报**（全量预检在前）"
+    },
+    {
+      "id": "dcp_single_interval_before_lazy",
+      "cmd": "getSingleDataCaptureInfo",
+      "params": {
+        "dataCaptureId": 7,
+        "interval": -5,
+        "attributes": [
+          "vehicleNumber",
+          "edgeId"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取数据采集点信息失败：时间间隔-5非正整数",
+      "covers": [
+        "single_full_precheck_before_interval"
+      ],
+      "note": "R-c 判别对②：`[\"vehicleNumber\", \"edgeId\"]` + interval=-5 ⇒ interval 先报"
+    },
+    {
+      "id": "dcp_id_list_cross_start_residue",
+      "cmd": "getDataCaptureIdList",
+      "params": {},
+      "mode": "set_text",
+      "kind": "success",
+      "expected": "[17, 5, 7, 8, 9, 30]",
+      "covers": [
+        "accumulation_residue"
+      ],
+      "expected_diff": "M4A",
+      "expect_prefix": "[",
+      "note": "累积残留 + HashMap 桶序（理由见 m2_parity_diff.EXPECTED_DIFFS['M4A']）；前缀断言只为防「返回错误串也算白名单放行」"
+    }
+  ]
+}
