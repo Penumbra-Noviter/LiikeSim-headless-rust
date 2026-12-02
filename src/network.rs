@@ -268,6 +268,41 @@ pub struct Rsu {
     pub enabled: bool,
 }
 
+/// 采集点**定义**（路网 XML `<capturePoint>` 一条）。
+///
+/// 只承载「路网布了哪些采集点」这些静态字段，**不含任何统计状态**
+/// （逐秒 `vehicleNum` / `vehicleAverageSpeed` 归 `crate::detector::CapturePoint`）：
+/// 本结构是 `Network` 的一部分，而 `Network` 是纯数据、要 `Clone`、被多处共享读
+/// （`spec.md` §8.1）。把统计状态塞进来会让同一份路网在不同 `Simulator` 实例间串味。
+///
+/// 字段与源码实体一一对应（`F:\rs\decompiled\com\nj\simapp\simulation\car\entity\DataCapturePoint.java`）：
+/// - `dc_no` ← `DataCapturePoint.dcNo`（`:11`，构造器 `:63` 第 1 参）
+/// - `dc_name` ← `DataCapturePoint.dcName`（`:12`）
+/// - `location` ← `DataCapturePoint.location`（`:13`，`Double`）
+/// - `node_id` ← `DataCapturePoint.nodeId`（`:14`）
+/// - `road_no` ← `DataCapturePoint.roadNo`（`:15`）
+/// - `lane_no` ← `DataCapturePoint.laneNo`（`:16`）
+///
+/// 属性名逐字取自 `…/menu/datacapture/DataCapturePointService.readDataCapturePoints`
+/// （`DataCapturePointService.java:312-324` 的六个 `attributeValue(...)`）；
+/// 写回侧同名属性见 `createDataCapturePoints`（`:326-339`）。
+#[derive(Debug, Clone, Default)]
+pub struct CapturePointSpec {
+    /// 采集点编号（`dcNo`），采集点表的按 id 索引键。
+    pub dc_no: i32,
+    /// 采集点名称（`dcName`，自由文本，可为空串）。
+    pub dc_name: String,
+    /// 采集点在车道上的纵向位置 [m]（`location`），半开区间判定的比较对象
+    /// （`UpdateVehicleLocation.java:439`）。原版是 `Double`，**不做 f32 收窄**。
+    pub location: f64,
+    /// 所属节点编号（`nodeId`），不参与采样判定。
+    pub node_id: i32,
+    /// 所属路段编号（`roadNo`），采集点表按 `(road_no, lane_no)` 分桶的第一个键。
+    pub road_no: i32,
+    /// 所属车道编号（`laneNo`），同上分桶的第二个键。
+    pub lane_no: i32,
+}
+
 /// 完整路网模型
 #[derive(Debug, Clone, Default)]
 pub struct Network {
@@ -278,6 +313,11 @@ pub struct Network {
     pub nodes: HashMap<i32, Node>,
     pub signal_phases: Vec<SignalPhase>,
     pub rsu: Option<Rsu>,
+    /// 采集点**定义**（`<dataCapturePoints>` 下的 `<capturePoint>`，顺序即 XML 顺序）。
+    ///
+    /// 默认路网无该段 ⇒ 空 vec；消费方只有 `crate::detector::DetectorTable::rebuild`。
+    /// 表恒空 ⇒ 采样链路走 `is_empty()` 快路径 ⇒ 默认轨迹逐字节不变（G1 护栏）。
+    pub capture_points: Vec<CapturePointSpec>,
     /// 主链（供简化路由用；真实路由以 static_routes 为准）
     pub edge_order: Vec<i32>,
     /// 仿真结束时刻 = 所有 carInput.endTime 最大值（docs/03 §1）
@@ -521,6 +561,22 @@ fn handle_element(
                     x: xy[0], y: xy[1], radius, road_no, enabled,
                 });
             }
+        }
+        "capturePoint" => {
+            // 六个属性名逐字照 `DataCapturePointService.java:315-320`。坏值（非数字
+            // `location`、缺 `dcNo`）按本文件既有的 `attr_*` 纪律回落默认值、不 panic
+            // ——原版这里是裸 `Integer.parseInt` / `Double.parseDouble`，会抛
+            // `NumberFormatException`；本实现不复刻「解析期异常」（票面 AC2 明确要求回落）。
+            // 无「值必须为正」过滤：原版 `readDataCapturePoints` 无条件 `add`（`:322`），
+            // 所以坏属性的点也照旧入表。
+            net.capture_points.push(CapturePointSpec {
+                dc_no: attr_i32(&attrs, "dcNo").unwrap_or(0),
+                dc_name: attr_val(&attrs, "dcName").unwrap_or_default(),
+                location: attr_f64(&attrs, "location").unwrap_or(0.0),
+                node_id: attr_i32(&attrs, "nodeId").unwrap_or(0),
+                road_no: attr_i32(&attrs, "roadNo").unwrap_or(0),
+                lane_no: attr_i32(&attrs, "laneNo").unwrap_or(0),
+            });
         }
         _ => {}
     }
@@ -868,6 +924,123 @@ mod tests {
         let p2 = net.signal_phases.iter().find(|p| p.phase_no == 2).expect("相位 2");
         assert_eq!(p2.duration, 7);
         assert_eq!(p2.offset, 3);
+    }
+
+    /// 验收 1（AC1）：内联 3 点 XML ⇒ 3 条 [`CapturePointSpec`] 的**六个字段逐项相等**。
+    ///
+    /// 期望值**逐字抄自 XML 属性字面量**（不是实现表达式的复算）；
+    /// 第三条故意写成 `<capturePoint …></capturePoint>`（非自闭合）以同时覆盖
+    /// `Event::Start` 与 `Event::Empty` 两条 arm —— 两者共用一个 match 分支。
+    /// 属性名出处：`DataCapturePointService.java:315-320`。
+    #[test]
+    fn capture_point_specs_are_parsed_field_by_field() {
+        let xml = r#"<root>
+  <dataCapturePoints>
+    <capturePoint roadNo="1" laneNo="1" dcNo="7" dcName="采集点7" location="50.0" nodeId="3"/>
+    <capturePoint roadNo="1" laneNo="1" dcNo="8" dcName="采集点8" location="150.5" nodeId="3"/>
+    <capturePoint roadNo="1" laneNo="2" dcNo="9" dcName="采集点9" location="100.0" nodeId="4"></capturePoint>
+  </dataCapturePoints>
+</root>"#;
+        let net = parse_xml(xml).expect("合成 XML 应能解析");
+        assert_eq!(net.capture_points.len(), 3, "三条 <capturePoint> 都该入表");
+
+        // 六字段逐项核对：漏读 nodeId、把 laneNo 读成 dcNo 都会在此变红。
+        let expect: [(i32, &str, f64, i32, i32, i32); 3] = [
+            (7, "采集点7", 50.0, 3, 1, 1),
+            (8, "采集点8", 150.5, 3, 1, 1),
+            (9, "采集点9", 100.0, 4, 1, 2),
+        ];
+        for (spec, (dc_no, dc_name, location, node_id, road_no, lane_no)) in
+            net.capture_points.iter().zip(expect)
+        {
+            assert_eq!(spec.dc_no, dc_no, "dcNo（自闭合与显式闭合各一条）");
+            assert_eq!(spec.dc_name, dc_name, "dcName 逐字（含 UTF-8）");
+            assert_eq!(spec.location, location, "location");
+            assert_eq!(spec.node_id, node_id, "nodeId");
+            assert_eq!(spec.road_no, road_no, "roadNo");
+            assert_eq!(spec.lane_no, lane_no, "laneNo（不是 dcNo）");
+        }
+    }
+
+    /// 验收 2（AC2，前半）：无 `<dataCapturePoints>` 段的 XML ⇒ `capture_points` 为空。
+    ///
+    /// 默认路网就是这一支（G1 护栏：表恒空 ⇒ `sample()` 立即返回）。
+    #[test]
+    fn absent_data_capture_points_section_leaves_capture_points_empty() {
+        let xml = r#"<root>
+  <routes>
+    <route roadNo="1" laneNum="1" length="100.0" width="3.5" geom="[0,0,0;100,0,0]"/>
+  </routes>
+</root>"#;
+        let net = parse_xml(xml).expect("无采集点段应能照常解析");
+        assert_eq!(net.roads.len(), 1, "前置：路网本身正常");
+        assert!(net.capture_points.is_empty(), "无 <dataCapturePoints> ⇒ 空 vec");
+    }
+
+    /// 验收 2（AC2，后半）：缺 `dcNo` / `location="abc"` ⇒ 该条按既有 `attr_*` 纪律
+    /// **回落默认值、不 panic**，且不影响其它条。
+    ///
+    /// 默认值是票面写死的 `0` / `0.0`（不是「跳过该条」）：原版
+    /// `DataCapturePointService.readDataCapturePoints` 无条件 `add`（`:322`）⇒ 坏属性的点
+    /// 照样进表，本实现只在取值上回落。
+    #[test]
+    fn malformed_capture_point_attributes_fall_back_without_panic() {
+        let xml = r#"<root>
+  <dataCapturePoints>
+    <capturePoint roadNo="2" laneNo="1" dcName="缺编号" location="10.0" nodeId="5"/>
+    <capturePoint roadNo="2" laneNo="1" dcNo="11" dcName="坏位置" location="abc" nodeId="5"/>
+    <capturePoint roadNo="2" laneNo="1" dcNo="12" dcName="全坏" location="NaN-ish" nodeId="x"/>
+  </dataCapturePoints>
+</root>"#;
+        let net = parse_xml(xml).expect("坏属性不得导致解析失败");
+        assert_eq!(net.capture_points.len(), 3, "坏属性的点仍入表（原版无条件 add）");
+
+        assert_eq!(net.capture_points[0].dc_no, 0, "缺 dcNo ⇒ 0");
+        assert_eq!(net.capture_points[0].location, 10.0, "同条其它字段不受影响");
+        assert_eq!(net.capture_points[0].dc_name, "缺编号");
+
+        assert_eq!(net.capture_points[1].dc_no, 11, "坏 location 不影响 dcNo");
+        assert_eq!(net.capture_points[1].location, 0.0, "location=\"abc\" ⇒ 0.0");
+
+        assert_eq!(net.capture_points[2].dc_no, 12, "nodeId 坏值不影响 dcNo");
+        assert_eq!(net.capture_points[2].location, 0.0, "location 非数字 ⇒ 0.0");
+        assert_eq!(net.capture_points[2].node_id, 0, "nodeId=\"x\" ⇒ 0");
+    }
+
+    /// 验收 8（AC8）：`id_list()` **升序**，且**两种 XML 插入序**（`17` 先 / `5` 先）
+    /// 解析出的两份表 ⇒ `id_list()` **逐字相同**。
+    ///
+    /// 这是 IC2c 的单元级判据：本实现裁定升序（`CONSENSUS.md` §2.3 (b′)、
+    /// 与 `road_api` 的 `getEdgeIdList` 同一处分），**不依赖 HashMap 桶序**。
+    #[test]
+    fn capture_point_id_list_is_ascending_and_independent_of_xml_order() {
+        let xml_17_first = r#"<root>
+  <dataCapturePoints>
+    <capturePoint roadNo="1" laneNo="1" dcNo="17" dcName="a" location="10.0" nodeId="1"/>
+    <capturePoint roadNo="1" laneNo="1" dcNo="5" dcName="b" location="20.0" nodeId="1"/>
+  </dataCapturePoints>
+</root>"#;
+        let xml_5_first = r#"<root>
+  <dataCapturePoints>
+    <capturePoint roadNo="1" laneNo="1" dcNo="5" dcName="b" location="20.0" nodeId="1"/>
+    <capturePoint roadNo="1" laneNo="1" dcNo="17" dcName="a" location="10.0" nodeId="1"/>
+  </dataCapturePoints>
+</root>"#;
+
+        let ids = |xml: &str| {
+            let net = parse_xml(xml).expect("合成 XML 应能解析");
+            let mut table = crate::detector::DetectorTable::default();
+            table.rebuild(&net);
+            table.id_list()
+        };
+
+        assert_eq!(ids(xml_17_first), vec![5, 17], "id_list() 升序（不是插入序）");
+        assert_eq!(ids(xml_5_first), vec![5, 17], "id_list() 升序");
+        assert_eq!(
+            ids(xml_17_first),
+            ids(xml_5_first),
+            "两种插入序必须给出逐字相同的 id 列表"
+        );
     }
 
     /// 真实文件整盘解析（**默认跳过**）：`NET_REAL_XML=<路网.xml>` 时执行。
