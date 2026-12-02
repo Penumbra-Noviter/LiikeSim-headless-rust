@@ -1,10 +1,12 @@
 #!/usr/bin/env python
-"""M1 车辆实体族 23 条 socket 命令的协议冒烟（真 socket，自起自停）。
+"""M1 车辆实体族 23 条 socket 命令的协议冒烟（真 socket，自起自停，T-417 起含检测器族）。
 
 用途
 ----
-把「车辆 / 信号 / 路段车道三族命令在真实 socket 上可用、且返回形态符合客户端契约」
-变成一条可 CI 化的命令（**112 条断言** = 车辆类 35 + signal 节 32 + road 节 45）：
+把「车辆 / 信号 / 路段车道 / 检测器四族命令在真实 socket 上可用、且返回形态符合客户端契约」
+变成一条可 CI 化的命令（**112 条既有断言** = 车辆类 35 + signal 节 32 + road 节 45，
+**T-417 新增 17 条** = detector 节：空表侧 4 + 带采集点侧 5 + 负例 7 + D3 续活 1；
+运行结束时工具会打印「旧 + 新增 = 总」三个实数，故此处不把总数写死）：
 
 1. 自起 `target/release/liikesim-rs.exe serve --net <路网> --port <端口>`（独立端口，不碰 7000/7021）；
 2. 就绪探测（连上 + 一次 `getSimulationTime`）；
@@ -22,26 +24,46 @@
    不断连接」的本实现 D3 契约）与一条 road 侧的 D3 续活断言。静态量（`name` / `laneNumber` /
    `laneLength` / `isOpen` / `speedLimit` / `vehicleTypeRestriction` 与全部错误串）**逐字**
    取自 `tools/golden/m3_roads.json`（原版 jar 实测），车流派生的动态量不进本节断言；
-7. 按 PID 树杀进程（`taskkill /F /T /PID`），再用 `netstat -ano | findstr <端口>` 复核端口已释放。
+7. **按 PID 树杀进程**（`taskkill /F /T /PID`），再用 `netstat -ano | findstr <端口>` 复核端口已释放。
 
 期望值都有独立来源（`CONSENSUS.md` §1 的串原文、路网 XML 的车道宽 `3.5`、Java `List.toString()`
 形态），不是「拿实现重算一遍」——所以它能抓到契约漂移；成功串一律**相等**比较，不用「包含」代替。
+
+detector 节（T-417）与「两个服务实例」
+------------------------------------
+检测器族 4 条命令的响应**取决于路网有没有 `<dataCapturePoints>`**，而默认路网零采集点
+⇒ 一节内容需要**两个构型**，因此本工具 T-417 起会起**两个**服务实例（串行两次起停）：
+
+| 段 | 实例 | 路网 | 端口 | 断言 |
+|---|---|---|---|---|
+| 空采集点表侧 | 第一个（既有那个） | `--net`（默认训练程序路网，无 `<dataCapturePoints>`） | `--port`（7033） | `[]` / `{}` / `数据采集点7不存在` / `数据采集点[7, 8]不存在` 逐字 |
+| 带采集点侧 | 第二个（T-417 新增） | `--net-dcp`（默认 `tools/golden/m4_datacapture/m4_with_dcp.xml`，3 个采集点） | `--port-dcp`（默认 7036） | `start` 后 `[7, 8, 9]` 逐字、位置属性 JSON 键集合+值、`time=0` 统计属性错误串、`getAll` 恒 `{}`、`getMultiple([])` ⇒ `{}`、**7 条负例**逐字、D3 续活 |
+
+**重启协议**（顺序即契约，不得并行两个服务）：既有三节跑完 → detector 空表侧（仍用第一实例）
+→ `taskkill /F /T /PID` 停第一实例 → 复核 7033 本地列无 LISTENING → 换网起第二实例（独立端口
+7036，不受 7033 的 `TIME_WAIT` 影响）→ 重连 → detector 带采集点侧 → 收尾复核**两个**端口。
+`--keep-port` 只保留**最后**那个实例（中途停第一实例是协议的一部分，不可跳过）。
+detector 节**刻意不用**「缺 `interval`」做负例：原版那条输入直接关 socket、无串可抄
+（M4 交接 §2.7，与本文件既有的 D3 口径一致）。
 
 用法
 ----
     python tools/proto_smoke.py
     python tools/proto_smoke.py --net "<其它路网.xml>" --port 7033
-    python tools/proto_smoke.py --keep-port          # 调试用：不杀服务，打印 PID
+    python tools/proto_smoke.py --net-dcp tools/golden/m4_datacapture/m4_with_dcp.xml --port-dcp 7036
+    python tools/proto_smoke.py --keep-port          # 调试用：不杀**最后**那个服务，打印 PID
 
 退出码
 ------
 0  全部断言通过（结尾打印 `ALL GREEN`）
 1  存在断言失败（结尾打印 `FAILED k`，逐条打印「命令 / 期望 / 实际」）
-2  环境/启动失败（exe 不在、端口被占、服务未就绪、连接断开、前置命令不符）
+2  环境/启动失败（exe 不在、端口被占、服务未就绪、连接断开、前置命令不符、
+   `--net-dcp` 缺文件 —— 后者**不得**静默跳过 detector 节）
 
 日志：`runs/m1_smoke.log`（`runs/` 在 `.gitignore`，不入库），可用 `--log` 改路径；
-服务端子进程的输出写到同目录 `m1_smoke_server.log`（不用管道：`--keep-port` 时父进程退出
-会关掉读端，而 Rust 的 `println!` 遇 EPIPE 会 panic，那会让「保留的服务」当场自杀）。
+服务端子进程的输出写到同目录 `m1_smoke_server.log`（第一实例）与 `m1_smoke_server_dcp.log`
+（detector 节的第二实例）。不用管道：`--keep-port` 时父进程退出会关掉读端，而 Rust 的
+`println!` 遇 EPIPE 会 panic，那会让「保留的服务」当场自杀。
 
 口径说明
 --------
@@ -115,6 +137,17 @@ MAX_PREP_STEPS = 600
 
 # Java `List.toString()` 形态：`[...]`，空 `[]`。
 JAVA_LIST_RE = re.compile(r"^\[.*\]$")
+
+#: detector 节第二实例的路网（仓库相对路径，`tools/golden/` 受版本控制；T-416 入库）。
+#: 该路网含 `<dataCapturePoints>` 3 个采集点（dcNo 7/8/9）—— 原版 `start` 只吃 base64 包装（E11）。
+DEFAULT_DCP_NET = "tools/golden/m4_datacapture/m4_with_dcp.xml"
+
+#: detector 节第二实例的**独立端口**：与既有 `--port`（7033）分开，两次运行互不干扰
+#: （票面 T-417 高不确定点 1 的缓解方案：避开第一实例端口的 `TIME_WAIT` 窗口）。
+DEFAULT_DCP_PORT = 7036
+
+#: 采集点族的全属性组（原版实测入参逐字，见 `orig_responses.json` 的 `params`）。
+DETECTOR_ALL_ATTRS: list[str] = ["edgeId", "laneId", "vehicleNumber", "vehicleAverageSpeed"]
 
 EXIT_OK, EXIT_FAILED, EXIT_ENV = 0, 1, 2
 
@@ -476,6 +509,9 @@ class Smoke:
         self.log_path = log_path
         self.checks: list[Check] = []
         self.lines: list[str] = []
+        #: 既有三节（车辆 / signal / road）的断言条数，由 [`Smoke.mark_legacy_boundary`] 记下；
+        #: 报告里据此打印「旧 + 新增 = 总」（AC6），而不是把 112 写死在代码里。
+        self.legacy_count: int | None = None
 
     # ---------------------------------------------------------------- 记账
     def note(self, line: str) -> None:
@@ -1508,6 +1544,143 @@ class Smoke:
         except json.JSONDecodeError as exc:
             raise RuntimeError(f"getVehicleIdList 返回非 JSON：{exc}")
 
+    # ============================================================ detector 节（T-417）
+    def use_client(self, client: ProtoSocket, label: str) -> None:
+        """把执行器切到第二个服务实例（换路网重起并重连之后调用）。
+
+        只换连接、**不清空 `self.checks` / `self.lines`**：detector 节的两侧（空表 / 带采集点）
+        必须落在同一份报告与同一份日志里，否则「旧 + 新增 = 总」的计数就无从对账（AC6）。
+        """
+        self._c = client
+        self.note(f"[restart] 已切换到{label}")
+
+    def mark_legacy_boundary(self) -> None:
+        """记下既有三节（车辆 / signal / road）的断言条数 —— detector 节**之前**调用一次。
+
+        三个计数（旧 / 新增 / 总）由此在运行期算出来，不在代码里写死 112：
+        「旧」若哪天变了，报告会当场显示变化，而不是被一个过时常量掩盖。
+        """
+        self.legacy_count = len(self.checks)
+
+    def run_detector_empty(self) -> None:
+        """detector 节 · **空采集点表侧**（沿用第一个实例：默认路网无 `<dataCapturePoints>`）。
+
+        4 条命令的空表表现**逐字**断言。期望值逐字来自原版实测
+        （`tools/golden/m4_datacapture/orig_responses.json` 的 `baseline_no_dcp` 相位 =
+        T-416 入库的证据文件逐字节副本），不是「拿本实现重算一遍」。
+
+        `[]` 用**逐字相等**断（`== "[]"` 比「Java List 形态正则 + 集合为空」更强：少一个空格、
+        多一对引号都判红）；`{}` 同理（本族唯一「成功返回空对象」的响应）。
+
+        空表侧只覆盖「id 不存在」这一种失败（`数据采集点7不存在` / `数据采集点[7, 8]不存在`）——
+        **存在性校验先于 interval 校验**（`interval: 5` 而 `time: 0` 却报「不存在」），
+        这条顺序在带采集点侧由 `DC7` / `err_dc_single_999` 从另一侧钉住。
+        """
+        self.note("--- detector 节 · 空采集点表侧（第一实例，默认路网）---")
+        self._exact("DC1", "getDataCaptureIdList", {}, "[]")
+        self._exact("DC2", "getAllDataCapturesInfo",
+                    {"interval": 5, "attributes": list(DETECTOR_ALL_ATTRS)}, "{}")
+        self._exact("DC3", "getSingleDataCaptureInfo",
+                    {"dataCaptureId": 7, "interval": 5, "attributes": list(DETECTOR_ALL_ATTRS)},
+                    "获取数据采集点信息失败：数据采集点7不存在")
+        self._exact("DC4", "getMultipleDataCapturesInfo",
+                    {"dataCaptureIdList": [7, 8], "interval": 5,
+                     "attributes": list(DETECTOR_ALL_ATTRS)},
+                    "获取数据采集点信息失败：数据采集点[7, 8]不存在")
+
+    def run_detector_dcp(self) -> None:
+        """detector 节 · **带采集点侧**（第二实例，`--net-dcp` = `m4_with_dcp.xml`）。
+
+        顺序照既有 signal / road 节的契约：**先钉锚点 → 再读 → 再负例 → 最后 D3 续活**。
+
+        1. **锚点** `start`：新进程重新开始 ⇒ 仿真时间回 0 ⇒ 统计属性必然走
+           「数据尚未统计」分支（这也是 `DC7` 期望值的来源，不是靠运气）；
+        2. **5 条读**：id 列表**逐字** `[7, 8, 9]`（原版顺序是 `HashMap` 桶序、3 个元素时恰好
+           有序 ⇒ 逐字可断；多于 3 个时应改集合比，见 `m2_parity_diff.py` 的白名单 `M4A`）、
+           位置属性 JSON（键集合 + 值，**不比键序**）、`time=0` 取统计属性的错误串、
+           `getAll` 恒 `{}`、`getMultiple([])` 的唯一成功路径 `{}`；
+        3. **7 条负例**逐字：其中 `getMultiple([7, 8])` 在**两个 id 都真实存在**的路网上仍报
+           「不存在」—— 这是退化命令的契约（spec §6.3），只能在带采集点的路网上钉住；
+           `dataCaptureId: 999` 配 `interval: -5` 仍先报「不存在」⇒ **存在性校验在前**；
+        4. **D3 续活**：负例全表之后 `getSimulationTime` 仍可解析（本实现永不主动关连接）。
+
+        期望值全部来自原版实测 `orig_responses.json` 的 `with_dcp` 相位（`calls` + `edge_cases`），
+        入参也用证据里的原样（例如未知属性那条是 `["edgeId", "nope"]` —— 前面那个合法属性正是
+        「未知属性在遍历到它时才报」的证据）。**刻意不用**缺 `interval` 做负例：原版那条输入
+        直接关 socket、无串可抄（交接 §2.7）。
+        """
+        self.note("--- detector 节 · 带采集点侧（第二实例，m4_with_dcp.xml）---")
+        self.fixture("F12", "start", {}, "开启仿真成功")
+
+        self._exact("DC5", "getDataCaptureIdList", {}, "[7, 8, 9]")
+        self._json_exact("DC6", "getSingleDataCaptureInfo",
+                         {"dataCaptureId": 7, "interval": 1, "attributes": ["edgeId", "laneId"]},
+                         {"edgeId": 1, "laneId": 1},
+                         '{"edgeId":1,"laneId":1}（键集合 + 值，不比键序）')
+        self._exact("DC7", "getSingleDataCaptureInfo",
+                    {"dataCaptureId": 7, "interval": 1, "attributes": list(DETECTOR_ALL_ATTRS)},
+                    "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计")
+        self._exact("DC8", "getAllDataCapturesInfo",
+                    {"interval": 1, "attributes": list(DETECTOR_ALL_ATTRS)}, "{}")
+        self._exact("DC9", "getMultipleDataCapturesInfo",
+                    {"dataCaptureIdList": [], "interval": 1,
+                     "attributes": list(DETECTOR_ALL_ATTRS)}, "{}")
+
+        self.note("--- detector 负例：7 条（错误串逐字）---")
+        # 退化命令在**两个 id 都存在**的路网上仍报「不存在」（spec §6.3 / 原版 calls[9]）。
+        self._exact("err_dc_multi_present", "getMultipleDataCapturesInfo",
+                    {"dataCaptureIdList": [7, 8], "interval": 1,
+                     "attributes": list(DETECTOR_ALL_ATTRS)},
+                    "获取数据采集点信息失败：数据采集点[7, 8]不存在")
+        self._exact("err_dc_multi_not_list", "getMultipleDataCapturesInfo",
+                    {"dataCaptureIdList": "7", "interval": 1,
+                     "attributes": list(DETECTOR_ALL_ATTRS)},
+                    "获取数据采集点信息失败：dataCaptureIdList不是列表类型")
+        self._exact("err_dc_multi_non_number", "getMultipleDataCapturesInfo",
+                    {"dataCaptureIdList": ["a"], "interval": 1,
+                     "attributes": list(DETECTOR_ALL_ATTRS)},
+                    "获取数据采集点信息失败：dataCaptureIdList中包含非数字类型")
+        # 冒号后**一个空格**，且前面那个合法属性不掩盖它（原版逐元素遍历）。
+        self._exact("err_dc_unknown_attr", "getSingleDataCaptureInfo",
+                    {"dataCaptureId": 7, "interval": 1, "attributes": ["edgeId", "nope"]},
+                    "获取数据采集点信息失败：未知数据采集点参数请求: nope")
+        self._exact("err_dc_attrs_not_list", "getSingleDataCaptureInfo",
+                    {"dataCaptureId": 7, "interval": 1, "attributes": "edgeId"},
+                    "获取数据采集点信息失败：attributes不是列表类型")
+        # 存在性校验在前：`interval: -5` 也先报「不存在」（原版 edge_cases[5] 的入参）。
+        self._exact("err_dc_single_999", "getSingleDataCaptureInfo",
+                    {"dataCaptureId": 999, "interval": -5,
+                     "attributes": list(DETECTOR_ALL_ATTRS)},
+                    "获取数据采集点信息失败：数据采集点999不存在")
+        self._exact("err_dc_interval_zero", "getSingleDataCaptureInfo",
+                    {"dataCaptureId": 7, "interval": 0, "attributes": list(DETECTOR_ALL_ATTRS)},
+                    "获取数据采集点信息失败：时间间隔0非正整数")
+
+        self._detector_connection_alive()
+
+    def _detector_connection_alive(self) -> None:
+        """D3 续活：detector 7 条负例之后 `getSimulationTime` 仍返回可解析非负 Float 文本。
+
+        与 signal 节的 `err_conn_alive`、road 节的 `err_road_conn_alive` 同构但**不重复其覆盖面**：
+        那两条分别在各自那一族的负例之后跑，这一条在 detector 负例之后跑 —— 三条各自证明
+        「本族的失败命令没弄断会话」。本实现契约是永不主动关连接；若任何一条负例把会话弄断，
+        `_send` 会抛 `ConnectionError`（归退出码 2），而本断言在「回的不是 Float 文本」时红。
+        """
+        resp = self._send("getSimulationTime")
+        expected = "可解析 Float 文本（≥0）：detector 7 条负例之后会话仍活（D3）"
+        ok, why = False, ""
+        try:
+            value = float(resp)
+        except ValueError:
+            why = f"不是 Float 文本：{resp!r}"
+        else:
+            if value < 0.0:
+                why = f"时间为负：{value}"
+            else:
+                ok = True
+        self._assert("err_dc_conn_alive", "getSimulationTime",
+                     expected if ok else f"{expected}；原因={why}", resp, ok)
+
     # ---------------------------------------------------------------- 报告
     def report(self) -> int:
         """打印逐条表与结论、落日志，返回退出码（0 全绿 / 1 有失败）。"""
@@ -1524,10 +1697,23 @@ class Smoke:
         self.note("================ 汇总 ================")
         self.note(f"通过 {passed}/{total}（车辆 23 条命令 + 后置断言 + 负例；"
                   f"signal 节 7 条命令 + 17 条负例 + D3 续活 + 隔离性；"
-                  f"road 节 10 条命令 + 3 条写入的写/读/复原/读 + 21 条负例/契约项）")
+                  f"road 节 10 条命令 + 3 条写入的写/读/复原/读 + 21 条负例/契约项；"
+                  f"detector 节：空表侧 4 + 带采集点侧 5 + 负例 7 + D3 续活 1）")
+        self.note(self.counts_line(total))
         self.note("ALL GREEN" if not failed else f"FAILED {self.fail_count()}")
         self.write_log()
         return EXIT_OK if not failed else EXIT_FAILED
+
+    def counts_line(self, total: int) -> str:
+        """「旧 + 新增 = 总」三计数（AC6）：旧/新在运行期算，不把 112 写死在代码里。
+
+        `legacy_count` 由 [`Smoke.mark_legacy_boundary`] 在 detector 节之前记下；
+        万一没记（例如只跑了 detector 节），旧数按总数兜底并明确标注，不静默算成 0。
+        """
+        if self.legacy_count is None:
+            return f"计数：旧（未分段统计）+ 新增 {total} = 总 {total}"
+        return (f"计数：旧 {self.legacy_count}（车辆 + signal + road 三节，T-416 基线 112）"
+                f" + 新增 {total - self.legacy_count}（detector 节，T-417）= 总 {total}")
 
     def write_log(self) -> None:
         """把整段输出落日志（失败也落，便于定位）。"""
@@ -1570,6 +1756,13 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     ap.add_argument("--port", type=_port_arg, default=7033,
                     help="服务端口（默认 7033，避开原版 7000 与端到端脚本 7021）")
+    ap.add_argument(
+        "--net-dcp", default="",
+        help=f"detector 节第二实例的路网（默认 <repo>/{DEFAULT_DCP_NET}，含 3 个采集点）；"
+             "缺文件即 exit 2，不静默跳过该节",
+    )
+    ap.add_argument("--port-dcp", type=_port_arg, default=DEFAULT_DCP_PORT,
+                    help=f"detector 节第二实例的端口（默认 {DEFAULT_DCP_PORT}，与 --port 分开）")
     ap.add_argument("--dt", type=_dt_arg, default=0.1, help="仿真步长（默认 0.1）")
     ap.add_argument("--exe", default="",
                     help="服务端可执行文件（默认 <repo>/target/release/liikesim-rs.exe）")
@@ -1587,14 +1780,51 @@ def _tail(path: Path, count: int = 8) -> list[str]:
         return [f"读取 {path} 失败: {exc}"]
 
 
+def _stop_instance(proc: subprocess.Popen[str], client: ProtoSocket | None, port: int,
+                   label: str) -> tuple[bool, list[str], list[str]]:
+    """停一个服务实例并复核端口释放（先杀进程再关客户端，避免客户端侧留 `TIME_WAIT`）。
+
+    返回 `(端口是否释放, 占用行, 字面命中行)`。判据只看**本地地址列的非 `TIME_WAIT` 行**
+    （[`_wait_port_free`] 的内部口径）——「`netstat` 里还能看到这个端口号」**不等于**被占用：
+    拆链残留会把端口列在远端地址列，那正是票面 T-417 提醒的假红来源。
+
+    第一实例与第二实例共用这一个收尾函数：两条路径都必须「杀进程 → 等释放 → 打印结论」，
+    分开写就会漂移（一处改了判据、另一处没改，等于没有门禁）。
+    """
+    _kill_tree(proc.pid)
+    try:
+        proc.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+    if client is not None:
+        client.close()
+    released, busy_lines, any_lines = _wait_port_free(port)
+    print(f"[cleanup] {label}：taskkill /F /T /PID {proc.pid} 已执行；"
+          f"netstat 复核本地端口 {port}：{'已释放' if released else '仍被占用'}")
+    if any_lines:
+        print(f"[cleanup] {label}：netstat 字面命中 {len(any_lines)} 行"
+              f"（远端地址列残留不计占用）：")
+        for line in any_lines:
+            print(f"          {line}")
+    if not released:
+        for line in busy_lines:
+            print(f"          {line}")
+    return released, busy_lines, any_lines
+
+
 def main(argv: list[str] | None = None) -> int:
-    """入口：解析参数 → 起服务 → 跑冒烟 → 收尾（杀进程 + 端口复核）→ 退出码。"""
+    """入口：预检 → 起第一实例跑既有三节 + detector 空表侧 → 串行重启起第二实例跑
+    detector 带采集点侧 → 收尾（两个实例各杀一次 + 两个端口各复核一次）→ 退出码。
+    """
     args = _parse_args(argv)
     root = _repo_root()
     exe = Path(args.exe) if args.exe else root / "target" / "release" / "liikesim-rs.exe"
     net = Path(args.net)
+    net_dcp = Path(args.net_dcp) if args.net_dcp else root / DEFAULT_DCP_NET
     log_path = Path(args.log) if args.log else root / "runs" / "m1_smoke.log"
     server_log = _server_log_path(log_path)
+    # 第二实例的服务端输出另起一份：两个实例的启停日志必须各自可读（证据要求留两份尾部）。
+    server_log_dcp = server_log.with_name(f"{server_log.stem}_dcp{server_log.suffix}")
 
     if not exe.exists():
         print(f"[env] 找不到服务端可执行文件：{exe}\n      先 cargo build --release，或用 --exe 指定。",
@@ -1603,22 +1833,39 @@ def main(argv: list[str] | None = None) -> int:
     if not net.exists():
         print(f"[env] 找不到路网文件：{net}", file=sys.stderr)
         return EXIT_ENV
-    busy = _port_in_use(args.port)
-    if busy:
-        print(f"[env] 端口 {args.port} 已被占用（换 --port，或先停掉占用进程）：", file=sys.stderr)
-        for line in busy:
-            print(f"      {line}", file=sys.stderr)
+    if not net_dcp.exists():
+        # AC6：缺文件必须 exit 2 + 明确原因，**不得**静默跳过 detector 带采集点侧
+        #（静默跳过会让「detector 节能跑」变成假象：空表侧仍会绿）。
+        print(f"[env] 找不到 detector 节第二实例的路网文件：{net_dcp}\n"
+              f"      （--net-dcp 默认指向 <repo>/{DEFAULT_DCP_NET}，由 T-416 入库；"
+              f"detector 带采集点侧不可跳过）", file=sys.stderr)
         return EXIT_ENV
-    if not _wait_port_bindable(args.port):
-        print(f"[env] 端口 {args.port} 处于 TIME_WAIT 残留状态，重试后再跑一次。", file=sys.stderr)
+    if args.port == args.port_dcp:
+        # 两个实例串行起停，但第二实例**必须**有自己的端口：否则第一实例的拆链残留会卡住重连。
+        print(f"[env] --port 与 --port-dcp 必须是两个不同端口（当前都是 {args.port}）", file=sys.stderr)
         return EXIT_ENV
+    for port, flag in ((args.port, "--port"), (args.port_dcp, "--port-dcp")):
+        busy = _port_in_use(port)
+        if busy:
+            print(f"[env] 端口 {port}（{flag}）已被占用（换端口，或先停掉占用进程）：", file=sys.stderr)
+            for line in busy:
+                print(f"      {line}", file=sys.stderr)
+            return EXIT_ENV
+    for port, flag in ((args.port, "--port"), (args.port_dcp, "--port-dcp")):
+        if not _wait_port_bindable(port):
+            print(f"[env] 端口 {port}（{flag}）处于 TIME_WAIT 残留状态，重试后再跑一次。",
+                  file=sys.stderr)
+            return EXIT_ENV
 
     print("=" * 78)
     print("T-109 协议冒烟：23 条车辆命令 + 5 条负例（真 socket）")
     print("          + T-211 signal 节：7 条信号命令 + 17 条负例 + D3 续活断言")
+    print("          + T-417 detector 节：4 条检测器命令 × 2 种路网构型（两个服务实例）")
     print(f"exe={exe}")
     print(f"net={net}")
     print(f"port={args.port}  dt={args.dt}  log={log_path}")
+    print(f"net-dcp={net_dcp}")
+    print(f"port-dcp={args.port_dcp}  log-dcp={server_log_dcp.name}")
     print("=" * 78)
     dropped = sorted(k for k in os.environ if k.startswith("LS_"))
     if dropped:
@@ -1626,8 +1873,11 @@ def main(argv: list[str] | None = None) -> int:
 
     server_log.parent.mkdir(parents=True, exist_ok=True)
     sink = open(server_log, "w", encoding="utf-8")  # noqa: SIM115 - 需跨越整个 run 生命周期
-    proc = _start_server(exe, net, args.port, args.dt, sink)
+    sink_dcp = open(server_log_dcp, "w", encoding="utf-8")  # noqa: SIM115 - 同上（第二实例）
+    proc: subprocess.Popen[str] | None = _start_server(exe, net, args.port, args.dt, sink)
+    proc_dcp: subprocess.Popen[str] | None = None
     client: ProtoSocket | None = None
+    client_dcp: ProtoSocket | None = None
     smoke: Smoke | None = None
     exit_code = EXIT_ENV
     try:
@@ -1639,6 +1889,29 @@ def main(argv: list[str] | None = None) -> int:
         smoke.run_signals()
         smoke.run_roads()
         smoke.run_post_signal_vehicle_probe()
+
+        # ---- T-417 detector 节 · 空表侧（沿用第一实例：默认路网零采集点）
+        smoke.mark_legacy_boundary()
+        smoke.run_detector_empty()
+
+        # ---- T-417 重启协议：停第一实例 → 复核端口释放 → 换网起第二实例（独立端口）→ 重连
+        # 串行两次起停（**不并行两个服务**）：第二实例用独立端口，故第一实例端口的拆链残留
+        # 不会卡住重连；但第一实例仍必须真的停下（否则收尾的「无残留进程」判据失效）。
+        print(f"[restart] 停第一实例（端口 {args.port}）→ 起第二实例（端口 {args.port_dcp}）")
+        smoke.note(f"[restart] 停第一实例（端口 {args.port}）→ 起第二实例（端口 {args.port_dcp}，"
+                   f"net={net_dcp.name}）")
+        released1, _busy1, _any1 = _stop_instance(proc, client, args.port, "第一实例")
+        proc, client = None, None
+        smoke.note(f"[restart] 第一实例已停；端口 {args.port} "
+                   f"{'已释放' if released1 else '仍被占用（第二实例用独立端口，继续）'}")
+        if not released1:
+            smoke.note(f"[restart] 警告：{args.port} 未在等待窗口内释放 —— 收尾会再判一次（AC7）")
+
+        proc_dcp = _start_server(exe, net_dcp, args.port_dcp, args.dt, sink_dcp)
+        client_dcp = _connect(args.port_dcp)
+        smoke.use_client(client_dcp,
+                         f"第二实例（pid={proc_dcp.pid}，端口 {args.port_dcp}，net={net_dcp.name}）")
+        smoke.run_detector_dcp()
         exit_code = smoke.report()
     except (RuntimeError, ConnectionError, OSError) as exc:
         print(f"[env] 冒烟中止：{exc}", file=sys.stderr)
@@ -1648,45 +1921,45 @@ def main(argv: list[str] | None = None) -> int:
         exit_code = EXIT_ENV
     finally:
         if args.keep_port:
-            if client is not None:
-                client.close()
-            print(f"[cleanup] --keep-port：保留服务进程 PID={proc.pid}（端口 {args.port} 未复核）")
+            for c in (client, client_dcp):
+                if c is not None:
+                    c.close()
+            for label, handled, port in (("第二实例", proc_dcp, args.port_dcp),
+                                         ("第一实例", proc, args.port)):
+                if handled is not None:
+                    print(f"[cleanup] --keep-port：保留{label} PID={handled.pid}"
+                          f"（端口 {port} 未复核）")
         else:
             # 先杀进程再关客户端：进程被 /F 结束会让连接直接 RST，客户端侧不留 TIME_WAIT
             # （否则 `netstat -ano | findstr <port>` 会一直看到「远端地址=本端口」的回收残留）。
-            _kill_tree(proc.pid)
-            try:
-                proc.wait(timeout=15)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-            if client is not None:
-                client.close()
-            released, busy_lines, any_lines = _wait_port_free(args.port)
-            print(f"[cleanup] taskkill /F /T /PID {proc.pid} 已执行；"
-                  f"netstat 复核本地端口 {args.port}：{'已释放' if released else '仍被占用'}")
-            if any_lines:
-                print(f"[cleanup] netstat 字面命中 {len(any_lines)} 行（远端地址列残留不计占用）：")
-                for line in any_lines:
-                    print(f"          {line}")
-            if not released:
-                for line in busy_lines:
-                    print(f"          {line}")
-                if exit_code == EXIT_OK:
+            # 两个实例各收一次（异常路径下第一实例可能还活着）；判据是**两个端口都无 LISTENING**。
+            for label, handled, conn, port in (("第二实例", proc_dcp, client_dcp, args.port_dcp),
+                                               ("第一实例", proc, client, args.port)):
+                if handled is None:
+                    if conn is not None:
+                        conn.close()
+                    continue
+                released, _busy_lines, any_lines = _stop_instance(handled, conn, port, label)
+                if smoke is not None:
+                    smoke.note(f"[cleanup] {label} pid={handled.pid} killed；本地端口 {port} "
+                               f"{'已释放' if released else '仍被占用'}；"
+                               f"字面命中 {len(any_lines)} 行")
+                if not released and exit_code == EXIT_OK:
                     exit_code = EXIT_FAILED
             if smoke is not None:
-                smoke.note(f"[cleanup] pid={proc.pid} killed；本地端口 {args.port} "
-                           f"{'已释放' if released else '仍被占用'}；字面命中 {len(any_lines)} 行")
                 smoke.write_log()
         sink.close()
+        sink_dcp.close()
 
-    tail = _tail(server_log)
-    if tail:
-        print(f"[server] 输出尾部（{server_log.name}）：")
-        for line in tail:
-            print(f"          {line}")
-        if smoke is not None:
-            smoke.lines.extend("[server] " + ln for ln in tail)
-            smoke.write_log()
+    for label, path in (("第一实例", server_log), ("第二实例（detector 节）", server_log_dcp)):
+        tail = _tail(path)
+        if tail:
+            print(f"[server] {label}输出尾部（{path.name}）：")
+            for line in tail:
+                print(f"          {line}")
+            if smoke is not None:
+                smoke.lines.extend(f"[server/{path.name}] {ln}" for ln in tail)
+                smoke.write_log()
 
     print(f"[exit] {exit_code}")
     return exit_code
