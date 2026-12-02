@@ -65,21 +65,21 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/bin/sim_diag.rs` | 23 |
 | `src/bin/traj_diag.rs` | 57 |
 | `src/detector.rs` | 479 |
-| `src/detector_api.rs` | 253 |
+| `src/detector_api.rs` | 677 |
 | `src/geom.rs` | 824 |
 | `src/lane_api.rs` | 1622 |
 | `src/lane_state.rs` | 348 |
 | `src/lib.rs` | 15 |
 | `src/main.rs` | 96 |
 | `src/network.rs` | 1077 |
-| `src/proto_util.rs` | 80 |
+| `src/proto_util.rs` | 275 |
 | `src/road_api.rs` | 1919 |
 | `src/server.rs` | 707 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1610 |
 | `src/sim.rs` | 10140 |
 | `src/vehicle_api.rs` | 3607 |
-| **合计** | **25190** |
+| **合计** | **25809** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -861,12 +861,19 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `sample_records_every_point_in_bucket_not_just_the_first` | `src/detector.rs:419` |
 | `inverted_or_zero_width_interval_records_nothing` | `src/detector.rs:439` |
 | `hostile_nan_and_infinite_values_do_not_panic` | `src/detector.rs:462` |
-| `get_data_capture_id_list_returns_java_list_text` | `src/detector_api.rs:114` |
-| `id_list_parses_to_the_expected_id_set` | `src/detector_api.rs:139` |
-| `id_list_output_is_independent_of_xml_insertion_order` | `src/detector_api.rs:150` |
-| `empty_network_returns_empty_list_and_reset_keeps_it_empty` | `src/detector_api.rs:161` |
-| `dispatch_claims_exactly_one_detector_command_in_this_ticket` | `src/detector_api.rs:203` |
-| `dispatch_does_not_claim_other_families_or_unknown_commands` | `src/detector_api.rs:225` |
+| `get_data_capture_id_list_returns_java_list_text` | `src/detector_api.rs:274` |
+| `id_list_parses_to_the_expected_id_set` | `src/detector_api.rs:299` |
+| `id_list_output_is_independent_of_xml_insertion_order` | `src/detector_api.rs:310` |
+| `empty_network_returns_empty_list_and_reset_keeps_it_empty` | `src/detector_api.rs:321` |
+| `dispatch_claims_exactly_two_detector_commands_in_this_ticket` | `src/detector_api.rs:364` |
+| `dispatch_does_not_claim_other_families_or_unknown_commands` | `src/detector_api.rs:391` |
+| `ac1_validation_order_matches_source` | `src/detector_api.rs:447` |
+| `ac2_statistical_attributes_validate_interval_lazily` | `src/detector_api.rs:516` |
+| `ac3_average_speed_sentinel_is_minus_one_float` | `src/detector_api.rs:542` |
+| `ac4_full_attribute_set_has_exact_keys_values_and_types` | `src/detector_api.rs:568` |
+| `ac5_unknown_attribute_reports_with_one_space_after_colon` | `src/detector_api.rs:598` |
+| `ac6_window_average_is_weighted_by_vehicle_count` | `src/detector_api.rs:617` |
+| `ac7_failure_message_echoes_user_content_verbatim` | `src/detector_api.rs:660` |
 | `forward_path_points_on_single_segment_road` | `src/geom.rs:454` |
 | `forward_path_points_collects_vertices_then_one_crossing_point` | `src/geom.rs:469` |
 | `real_network_lane_midpoints_project_back_to_themselves` | `src/geom.rs:487` |
@@ -945,7 +952,10 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `malformed_capture_point_attributes_fall_back_without_panic` | `src/network.rs:986` |
 | `capture_point_id_list_is_ascending_and_independent_of_xml_order` | `src/network.rs:1015` |
 | `real_network_connector_signal_facts_match_sample` | `src/network.rs:1049` |
-| `java_list_matches_java_arraylist_to_string` | `src/proto_util.rs:46` |
+| `java_list_matches_java_arraylist_to_string` | `src/proto_util.rs:144` |
+| `round_float_uses_f32_arithmetic_and_f32_text` | `src/proto_util.rs:187` |
+| `int_param_matches_java_parse_int_surface` | `src/proto_util.rs:226` |
+| `string_list_pre_checks_all_elements` | `src/proto_util.rs:243` |
 | `edge_id_list_is_java_list_text_verbatim` | `src/road_api.rs:638` |
 | `edge_id_list_empty_network_is_exactly_empty_brackets` | `src/road_api.rs:649` |
 | `edge_id_list_is_sorted_ascending_regardless_of_insertion_order` | `src/road_api.rs:658` |
@@ -1299,7 +1309,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3555` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3575` |
 
-共 **445** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/proto_util.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **455** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/proto_util.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
