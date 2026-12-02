@@ -92,23 +92,28 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `signal.rs` | 相位构型建表（`phases` / `phase_time` / `phase_light` / `now_light`）、相位环重走与时钟平移、整秒 `phase_change`、`light_of` 连接器灯色查询 | 不做 socket I/O、不推进车辆、不改 `Network` |
 | `signal_api.rs` | M2 信号族 7 条命令的参数解析与响应串、`dispatch` 唯一入口 | 不改仿真语义（只调 `IntersectionTable` 公有方法与 `Simulator` 公有方法） |
 | `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、22 属性装配、`dispatch` 唯一入口、协议文本格式化（`java_list` / `java_double`） | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数） |
-| `server.rs` | 既有 13 条命令的请求分派、响应序列化与写帧；四个 `*_api::dispatch`（`vehicle_api` / `signal_api` / `road_api` / `lane_api`）返回 `None` 时的兜底 | 不含 M1/M2/M3 命令逻辑（新增能力一律在对应 `*_api` 加 arm） |
+| `server.rs` | 既有 13 条命令的请求分派、响应序列化与写帧；五个 `*_api::dispatch`（`vehicle_api` / `signal_api` / `road_api` / `lane_api` / `detector_api`）返回 `None` 时的兜底 | 不含 M1–M4 命令逻辑（新增能力一律在对应 `*_api` 加 arm） |
 | `lane_state.rs` | M3 车道动态覆盖层的**唯一存储**（`LaneOverlay`）与三个惰性访问器：`speed_limit` / `is_open` / `is_banned`；`reset()` 清空 | 不做协议 I/O、不拼响应串、不改 `Network`（旁挂）、不复制 XML 默认值 |
 | `road_api.rs` | M3 路段族 4 条命令的参数解析与响应串、9 属性白名单、`dispatch`（**平级钩子**） | 不改仿真语义（只调 `Simulator` 公有读方法与 `round4_f32`）；**不转发到 `lane_api`** |
 | `lane_api.rs` | M3 车道族 6 条命令（3 读 + 3 写）的参数解析与响应串、7 属性白名单、3 条写入 → `LaneOverlay`、`dispatch`（**平级钩子**） | 不改仿真语义（只调 `Simulator` 公有方法与 `LaneOverlay` 写方法） |
+| `detector.rs` | 采集点表的**唯一存储**（`DetectorTable`：按 `(edge,lane)` 分桶 + 逐点按秒样本）与写入语义：`rebuild` / `sample`（半开区间、多命中）/ `reset`；读访问器 `id_list` / `point` / `is_empty` | 不做协议 I/O、不拼响应串、不做窗口聚合（窗口在协议层） |
+| `proto_util.rs` | 协议层共享的 Java 文本与参数解析 6 个入口：`java_list` / `fail_with` / `int_param` / `string_list` / `int_list` / `round_float` | 不含任何命令语义；**4 个既有协议 module 仍持各自副本**（TD-51 第一阶段，见 `TECH_DEBT.md`） |
+| `detector_api.rs` | M4 检测器族 4 条命令的参数解析与响应串、4 属性白名单、`interval` 窗口聚合、`dispatch`（**第 5 个平级钩子**） | 不改仿真语义（只调 `DetectorTable` 读访问器与 `proto_util` 纯函数） |
 | `main.rs` | CLI 参数解析、起服务或跑诊断 | 不含业务逻辑 |
 
-依赖方向单向：`main → server → {vehicle_api, signal_api, road_api, lane_api, sim} → {geom, signal, lane_state} → network`。
+依赖方向单向：`main → server → {vehicle_api, signal_api, road_api, lane_api, detector_api, sim} → {geom, signal, lane_state, detector, proto_util} → network`。
 `network.rs` 与 `geom.rs` **不依赖任何上层模块**（`geom` 只依赖 `network` 的类型）；
-`vehicle_api` / `road_api` / `lane_api` 不反被 `sim` 依赖（方向永远是"协议层调内核"）；
-`road_api` 与 `lane_api` **互不依赖**（两个平级钩子，见 `CONSENSUS.md` §10 的订正）。
+`vehicle_api` / `road_api` / `lane_api` / `detector_api` 不反被 `sim` 依赖（方向永远是"协议层调内核"）；
+`road_api` 与 `lane_api` **互不依赖**（两个平级钩子，见 `CONSENSUS.md` §10 的订正）；
+`proto_util` 只被 `detector_api` 消费（TD-51 第一阶段），**目前不依赖任何模块**。
 
 ---
 
 ## 2. 已实现的 socket 接口
 
-**共 51 条 = 13 条既有 + 23 条 M1 车辆实体族 + 7 条 M2 信号族 + 8 条 M3 路段/车道族**
-（M1 于 2026-11-27 交付、M2 于 2026-11-30 交付、M3 于 2026-12-02 交付，批次总结均见 `DEV_LOG.md`）。
+**共 55 条 = 13 条既有 + 23 条 M1 车辆实体族 + 7 条 M2 信号族 + 8 条 M3 路段/车道族 + 4 条 M4 检测器族**
+（M1 于 2026-11-27 交付、M2 于 2026-11-30、M3 于 2026-12-02、M4 于 2026-12-03 交付，批次总结均见 `DEV_LOG.md`）。
+算术：`13 + 23 + 7 + 8 + 4 = 55`；socket 功能边界 68 条的算式与「未实现 13 条」见 `TO-TICKETS.md`〈数量闭合〉。
 
 > **M3 的算术（`43 + 8 = 51`，不是 53）**：M3 从路线图的 31 条里取 **8** 条新增
 > （`getMultipleEdgesInfo` / `getAllEdgesInfo` / `getLaneIdList` / `getSingleLaneInfo` /
@@ -143,8 +148,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 逐条的参数、语义与**成功串/失败串原文**以 `.scratch/parity-m1/CONSENSUS.md` §1 为规格、
 以原版在线实测（`tools/orig_cmd_probe.py` 的黄金响应 + `tools/m1_parity_diff.py` 的逐字段 diff）为仲裁；
 协议冒烟 `tools/proto_smoke.py` 逐字断言这 23 条 + 5 条负例（M1 阶段 35 项断言；
-M2 追加 signal 节、M3 追加 road 节、M4 追加 detector 节后该工具共 **129 项断言覆盖 44 条命令**，
-见 §7.6）。
+M2/M3/M4 各自追加自己的节后，**断言数与命令数只在 §7.6 的工具行写一处**，此处不重复数字）。
 `dispatch` 返回 `None` = 不认领，交回 `server.rs` 的既有分支（最终落 `请求失败：未实现 <func>`）。
 
 ### 2.3 M2 新增 7 条（`src/signal_api.rs::dispatch`，唯一入口）
@@ -317,6 +321,78 @@ M2 追加 signal 节、M3 追加 road 节、M4 追加 detector 节后该工具�
 > 逐字串、负例表与逐字段对拍记录的出处：`tools/golden/m3_roads.json`（T-301 原版在线实测）、
 > `.scratch/m3-roads/evidence/T-304.md` / `T-305.md`、`tools/m3_parity_diff.py`（§7.6）。
 
+### 2.9 M4 新增 4 条（`src/detector_api.rs::dispatch`，**第 5 个平级钩子**）
+
+> **2 条真实现 + 2 条忠实复刻的退化命令**。聚合语义在 `src/detector.rs`（采集点表 + 按秒样本），
+> 协议层只做「窗口 + 舍入」。**退化是契约不是 bug**（见下「两条退化命令」），
+> 后人不得「顺手修好」——修了就与原版协议面分叉。
+
+| 命令 | 参数 | 返回形态 |
+|---|---|---|
+| `getDataCaptureIdList` | 无（原版 `params=null`） | Java List 文本 `[7, 8, 9]`（逗号 + **一个空格**、**无引号**），空表 `[]`；顺序**升序**（本实现裁定，与 `getEdgeIdList` 同一处分） |
+| `getSingleDataCaptureInfo` | `dataCaptureId:int` + `interval:int` + `attributes:List<String>` | 单层 JSON `{attrs}`；属性 4 个（见下） |
+| `getMultipleDataCapturesInfo` | `dataCaptureIdList:List<int>` + `interval` + `attributes` | **退化**：非空 ⇒ `获取数据采集点信息失败：数据采集点[7, 8]不存在`（`", "` 分隔）；`[]` ⇒ `{}` |
+| `getAllDataCapturesInfo` | `interval` + `attributes` | **退化**：恒 `{}`，且**循环前 0 段校验**（`interval=0`、`attributes` 非列表都 `{}`） |
+
+#### 两条退化命令：语义与根因（**契约，不得修**）
+
+| 命令 | 语义 | 根因（源码结构事实） |
+|---|---|---|
+| `getMultipleDataCapturesInfo` | 非空 id 列表**恒**报「不存在」（哪怕 id 真实存在、且已有样本）；**唯一**成功路径是空列表 ⇒ `{}` | 逐 id 查「速度样本表」，该表在原版**恒空**（唯一写入点 `initDataCapturePoint` 零调用点）⇒ 每个 id 都进 `fail`；`fail` 为空时不抛 ⇒ `[]` 自然得 `{}` |
+| `getAllDataCapturesInfo` | 恒 `{}`；`interval`/`attributes` **一律不校验** | 遍历同一张恒空表 ⇒ 循环体一次都不执行；校验写在循环内 ⇒ 整条命令**没有**校验段 |
+
+⇒ 一个结构（恒空速度样本表）同时解释两种输出；**复用 `getSingle` 的校验链会与原版相反**
+（`getAll` 在 `interval=0` 时必须返回 `{}` 而不是错误串）。两条命令的对照测试互为证伪：
+`mc1_mc2_*`（非空报错 vs 空表 `{}`）与 `ac6_ac7_*`（`{}` + 0 段校验）。
+
+#### `getSingleDataCaptureInfo` 的 5 段校验顺序（不可换）
+
+| 段 | 条件 | 内层消息 |
+|---|---|---|
+| 1 | id 不在采集点表 | `数据采集点{id}不存在` |
+| 2 | `attributes` 不是数组 | `attributes不是列表类型` |
+| 3 | `attributes` **任一**元素不是字符串（**全量预检，先于任何属性求值**） | `attributes中包含非字符串类型` |
+| 4 | 属性求值期：`interval <= 0`（**只对两个统计属性生效**） | `时间间隔{interval}非正整数` |
+| 5 | 属性求值期：`interval > 当前整秒`（同上） | `时间间隔{interval}大于当前仿真时间{time}，数据尚未统计` |
+
+**属性白名单 4 个（惰性求值）**：`edgeId`→`roadNo`、`laneId`→`laneNo`（**两者都不查 `interval`**）、
+`vehicleNumber`、`vehicleAverageSpeed`（**两者各自查 `interval`**）。未知属性 ⇒
+`未知数据采集点参数请求: {attr}`（**冒号 + 一个空格**，在遍历到它时才报）。
+⇒ `time=0` 时请求 `["edgeId","laneId"]` **正常返回**、请求含统计属性则报段 5 —— 这是惰性求值的可观测判据。
+
+#### `interval` 窗口与舍入口径
+
+- 窗口 = 整秒 `time-interval+1 ..= time`（共 `interval` 个秒键，缺键跳过）；
+- `vehicleNumber` = 窗口内各秒车数**求和**（无车 ⇒ `0`）；
+- `vehicleAverageSpeed` = 各秒 `avg*num` 求和后 ÷ 总车数（**按车数加权**）；`sum == 0` ⇒ `-1.0`（**含 `.0`**）。
+  ⚠ 与**采样侧**的「按车等权均值」不是同一口径（采样侧每来一辆车滚动更新均值），**不可合并实现**；
+- 四舍五入走 `proto_util::round_float`（f32 乘 → f64 加 0.5 → f32 除，见 §3 第 17 条）。
+
+#### 采样链路（本族唯一的写侧契约）
+
+| 项 | 契约 |
+|---|---|
+| 触发位置 | 车辆**路段相位**位移之后（连接器相位不采样） |
+| 守卫 | `d > 0.01`（`d = 本步速度 × dt`）⇒ 否则本步不产样本 |
+| 区间 | **半开 `[start, end)`**（`start`/`end` 先按 f32 收窄再宽化，与源码 `(double)(float)` 一致） |
+| 遍历 | 命中 `(edge, lane)` 桶内**全部**采集点，**不得首命中即 return** |
+| 秒键 | **步后整秒**（`step()` 的整秒自增在 `update_vehicles()` 之前） |
+| 速度值 | 本步用于算位移的那个速度（`next_speed`） |
+| 跨节点支 | 采 `(v.pos, road_len)` 一段，连接器段不采 |
+| `reset()` | **整表重建** ⇒ 样本归零（等价原版每次 `start` 造全新实体）；**不实现跨 `start` 累积** |
+
+#### 不锁桶序 / 不锁键序（口径）
+
+原版 `getDataCaptureIdList` 的顺序是 `HashMap.keySet()` 的**桶序**（容量 16/32/64 三组序不同，
+**容量依赖、不是契约**），JSON 键序同样如此 ⇒ 对拍**不锁**这两样：列表走**集合**比、
+JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `json_semantic` 两模式）。
+跨 `start` 累积（原版累积、本实现不累积）已登记白名单 `M4A`（`PROJECT_REFERENCE.md` §4）。
+
+> 逐字串与负例表的出处：`tools/golden/m4_datacapture/orig_responses.json`（原版在线实测的逐字节副本）、
+> `tools/golden/m4_datacapture/m4_dcp.json` / `m4_empty.json`（机械搬运的对拍语料）、
+> `.scratch/m4-datacapture/evidence/{T-411..T-417}.md`；对拍入口 `tools/m2_parity_diff.py --golden <语料>`（§7.6），
+> 真 socket 冒烟见 `tools/proto_smoke.py` 的 detector 节（双实例）。
+
 ---
 
 ## 3. 关键实现约束（踩过的坑）
@@ -431,6 +507,21 @@ M2 追加 signal 节、M3 追加 road 节、M4 追加 detector 节后该工具�
     **时间桶键不受影响**（`bucket*1000` 是整数且在 2^24 内，遍历 1..37000 分叉 0 个）。
     验收：`road_api::tests::round4_f32_uses_f64_addition_in_precision_band`
     + `bucket_key_format_is_stable_across_precision_fix`。
+18. **采集点采样的四个不可换点：半开区间 / 遍历全部点 / `d > 0.01` 守卫 / `reset()` 整表重建**（T-412）。
+    任一处「顺手优化」都会静默改变样本集合，而默认路网零采集点 ⇒ **G1 抓不到**（默认路径全惰性），
+    只能靠 `src/detector.rs` 与 `src/sim.rs` 的定点测试抓。
+
+    | 点 | 契约 | 易错写法 | 后果 |
+    |---|---|---|---|
+    | 区间 | **半开 `[start, end)`**（`start`/`end` 先按 f32 收窄再宽化） | 闭区间或纯 f64 比较 | 正好落在采集点位置上的车被算两次/不计数 |
+    | 遍历 | 命中 `(edge,lane)` 桶内**全部**点 | 首命中即 `return`（看着像「不重复计数」的优化） | 同车道多点只记第一个 ⇒ 其余点恒 0（SC7 的步长已验算：`dt=1.0`、`speed≤30` ⇒ `d=30 m` > 两点间距） |
+    | 守卫 | `d > 0.01` 才采样 | 省掉守卫或改成 `>=` | 停驶/极慢车的车步被计入 ⇒ `vehicleNumber` 虚高 |
+    | `reset()` | **整表重建**（`DetectorTable::rebuild`） | 「保持表、只清计数」 | 跨回合样本污染；且与原版「每次 `start` 造全新实体」语义分叉 |
+
+    **速度值时点**：采样用的必须**是本步算位移的那个速度**（`next_speed`），因为它天然满足
+    「位移与样本同源」，不另存字段（否则两处可以漂移）。配套测试：
+    `detector::tests::*`（解析 + 表语义）、`sim::tests::*`（SC6/SC7 接线）——「写进表」和
+    「表里的值影响协议输出」分两条断言，不等价。
 
 ---
 
@@ -690,7 +781,7 @@ M2 追加 signal 节、M3 追加 road 节、M4 追加 detector 节后该工具�
 | `bin/parse_diag.rs` | 路网解析诊断（road/connector/carInput 摘要） |
 | `bin/sim_diag.rs` | 车辆数增长曲线 |
 
-### 7.6 协议平价工具（四条，串成一条证据链）
+### 7.6 协议平价工具（七条，串成一条证据链）
 
 | 工具 | 用途 |
 |---|---|
