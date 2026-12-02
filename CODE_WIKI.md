@@ -696,6 +696,7 @@ M2 追加 signal 节、M3 追加 road 节后该工具共 **112 项断言覆盖 4
 | `tools/m2_parity_diff.py` | **M2 信号族 7 条命令的黄金响应对拍**（默认端口 7034）：读**版本控制内**的黄金语料 `tools/golden/m2_signals.json`（37 个 case：15 成功项 + 22 负例，机械搬运自 `evidence/probe-signals.json`，未新增任何未测值），按每 case 的 `setup` + 复位序列重放后逐项比对。比对口径由语料的 `mode` 决定：`exact`（写入成功串 + 全部错误串）/ `json_semantic`（键集 + 值，**键序无关**，`1`→`1.0` 判不一致）/ `set_text`（Java List 形态 + **按集合**比）。6 桶分类（`一致` / `容差内` / `不一致` / `预期不一致` / `本实现未实现` / `未覆盖`）；**只有 `不一致` 会判失败**。退出码 `0` 全绿（结尾 `ALL GREEN`）/ `1` 有 `不一致` / `2` 环境失败。`--self-test` 可只跑工具内自检；白名单 `EXPECTED_DIFFS` **只含 D2/D3 两键**，D3 只放行「`请求失败：` 前缀」这一条自定契约（原版 NPE 关连接、无串可抄），D2 在默认路网不可触发 ⇒ 标 `untriggerable` 归「未覆盖」。M2 实测：**一致 32 / 不一致 0 / 预期不一致 4 / 未覆盖 1** |
 | `tools/m3_probe.py` | **M3 原版在线探针**：起 `simapp-socket.jar`（7000）→ warm-up `start` 重试 → 发 10 条路段/车道命令 + 9 条负例，并把 6 个开放项（O1–O6）实测结论一并落盘到 `tools/golden/m3_roads.json`。内置三条常设常量门禁：形态自检（AC2/AC3/AC4）、`check_write_readbacks`（写→回读必须一致，写入回读时序错位会报）、`parse_geom_length` 几何长交叉验证。环境不可用（`--attach` 端口不通）⇒ 退出码 `3` + `unavailable` 文档，**不伪造数据** |
 | `tools/m3_parity_diff.py` | **M3 路段/车道族 10 条命令的黄金响应对拍**（默认端口 7024）：读入库的 `tools/golden/m3_roads.json`，按 `kind` 策略表决定比较口径（`text` 逐字 / `json_semantic` 键集+值 / `num` 容差 / `shape` 形态 / `list_set` 集合），浮点容差 `1e-4`。计数分 `一致` / `容差内` / `不一致` / `预期不一致` / `参考`（车流函数类动态量，按属性名分组核对过**无静态量混入**）/ 合计。**只有 `不一致` 会判失败**。白名单 `EXPECTED_DIFFS` **只含 D3 一键**，脚本内有断言自守该集合恰等于 `{"D3"}`。另有 `--self-test`（工具内自检）与 AC4/AC5 内建段（`laneLength` 逐 11 车道 `delta < 1e-4`、3 条写入的写后回读）。M3 实测：**一致 153 / 不一致 0 / 预期不一致 3 / 参考 76 / 合计 232** |
+| `tools/m4_probe.py` | **M4 检测器族 4 条命令的原版在线探针**（M4 新增，2026-12-02）：起 `simapp-socket.jar`（7000）→ `start` 重试（**实测每进程头几次可能连续失败**，最多 4 次）→ 四个阶段：① 默认路网基线（无采集点）② 构造 `dataCapturePoints` 路网（**须 base64 重新包装**，明文原版报 `加载路网失败`）**含 interval 扫描 + 属性子集键序 + F4/F5/F6 边界**③ 稀疏 dcNo（`30/5/7`，区分「桶序 vs 排序 vs 插入序」）④ `dcNo {17,5}` **两种插入序交叉**（证明非插入序、非排序）。原始响应逐条落 `.scratch/<批次>/evidence/orig_m4_probe.{json,md}`。⚠ 缺必填键（如 `interval`）会**直接关 socket 连接**，故未把它当负例 |
 
 > **黄金语料两代同域、分文件落点**：两代都在 `tools/golden/`（**入库、可 diff、CI 可复现**）——
 > M1 在 `tools/golden/m1_cmds/` 子目录（**24 份 json** = 23 条命令文档 + `_meta.json`；
@@ -736,7 +737,7 @@ M2 追加 signal 节、M3 追加 road 节后该工具共 **112 项断言覆盖 4
 > 别在别处另抄一份。`m2_parity_diff.py` **不启动 jar**（只读入库的黄金语料）。
 
 <!-- doc_sync:begin tools_count -->
-`tools/` 下脚本共 **35** 个，本文件 §7 登记 **35** 个。
+`tools/` 下脚本共 **36** 个，本文件 §7 登记 **36** 个。
 
 登记完整。
 <!-- doc_sync:end -->
