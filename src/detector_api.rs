@@ -9,8 +9,16 @@
 //! | 票 | 命令 | 状态 |
 //! |---|---|---|
 //! | T-413 | `getDataCaptureIdList` | 已认领 |
-//! | T-414（本票） | `getSingleDataCaptureInfo` | **新认领（合计 2 条）** |
-//! | T-415 | `getMultipleDataCapturesInfo` / `getAllDataCapturesInfo` | 不认领（仍回 `未实现`） |
+//! | T-414 | `getSingleDataCaptureInfo` | 已认领 |
+//! | T-415（本票） | `getMultipleDataCapturesInfo` / `getAllDataCapturesInfo` | **新认领 ⇒ 认领集合满 4 条** |
+//!
+//! ## 两条退化命令（**看起来像 bug 的契约**）
+//!
+//! `getMultipleDataCapturesInfo` 传空列表得 `{}`、传非空列表得
+//! `数据采集点[7, 8]不存在`（**哪怕这些采集点真实存在**）；`getAllDataCapturesInfo`
+//! **永远**返回 `{}`。这不是没写完，而是忠实复刻：两条命令查的是 `DataCapture` 的
+//! 「速度样本表」，该表在原版**恒空**（唯一写入点零调用点）。
+//! 结构解释见 [`speed_sample_table`]；「修好」它们会让训练端拿到与预期不符的响应。
 //!
 //! ## 本票特意**不**做的事
 //!
@@ -24,10 +32,12 @@
 //!   `spec.md` §6.2 明确要求**不得合并实现**（`detector::CapturePoint::record` 是写侧，
 //!   本模块的 `window_average_speed` 是读侧）。
 
+use std::collections::BTreeMap;
+
 use serde_json::{json, Value};
 
 use crate::detector::CapturePoint;
-use crate::proto_util::{fail_with, int_param, java_list, round_float, string_list};
+use crate::proto_util::{fail_with, int_list, int_param, java_list, round_float, string_list};
 use crate::sim::Simulator;
 
 /// 检测器族失败串前缀的**唯一声明点**（`spec.md` §6.2 修订日志 R-a：全族只有 1 个前缀）。
@@ -47,8 +57,10 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
     match func {
         "getDataCaptureIdList" => Some(get_data_capture_id_list(sim)),
         "getSingleDataCaptureInfo" => Some(get_single_data_capture_info(params, sim)),
-        // 未认领的命令交回 `server::dispatch` 的既有兜底（`请求失败：未实现 <func>`）。
-        // T-415 在这里追加 `getMultipleDataCapturesInfo` / `getAllDataCapturesInfo`。
+        "getMultipleDataCapturesInfo" => Some(get_multiple_data_captures_info(params, sim)),
+        "getAllDataCapturesInfo" => Some(get_all_data_captures_info(params, sim)),
+        // 4 条检测器族命令全部认领；其它命令交回 `server::dispatch` 的既有兜底
+        // （`请求失败：未实现 <func>`）。
         _ => None,
     }
 }
@@ -96,19 +108,31 @@ fn get_data_capture_id_list(sim: &Simulator) -> String {
 /// **未知属性**在遍历到它时才报 `未知数据采集点参数请求: {attr}`（冒号 + 一个空格）；
 /// 因此若统计属性排在未知属性之前，interval 的错会先出（票面「不得使用」第 4 条）。
 fn get_single_data_capture_info(params: &Value, sim: &Simulator) -> String {
+    match single_info_for_param(params, sim) {
+        Ok(value) => value.to_string(),
+        Err(inner) => fail_with(prefix::DC_INFO, inner),
+    }
+}
+
+/// `getSingleDataCaptureInfo` 的内层形态：从 `params` 取 id，再交给 [`single_info`]。
+///
+/// 返回**未加前缀**的内层消息（`Err`），前缀只由 [`get_single_data_capture_info`] 加一次。
+fn single_info_for_param(params: &Value, sim: &Simulator) -> Result<Value, String> {
+    let id = int_param(params, "dataCaptureId")?;
+    single_info(id, params, sim)
+}
+
+/// 按给定 id 装配单点信息（**两条退化命令的存活分支也走这里**，保证只有一份装配逻辑）。
+///
+/// 5 段校验顺序与惰性求值见调用方 [`get_single_data_capture_info`] 的文档；
+/// 本函数把内层消息以 `Err` 原样向上传，不做任何包装。
+fn single_info(id: i32, params: &Value, sim: &Simulator) -> Result<Value, String> {
     // 段 1：id 必须存在（先于 attributes 与 interval）
-    let id = match int_param(params, "dataCaptureId") {
-        Ok(v) => v,
-        Err(e) => return fail_with(prefix::DC_INFO, e),
-    };
     let Some(point) = sim.detector.point(id) else {
-        return fail_with(prefix::DC_INFO, format_args!("数据采集点{id}不存在"));
+        return Err(format!("数据采集点{id}不存在"));
     };
     // 段 2 + 段 3：是不是数组、且**全部**元素是字符串（全量预检）
-    let attributes = match string_list(params, "attributes") {
-        Ok(v) => v,
-        Err(e) => return fail_with(prefix::DC_INFO, e),
-    };
+    let attributes = string_list(params, "attributes")?;
 
     let time = sim.time.round() as i32;
     let mut result = serde_json::Map::new();
@@ -123,13 +147,8 @@ fn get_single_data_capture_info(params: &Value, sim: &Simulator) -> String {
             }
             // 统计属性：各自查 interval（段 4 段 5 在这里才发生）
             "vehicleNumber" | "vehicleAverageSpeed" => {
-                let interval = match int_param(params, "interval") {
-                    Ok(v) => v,
-                    Err(e) => return fail_with(prefix::DC_INFO, e),
-                };
-                if let Err(e) = check_interval(interval, time) {
-                    return fail_with(prefix::DC_INFO, e);
-                }
+                let interval = int_param(params, "interval")?;
+                check_interval(interval, time)?;
                 if attribute == "vehicleNumber" {
                     result.insert(
                         "vehicleNumber".to_string(),
@@ -142,17 +161,97 @@ fn get_single_data_capture_info(params: &Value, sim: &Simulator) -> String {
                     );
                 }
             }
-            other => {
-                return fail_with(
-                    prefix::DC_INFO,
-                    format_args!("未知数据采集点参数请求: {other}"),
-                );
-            }
+            other => return Err(format!("未知数据采集点参数请求: {other}")),
         }
     }
     // `serde_json::Map` 是 BTreeMap（字典序）；原版是 HashMap 的桶序 —— **两者都不是契约**
     //（`CONSENSUS.md` §2.3 (b′)：不锁键序，对拍按 json_semantic 比）。
-    Value::Object(result).to_string()}
+    Ok(Value::Object(result))
+}
+
+// ---------------------------------------------------------------- 两条退化命令
+
+/// 「恒空的速度样本表」的**唯一**定义点 —— 两条退化命令的唯一数据源。
+///
+/// 源码依据：`DataCapture.vehicleSpeedDataCaptureHashMap`
+/// （`…/simulation/car/dataCapture/DataCapture.java:15`）只在 `initDataCapturePoint()`
+/// （`:24`）里被 `put`，而该方法在全 jar **零调用点** ⇒ 表恒空。
+///
+/// **一个结构同时解释两种输出**（`spec.md` §8.4）：
+/// - `getMultiple` 逐 id 查本表（`:136`）⇒ 每个 id 都进 `fail` ⇒ 非空列表报
+///   `数据采集点[7, 8]不存在`；空列表 ⇒ `fail` 空、`result` 空 ⇒ **`{}`**；
+/// - `getAll` 遍历本表的 `keySet`（`:151`）⇒ 恒空 ⇒ **`{}`**，且**循环前零校验**。
+///
+/// ⇒ **不得**写成「列表为空就返回 `{}`、否则报错」这种**二分支**：那样 AC1/AC2 仍全绿但结构已错
+///（硬编码常量在结构上无法同时满足这两条 —— `spec.md` §8.4 第 1 条理由）。
+/// 判据由 `degenerate_commands_share_exactly_one_empty_speed_table` 用源码计数钉住。
+///
+/// **不建字段、不建开关**：本仓没有任何写入方，建 `HashMap` 字段只会造出零消费者的发布面
+///（TD-56 同类）。故用 `static` 表达「恒空」，两条命令经 [`speed_sample_table`] 唯一读取。
+static SPEED_SAMPLE_TABLE: BTreeMap<i32, ()> = BTreeMap::new();
+
+/// 读「恒空的速度样本表」的**唯一入口**（`getMultiple` 与 `getAll` 共用）。
+fn speed_sample_table() -> &'static BTreeMap<i32, ()> {
+    &SPEED_SAMPLE_TABLE
+}
+
+/// `getMultipleDataCapturesInfo`（`DataCaptureRetrieval:121-147`）。
+///
+/// 三段输入校验（`:122-131`）与 `getSingle` 不同：列表类型 ⇒ 全量 `Number` 预检 ⇒
+/// `Number.intValue()` 逐个转 `int`（`[7.0, 8.0]` ⇒ `[7, 8]`，MC5）。
+///
+/// 之后**逐 id 查 [`speed_sample_table`]**（`:135-142`）：表恒空 ⇒ 每个 id 都进 `fail`；
+/// `fail` 非空才抛（`:143-145`）⇒ 空列表自然落到 `return result`（即 `{}`）。
+/// 「存活分支」（表里有该 id 才走 `getSingle`）保持存在但**结构上不可达**——这是忠实复刻，
+/// 不是死代码残留（变异实验 B 的结论就建立在这点上）。
+fn get_multiple_data_captures_info(params: &Value, sim: &Simulator) -> String {
+    let ids = match int_list(params, "dataCaptureIdList") {
+        Ok(v) => v,
+        Err(inner) => return fail_with(prefix::DC_INFO, inner),
+    };
+    let table = speed_sample_table();
+    let mut result = serde_json::Map::new();
+    let mut fail: Vec<i32> = Vec::new();
+    for id in ids {
+        if !table.contains_key(&id) {
+            fail.push(id);
+            continue;
+        }
+        match single_info(id, params, sim) {
+            Ok(info) => {
+                result.insert(id.to_string(), info);
+            }
+            Err(inner) => return fail_with(prefix::DC_INFO, inner),
+        }
+    }
+    if !fail.is_empty() {
+        // `fail` 是 Java `ArrayList<Integer>` ⇒ `toString()` 出 `[7, 8]`（逗号 + 空格、无引号）。
+        // 整串 = `数据采集点` + fail + `不存在`（源码 `:144`），**后缀不能漏**。
+        return fail_with(
+            prefix::DC_INFO,
+            format_args!("数据采集点{}不存在", java_list(&fail)),
+        );
+    }
+    Value::Object(result).to_string()
+}
+
+/// `getAllDataCapturesInfo`（`DataCaptureRetrieval:149-156`）。
+///
+/// **循环前零校验**：本函数从不读 `interval` / `attributes`（源码 `:150-155` 就是直接进循环）
+/// ⇒ `interval=0`、`attributes="edgeId"` 一律返回 `{}`。若复用 `getSingle` 的校验链，
+/// 这两条会与原版**相反**（`spec.md` §8.4 第 2 条理由）。
+fn get_all_data_captures_info(params: &Value, sim: &Simulator) -> String {
+    let mut result = serde_json::Map::new();
+    for &id in speed_sample_table().keys() {
+        match single_info(id, params, sim) {
+            Ok(info) => {
+                result.insert(id.to_string(), info);
+            }
+            Err(inner) => return fail_with(prefix::DC_INFO, inner),
+        }
+    }
+    Value::Object(result).to_string()
+}
 
 /// 段 4 + 段 5：`interval` 的两道校验（`DataCaptureRetrieval:32-37` / `:55-60`）。
 fn check_interval(interval: i32, time: i32) -> Result<(), String> {
@@ -356,13 +455,12 @@ mod tests {
         "getAllDataCapturesInfo",
     ];
 
-    /// 验收 5（AC5，认领边界·正例）：本票阶段恰好认领 **2** 条（T-413 的 1 条 + 本票 1 条）。
+    /// 验收 8（AC8，认领边界·正例）：**4 条检测器族命令全部认领**。
     ///
     /// 形状照 `lane_api::dispatch_claims_all_six_lane_commands`：认领的必须给出
-    /// **非兜底串**；T-415 的两条必须仍 `None`（仍回 `未实现`）。
-    /// 认领集合随票递增 2 → 4，每票同步扩本断言（AC8）。
+    /// **非兜底串**；且集合恰好 4 条（`match` 里无遗漏）。
     #[test]
-    fn dispatch_claims_exactly_two_detector_commands_in_this_ticket() {
+    fn dispatch_claims_all_four_detector_commands() {
         let mut sim = sim_with_points(&three_points());
 
         let claimed: Vec<&str> = DETECTOR_COMMANDS
@@ -371,20 +469,14 @@ mod tests {
             .filter(|f| dispatch(f, &json!({}), &mut sim).is_some())
             .collect();
         assert_eq!(
-            claimed,
-            vec!["getDataCaptureIdList", "getSingleDataCaptureInfo"],
-            "本票认领集合必须恰好是这 2 条（T-415 接管剩下 2 条后同步扩本断言）"
+            claimed, DETECTOR_COMMANDS,
+            "认领集合必须恰好是这 4 条（本票起 4 条全认领，不再有 `未实现`）"
         );
 
-        // 认领的两条都不得落回兜底串（落了就说明其实没认领）
         for func in claimed {
             let resp = dispatch(func, &json!({}), &mut sim).expect("须认领");
-            assert_ne!(resp, format!("请求失败：未实现 {func}"));
+            assert_ne!(resp, format!("请求失败：未实现 {func}"), "{func} 不得落回兜底串");
         }
-        assert_eq!(
-            dispatch("getDataCaptureIdList", &json!({}), &mut sim).expect("须认领"),
-            "[7, 8, 9]"
-        );
     }
 
     /// 验收 5（AC5，认领边界·负例）：其它族命令与未知命令一律 `None`。
@@ -405,9 +497,6 @@ mod tests {
             "getSimulationTime",
             "start",
             "simulationStep",
-            // 本票**不认领**的 2 条检测器族命令（T-415 接管）
-            "getMultipleDataCapturesInfo",
-            "getAllDataCapturesInfo",
             // 未知命令
             "不存在的命令",
             "",
@@ -668,10 +757,199 @@ mod tests {
         assert!(
             resp.contains("a\nb"),
             "本层不得预先消毒（消毒归 server::frame_response），实得 {resp:?}"
-        );        assert_eq!(
+        );
+        assert_eq!(
             resp,
             format!("{}未知数据采集点参数请求: a\nb", prefix::DC_INFO),
             "失败串其余部分逐字"
+        );
+    }
+
+    // ============ T-415：两条退化命令（`getMultiple` / `getAll`）============
+    //
+    // 期望值来源：源码 `DataCaptureRetrieval.getMultipleDataCapturesInfo:121-147` 与
+    // `getAllDataCapturesInfo:149-156` 的逐行字面，以及 `CONSENSUS.md` §2.1 / `spec.md` §8.4
+    // 的裁决（忠实复刻「恒空速度样本表」这一**结构**，不硬编码结果）。
+    // 全部 hermetic：内存构造路网 + 内存写样本。
+
+    fn multiple(sim: &mut Simulator, params: Value) -> String {
+        dispatch("getMultipleDataCapturesInfo", &params, sim)
+            .expect("本票必须认领 getMultipleDataCapturesInfo")
+    }
+
+    fn get_all(sim: &mut Simulator, params: Value) -> String {
+        dispatch("getAllDataCapturesInfo", &params, sim)
+            .expect("本票必须认领 getAllDataCapturesInfo")
+    }
+
+    /// 3 点路网 + **点 7/8 真实存在且已采样**（AC1 的区分力前提）。
+    ///
+    /// 若点不存在，「查对表也报同样的错」⇒ AC1 就退化成恒绿；若点没样本，
+    /// 「修好成返回数据」的实现也可能返回空——两头都要堵。
+    fn sim_sampled_points() -> Simulator {
+        let mut sim = sim_with_points(&three_points()); // 7@(1,1,50) 8@(1,1,150) 9@(1,2,100)
+        sim.detector.sample(1, 1, 0.0, 100.0, 20.0, 1); // 命中点 7
+        sim.detector.sample(1, 1, 100.0, 200.0, 25.0, 1); // 命中点 8
+        sim.time = 1.0;
+        sim
+    }
+
+    /// 验收 1 + 2（MC1 / MC2）：**同一条路径、两种输出**。
+    ///
+    /// - 非空 `[7, 8]` ⇒ `数据采集点[7, 8]不存在`（哪怕 7/8 真实存在且已有样本）；
+    /// - 空 `[]` ⇒ **`{}`**（`fail` 为空 ⇒ 不抛 ⇒ 返回空 result）。
+    ///
+    /// 这两条合起来才是结构判据：**硬编码常量无法同时满足**（`spec.md` §8.4 第 1 条理由）。
+    #[test]
+    fn mc1_mc2_multiple_reports_missing_but_empty_list_yields_empty_object() {
+        let mut sim = sim_sampled_points();
+
+        // 前提（区分力）：7/8 真实存在**且**已采样 ⇒ 「查对表」本会返回数据
+        for id in [7, 8] {
+            let p = sim.detector.point(id).expect("采集点必须真实存在");
+            assert_eq!(p.num_at(1), 1, "id={id} 必须已有样本（否则本测试没有区分力）");
+        }
+
+        // AC1（MC1）
+        assert_eq!(
+            multiple(&mut sim, json!({"dataCaptureIdList": [7, 8]})),
+            format!("{}数据采集点[7, 8]不存在", prefix::DC_INFO),
+            "非空列表 ⇒ 全部报不存在（逗号 + 一个空格、无外层空格）"
+        );
+        // 单元素形态（证 `fail` 的 toString 不是特例拼出来的）
+        assert_eq!(
+            multiple(&mut sim, json!({"dataCaptureIdList": [7]})),
+            format!("{}数据采集点[7]不存在", prefix::DC_INFO)
+        );
+
+        // AC2（MC2）
+        assert_eq!(
+            multiple(&mut sim, json!({"dataCaptureIdList": []})),
+            "{}",
+            "空列表 ⇒ fail 为空 ⇒ 不抛 ⇒ 空对象"
+        );
+    }
+
+    /// 验收 3（MC3）：`dataCaptureIdList="7"` ⇒ `dataCaptureIdList不是列表类型`。
+    #[test]
+    fn mc3_multiple_rejects_non_list() {
+        let mut sim = sim_sampled_points();
+        assert_eq!(
+            multiple(&mut sim, json!({"dataCaptureIdList": "7"})),
+            format!("{}dataCaptureIdList不是列表类型", prefix::DC_INFO)
+        );
+    }
+
+    /// 验收 4（MC4）：`dataCaptureIdList=["a"]` ⇒ `dataCaptureIdList中包含非数字类型`。
+    #[test]
+    fn mc4_multiple_rejects_non_number_elements() {
+        let mut sim = sim_sampled_points();
+        assert_eq!(
+            multiple(&mut sim, json!({"dataCaptureIdList": ["a"]})),
+            format!("{}dataCaptureIdList中包含非数字类型", prefix::DC_INFO)
+        );
+        // 尾部非数字同样被抓（全量预检，`:126` 的 allMatch 在遍历之前）
+        assert_eq!(
+            multiple(&mut sim, json!({"dataCaptureIdList": [7, "8"]})),
+            format!("{}dataCaptureIdList中包含非数字类型", prefix::DC_INFO)
+        );
+    }
+
+    /// 验收 5（MC5）：`[7.0, 8.0]` ⇒ 与 AC1 **逐字相同**（`Number→int` 后拼串 ⇒ `[7, 8]`）。
+    ///
+    /// 可失败性：直接回显原始 JSON 数字 ⇒ 得到 `[7.0, 8.0]` ⇒ 红。
+    #[test]
+    fn mc5_multiple_normalises_float_ids_to_int_text() {
+        let mut sim = sim_sampled_points();
+        let float_form = multiple(&mut sim, json!({"dataCaptureIdList": [7.0, 8.0]}));
+        assert_eq!(
+            float_form,
+            format!("{}数据采集点[7, 8]不存在", prefix::DC_INFO),
+            "必须输出 [7, 8]，不是 [7.0, 8.0]"
+        );
+        assert!(!float_form.contains("7.0"), "不得回显浮点字面量，实得 {float_form}");
+        // 与整数形态逐字相同（同一路径）
+        assert_eq!(float_form, multiple(&mut sim, json!({"dataCaptureIdList": [7, 8]})));
+    }
+
+    /// 验收 6（AC1）：3 点、`time=40`、4 个属性全取 ⇒ **`{}`**（`getAll` 遍历恒空表）。
+    #[test]
+    fn ac6_get_all_returns_empty_object() {
+        let mut sim = sim_sampled_points();
+        sim.time = 40.0;
+        assert_eq!(
+            get_all(
+                &mut sim,
+                json!({"interval": 1,
+                       "attributes": ["edgeId", "laneId", "vehicleNumber", "vehicleAverageSpeed"]})
+            ),
+            "{}",
+            "getAll 遍历恒空表 ⇒ 空对象（与路网有几个采集点无关）"
+        );
+    }
+
+    /// 验收 7（AC2 + AC3 · **0 段校验**）：`interval=0`、`attributes` 非列表、甚至两个都缺 ⇒ 一律 `{}`。
+    ///
+    /// 可失败性：复用 `getSingle` 的校验链（先校验 interval / attributes）⇒ 两条都红。
+    #[test]
+    fn ac7_get_all_has_zero_validation_before_the_loop() {
+        let mut sim = sim_sampled_points();
+        sim.time = 40.0;
+        assert_eq!(get_all(&mut sim, json!({"interval": 0})), "{}", "interval=0 不得报错");
+        assert_eq!(
+            get_all(&mut sim, json!({"attributes": "edgeId"})),
+            "{}",
+            "attributes 非列表不得报错"
+        );
+        assert_eq!(get_all(&mut sim, json!({})), "{}", "两个参数都缺也不得报错");
+        // 对照：同一组坏参数在 getSingle 上**必须**报错（证明本测试不是恒真）
+        assert_eq!(
+            single(&mut sim, json!({"dataCaptureId": 7, "interval": 1, "attributes": "edgeId"})),
+            format!("{}attributes不是列表类型", prefix::DC_INFO),
+            "对照：getSingle 对非列表 attributes 必须报错"
+        );
+    }
+
+    /// 验收 8（AC8，**结构判据**）：两条退化命令共用**一个**「恒空速度样本表」定义点。
+    ///
+    /// 这是 AC 抓不到的那一类错误（「列表为空就返回 `{}`、否则报错」这种**二分支**写法，
+    /// 能让 mc1/mc2 全绿但结构已错）⇒ 只能靠源码计数钉住。
+    ///
+    /// needle 全部用 `concat!` 拼，且**本注释不得出现那条判据的完整字面量** ——
+    /// `include_str!` 会把注释也读进来，否则测试会匹配到自己（自数 ⇒ 假红）。
+    #[test]
+    fn degenerate_commands_share_exactly_one_empty_speed_table() {
+        let src = include_str!("detector_api.rs");
+        assert_eq!(
+            src.matches(concat!("static SPEED_SAMPLE", "_TABLE: BTreeMap")).count(),
+            1,
+            "「恒空速度样本表」必须只有一个定义点"
+        );
+        assert_eq!(
+            src.matches(concat!("fn speed_sample", "_table()")).count(),
+            1,
+            "唯一读入口也只能有一处定义"
+        );
+        assert_eq!(
+            src.matches(concat!("let table = speed_sample", "_table();")).count(),
+            1,
+            "getMultiple 必须经唯一入口读一次"
+        );
+        assert_eq!(
+            src.matches(concat!("speed_sample", "_table().keys()")).count(),
+            1,
+            "getAll 必须经唯一入口读一次"
+        );
+        // 反向判据：不得用「列表空否」直接分支（那正是票面点名的错误形态）。
+        // needle 同样用 `concat!` 拼 —— 否则本测试会匹配到**自己源码里的这个字面量**（自数）。
+        assert!(
+            !src.contains(concat!("if list", ".is_empty()")),
+            "不得用「列表是否为空」直接分支实现两条退化命令"
+        );
+        // 也不得为它建 HashMap 字段（零消费者发布面，TD-56 同类）
+        assert!(
+            !src.contains(concat!("speed_sample_table: ", "HashMap")),
+            "不得为恒空表建字段"
         );
     }
 }

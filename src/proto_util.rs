@@ -87,6 +87,47 @@ pub fn string_list(params: &Value, key: &str) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+/// 取参数里的**数字**列表（`dataCaptureIdList`）：
+/// `Err` 是原版内层消息（`{key}不是列表类型` / `{key}中包含非数字类型`）。
+///
+/// 与 [`string_list`] 同构，但第二段判据换成 `Number`：
+/// `DataCaptureRetrieval.getMultipleDataCapturesInfo:126` 的
+/// `dataCaptureIdsRaw.stream().allMatch(Number.class::isInstance)`（同样在遍历之前）。
+///
+/// **元素转换走 `((Number) x).intValue()`**（`:131`），与 [`int_param`] 的「整值浮点才接受」
+/// 不同：`intValue()` 是**截断向零**（`7.5 ⇒ 7`、`-7.9 ⇒ -7`），
+/// `NaN ⇒ 0`，超界饱和到 `i32` 极值。这个差别是源码事实（两个不同的原版入口），
+/// 不是笔误：`[7.0, 8.0]` 因此输出 `[7, 8]`（MC5），而不是回显 `[7.0, 8.0]`。
+pub fn int_list(params: &Value, key: &str) -> Result<Vec<i32>, String> {
+    let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
+        return Err(format!("{key}不是列表类型"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        match java_number_int_value(item) {
+            Some(v) => out.push(v),
+            None => return Err(format!("{key}中包含非数字类型")),
+        }
+    }
+    Ok(out)
+}
+
+/// Java `((Number) x).intValue()`：非 `Number` ⇒ `None`；`Number` ⇒ 向零截断并饱和到 `i32`。
+fn java_number_int_value(v: &Value) -> Option<i32> {
+    if let Some(i) = v.as_i64() {
+        return Some(i.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
+    }
+    if let Some(f) = v.as_f64() {
+        // Java 的 `(int)` 窄化：NaN ⇒ 0，超界饱和到 Integer.MIN/MAX_VALUE
+        if f.is_nan() {
+            return Some(0);
+        }
+        return Some(f.trunc().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32);
+    }
+    // 字符串 / 布尔 / null / 对象 / 数组都不是 `Number`
+    None
+}
+
 /// Java `Integer.MAX_VALUE` 的 `f64` 值（`Math.round(float)` 的饱和上界）。
 const JAVA_INT_MAX_AS_F64: f64 = 2_147_483_647.0;
 /// Java `Integer.MIN_VALUE` 的 `f64` 值。
@@ -270,6 +311,41 @@ mod tests {
             string_list(&json!({"a": ["edgeId", 7]}), "a"),
             Err("a中包含非字符串类型".to_string()),
             "尾部非字符串也必须被预检抓到"
+        );
+    }
+
+    /// `int_list`（T-415 的 `dataCaptureIdList`）：
+    /// 非数组 ⇒ `{key}不是列表类型`；含非 `Number` ⇒ `{key}中包含非数字类型`；
+    /// 元素按 Java `Number.intValue()`（向零截断、饱和）转 `i32`。
+    ///
+    /// MC5 的判据在这里落地：`[7.0, 8.0]` ⇒ `[7, 8]`（**不是** `[7.0, 8.0]`）。
+    #[test]
+    fn int_list_converts_numbers_via_java_int_value() {
+        assert_eq!(
+            int_list(&json!({"a": "7"}), "a"),
+            Err("a不是列表类型".to_string()),
+            "字符串不是列表"
+        );
+        assert_eq!(int_list(&json!({"a": []}), "a"), Ok(Vec::<i32>::new()), "空数组合法");
+        assert_eq!(
+            int_list(&json!({"a": ["a"]}), "a"),
+            Err("a中包含非数字类型".to_string()),
+            "含字符串 ⇒ 非数字类型"
+        );
+        assert_eq!(
+            int_list(&json!({"a": [7, "8"]}), "a"),
+            Err("a中包含非数字类型".to_string()),
+            "尾部非数字也必须被预检抓到"
+        );
+        // MC5：整值浮点 → int（输出形态 `[7, 8]` 而不是 `[7.0, 8.0]`）
+        assert_eq!(int_list(&json!({"a": [7.0, 8.0]}), "a"), Ok(vec![7, 8]));
+        // Java `Number.intValue()` 是**向零截断**，与 int_param 的「整值浮点才接受」不同
+        assert_eq!(int_list(&json!({"a": [7.5, -7.9]}), "a"), Ok(vec![7, -7]));
+        // 边界：i32 饱和
+        assert_eq!(
+            int_list(&json!({"a": [1e300, -1e300]}), "a"),
+            Ok(vec![i32::MAX, i32::MIN]),
+            "超界饱和到 i32 极值（Java (int) 窄化）"
         );
     }
 }
