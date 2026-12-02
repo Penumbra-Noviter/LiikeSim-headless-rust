@@ -9,6 +9,11 @@
 
 use std::path::Path;
 
+// 采集点表只被 `sim.rs` 用到重建/采样四件套；`id_list` / `point` / `num_at` / `avg_at`
+// 的消费者是 T-413 起的 `detector_api`（尚未落地），故 bin target 侧先按 `lane_state`
+// 既有做法标注（lib target 侧是 `pub mod`，无此问题）。
+#[allow(dead_code)]
+mod detector;
 mod geom;
 mod lane_api;
 // bin target 目前只经 `sim.lanes` 用到 `clear()`；读访问器（`speed_limit` /

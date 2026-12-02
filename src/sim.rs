@@ -12,6 +12,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use crate::detector::DetectorTable;
 use crate::geom::lane_center_offset;
 use crate::network::{pos_within_road, Connector, LaneInfo, Network, Road, VehicleType};
 use crate::signal::{IntersectionTable, Light};
@@ -779,6 +780,18 @@ pub struct Simulator {
     /// 默认路网（`highM`）四相位全 `GGG` ⇒ 六个连接器恒绿 ⇒ 本表只在自己的
     /// `BTreeMap`/`i32` 里变化，不进任何排序键、不改车辆字段 ⇒ 轨迹逐字节不变。
     pub signals: IntersectionTable,
+    /// 采集点表（断面检测器的**统计状态**；定义在 `net.capture_points`）。
+    ///
+    /// `new()` 由 `&net` 重建、`reset()` **整表重建**（与 `signals` 同一纪律：重建天然
+    /// 丢弃写入，等价原版每次 `start` 造全新实体 —— `Init.initDataCapture` 的
+    /// `new DataCapturePoint(...)`，`spec.md` §6.5「`reset()`」行）。
+    ///
+    /// **G1 结构性护栏**：默认路网（`highM`）无 `<dataCapturePoints>` ⇒ 本表恒空 ⇒
+    /// 位移段钩子 [`Self::sample_capture_points`] 第一步就 `is_empty()` 返回，
+    /// 不建表、不碰任何车辆字段。
+    ///
+    /// `pub`：协议层（T-413 起的 `detector_api`）要读它取「按秒原语」。
+    pub detector: DetectorTable,
     /// 当前整秒
     pub time: f64,
 
@@ -1538,6 +1551,8 @@ impl Simulator {
             net,
             // 建表需要 &self.net，故先放空表，结构体构造完再填（见本函数末尾）
             signals: IntersectionTable::default(),
+            // 同 `signals`：建表需要 `&net`，故先放空表，结构体构造完再填（见本函数末尾）
+            detector: DetectorTable::default(),
             time: 0.0,
             time_step: 0.0,
             dt,
@@ -1604,6 +1619,9 @@ impl Simulator {
         // 相位构型层（纯逻辑，不依赖上面任何一张表）。建表失败只会降级为
         // 「空相位 + 警告」，`new` 的签名不可失败 ⇒ 永不 panic（spec §7 #23）。
         sim.signals = IntersectionTable::build(&sim.net);
+        // 采集点表：同样由路网重建（定义在 `net.capture_points`，统计状态在表内）。
+        // 默认路网无 `<dataCapturePoints>` ⇒ 建出来就是空表 ⇒ 位移段钩子走快路径。
+        sim.detector.rebuild(&sim.net);
         sim
     }
 
@@ -1735,6 +1753,10 @@ impl Simulator {
         // 信号表**整表重建**而非逐字段复位（M1 §4.8 同一纪律）：三条写入命令
         //（T-207/T-208）改的是表内状态，重建天然丢弃它们，`net` 全程不被改写。
         self.signals = IntersectionTable::build(&self.net);
+        // 采集点表**整表重建**：丢弃全部样本，id 集合 = 当前路网集合（不累积）。
+        // 对应原版每次 `start` → `Init.initDataCapture` 造全新实体 ⇒ 重启后 num=0
+        // （`CONSENSUS.md` §2.2 推论 A；`spec.md` §6.5 的 `reset()` 行）。
+        self.detector.rebuild(&self.net);
     }
 
     /// 当前仿真时刻（对外 getSimulationTime）。
@@ -2766,6 +2788,34 @@ impl Simulator {
 
     // ------------------------------------------------------------ 主推进循环
 
+    /// 位移段采集点采样 —— **全仓唯一的采样调用形状**（road 相位内推支与跨节点支共用）。
+    ///
+    /// 两道守卫，顺序即成本：
+    /// 1. `d <= 0.01` ⇒ 本步不产样本。`d` 是**本步用于算位移的速度** `next_speed × dt`，
+    ///    不是 `v.speed` 旧值（`spec.md` §6.5「速度值」行）。
+    /// 2. 表空 ⇒ 立即返回：默认路网 0 个采集点，热路径成本 = 一个布尔判断
+    ///    （G1 结构性护栏，`spec.md` §8.2「`is_empty()` 是 G1 护栏」）。
+    ///
+    /// **秒键取步后整秒** `self.time`：`step()` 的整秒自增发生在 `update_vehicles()` **之前**，
+    /// 故此处读到的已是步后整秒，结构上天然满足 `spec.md` §6.5「秒键」行。
+    ///
+    /// 只在 **road 相位**调用；连接器相位不采样（`spec.md` §6.5「跨节点支」行，假设 A2）。
+    fn sample_capture_points(
+        &mut self,
+        edge: i32,
+        lane: i32,
+        pos_before: f64,
+        pos_after: f64,
+        speed: f64,
+        d: f64,
+    ) {
+        if d <= 0.01 || self.detector.is_empty() {
+            return;
+        }
+        let sec = self.time.round() as i32;
+        self.detector.sample(edge, lane, pos_before, pos_after, speed, sec);
+    }
+
     fn update_vehicles(&mut self) {
         self.refresh_vsl_zone_occupancy();
         self.update_vsl_switch();
@@ -3070,12 +3120,17 @@ impl Simulator {
             let Some(road_len) = self.net.roads.get(&v.edge).map(|r| r.length) else { continue };
             let remaining = road_len - v.pos;
             if d <= remaining {
-                let Some(veh) = self.vehicles.get_mut(id) else { continue };
-                veh.last_speed = veh.speed;
-                veh.speed = speed;
-                veh.accel = (speed - veh.last_speed) / self.dt;
-                veh.distance += d;
-                veh.pos += d;
+                {
+                    let Some(veh) = self.vehicles.get_mut(id) else { continue };
+                    veh.last_speed = veh.speed;
+                    veh.speed = speed;
+                    veh.accel = (speed - veh.last_speed) / self.dt;
+                    veh.distance += d;
+                    veh.pos += d;
+                }
+                // 钩子①（road 相位内推支，`pos += d` 之后）：区间 `(pos_before, pos_before + d)`。
+                // `v` 是本步前的克隆 ⇒ `v.pos` 就是 pos_before（未被上面的 `get_mut` 改动）。
+                self.sample_capture_points(v.edge, v.lane, v.pos, v.pos + d, speed, d);
                 continue;
             }
             // 跨节点：进入连接器相位
@@ -3148,6 +3203,11 @@ impl Simulator {
                 // 跨路段后旧换道状态失效
                 veh.change = None;
             }
+            // 钩子②（跨节点支）：只采**本路段** `(pos_before, road_len)` 这一段；
+            // 连接器上的里程不采样（`spec.md` §6.5「跨节点支」行，假设 A2）。
+            // 注意「驶出路网」的支（上面 `next_hop` 为 `None` 时 `continue`）不在此采样：
+            // 票面写死的钩子位置只有两支，不得自创第三支（该支`continue` 前已 `exited`）。
+            self.sample_capture_points(v.edge, v.lane, v.pos, road_len, speed, d);
             // 一步走完连接器 ⇒ 本步就落到新边（进入时刻 = 当前时刻，与 `edge_enter_time` 同点）
             if landed {
                 self.stat_enter_edge(id, to_edge, now);
@@ -9751,5 +9811,330 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         let v = sim.vehicles.get("stay").expect("关闭车道不得删除在网车");
         assert_eq!((v.edge, v.lane), (1, 2), "不得把车挪到别的车道");
         assert!(v.pos > 50.0, "车辆必须继续沿原路径前进，实得 pos={}", v.pos);
+    }
+
+    // ============ T-412 采集点接线：位移段钩子 + `reset()` 重建 ============
+    //
+    // 期望值来源（不复用实现表达式）：
+    // - 位移用**本步** `next_speed`、秒键 = 步后整秒：`spec.md` §6.5「速度值」/「秒键」两行；
+    // - 半开区间 `[start, end)` 与桶内全遍历：`UpdateVehicleLocation.java:436-453`；
+    // - `reset()` 整表重建（样本归零、不累积）：`CONSENSUS.md` §2.2 推论 A
+    //   （原版每次 `start` → `Init.initDataCapture` 造全新实体）。
+    //
+    // 全部 hermetic：内联合成路网 + 手搓采集点定义，**不读 `runs/`**、不连网络。
+
+    /// 单路段 + 采集点表；`points` 为 `(dc_no, road_no, lane_no, location)`。
+    ///
+    /// `volume = 0.0` ⇒ 无自然投放，路上只有测试自己摆的车（票面要求「路上只放一辆车」
+    /// —— 有前车时跟驰会压速度，`d` 达不到构型要求 ⇒ 判据退化成恒绿）。
+    fn net_with_points(len: f64, lanes: usize, points: &[(i32, i32, i32, f64)]) -> Network {
+        let mut net = Network::default();
+        net.roads.insert(1, lc_road(1, len, lanes));
+        net.car_inputs.push(CarInput {
+            road_no: 1,
+            start_time: 0.0,
+            end_time: 10.0,
+            volume: 0.0,
+            cino: 0,
+            vehicle_types: vec![VehicleType::default()],
+        });
+        net.end_time = 10.0;
+        net.edge_order = vec![1];
+        net.capture_points = points
+            .iter()
+            .map(|&(dc_no, road_no, lane_no, location)| crate::network::CapturePointSpec {
+                dc_no,
+                dc_name: format!("cp{dc_no}"),
+                location,
+                node_id: 1,
+                road_no,
+                lane_no,
+            })
+            .collect();
+        net
+    }
+
+    /// 步进一次，并把该车**本步**速度注入为 `speed` ⇒ `next_speed == speed` 精确成立
+    /// ⇒ 位移 `d = speed × dt` 可手算。
+    ///
+    /// 为什么不用「自由流自然加速」：`put_car` 只写 `v.speed`，而位移读的是本步算出的
+    /// `next_speed`（票面「已知陷阱 1」）；注入是内核既有机制（`setSingleVehicleSpeed`
+    /// 的落点，`update_vehicles` 里直接 `next_speed.insert(inject)`），
+    /// 使 `d` 成为确定值，构型算式才写得住。
+    fn step_with_speed(sim: &mut Simulator, id: &str, speed: f64) {
+        if let Some(v) = sim.vehicles.get_mut(id) {
+            v.inject_next_speed = Some(speed);
+        }
+        sim.step();
+    }
+
+    /// 验收 1（AC1，**本批最关键的一条** · SC6 活性）：车真的经过采集点 ⇒ 该点被计数。
+    ///
+    /// 构型：车 `pos=0`、每步注入 30 m/s、`dt=1.0` ⇒ `d = 30 m/步`。
+    /// 点 `dcNo=7 @ 50.0`：第 1 步 `[0,30)` 不跨过，第 2 步 `[30,60)` 跨过。
+    ///
+    /// 判据是「跑仿真 ⇒ 表里出现计数且均速为正」，**不是**「读访问器能返回某值」：
+    /// 只把表挂上 `Simulator` 而不在位移段调 `sample` 的实现，这里恒为 0 ⇒ 必红。
+    #[test]
+    fn ac1_passing_vehicle_is_counted_at_the_capture_point() {
+        let net = net_with_points(1000.0, 1, &[(7, 1, 1, 50.0)]);
+        let mut sim = Simulator::new(net, 1.0);
+        put_car(&mut sim, "C1", 1, 1, 0.0);
+
+        step_with_speed(&mut sim, "C1", 30.0);
+        assert_eq!(
+            sim.detector.point(7).expect("采集点在表内").num_at(1),
+            0,
+            "第 1 步只走到 30.0，未跨过 50.0"
+        );
+
+        step_with_speed(&mut sim, "C1", 30.0);
+        let pos = sim.vehicles.get("C1").expect("车仍在网").pos;
+        assert!(
+            (pos - 60.0).abs() < 1e-9,
+            "前置：两步后 pos = 60.0（每步 d = 30.0 × 1.0 = 30.0 m），实得 {pos}"
+        );
+        let p = sim.detector.point(7).expect("采集点在表内");
+        assert!(
+            p.num_at(2) >= 1,
+            "车第 2 步跨过采集点 ⇒ 该秒必须被计数（钩子未接线时恒 0 ⇒ 红），实得 {}",
+            p.num_at(2)
+        );
+        assert!(
+            p.avg_at(2).map(|a| a > 0.0).unwrap_or(false),
+            "被计数的那一秒均速必须为正（本步速度 30），实得 {:?}",
+            p.avg_at(2)
+        );
+    }
+
+    /// 验收 2（AC2 · SC6 归零）：样本存在后 `reset()` ⇒ 计数归零、均速无值，
+    /// 且 `id_list()` 仍是**当前路网**的采集点集合（不累积）。
+    ///
+    /// 源码依据：原版每次 `start` 造全新实体，旧实体连同两张统计表一起被丢弃
+    /// （`CONSENSUS.md` §2.2 推论 A）。协议层的 `-1.0` 是「窗口总车数为 0」的产物，
+    /// 状态层只回答「无值」⇒ 这里断言 `avg_at == None`。
+    #[test]
+    fn ac2_reset_zeroes_samples_but_keeps_current_points() {
+        let net = net_with_points(1000.0, 1, &[(7, 1, 1, 50.0)]);
+        let mut sim = Simulator::new(net, 1.0);
+        put_car(&mut sim, "C1", 1, 1, 0.0);
+        step_with_speed(&mut sim, "C1", 30.0);
+        step_with_speed(&mut sim, "C1", 30.0);
+        assert!(
+            sim.detector.point(7).expect("点 7").num_at(2) >= 1,
+            "前置：reset 前必须已有样本（否则本测试恒绿）"
+        );
+
+        sim.reset();
+
+        let p = sim.detector.point(7).expect("reset 后采集点仍在表内（id 集合 = 当前路网）");
+        for sec in 0..=3 {
+            assert_eq!(p.num_at(sec), 0, "reset 后第 {sec} 秒车数必须归零");
+            assert_eq!(p.avg_at(sec), None, "reset 后第 {sec} 秒不得留均速");
+        }
+        assert_eq!(sim.detector.id_list(), vec![7], "不累积：id 集合 = 当前路网采集点集合");
+    }
+
+    /// 验收 3（AC3 · SC7 · **承重**）：一步跨两点，两点**各记一次**。
+    ///
+    /// 构型算式（票面写死，不复用实现表达式）：
+    /// `d = next_speed × dt = 30.0 × 1.0 = 30.0 m`，硬要求 `d > (loc_b − loc_a) = 20.0 − 10.0 = 10.0 m`
+    /// ⇒ 一步 `[0, 30)` 同时覆盖 `10.0` 与 `20.0`。
+    /// **`end` 是开区间**：点不得放在 `pos + d = 30.0` 上，故取 `10.0` / `20.0`。
+    ///
+    /// 「首命中即 return」的实现第二点恒为 0 ⇒ 必红。
+    #[test]
+    fn ac3_one_step_across_two_points_records_both() {
+        let net = net_with_points(1000.0, 1, &[(7, 1, 1, 10.0), (8, 1, 1, 20.0)]);
+        let mut sim = Simulator::new(net, 1.0);
+        put_car(&mut sim, "C1", 1, 1, 0.0);
+
+        step_with_speed(&mut sim, "C1", 30.0);
+
+        let pos = sim.vehicles.get("C1").expect("车在网").pos;
+        assert!(
+            (pos - 30.0).abs() < 1e-9,
+            "前置：本步 d = 30.0 × 1.0 = 30.0 m（N 步后 pos = 30.0），实得 {pos}"
+        );
+        assert!(30.0 > 20.0 - 10.0, "前置：构型成立 d > (loc_b − loc_a)");
+
+        let a = sim.detector.point(7).expect("点 a（loc=10.0）");
+        let b = sim.detector.point(8).expect("点 b（loc=20.0）");
+        assert_eq!(a.num_at(1), 1, "点 a 必须被记 1 次");
+        assert_eq!(
+            b.num_at(1),
+            1,
+            "点 b 也必须被记 1 次（桶内首命中即 return 的实现 ⇒ b 恒 0 ⇒ 红）"
+        );
+        assert_eq!(a.avg_at(1), b.avg_at(1), "同一步两点均速必须相等");
+    }
+
+    /// 验收 4（AC4）：`d > 0.01` 守卫 —— `d = 0.005 m` 的一步**不产生任何样本**。
+    ///
+    /// 构型：`speed = 0.05`、`dt = 0.1` ⇒ `d = 0.005 m ≤ 0.01`。
+    /// **明确不用静止车**：`d == 0` 时区间 `[pos, pos)` 天然空集，断言恒绿（无判据力）。
+    /// 为此额外断言「车确实越过了该点」，证明「不记」是守卫拦下的，不是没走到。
+    #[test]
+    fn ac4_step_below_guard_produces_no_sample() {
+        let net = net_with_points(1000.0, 1, &[(7, 1, 1, 0.002)]);
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "C1", 1, 1, 0.0);
+
+        for _ in 0..12 {
+            step_with_speed(&mut sim, "C1", 0.05);
+        }
+
+        let pos = sim.vehicles.get("C1").expect("车在网").pos;
+        assert!(
+            pos > 0.002,
+            "前提：12 步 × 0.005 m 已越过 0.002（实得 pos={pos}）；否则本测试没有判据力"
+        );
+        assert!(
+            (pos - 0.06).abs() < 1e-9,
+            "前置：每步 d = 0.05 × 0.1 = 0.005 m ⇒ 12 步共 0.06 m，实得 {pos}"
+        );
+
+        let p = sim.detector.point(7).expect("点在表");
+        for sec in 0..=2 {
+            assert_eq!(
+                p.num_at(sec),
+                0,
+                "d = 0.005 ≤ 0.01 ⇒ 第 {sec} 秒不得有任何样本（守卫失效则此处必红）"
+            );
+        }
+    }
+
+    /// 验收 5（AC5）：跨节点支只采 `(pos_before, road_len)`，**连接器上不采样**。
+    ///
+    /// 构型：路 1 长 1000 m，连接器 `1→2` 长 10 m。点 A `@ 999.0`（路 1）、
+    /// 点 B `@ 5.0`（路 2）。车在 `995.0`、注入 `60 m/s`、`dt = 0.1`
+    /// ⇒ `d = 6.0 m > remaining = 5.0 m` ⇒ 走跨节点支：
+    /// - 区间 `(995.0, 1000.0)` 含 `999.0` ⇒ **A 记 1 次**；
+    /// - 本步进入连接器相位 ⇒ **B 本步不记**（连接器段不采样，假设 A2）。
+    #[test]
+    fn ac5_crossing_node_samples_up_to_road_end_only() {
+        let mut net = mandatory_net();
+        net.capture_points = vec![
+            crate::network::CapturePointSpec {
+                dc_no: 7,
+                dc_name: "A".to_string(),
+                location: 999.0,
+                node_id: 1,
+                road_no: 1,
+                lane_no: 1,
+            },
+            crate::network::CapturePointSpec {
+                dc_no: 8,
+                dc_name: "B".to_string(),
+                location: 5.0,
+                node_id: 1,
+                road_no: 2,
+                lane_no: 1,
+            },
+        ];
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "C1", 1, 1, 995.0);
+        // `next_conn` 的第一句是 `let ne = *route.first()?` ⇒ 空 `route` 直接返回 `None`
+        // （车会被判「驶出路网」并移除），故必须给出下一路段，否则本测试测不到跨节点支。
+        if let Some(v) = sim.vehicles.get_mut("C1") {
+            v.route = vec![2];
+        }
+
+        step_with_speed(&mut sim, "C1", 60.0);
+
+        let v = sim.vehicles.get("C1").expect("车在网");
+        assert!(
+            v.conn.is_some(),
+            "前提：d = 60 × 0.1 = 6.0 m > remaining = 5.0 m ⇒ 本步必须已进连接器相位"
+        );
+
+        let a0 = sim.detector.point(7).expect("点 A（loc=999.0）").num_at(0);
+        let b0 = sim.detector.point(8).expect("点 B（loc=5.0）").num_at(0);
+        assert_eq!(a0, 1, "路 1 末端附近的点必须被记 1 次（区间 (995, 1000) 含 999）");
+        assert_eq!(b0, 0, "连接器相位不采样 ⇒ 下游路段的点本步不得被记");
+
+        // 第 2 步：车**已在连接器相位**（`v.conn == Some`），再走 6.0 m 仍未落地
+        // （进度 1.0 + 6.0 = 7.0 < conn_len 10.0）。连接器段不采样 ⇒ B 仍不得被记，
+        // 且 A 也不得因「又走了一步」被重复计数。
+        // 这一步是本条判据的关键：只有真的跑在连接器相位上，「连接器不采样」才有判据力
+        // （否则该子句靠「本步根本没有采样」蒙过去，恒绿）。
+        step_with_speed(&mut sim, "C1", 60.0);
+        let (in_conn, pos) = {
+            let v = sim.vehicles.get("C1").expect("车在网");
+            (v.conn.is_some(), v.pos)
+        };
+        assert!(in_conn, "前提：第 2 步仍在连接器相位内（未落地）");
+        assert!(
+            pos < 0.0,
+            "前置：连接器相位 `pos` 为负（pos = 进度 − 长度 = 7.0 − 10.0 = −3.0），实得 {pos}"
+        );
+        let b1 = sim.detector.point(8).expect("点 B").num_at(0);
+        let a1 = sim.detector.point(7).expect("点 A").num_at(0);
+        assert_eq!(b1, 0, "连接器上不采样 ⇒ 下游点必须仍为 0（连接器采样则此处必红）");
+        assert_eq!(a1, 1, "连接器相位不得重复计本路段点");
+    }
+
+    /// 验收 6（AC6）：`reset()` 后的表与「新构造同路网 `Simulator`」等价 ——
+    /// 防「只清样本不清索引」或「只重建索引不清样本」的半套复位。
+    #[test]
+    fn ac6_reset_equals_freshly_constructed_simulator() {
+        let net = net_with_points(1000.0, 1, &[(7, 1, 1, 50.0), (8, 1, 1, 150.0)]);
+        let mut sim = Simulator::new(net.clone(), 1.0);
+        put_car(&mut sim, "C1", 1, 1, 0.0);
+        step_with_speed(&mut sim, "C1", 30.0);
+        step_with_speed(&mut sim, "C1", 30.0);
+        assert!(
+            sim.detector.point(7).expect("点 7").num_at(2) >= 1,
+            "前置：reset 前已有样本（否则本测试恒绿）"
+        );
+
+        sim.reset();
+        let fresh = Simulator::new(net, 1.0);
+
+        assert_eq!(
+            sim.detector.id_list(),
+            fresh.detector.id_list(),
+            "reset 后 id 集合必须与新构造一致（只清一半会在此红）"
+        );
+        assert_eq!(sim.detector.id_list(), vec![7, 8], "id 集合 = 当前路网采集点集合，升序");
+        for id in sim.detector.id_list() {
+            let a = sim.detector.point(id).expect("点");
+            let b = fresh.detector.point(id).expect("点");
+            for sec in 0..=3 {
+                assert_eq!(a.num_at(sec), 0, "reset 后 id={id} 第 {sec} 秒车数必须为 0");
+                assert_eq!(a.num_at(sec), b.num_at(sec), "id={id} sec={sec} 与新构造一致");
+                assert_eq!(a.avg_at(sec), b.avg_at(sec), "id={id} sec={sec} 均速与新构造一致");
+                assert_eq!(a.avg_at(sec), None, "reset 后不得留均速");
+            }
+        }
+    }
+
+    /// 验收 7（AC7 · G1 结构性前提）：无 `<dataCapturePoints>` 的路网 ⇒ 表恒空，
+    /// 且跑仿真**不会把表建起来**（钩子每步走 `is_empty()` 快路径，不建表、不碰车辆字段）。
+    ///
+    /// 这条让 G1（AC8）从「碰巧没变」变成「结构上不可能变」。
+    /// 用合成路网（`volume > 0` 有自然投放）以保证这 100 步里**确实有车在跑**，
+    /// 否则钩子根本没被行使，断言就没有判据力。
+    #[test]
+    fn ac7_network_without_points_keeps_table_empty_throughout() {
+        let net = straight_net(1, 300.0, 2, 20.0);
+        assert!(net.capture_points.is_empty(), "前置：本 fixture 无采集点段");
+        let mut sim = Simulator::new(net, 0.1);
+        assert!(sim.detector.is_empty(), "无采集点 ⇒ 表为空");
+        assert!(sim.detector.id_list().is_empty());
+
+        for _ in 0..100 {
+            sim.step();
+        }
+
+        assert!(
+            !sim.vehicles.is_empty(),
+            "前提：100 步里确实有车在跑（否则钩子未被行使 ⇒ 本测试恒绿）"
+        );
+        assert!(
+            sim.detector.is_empty(),
+            "空表不得因跑仿真被建起来（`is_empty()` 快路径 = 默认路径零成本）"
+        );
+        assert!(sim.detector.id_list().is_empty(), "id 列表必须始终为空");
     }
 }
