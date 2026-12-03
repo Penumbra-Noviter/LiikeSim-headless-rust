@@ -46,8 +46,64 @@ use crate::sim::Simulator;
 /// `getDataCaptureIdList` 无失败路径，不使用它。
 mod prefix {
     /// `getSingleDataCaptureInfo` / `getMultipleDataCapturesInfo` / `getAllDataCapturesInfo`
-    /// 的统一失败前缀（`获取数据采集点信息失败：`，全角冒号）。
+    /// 的**域内**失败前缀（`获取数据采集点信息失败：`，全角冒号）。
+    ///
+    /// 只用于域内错误（点不存在 / `attributes` 形态 / `interval` 取值 / 未知属性）。
+    /// **参数解析失败不走这里** —— 见 [`REQUEST`]。
     pub const DC_INFO: &str = "获取数据采集点信息失败：";
+
+    /// **参数解析失败**的前缀（`请求失败：`，全角冒号；**不带**族前缀）。
+    ///
+    /// 契约三处同句（`spec.md` §3.2 第 3 行 · `CONSENSUS.md` §1.2 / §7 G6 ·
+    /// `PROJECT_REFERENCE.md` §4 #22 用户裁决 D3）：缺必填键 / 键值不可转 ⇒
+    /// `请求失败：<键名>不是数字类型`。与 `server.rs` 的既有兜底
+    /// `请求失败：未实现 <func>` 同前缀（同一句法、不同正文）。
+    pub const REQUEST: &str = "请求失败：";
+}
+
+/// 内层错误的**类别** —— 决定外层加哪个前缀（`spec.md` §3.2 第 3 行 / D3 裁决）。
+///
+/// - [`InfoError::Param`] = **外层派发器的前置解析失败** ⇒ 外层加 `请求失败：`，**不带**族前缀；
+/// - [`InfoError::Domain`] = **`FutureTask` 内部抛出的 `IllegalArgumentException`**（含键值形态校验）
+///   ⇒ 外层加族前缀 `获取数据采集点信息失败：`。
+///
+/// **分界线由源码结构决定，不由「哪个 helper」决定**（`socket/ClientRequest.java:1429-1490`）：
+///
+/// | 键 | 原版形态 | 失败点 | 前缀 |
+/// |---|---|---|---|
+/// | `dataCaptureId` | `Integer.parseInt(p.get(..).toString()…)` | 派发器**外层**（`FutureTask` 之前） | `请求失败：` |
+/// | `interval` | 同上（三条命令外层各解析一次） | 派发器**外层** | `请求失败：` |
+/// | `dataCaptureIdList` | `Object x = p.get(..)`，**外层零校验**；`instanceof List` 在 Impl 内 | `FutureTask` **内部** | 族前缀 |
+/// | `attributes` | `Object x = p.get(..)`，**外层零校验**；`instanceof List` 在 Impl 内 | `FutureTask` **内部** | 族前缀 |
+///
+/// 佐证：`DataCaptureRetrieval` 的 4 处抛错**全是同一种** `IllegalArgumentException`（`数据采集点…不存在`
+/// / `attributes不是列表类型` / `attributes中包含非字符串类型` / `未知数据采集点参数请求` /
+/// `dataCaptureIdList不是列表类型` / `dataCaptureIdList中包含非数字类型`），
+/// 由派发器内层 `catch (IllegalArgumentException e)` 统一加族前缀 —— 其中就包含
+/// **列表形态两类**。故 `dataCaptureIdList不是列表类型` 必须走族前缀
+/// （`spec.md` §6.3 表首行逐字如此，`tools/proto_smoke.py:1638` 亦如此断言）。
+///
+/// 为什么 `Integer` 两键不同：派发器在 `FutureTask` **之前**就 `Integer.parseInt`，其
+/// `NullPointerException` / `NumberFormatException` 逃出族前缀的 `catch` ⇒ 原版关连接；
+/// D3 只把**这一类**改写成错误串（并因此指定了它自己的前缀）。
+/// `signal_api` 有同一分法的先例：`:372` 的 `请求失败：trafficLightId不是数字类型`
+/// 与 `:293` 的 `获取信号灯信息失败：attributes不是列表类型` 并存。
+#[derive(Debug)]
+enum InfoError {
+    /// 派发器外层前置解析失败（`dataCaptureId` / `interval`）⇒ `请求失败：<键名>…`。
+    Param(String),
+    /// `FutureTask` 内部抛错（含 `dataCaptureIdList` / `attributes` 的列表形态）⇒ 族前缀。
+    Domain(String),
+}
+
+impl InfoError {
+    /// 按类别加前缀，得到内层错误的**唯一**渲染点（拼接本身仍只经 `fail_with`）。
+    fn render(self) -> String {
+        match self {
+            Self::Param(inner) => fail_with(prefix::REQUEST, inner),
+            Self::Domain(inner) => fail_with(prefix::DC_INFO, inner),
+        }
+    }
 }
 
 /// 检测器族协议入口：认领则返回响应文本，不认领返回 `None`。
@@ -107,32 +163,38 @@ fn get_data_capture_id_list(sim: &Simulator) -> String {
 ///
 /// **未知属性**在遍历到它时才报 `未知数据采集点参数请求: {attr}`（冒号 + 一个空格）；
 /// 因此若统计属性排在未知属性之前，interval 的错会先出（票面「不得使用」第 4 条）。
+///
+/// **两类前缀，不可混**（`spec.md` §3.2 第 3 行 · `CONSENSUS.md` §7 G6 ·
+/// `PROJECT_REFERENCE.md` §4 #22 裁决 D3）：
+/// - 上表 5 段的**域内**错误 ⇒ `获取数据采集点信息失败：{内层消息}`（族前缀）；
+/// - `dataCaptureId` / `interval` **取不到或不可转**（原版 `Integer.parseInt` 抛异常）⇒
+///   `请求失败：{键名}不是数字类型`，**不带**族前缀。分类逻辑见 [`InfoError`]。
 fn get_single_data_capture_info(params: &Value, sim: &Simulator) -> String {
     match single_info_for_param(params, sim) {
         Ok(value) => value.to_string(),
-        Err(inner) => fail_with(prefix::DC_INFO, inner),
+        Err(e) => e.render(),
     }
 }
 
 /// `getSingleDataCaptureInfo` 的内层形态：从 `params` 取 id，再交给 [`single_info`]。
 ///
-/// 返回**未加前缀**的内层消息（`Err`），前缀只由 [`get_single_data_capture_info`] 加一次。
-fn single_info_for_param(params: &Value, sim: &Simulator) -> Result<Value, String> {
-    let id = int_param(params, "dataCaptureId")?;
+/// 返回**未加前缀**的分类错误（见 [`InfoError`]）；前缀只由 [`InfoError::render`] 加一次。
+fn single_info_for_param(params: &Value, sim: &Simulator) -> Result<Value, InfoError> {
+    let id = int_param(params, "dataCaptureId").map_err(InfoError::Param)?;
     single_info(id, params, sim)
 }
 
 /// 按给定 id 装配单点信息（**两条退化命令的存活分支也走这里**，保证只有一份装配逻辑）。
 ///
 /// 5 段校验顺序与惰性求值见调用方 [`get_single_data_capture_info`] 的文档；
-/// 本函数把内层消息以 `Err` 原样向上传，不做任何包装。
-fn single_info(id: i32, params: &Value, sim: &Simulator) -> Result<Value, String> {
+/// 本函数把内层消息按 [`InfoError`] 分类后向上传，不做任何包装。
+fn single_info(id: i32, params: &Value, sim: &Simulator) -> Result<Value, InfoError> {
     // 段 1：id 必须存在（先于 attributes 与 interval）
     let Some(point) = sim.detector.point(id) else {
-        return Err(format!("数据采集点{id}不存在"));
+        return Err(InfoError::Domain(format!("数据采集点{id}不存在")));
     };
     // 段 2 + 段 3：是不是数组、且**全部**元素是字符串（全量预检）
-    let attributes = string_list(params, "attributes")?;
+    let attributes = string_list(params, "attributes").map_err(InfoError::Domain)?;
 
     let time = sim.time.round() as i32;
     let mut result = serde_json::Map::new();
@@ -147,8 +209,8 @@ fn single_info(id: i32, params: &Value, sim: &Simulator) -> Result<Value, String
             }
             // 统计属性：各自查 interval（段 4 段 5 在这里才发生）
             "vehicleNumber" | "vehicleAverageSpeed" => {
-                let interval = int_param(params, "interval")?;
-                check_interval(interval, time)?;
+                let interval = int_param(params, "interval").map_err(InfoError::Param)?;
+                check_interval(interval, time).map_err(InfoError::Domain)?;
                 if attribute == "vehicleNumber" {
                     result.insert(
                         "vehicleNumber".to_string(),
@@ -161,7 +223,7 @@ fn single_info(id: i32, params: &Value, sim: &Simulator) -> Result<Value, String
                     );
                 }
             }
-            other => return Err(format!("未知数据采集点参数请求: {other}")),
+            other => return Err(InfoError::Domain(format!("未知数据采集点参数请求: {other}"))),
         }
     }
     // `serde_json::Map` 是 BTreeMap（字典序）；原版是 HashMap 的桶序 —— **两者都不是契约**
@@ -207,7 +269,11 @@ fn speed_sample_table() -> &'static BTreeMap<i32, ()> {
 fn get_multiple_data_captures_info(params: &Value, sim: &Simulator) -> String {
     let ids = match int_list(params, "dataCaptureIdList") {
         Ok(v) => v,
-        Err(inner) => return fail_with(prefix::DC_INFO, inner),
+        // 族前缀，**不是** `请求失败：` —— `dataCaptureIdList` 在原版是 `Object` 形参，
+        // 派发器外层零校验，`instanceof List` / `allMatch(Number)` 两道都在 Impl 内，
+        // 抛出的是被内层 `catch (IllegalArgumentException)` 统一加族前缀的那一类。
+        // （`dataCaptureId` / `interval` 是 `Integer` 形参，才在派发器外层 `parseInt`。）
+        Err(inner) => return InfoError::Domain(inner).render(),
     };
     let table = speed_sample_table();
     let mut result = serde_json::Map::new();
@@ -221,16 +287,13 @@ fn get_multiple_data_captures_info(params: &Value, sim: &Simulator) -> String {
             Ok(info) => {
                 result.insert(id.to_string(), info);
             }
-            Err(inner) => return fail_with(prefix::DC_INFO, inner),
+            Err(e) => return e.render(),
         }
     }
     if !fail.is_empty() {
         // `fail` 是 Java `ArrayList<Integer>` ⇒ `toString()` 出 `[7, 8]`（逗号 + 空格、无引号）。
         // 整串 = `数据采集点` + fail + `不存在`（源码 `:144`），**后缀不能漏**。
-        return fail_with(
-            prefix::DC_INFO,
-            format_args!("数据采集点{}不存在", java_list(&fail)),
-        );
+        return InfoError::Domain(format!("数据采集点{}不存在", java_list(&fail))).render();
     }
     Value::Object(result).to_string()
 }
@@ -247,7 +310,7 @@ fn get_all_data_captures_info(params: &Value, sim: &Simulator) -> String {
             Ok(info) => {
                 result.insert(id.to_string(), info);
             }
-            Err(inner) => return fail_with(prefix::DC_INFO, inner),
+            Err(e) => return e.render(),
         }
     }
     Value::Object(result).to_string()
@@ -627,6 +690,103 @@ mod tests {
         );
     }
 
+    // ============ T-419：参数解析失败的**前缀**（D3 裁决 vs 族前缀） ============
+    //
+    // 契约三处同源、逐字一致：`spec.md:86`（§3.2 第 3 行）· `CONSENSUS.md` §1.2 第 3 行 / §7 G6 ·
+    // `PROJECT_REFERENCE.md` §4 #22（用户裁决 D3）⇒「缺必填键不关连接」的统一落点是
+    // **`请求失败：<键名>不是数字类型`**，**不带**族前缀 `获取数据采集点信息失败：`。
+    //
+    // 与之相对，域内错误（点不存在 / `attributes` 与 `dataCaptureIdList` 形态 /
+    // `interval` 取值 / 未知属性）**保持**族前缀 —— 这些在原版是 `FutureTask` 内部
+    // `IllegalArgumentException`，被内层 `catch` 统一加族前缀，不是「`Integer` 形参外层 parseInt 失败」：
+    // `signal_api` 的既有形状同此（`:372` 的 `请求失败：trafficLightId…`
+    // vs `:293` 的 `获取信号灯信息失败：attributes不是列表类型`），是 D3 的落地先例。
+
+    /// C1 / AC1：**`Integer` 形参外层解析失败** ⇒ `请求失败：<键名>…`，且**不含**族前缀。
+    ///
+    /// 只有两个键属于这一类（`dataCaptureId` / `interval`）—— 原版派发器
+    /// `socket/ClientRequest.java:1430-1431` 在 `FutureTask` **之前**就 `Integer.parseInt`。
+    /// `dataCaptureIdList` / `attributes` 是 `Object` 形参，不在此列（见
+    /// [`c1_domain_errors_keep_the_family_prefix`]）。
+    ///
+    /// 可失败性：套族前缀的实现（修复前的形态）⇒ 三条全红；
+    /// 只改 `dataCaptureId` 而漏 `interval` ⇒ 第二条红；只改「缺键」而漏「不可转」⇒ 第三条红。
+    #[test]
+    fn c1_param_parse_errors_use_request_failed_prefix() {
+        let mut sim = sim_sampled_points(); // time = 1.0，点 7/8 已有样本
+
+        // ① getSingle 缺 dataCaptureId（`int_param`）
+        assert_eq!(
+            single(&mut sim, json!({"interval": 1, "attributes": ["edgeId"]})),
+            "请求失败：dataCaptureId不是数字类型",
+            "缺 dataCaptureId ⇒ D3 的 `请求失败：` 前缀"
+        );
+
+        // ② getSingle 缺 interval（`int_param`，由统计属性惰性触发）
+        assert_eq!(
+            single(&mut sim, json!({"dataCaptureId": 7, "attributes": ["vehicleNumber"]})),
+            "请求失败：interval不是数字类型",
+            "缺 interval ⇒ D3 的 `请求失败：` 前缀"
+        );
+
+        // ③ `dataCaptureIdList` **不在此组**：它是 `Object` 形参，原版派发器外层零校验，
+        //    `instanceof List` 在 Impl 内抛 `IllegalArgumentException` ⇒ 族前缀。
+        //    该断言在 [`c1_domain_errors_keep_the_family_prefix`] 里。
+
+        // ③ 类型不可转（不是「缺键」）同样属参数解析失败：`dataCaptureId = "abc"`
+        assert_eq!(
+            single(&mut sim, json!({"dataCaptureId": "abc", "interval": 1, "attributes": ["edgeId"]})),
+            "请求失败：dataCaptureId不是数字类型",
+            "不可转的键值与原版 parseInt 抛异常同源 ⇒ 同一前缀"
+        );
+    }
+
+    /// C1 / AC2（**不回归**）：域内错误**仍带**族前缀，逐字不变。
+    ///
+    /// 四个探针各代表一族域内错误：点不存在（段 1）· `attributes` 形态（段 2）·
+    /// `dataCaptureIdList` 形态（`getMultiple` 段）· 未知属性（遍历）。
+    /// 后两者虽分别由 `string_list` / `int_list` 产出，但它们对应的原版形参都是 **`Object`**，
+    /// 形态校验发生在 `FutureTask` 内的 `instanceof` / `allMatch`，抛的是被内层
+    /// `catch (IllegalArgumentException)` 统一加族前缀的那一类 —— **不属于** D3 的
+    /// 「`Integer` 形参外层 `parseInt` 失败」⇒ 族前缀不动（`spec.md` §6.3 表首行逐字如此）。
+    #[test]
+    fn c1_domain_errors_keep_the_family_prefix() {
+        let pf = prefix::DC_INFO;
+        let mut sim = sim_sampled_points();
+
+        assert_eq!(
+            single(&mut sim, json!({"dataCaptureId": 7, "interval": 1, "attributes": "edgeId"})),
+            format!("{pf}attributes不是列表类型"),
+            "段2 形态校验 ⇒ 族前缀（D3 只管键解析）"
+        );
+        assert_eq!(
+            single(&mut sim, json!({"dataCaptureId": 999, "interval": 1, "attributes": ["edgeId"]})),
+            format!("{pf}数据采集点999不存在"),
+            "段1 点不存在 ⇒ 族前缀"
+        );
+        assert_eq!(
+            single(&mut sim, json!({"dataCaptureId": 7, "interval": 1, "attributes": ["nope"]})),
+            format!("{pf}未知数据采集点参数请求: nope"),
+            "未知属性 ⇒ 族前缀"
+        );
+        // getMultiple 的两类域内错误：`dataCaptureIdList` 形态、`fail` 非空 —— 都不动
+        assert_eq!(
+            multiple(&mut sim, json!({})),
+            format!("{pf}dataCaptureIdList不是列表类型"),
+            "缺/非列表 dataCaptureIdList ⇒ 族前缀（原版 Object 形参，Impl 内 instanceof）"
+        );
+        assert_eq!(
+            multiple(&mut sim, json!({"dataCaptureIdList": "7"})),
+            format!("{pf}dataCaptureIdList不是列表类型"),
+            "非列表 dataCaptureIdList ⇒ 族前缀（同上）"
+        );
+        assert_eq!(
+            multiple(&mut sim, json!({"dataCaptureIdList": [7]})),
+            format!("{pf}数据采集点[7]不存在"),
+            "getMultiple 的「不存在」错误 ⇒ 族前缀"
+        );
+    }
+
     /// 验收 3（AC3 / SC3）：无样本 ⇒ `vehicleAverageSpeed` 是 **`-1.0`（含 `.0`）**、`vehicleNumber` 是 `0`。
     #[test]
     fn ac3_average_speed_sentinel_is_minus_one_float() {
@@ -830,7 +990,13 @@ mod tests {
         );
     }
 
-    /// 验收 3（MC3）：`dataCaptureIdList="7"` ⇒ `dataCaptureIdList不是列表类型`。
+    /// 验收 3（MC3）：`dataCaptureIdList="7"` ⇒ `获取数据采集点信息失败：dataCaptureIdList不是列表类型`。
+    ///
+    /// **前缀**（T-419 / C1 复核纠正）：`dataCaptureIdList` 在原版是 **`Object`** 形参，
+    /// 派发器外层零校验，`instanceof List` 在 `DataCaptureRetrieval:122` 内抛
+    /// `IllegalArgumentException` ⇒ 被内层 `catch` 统一加**族前缀**。
+    /// 只有 `Integer` 形参（`dataCaptureId` / `interval`）才在派发器外层 `parseInt`、走 `请求失败：`。
+    /// 与 `spec.md` §6.3 表首行、`tools/proto_smoke.py:1638` 的既有断言一致。
     #[test]
     fn mc3_multiple_rejects_non_list() {
         let mut sim = sim_sampled_points();
@@ -841,6 +1007,9 @@ mod tests {
     }
 
     /// 验收 4（MC4）：`dataCaptureIdList=["a"]` ⇒ `dataCaptureIdList中包含非数字类型`。
+    ///
+    /// **前缀**（T-419 / C1 复核纠正）：同属 `FutureTask` 内的 `IllegalArgumentException`
+    /// （`:126` 的 `allMatch(Number.class::isInstance)`）⇒ **族前缀**，不是 `请求失败：`。
     #[test]
     fn mc4_multiple_rejects_non_number_elements() {
         let mut sim = sim_sampled_points();

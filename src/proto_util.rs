@@ -28,7 +28,9 @@ use serde_json::Value;
 ///
 /// **元素是整数时该文本恰好也是合法 JSON**（`[1, 2]` 与 Python `json.dumps([1, 2])`
 /// 逐字相同），所以「不能是 JSON」这条判据只在**字符串**列表上成立
-/// （`proto_smoke.py:644` 的 `_is_java_list_text` 就是给字符串列表用的）。
+/// （`tools/proto_smoke.py:679` 的 `_check_java_list` 校验的是**整值**响应：
+/// `^\[.*\]$` 且不含引号，并且**只在非空时**要求 `json.loads` 失败 ——
+/// 该附加判据只有字符串元素能满足，整数元素的 `[1, 2]` 会被 `json.loads` 吃掉）。
 /// 对整数列表有判据力的是：**不带引号**、逗号后恰好一个空格、空表就是 `[]`
 /// （见本模块的 `java_list_matches_java_arraylist_to_string`）。
 pub fn java_list(ids: &[i32]) -> String {
