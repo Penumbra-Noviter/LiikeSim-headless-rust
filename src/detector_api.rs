@@ -63,21 +63,36 @@ mod prefix {
 
 /// 内层错误的**类别** —— 决定外层加哪个前缀（`spec.md` §3.2 第 3 行 / D3 裁决）。
 ///
-/// - [`InfoError::Param`] = **参数解析失败**（缺键 / 键值不可转）⇒ 外层加 `请求失败：`，
-///   **不带**族前缀；
-/// - [`InfoError::Domain`] = **域内错误**（点不存在 / `attributes` 形态 / `interval` 取值 /
-///   未知属性）⇒ 外层加族前缀 `获取数据采集点信息失败：`。
+/// - [`InfoError::Param`] = **外层派发器的前置解析失败** ⇒ 外层加 `请求失败：`，**不带**族前缀；
+/// - [`InfoError::Domain`] = **`FutureTask` 内部抛出的 `IllegalArgumentException`**（含键值形态校验）
+///   ⇒ 外层加族前缀 `获取数据采集点信息失败：`。
 ///
-/// 为什么必须分类：原版对前者是 `Integer.parseInt` / `(Number)` 强转**抛异常并关连接**，
-/// 对后者是域函数内显式 `instanceof` / `allMatch` 校验后返回错误串 ⇒ 错误来源不同，
-/// D3 只把**前者**改写成错误串（并因此指定了它自己的前缀）。
-/// `signal_api` 是同一分法的先例：`:372` 的 `请求失败：trafficLightId不是数字类型`
+/// **分界线由源码结构决定，不由「哪个 helper」决定**（`socket/ClientRequest.java:1429-1490`）：
+///
+/// | 键 | 原版形态 | 失败点 | 前缀 |
+/// |---|---|---|---|
+/// | `dataCaptureId` | `Integer.parseInt(p.get(..).toString()…)` | 派发器**外层**（`FutureTask` 之前） | `请求失败：` |
+/// | `interval` | 同上（三条命令外层各解析一次） | 派发器**外层** | `请求失败：` |
+/// | `dataCaptureIdList` | `Object x = p.get(..)`，**外层零校验**；`instanceof List` 在 Impl 内 | `FutureTask` **内部** | 族前缀 |
+/// | `attributes` | `Object x = p.get(..)`，**外层零校验**；`instanceof List` 在 Impl 内 | `FutureTask` **内部** | 族前缀 |
+///
+/// 佐证：`DataCaptureRetrieval` 的 4 处抛错**全是同一种** `IllegalArgumentException`（`数据采集点…不存在`
+/// / `attributes不是列表类型` / `attributes中包含非字符串类型` / `未知数据采集点参数请求` /
+/// `dataCaptureIdList不是列表类型` / `dataCaptureIdList中包含非数字类型`），
+/// 由派发器内层 `catch (IllegalArgumentException e)` 统一加族前缀 —— 其中就包含
+/// **列表形态两类**。故 `dataCaptureIdList不是列表类型` 必须走族前缀
+/// （`spec.md` §6.3 表首行逐字如此，`tools/proto_smoke.py:1638` 亦如此断言）。
+///
+/// 为什么 `Integer` 两键不同：派发器在 `FutureTask` **之前**就 `Integer.parseInt`，其
+/// `NullPointerException` / `NumberFormatException` 逃出族前缀的 `catch` ⇒ 原版关连接；
+/// D3 只把**这一类**改写成错误串（并因此指定了它自己的前缀）。
+/// `signal_api` 有同一分法的先例：`:372` 的 `请求失败：trafficLightId不是数字类型`
 /// 与 `:293` 的 `获取信号灯信息失败：attributes不是列表类型` 并存。
 #[derive(Debug)]
 enum InfoError {
-    /// 参数解析失败（`int_param` / `int_list`）⇒ `请求失败：<键名>…`。
+    /// 派发器外层前置解析失败（`dataCaptureId` / `interval`）⇒ `请求失败：<键名>…`。
     Param(String),
-    /// 域内错误 ⇒ `获取数据采集点信息失败：…`。
+    /// `FutureTask` 内部抛错（含 `dataCaptureIdList` / `attributes` 的列表形态）⇒ 族前缀。
     Domain(String),
 }
 
@@ -254,7 +269,11 @@ fn speed_sample_table() -> &'static BTreeMap<i32, ()> {
 fn get_multiple_data_captures_info(params: &Value, sim: &Simulator) -> String {
     let ids = match int_list(params, "dataCaptureIdList") {
         Ok(v) => v,
-        Err(inner) => return InfoError::Param(inner).render(),
+        // 族前缀，**不是** `请求失败：` —— `dataCaptureIdList` 在原版是 `Object` 形参，
+        // 派发器外层零校验，`instanceof List` / `allMatch(Number)` 两道都在 Impl 内，
+        // 抛出的是被内层 `catch (IllegalArgumentException)` 统一加族前缀的那一类。
+        // （`dataCaptureId` / `interval` 是 `Integer` 形参，才在派发器外层 `parseInt`。）
+        Err(inner) => return InfoError::Domain(inner).render(),
     };
     let table = speed_sample_table();
     let mut result = serde_json::Map::new();
@@ -677,18 +696,21 @@ mod tests {
     // `PROJECT_REFERENCE.md` §4 #22（用户裁决 D3）⇒「缺必填键不关连接」的统一落点是
     // **`请求失败：<键名>不是数字类型`**，**不带**族前缀 `获取数据采集点信息失败：`。
     //
-    // 与之相对，域内错误（点不存在 / `attributes` 形态 / `interval` 取值 / 未知属性）
-    // **保持**族前缀 —— 它们是原版在域函数内部显式 `instanceof` 校验后返回的错，
-    // 不是「参数不可解析」：`signal_api` 的既有形状同此（`:372` 的 `请求失败：trafficLightId…`
+    // 与之相对，域内错误（点不存在 / `attributes` 与 `dataCaptureIdList` 形态 /
+    // `interval` 取值 / 未知属性）**保持**族前缀 —— 这些在原版是 `FutureTask` 内部
+    // `IllegalArgumentException`，被内层 `catch` 统一加族前缀，不是「`Integer` 形参外层 parseInt 失败」：
+    // `signal_api` 的既有形状同此（`:372` 的 `请求失败：trafficLightId…`
     // vs `:293` 的 `获取信号灯信息失败：attributes不是列表类型`），是 D3 的落地先例。
 
-    /// C1 / AC1：**参数解析失败** ⇒ `请求失败：<键名>…`，且**不含**族前缀。
+    /// C1 / AC1：**`Integer` 形参外层解析失败** ⇒ `请求失败：<键名>…`，且**不含**族前缀。
     ///
-    /// 三个键都必须覆盖，因为它们走三条不同的解析路径：
-    /// `dataCaptureId` / `interval` 走 `int_param`、`dataCaptureIdList` 走 `int_list`。
+    /// 只有两个键属于这一类（`dataCaptureId` / `interval`）—— 原版派发器
+    /// `socket/ClientRequest.java:1430-1431` 在 `FutureTask` **之前**就 `Integer.parseInt`。
+    /// `dataCaptureIdList` / `attributes` 是 `Object` 形参，不在此列（见
+    /// [`c1_domain_errors_keep_the_family_prefix`]）。
     ///
     /// 可失败性：套族前缀的实现（修复前的形态）⇒ 三条全红；
-    /// 只改 `int_param` 而漏 `int_list` ⇒ 第三条红。
+    /// 只改 `dataCaptureId` 而漏 `interval` ⇒ 第二条红；只改「缺键」而漏「不可转」⇒ 第三条红。
     #[test]
     fn c1_param_parse_errors_use_request_failed_prefix() {
         let mut sim = sim_sampled_points(); // time = 1.0，点 7/8 已有样本
@@ -707,14 +729,11 @@ mod tests {
             "缺 interval ⇒ D3 的 `请求失败：` 前缀"
         );
 
-        // ③ getMultiple 缺 dataCaptureIdList（`int_list` ⇒ 消息体是「不是列表类型」）
-        assert_eq!(
-            multiple(&mut sim, json!({})),
-            "请求失败：dataCaptureIdList不是列表类型",
-            "缺 dataCaptureIdList ⇒ `请求失败：` 前缀 + 列表类型消息"
-        );
+        // ③ `dataCaptureIdList` **不在此组**：它是 `Object` 形参，原版派发器外层零校验，
+        //    `instanceof List` 在 Impl 内抛 `IllegalArgumentException` ⇒ 族前缀。
+        //    该断言在 [`c1_domain_errors_keep_the_family_prefix`] 里。
 
-        // ④ 类型不可转（不是「缺键」）同样属参数解析失败：`dataCaptureId = "abc"`
+        // ③ 类型不可转（不是「缺键」）同样属参数解析失败：`dataCaptureId = "abc"`
         assert_eq!(
             single(&mut sim, json!({"dataCaptureId": "abc", "interval": 1, "attributes": ["edgeId"]})),
             "请求失败：dataCaptureId不是数字类型",
@@ -724,9 +743,12 @@ mod tests {
 
     /// C1 / AC2（**不回归**）：域内错误**仍带**族前缀，逐字不变。
     ///
-    /// 三个探针各代表一族域内错误：点不存在（段 1）· `attributes` 形态（段 2）· 未知属性（遍历）。
-    /// `attributes不是列表类型` 虽由 `string_list` 产出，但它是原版域函数内的显式形态校验结果
-    /// （`allMatch` / `instanceof List`），**不属于** D3 的「必填键不可解析」⇒ 族前缀不动。
+    /// 四个探针各代表一族域内错误：点不存在（段 1）· `attributes` 形态（段 2）·
+    /// `dataCaptureIdList` 形态（`getMultiple` 段）· 未知属性（遍历）。
+    /// 后两者虽分别由 `string_list` / `int_list` 产出，但它们对应的原版形参都是 **`Object`**，
+    /// 形态校验发生在 `FutureTask` 内的 `instanceof` / `allMatch`，抛的是被内层
+    /// `catch (IllegalArgumentException)` 统一加族前缀的那一类 —— **不属于** D3 的
+    /// 「`Integer` 形参外层 `parseInt` 失败」⇒ 族前缀不动（`spec.md` §6.3 表首行逐字如此）。
     #[test]
     fn c1_domain_errors_keep_the_family_prefix() {
         let pf = prefix::DC_INFO;
@@ -747,7 +769,17 @@ mod tests {
             format!("{pf}未知数据采集点参数请求: nope"),
             "未知属性 ⇒ 族前缀"
         );
-        // getMultiple 的域内错误（`fail` 非空）同样不动
+        // getMultiple 的两类域内错误：`dataCaptureIdList` 形态、`fail` 非空 —— 都不动
+        assert_eq!(
+            multiple(&mut sim, json!({})),
+            format!("{pf}dataCaptureIdList不是列表类型"),
+            "缺/非列表 dataCaptureIdList ⇒ 族前缀（原版 Object 形参，Impl 内 instanceof）"
+        );
+        assert_eq!(
+            multiple(&mut sim, json!({"dataCaptureIdList": "7"})),
+            format!("{pf}dataCaptureIdList不是列表类型"),
+            "非列表 dataCaptureIdList ⇒ 族前缀（同上）"
+        );
         assert_eq!(
             multiple(&mut sim, json!({"dataCaptureIdList": [7]})),
             format!("{pf}数据采集点[7]不存在"),
@@ -958,34 +990,37 @@ mod tests {
         );
     }
 
-    /// 验收 3（MC3）：`dataCaptureIdList="7"` ⇒ `dataCaptureIdList不是列表类型`。
+    /// 验收 3（MC3）：`dataCaptureIdList="7"` ⇒ `获取数据采集点信息失败：dataCaptureIdList不是列表类型`。
     ///
-    /// **前缀**（T-419 / D3）：`dataCaptureIdList` 是必填键，其不可解析属参数解析失败
-    /// ⇒ `请求失败：` 前缀、不带族前缀（见 [`c1_param_parse_errors_use_request_failed_prefix`]）。
+    /// **前缀**（T-419 / C1 复核纠正）：`dataCaptureIdList` 在原版是 **`Object`** 形参，
+    /// 派发器外层零校验，`instanceof List` 在 `DataCaptureRetrieval:122` 内抛
+    /// `IllegalArgumentException` ⇒ 被内层 `catch` 统一加**族前缀**。
+    /// 只有 `Integer` 形参（`dataCaptureId` / `interval`）才在派发器外层 `parseInt`、走 `请求失败：`。
+    /// 与 `spec.md` §6.3 表首行、`tools/proto_smoke.py:1638` 的既有断言一致。
     #[test]
     fn mc3_multiple_rejects_non_list() {
         let mut sim = sim_sampled_points();
         assert_eq!(
             multiple(&mut sim, json!({"dataCaptureIdList": "7"})),
-            "请求失败：dataCaptureIdList不是列表类型"
+            format!("{}dataCaptureIdList不是列表类型", prefix::DC_INFO)
         );
     }
 
     /// 验收 4（MC4）：`dataCaptureIdList=["a"]` ⇒ `dataCaptureIdList中包含非数字类型`。
     ///
-    /// **前缀**（T-419 / D3）：元素类型不可转与原版 `((Number) x)` 强转抛异常同源
-    /// ⇒ 同属参数解析失败，`请求失败：` 前缀。
+    /// **前缀**（T-419 / C1 复核纠正）：同属 `FutureTask` 内的 `IllegalArgumentException`
+    /// （`:126` 的 `allMatch(Number.class::isInstance)`）⇒ **族前缀**，不是 `请求失败：`。
     #[test]
     fn mc4_multiple_rejects_non_number_elements() {
         let mut sim = sim_sampled_points();
         assert_eq!(
             multiple(&mut sim, json!({"dataCaptureIdList": ["a"]})),
-            "请求失败：dataCaptureIdList中包含非数字类型"
+            format!("{}dataCaptureIdList中包含非数字类型", prefix::DC_INFO)
         );
         // 尾部非数字同样被抓（全量预检，`:126` 的 allMatch 在遍历之前）
         assert_eq!(
             multiple(&mut sim, json!({"dataCaptureIdList": [7, "8"]})),
-            "请求失败：dataCaptureIdList中包含非数字类型"
+            format!("{}dataCaptureIdList中包含非数字类型", prefix::DC_INFO)
         );
     }
 
