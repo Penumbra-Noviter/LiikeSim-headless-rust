@@ -2788,18 +2788,25 @@ impl Simulator {
 
     // ------------------------------------------------------------ 主推进循环
 
-    /// 位移段采集点采样 —— **全仓唯一的采样调用形状**（road 相位内推支与跨节点支共用）。
+    /// 位移段采集点采样 —— 四个调用点共用的**唯一调用形状**（T-419 起为 4 支）。
+    ///
+    /// 四个调用点（全部在 road 相位，连接器相位不采样 —— `spec.md` §6.5「跨节点支」行，假设 A2）：
+    /// 1. 钩子① road 相位内推支：`(pos_before, pos_before + d)`；
+    /// 2. 钩子② 跨节点支：`(pos_before, road_len)`；
+    /// 3. 钩子③ 驶出支（`next_hop == None`）：`(pos_before, road_len)`，同钩子②口径
+    ///    —— 原版先 `throughLane` 后判无连接（`UpdateVehicleLocation.java:183-213`）；
+    /// 4. 钩子④ 落地支（一步走完连接器）：新边 `(0.0, overflow)`，
+    ///    `overflow = d − remaining − conn_len` —— 原版剩余里程继续走新路段（`:185`）。
     ///
     /// 两道守卫，顺序即成本：
     /// 1. `d <= 0.01` ⇒ 本步不产样本。`d` 是**本步用于算位移的速度** `next_speed × dt`，
-    ///    不是 `v.speed` 旧值（`spec.md` §6.5「速度值」行）。
+    ///    不是 `v.speed` 旧值（`spec.md` §6.5「速度值」行）。四支传同一个 `d`：
+    ///    它是「本步有没有位移」的判据，不是区间宽度。
     /// 2. 表空 ⇒ 立即返回：默认路网 0 个采集点，热路径成本 = 一个布尔判断
     ///    （G1 结构性护栏，`spec.md` §8.2「`is_empty()` 是 G1 护栏」）。
     ///
     /// **秒键取步后整秒** `self.time`：`step()` 的整秒自增发生在 `update_vehicles()` **之前**，
     /// 故此处读到的已是步后整秒，结构上天然满足 `spec.md` §6.5「秒键」行。
-    ///
-    /// 只在 **road 相位**调用；连接器相位不采样（`spec.md` §6.5「跨节点支」行，假设 A2）。
     fn sample_capture_points(
         &mut self,
         edge: i32,
@@ -3139,6 +3146,14 @@ impl Simulator {
             else {
                 // 驶出路网（终点边走到头且无下一连接）：入「本步驶离」表后移除。
                 // `remove_vehicle` 移除的车**不**走这支（共识 §4.6 / research §2.12）。
+                //
+                // 钩子③（驶出支，T-419 / C2 缺口 1）：这一步在**本路段上**已走完
+                // `(pos_before, road_len)`，必须采样 —— 原版次序是**先** `throughLane`
+                // （内部 `:404` 采样）**后**判 `getNextConnection() == null`
+                // （`UpdateVehicleLocation.java:183-213`）⇒ 末段落在采样并集内。
+                // 不走这支则路网末端附近的采集点被静默少计（评审探针 F1：`@999.5` 只记 1/20）。
+                // 速度与 `d` 与钩子②同口径（`spec.md` §6.5「速度值」行）。
+                self.sample_capture_points(v.edge, v.lane, v.pos, road_len, speed, d);
                 let now = self.current_time();
                 self.stat_leave_edge(id, v.edge, now);
                 self.arrived_tick.push(id.clone());
@@ -3205,11 +3220,19 @@ impl Simulator {
             }
             // 钩子②（跨节点支）：只采**本路段** `(pos_before, road_len)` 这一段；
             // 连接器上的里程不采样（`spec.md` §6.5「跨节点支」行，假设 A2）。
-            // 注意「驶出路网」的支（上面 `next_hop` 为 `None` 时 `continue`）不在此采样：
-            // 票面写死的钩子位置只有两支，不得自创第三支（该支`continue` 前已 `exited`）。
             self.sample_capture_points(v.edge, v.lane, v.pos, road_len, speed, d);
             // 一步走完连接器 ⇒ 本步就落到新边（进入时刻 = 当前时刻，与 `edge_enter_time` 同点）
             if landed {
+                // 钩子④（落地支，T-419 / C2 缺口 2）：落地后剩余里程落在**新边**上，
+                // 原版 `:104` 的 `while (dis > 0.01)` 在 `:195` 处不 break ⇒ 继续按新路段
+                // 走一遍 `throughLane`（`:185`）⇒ 新边 `(0, overflow)` 上的采集点被采样。
+                // 不采则每段落地的下游点静默少计（评审探针 F4：下游点 `num = 0`）。
+                // `overflow = d − remaining − conn_len = progress − conn_len`
+                // = 落地后的新边 `pos`；`dt = 0.1` 下需 > 200 m/s 才可达（`dt = 1.0` 可达）。
+                let overflow = progress - conn_len;
+                if overflow > 0.0 {
+                    self.sample_capture_points(to_edge, to_lane, 0.0, overflow, speed, d);
+                }
                 self.stat_enter_edge(id, to_edge, now);
             }
         }
@@ -9875,6 +9898,12 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
     ///
     /// 判据是「跑仿真 ⇒ 表里出现计数且均速为正」，**不是**「读访问器能返回某值」：
     /// 只把表挂上 `Simulator` 而不在位移段调 `sample` 的实现，这里恒为 0 ⇒ 必红。
+    ///
+    /// **速度值是精确断言**（T-419 / C4）：本构型单样本、单辆车 ⇒
+    /// `avg_at(2)` 必须**恰好** `Some(30.0)`（等于本步用于算位移的 `next_speed`，
+    /// `spec.md` §6.5「速度值」行）。改成 `> 0.0` 这类弱判据后，
+    /// 把 `sample_capture_points` 的第 5 实参换成常量 `12345.0` 的变异会 463 全绿
+    /// —— 那正是 M4 期末评审用来证明「速度值零判据」的变异。
     #[test]
     fn ac1_passing_vehicle_is_counted_at_the_capture_point() {
         let net = net_with_points(1000.0, 1, &[(7, 1, 1, 50.0)]);
@@ -9900,10 +9929,57 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
             "车第 2 步跨过采集点 ⇒ 该秒必须被计数（钩子未接线时恒 0 ⇒ 红），实得 {}",
             p.num_at(2)
         );
-        assert!(
-            p.avg_at(2).map(|a| a > 0.0).unwrap_or(false),
-            "被计数的那一秒均速必须为正（本步速度 30），实得 {:?}",
-            p.avg_at(2)
+        assert_eq!(
+            p.avg_at(2),
+            Some(30.0),
+            "被计数的那一秒均速必须**精确**等于本步用于算位移的速度 \
+             （本构型 = 30.0；把速度实参换成常量 12345.0 或上一步的 `v.speed` ⇒ 此处必红）"
+        );
+    }
+
+    /// C4（`spec.md` §6.5「速度值」行）：**同秒多车、速度各异**时，写入侧均速是
+    /// 按车**等权**的精确值 —— 不是「最后一次覆盖」、不是「按位置插值」、
+    /// 也不是「用上一步的 `v.speed`」。
+    ///
+    /// 构型（`dt = 1.0`，单车道 `net_with_points(…, 1, …)` ⇒ 无换道）：
+    /// - A：`pos = 0`、注入 `40 m/s` ⇒ `d = 40`，区间 `(0, 40)` 含点 `10.0`；
+    /// - B：`pos = 4`、注入 `10 m/s` ⇒ `d = 10`，区间 `(4, 14)` 含点 `10.0`。
+    ///
+    /// 期望值手算：`(40 + 10) / 2 = 25.0`（`CapturePoint::record` 的
+    /// `avg = (avg_prev·(n−1) + v)/n`，n 为自增后车数）。
+    ///
+    /// 可失败性（三条变异各自死法）：
+    /// - 速度实参换常量 `12345.0` ⇒ `avg = 12345.0` ≠ 25.0；
+    /// - 速度实参换 `v.speed`（上一步速度，`put_car` 默认 20.0）⇒ `avg = 20.0` ≠ 25.0；
+    /// - 「最后一次覆盖」⇒ `avg = 10.0` ≠ 25.0。
+    #[test]
+    fn c4_same_second_average_uses_this_step_speed_per_vehicle() {
+        let net = net_with_points(1000.0, 1, &[(7, 1, 1, 10.0)]);
+        let mut sim = Simulator::new(net, 1.0);
+        put_car(&mut sim, "A", 1, 1, 0.0);
+        put_car(&mut sim, "B", 1, 1, 4.0);
+
+        if let Some(a) = sim.vehicles.get_mut("A") {
+            a.inject_next_speed = Some(40.0);
+        }
+        if let Some(b) = sim.vehicles.get_mut("B") {
+            b.inject_next_speed = Some(10.0);
+        }
+        sim.step();
+
+        // 前置：两车的 `d` 真的按各自注入速度算出（否则本测试的算术前提不成立）
+        let pos_a = sim.vehicles.get("A").expect("A 在网").pos;
+        let pos_b = sim.vehicles.get("B").expect("B 在网").pos;
+        assert!((pos_a - 40.0).abs() < 1e-9, "前置：A 本步 d = 40 × 1.0 = 40，实得 {pos_a}");
+        assert!((pos_b - 14.0).abs() < 1e-9, "前置：B 本步 d = 4 + 10 × 1.0 = 14，实得 {pos_b}");
+
+        let p = sim.detector.point(7).expect("采集点在表内");
+        assert_eq!(p.num_at(1), 2, "两车本步都跨过点 ⇒ 同秒记 2 辆");
+        assert_eq!(
+            p.avg_at(1),
+            Some(25.0),
+            "同秒按车等权均速必须精确为 (40+10)/2 = 25.0（覆盖型实现得 10.0、\
+             用上一步速度得 20.0、常量速度得该常量）"
         );
     }
 
@@ -10072,6 +10148,108 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         let a1 = sim.detector.point(7).expect("点 A").num_at(0);
         assert_eq!(b1, 0, "连接器上不采样 ⇒ 下游点必须仍为 0（连接器采样则此处必红）");
         assert_eq!(a1, 1, "连接器相位不得重复计本路段点");
+    }
+
+    /// AC3（T-419 / C2 缺口 1）：**驶出路网那一步**必须采样到路段末端。
+    ///
+    /// 原版 `UpdateVehicleLocation:183-213` 的次序是 **先** `throughLane`（内部 `:404` 采样）
+    /// **后**判 `getNextConnection() == null` ⇒ 末段 `(pos_before, road_len)` 落在采样并集内。
+    /// 本实现的 `next_hop` 为 `None` 支修复前在 `continue` 前零采样 ⇒ 末端采集点静默少计
+    /// （评审探针 F1：单点 `num = 0`；放大构型 `@999.5` 只记 `1/20`）。
+    ///
+    /// 构型：路段长 `100`、点 `@99.5`、车 `pos = 0`、`dt = 1.0`、注入 `120 m/s`
+    /// ⇒ `d = 120 > remaining = 100` ⇒ 一步驶出路网，区间 `(0, 100)` 含 `99.5`。
+    ///
+    /// 可失败性：把新加的采样注释掉 ⇒ `num_at(1) == 0` ⇒ 红。
+    #[test]
+    fn ac3_exit_step_samples_up_to_road_end() {
+        let net = net_with_points(100.0, 1, &[(7, 1, 1, 99.5)]);
+        let mut sim = Simulator::new(net, 1.0);
+        put_car(&mut sim, "C1", 1, 1, 0.0);
+
+        step_with_speed(&mut sim, "C1", 120.0);
+
+        assert!(
+            sim.vehicles.get("C1").is_none(),
+            "前提：d = 120 > remaining = 100 且无下一连接 ⇒ 本步必须已驶出路网被移除"
+        );
+        let p = sim.detector.point(7).expect("采集点在表内");
+        assert_eq!(
+            p.num_at(1),
+            1,
+            "驶出那一步走完了 `(0, 100)`，末端点 99.5 在区间内 ⇒ 必须记 1 次\
+             （该支不采样时恒 0 ⇒ 红）"
+        );
+        assert_eq!(
+            p.avg_at(1),
+            Some(120.0),
+            "溢出/末段样本的速度值同样取本步的 `next_speed`（120.0），不是上一步的 20.0"
+        );
+    }
+
+    /// AC4（T-419 / C2 缺口 2）：**一步走完连接器并落到下游边**时，溢出段必须在新边上采样。
+    ///
+    /// 原版 `:104` 的 `while (dis > 0.01)` 在 `:195` 处**不 break** ⇒ 落地后剩余里程继续按
+    /// 新路段的 `throughLane` 走一遍（`:185`）⇒ 新边上 `(0, overflow)` 的采集点被采样。
+    /// 修复前本实现只在 `landed` 时写 `stat_enter_edge`，溢出段零采样
+    /// （评审探针 F4：下游点 `num = 0`）。
+    ///
+    /// 构型：路 1 长 `1000` + 连接器 `1→2` 长 `10` + 路 2；车 `pos = 995`、`dt = 1.0`、
+    /// 注入 `60 m/s` ⇒ `d = 60 > remaining = 5`，`progress = 55 ≥ conn_len = 10` ⇒ 落地，
+    /// 新边 `pos = 55 − 10 = 45` ⇒ 新边区间 `(0, 45)` 含点 B `@5.0`。
+    ///
+    /// 可失败性：删掉 `landed` 支里新加的采样 ⇒ `B.num_at(1) == 0` ⇒ 红。
+    #[test]
+    fn ac4_landing_step_samples_overflow_on_downstream_edge() {
+        let mut net = mandatory_net();
+        net.capture_points = vec![
+            crate::network::CapturePointSpec {
+                dc_no: 7,
+                dc_name: "A".to_string(),
+                location: 999.0,
+                node_id: 1,
+                road_no: 1,
+                lane_no: 1,
+            },
+            crate::network::CapturePointSpec {
+                dc_no: 8,
+                dc_name: "B".to_string(),
+                location: 5.0,
+                node_id: 1,
+                road_no: 2,
+                lane_no: 1,
+            },
+        ];
+        let mut sim = Simulator::new(net, 1.0);
+        put_car(&mut sim, "C1", 1, 1, 995.0);
+        if let Some(v) = sim.vehicles.get_mut("C1") {
+            v.route = vec![2];
+        }
+
+        step_with_speed(&mut sim, "C1", 60.0);
+
+        let (landed, edge, pos) = {
+            let v = sim.vehicles.get("C1").expect("车在网");
+            (v.conn.is_none(), v.edge, v.pos)
+        };
+        assert!(
+            landed,
+            "前提：progress = 60 − 5 = 55 ≥ conn_len = 10 ⇒ 本步走完整个连接器并落地"
+        );
+        assert_eq!(edge, 2, "前提：已落到下游路 2");
+        assert!((pos - 45.0).abs() < 1e-9, "前置：新边 pos = 55 − 10 = 45，实得 {pos}");
+
+        assert_eq!(
+            sim.detector.point(7).expect("点 A（路 1 @999）").num_at(1),
+            1,
+            "本路段末端点照旧被钩子②记一次"
+        );
+        assert_eq!(
+            sim.detector.point(8).expect("点 B（路 2 @5）").num_at(1),
+            1,
+            "溢出段 (0, 45) 含 5.0 ⇒ 下游边上的点必须记 1 次\
+             （`landed` 支不采样时恒 0 ⇒ 红）"
+        );
     }
 
     /// 验收 6（AC6）：`reset()` 后的表与「新构造同路网 `Simulator`」等价 ——
