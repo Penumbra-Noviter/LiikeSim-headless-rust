@@ -24,6 +24,14 @@ mod lane_api;
 #[allow(dead_code)]
 mod lane_state;
 mod network;
+// 障碍物状态表：bin target 只经 `sim.rs` 用到 `clear()` / `push_rock()`；读访问器
+// （`obstacles.len()` / `view()` / `Obstacle::id/obstacle_type/center/points`）的消费者是
+// `obstacle_api` 的读侧命令 `getAllObstaclesInfo`（**T-501b**，本票尚未落地），
+// 故 bin 侧先按 `detector` / `lane_state` 既有做法标注（lib 侧是 `pub mod`，无此问题）。
+// T-501b 收尾复核该 allow 是否还需要。
+#[allow(dead_code)]
+mod obstacle;
+mod obstacle_api;
 mod proto_util;
 mod road_api;
 mod server;

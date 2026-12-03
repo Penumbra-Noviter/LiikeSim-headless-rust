@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::detector::DetectorTable;
 use crate::geom::lane_center_offset;
+use crate::obstacle::ObstacleTable;
 use crate::network::{pos_within_road, Connector, LaneInfo, Network, Road, VehicleType};
 use crate::signal::{IntersectionTable, Light};
 
@@ -538,10 +539,27 @@ impl DemandSource {
     }
 }
 
-fn lcg(rng: &mut u64) -> f64 {
+/// 全仓**唯一**的确定性伪随机源：64 位 LCG（PCG 常量），返回 `[0,1)` 的 `f64`。
+///
+/// 形参是 `&mut u64` 而不是自带状态 —— 每个消费者各自持有种子字段
+/// （`DemandSource.rng` / `Simulator.rng` / `Simulator.obstacle_rng`），
+/// 于是「形状随机」不会与「需求泊松采样」互相扰动（`CONSENSUS.md` §3-b）。
+///
+/// `pub(crate)`：障碍物形状生成（`crate::obstacle::rock_polygon`）要用它。
+/// **不得**在障碍物模块里复制第二份实现（票面「不得使用」第 1 条）。
+pub(crate) fn lcg(rng: &mut u64) -> f64 {
     *rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
     (*rng >> 33) as f64 / (1u64 << 31) as f64
 }
+
+/// 障碍物形状随机种子的**初值**（与主随机源 `0x5DEE_CE66_D0F1_1234` **可辨识地不同**）。
+///
+/// 独立种子的理由：`self.rng` 已被泊松需求采样消费（多个 `self.rng ^ …` 派生子种子），
+/// 若掺进去，同一批 `addObstacle` 命令会因车辆投放顺序与时刻不同而跑出不同多边形 ⇒
+/// 黄金语料无法复现，且有扰动 G1 的结构性风险（`CONSENSUS.md` §3-b）。
+///
+/// `new_with_config` 与 `reset()` 都用本常量 ⇒ 「命令序列 → 形状」一一对应。
+const OBSTACLE_RNG_SEED: u64 = 0x0B57_AC1E_5DEE_0001;
 
 /// 由 carInput 构造需求源：λ = volume/(end-start+1)，分桶键 = startTime + 1 ..= endTime
 fn build_demand(inp: &crate::network::CarInput, seed: u64) -> DemandSource {
@@ -792,6 +810,25 @@ pub struct Simulator {
     ///
     /// `pub`：协议层（T-413 起的 `detector_api`）要读它取「按秒原语」。
     pub detector: DetectorTable,
+    /// 障碍物状态表（落石的**追加式列表** + 按 id 取值的视图）。
+    ///
+    /// 与 `detector` / `signals` 同一纪律：`new()` 建空表、`reset()` 清空 —— 源码依据
+    /// `SimulationScene.clear():249` → `EmergencyEventManager.clear()`，被 `end()` /
+    /// `reStart()` / `startWithGui` 三处调用 ⇒ `start` 与 `simulationRestart` 都清空
+    /// （`CONSENSUS.md` §1.2 否证 8）。
+    ///
+    /// **G1 结构性护栏**：默认路径（`traj_diag`）从不调用 `addObstacle` ⇒ 本表恒空、
+    /// 不碰任何车辆字段 ⇒ 轨迹逐字节不变。表本身也**不进任何排序键**：落石没有动力学，
+    /// 不参与跟驰/换道/合流。
+    ///
+    /// `pub`：协议层（T-501a 起的 `obstacle_api`）要读列表长度与按 id 取三属性。
+    pub obstacles: ObstacleTable,
+    /// 障碍物形状的**独立**随机种子（私有：种子不出现在协议面）。
+    ///
+    /// 协议层经 [`Self::place_rock`] 放入一块落石 —— 内核把种子借给
+    /// `ObstacleTable::push_rock`，协议层既拿不到也改不了它。
+    /// 抽样次数与顺序见 `crate::obstacle::rock_polygon`（先 1 次定顶点数、再每顶点 1 次定半径）。
+    obstacle_rng: u64,
     /// 当前整秒
     pub time: f64,
 
@@ -1553,6 +1590,10 @@ impl Simulator {
             signals: IntersectionTable::default(),
             // 同 `signals`：建表需要 `&net`，故先放空表，结构体构造完再填（见本函数末尾）
             detector: DetectorTable::default(),
+            // 障碍物表：**空表起步**，只由 `addObstacle` 命令写入（默认路径恒空 ⇒ G1 不变）
+            obstacles: ObstacleTable::default(),
+            // 形状种子：独立常量（与 `rng` 可辨识地不同），`reset()` 复位成同一常量
+            obstacle_rng: OBSTACLE_RNG_SEED,
             time: 0.0,
             time_step: 0.0,
             dt,
@@ -1757,6 +1798,23 @@ impl Simulator {
         // 对应原版每次 `start` → `Init.initDataCapture` 造全新实体 ⇒ 重启后 num=0
         // （`CONSENSUS.md` §2.2 推论 A；`spec.md` §6.5 的 `reset()` 行）。
         self.detector.rebuild(&self.net);
+        // 障碍物表清空 + 形状种子复位（两行缺一不可：只清表不复位种子会让同参数
+        // 重新加块得到**不同**多边形 —— `obstacle_api::obstacle_rng_resets_with_simulator`
+        // 正是这条的证伪测试；来源 `CONSENSUS.md` §3-i「reset() 里必须加的两件事」）。
+        self.obstacles.clear();
+        self.obstacle_rng = OBSTACLE_RNG_SEED;
+    }
+
+    /// 放入一块落石（**障碍物写入的唯一内核入口**）。
+    ///
+    /// 协议层（`crate::obstacle_api::add_obstacle`）经它落地：内核把私有种子
+    /// [`Simulator::obstacle_rng`] 借给 `ObstacleTable::push_rock` ⇒ 形状确定性可控，
+    /// 而种子本身不出现在协议面（票面契约 B）。
+    ///
+    /// `center` 是入口已 `as f32 as f64` 窄化的屏幕坐标；`size` 同理，只作形状生成输入、
+    /// 不入任何回传字段（`CONSENSUS.md` §3-h / §1.3）。
+    pub fn place_rock(&mut self, center: [f64; 2], size: f64) {
+        self.obstacles.push_rock(&mut self.obstacle_rng, center, size);
     }
 
     /// 当前仿真时刻（对外 getSimulationTime）。
