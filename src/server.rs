@@ -242,6 +242,7 @@ fn dispatch(req: &str, sim: &SharedSim) -> String {
                     .or_else(|| crate::road_api::dispatch(func, &params, &mut guard))
                     .or_else(|| crate::lane_api::dispatch(func, &params, &mut guard))
                     .or_else(|| crate::detector_api::dispatch(func, &params, &mut guard))
+                    .or_else(|| crate::obstacle_api::dispatch(func, &params, &mut guard))
             };
             handled.unwrap_or_else(|| format!("请求失败：未实现 {func}"))
         }
@@ -702,6 +703,55 @@ mod tests {
             src.matches(needle).count(),
             1,
             "本文件对检测器族入口的字面命中数必须恰好为 1（M2 T-204 同口径）"
+        );
+    }
+
+    // ============ T-501a：第 6 个钩子（障碍物族）============
+
+    /// T-501a 验收 1（AC1）后半：障碍物族命令经 `server::dispatch` **端到端可达**。
+    ///
+    /// 判别式两层（缺一不可，口径同 `server_routes_detector_command_to_detector_api`）：
+    /// 1. **不含** `未实现` —— 证明被第 6 个 `.or_else` 认领（接线生效）；
+    /// 2. **逐字等于 `添加障碍物成功`** —— 证明路由到的是**障碍物族**，而不是被别的族
+    ///    误认领后给出了形态碰巧相似的响应。
+    ///
+    /// 内容正确性（形状/表/前缀分类）归 `obstacle_api` 的单测；这条只锁**路由**。
+    #[test]
+    fn server_routes_obstacle_command_to_obstacle_api() {
+        let sim: SharedSim = Arc::new(Mutex::new(Simulator::new(Network::default(), 0.1)));
+
+        let resp = ask(
+            &sim,
+            "addObstacle",
+            r#"{"type":"落石","size":5,"x":100,"y":200}"#,
+        );
+        assert!(
+            !resp.contains("未实现"),
+            "障碍物族命令必须已被第 6 个钩子认领，实际得到 {resp:?}"
+        );
+        assert_eq!(resp, "添加障碍物成功", "必须路由到障碍物族并返回逐字成功串");
+        // 反向断言：读侧仍未被认领（本票不认领它，归 T-501b）—— 证明上面对比的是同一个兜底串
+        assert_eq!(
+            ask(&sim, "getAllObstaclesInfo", "{}"),
+            "请求失败：未实现 getAllObstaclesInfo",
+            "读侧本票不认领，仍落既有兜底"
+        );
+        // 且真未知命令的兜底串未被本票改动（同一匹配臂）
+        assert_eq!(ask(&sim, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
+    }
+
+    /// T-501a 验收 1（AC1）第 2 条：本文件对障碍物族入口的**字面命中数必须恰好为 1**。
+    ///
+    /// 同 `detector_family_entry_appears_exactly_once_in_this_file` 口径；
+    /// needle 同样用 `concat!` 拼，否则本测试会匹配到自己（自数 ⇒ 假红）。
+    #[test]
+    fn obstacle_family_entry_appears_exactly_once_in_this_file() {
+        let needle = concat!("obstacle_api", "::dispatch");
+        let src = include_str!("server.rs");
+        assert_eq!(
+            src.matches(needle).count(),
+            1,
+            "本文件对障碍物族入口的字面命中数必须恰好为 1（与检测器族同口径）"
         );
     }
 }

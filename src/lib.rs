@@ -6,6 +6,8 @@ pub mod geom;
 pub mod lane_api;
 pub mod lane_state;
 pub mod network;
+pub mod obstacle;
+pub mod obstacle_api;
 pub mod proto_util;
 pub mod road_api;
 pub mod server;
