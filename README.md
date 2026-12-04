@@ -71,7 +71,7 @@ cd tools; python r5_accept.py ..\runs\smoke.csv:smoke
 | `TECH_DEBT.md` | 未立项候选 + 复核关闭表 + 处置记录 | 提新候选前查重 |
 | `KNOWLEDGE_BASE.md` | 知识库登记（vault / `project:` 字段 / persona 路径） | 预检、蒸馏选库 |
 
-机械防漂移：`python scripts/doc_sync.py --check`（收尾必跑；无 git hook，靠出口门强制）
+机械防漂移：`python scripts/doc_sync.py --check`（收尾必跑；已挂 `.git/hooks/pre-commit`，钩子不入库，重建见 `AGENTS.md` §5）
 
 ## 目录
 
