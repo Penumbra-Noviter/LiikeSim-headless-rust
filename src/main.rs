@@ -24,12 +24,13 @@ mod lane_api;
 #[allow(dead_code)]
 mod lane_state;
 mod network;
-// 障碍物状态表：bin target 只经 `sim.rs` 用到 `clear()` / `push_rock()`；读访问器
-// （`obstacles.len()` / `view()` / `Obstacle::id/obstacle_type/center/points`）的消费者是
-// `obstacle_api` 的读侧命令 `getAllObstaclesInfo`（**T-501b**，本票尚未落地），
-// 故 bin 侧先按 `detector` / `lane_state` 既有做法标注（lib 侧是 `pub mod`，无此问题）。
-// T-501b 收尾复核该 allow 是否还需要。
-#[allow(dead_code)]
+// 障碍物状态表：bin target 经 `sim.rs` 用到 `clear()` / `push_rock()`，读访问器
+// `iter()` 由 `obstacle_api::get_all_obstacles_info` 消费 ⇒ 已有消费者。
+//
+// **T-501b 已回收 T-501a 留下的模块级 `#[allow(dead_code)]`**：读侧落地后 bin 树内
+// 只剩 `ObstacleTable::len` / `view` 两个方法无消费者（它们的判据由单测承载），
+// 故改成 `src/obstacle.rs` 里的**方法级** `#[cfg_attr(not(test), allow(dead_code))]`。
+// 回收前后 `^warning:` 都是 **18**（模块级 allow → 两个方法级 allow，净增 0）。
 mod obstacle;
 mod obstacle_api;
 mod proto_util;

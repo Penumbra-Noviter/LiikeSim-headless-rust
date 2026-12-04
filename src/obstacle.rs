@@ -183,6 +183,13 @@ impl ObstacleTable {
     }
 
     /// 列表长度（**不是**视图的键数：同 id 多块时两者不等，见类型文档）。
+    ///
+    /// **bin target 里没有消费者**（唯一的消费点是 AC4 的
+    /// `two_rocks_grow_list_but_share_one_map_key` —— 查表看不到列表长度，这条断言
+    /// 只能由单测承载，票面 R4 明确要求它存在）。故按方法粒度标注
+    /// `#[cfg_attr(not(test), allow(dead_code))]`：既保住 AC4 的判据，又不让 bin 侧
+    /// 多出一条 `^warning:`（模块级宽 allow 已于 T-501b 回收，见 `src/main.rs` 注释）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn len(&self) -> usize {
         self.list.len()
     }
@@ -190,8 +197,25 @@ impl ObstacleTable {
     /// 按 id 取一块落石；**同 id 取最后写入的那块**（等价原版 `HashMap.put` 的顶替语义）。
     ///
     /// 逆序命中即「后写覆盖」，与自己在读时 `put` 的结果逐字等价，且不毁掉列表里的旧块。
+    ///
+    /// **bin target 里没有消费者**：协议层的读侧走 [`Self::iter`]（逐块 `put` 天然覆盖，
+    /// 一个循环同时表达「列表多块」与「视图单键」），本函数是**契约可观测面**
+    /// （T-501a 契约 A 声明的「视图按 id 取三属性」），供 `view_returns_the_latest_rock_for_
+    /// the_same_id` 等定点测试断言顶替方向。故与方法 `len` 同口径标注。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn view(&self, id: &str) -> Option<&Obstacle> {
         self.list.iter().rev().find(|o| o.id == id)
+    }
+
+    /// 按**追加顺序**遍历全部落石（协议层读侧的唯一遍历入口）。
+    ///
+    /// 读侧（`getAllObstaclesInfo`）逐块 `put` 进结果表 —— 因为 id 恒 `Rock_0`，
+    /// 后写自然覆盖前写，**一个循环同时表达「列表多块」与「视图单键」**（源码
+    /// `ObstacleValueRetrieval.java:36-68` 就是 `for` 循环 + `result.put`）。
+    ///
+    /// 不暴露 `&Vec<Obstacle>`：容器类型是内部实现细节（票面契约 A「协议面收敛」）。
+    pub fn iter(&self) -> impl Iterator<Item = &Obstacle> {
+        self.list.iter()
     }
 }
 

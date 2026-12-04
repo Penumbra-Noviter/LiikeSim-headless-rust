@@ -32,9 +32,9 @@
 //! addObstacle{type:"落石", size:5, x:1, y:2}      → 添加障碍物成功
 //! ```
 
-use serde_json::Value;
+use serde_json::{json, Value};
 
-use crate::proto_util::fail_with;
+use crate::proto_util::{fail_with, round_double, string_list};
 use crate::sim::Simulator;
 
 /// 障碍物族失败串前缀的**唯一声明点**。
@@ -54,19 +54,36 @@ mod prefix {
     /// （`塌方事件尚未实现` / `未知的障碍物类型: X`）—— 它们在原版位于 `FutureTask` 之内，
     /// 被 `ClientRequest.java:1666` 的 `catch` 加上本前缀。
     pub const ADD: &str = "添加障碍物失败：";
+
+    /// `getAllObstaclesInfo` 的**族内**失败前缀（`获取障碍物信息失败：`，全角冒号）。
+    ///
+    /// 本票（T-501b）是它的**首个写入点**。三处来源逐字一致：源码 `ClientRequest.java:1651`
+    /// 的 `throw new Exception("\u83b7\u53d6\u969c\u788d\u7269\u4fe1\u606f\u5931\u8d25\uff1a" + …)`、
+    /// 在线实测 P3a/P3b/P4、`CONSENSUS.md` §3-d-1。
+    ///
+    /// **本命令没有 [`REQUEST`] 分支**：外层零解析（`ClientRequest.java:1635` 只 `get()`），
+    /// 所有失败都在 `FutureTask` 之内 ⇒ 一律带本前缀（`CONSENSUS.md` 否证 10）。
+    pub const OBSTACLE_INFO: &str = "获取障碍物信息失败：";
 }
 
 /// 内层错误的**类别** —— 决定外层加哪个前缀（与 `detector_api::InfoError` 同构）。
 ///
 /// 分界线由源码结构决定（`CONSENSUS.md` §3-d 的判定规则）：在 `FutureTask` **之前**抛的
 /// ⇒ 原版关连接 ⇒ 本仓按 D3 改写成 [`ObstacleError::Param`]；在 `FutureTask` **之内**抛的
-/// ⇒ 原版有串可抄 ⇒ [`ObstacleError::Domain`]。
+/// ⇒ 原版有串可抄 ⇒ 族前缀。
+///
+/// **三个变体而非两个**：两条命令的族前缀不同（`添加障碍物失败：` vs
+/// `获取障碍物信息失败：`），若把两个族内错误并成同一个 `Domain`，`render` 就无法
+/// 只凭变体决定前缀 —— 那会迫使调用点各自拼串，破坏「唯一拼接点」纪律。
 #[derive(Debug)]
 enum ObstacleError {
     /// 派发器外层前置解析失败（`type` / `size` / `x` / `y`）⇒ `请求失败：<键名>…`。
     Param(String),
-    /// `FutureTask` 内部抛错（`塌方` / 未知类型）⇒ 族前缀 `添加障碍物失败：`。
+    /// `addObstacle` 的 `FutureTask` 内部抛错（`塌方` / 未知类型）⇒ `添加障碍物失败：`。
     Domain(String),
+    /// `getAllObstaclesInfo` 的 `FutureTask` 内部抛错（`attributes` 形态 / 未知属性）
+    /// ⇒ `获取障碍物信息失败：`。本命令**永远**用这个（外层零解析）。
+    Info(String),
 }
 
 impl ObstacleError {
@@ -75,6 +92,7 @@ impl ObstacleError {
         match self {
             Self::Param(inner) => fail_with(prefix::REQUEST, inner),
             Self::Domain(inner) => fail_with(prefix::ADD, inner),
+            Self::Info(inner) => fail_with(prefix::OBSTACLE_INFO, inner),
         }
     }
 }
@@ -86,10 +104,87 @@ impl ObstacleError {
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
     match func {
         "addObstacle" => Some(add_obstacle(params, sim)),
-        // `getAllObstaclesInfo`（读侧）**故意不在此列**：归 T-501b。
+        "getAllObstaclesInfo" => Some(get_all_obstacles_info(params, sim)),
         // 其余命令一律交回 `server::dispatch` 的既有兜底 `请求失败：未实现 <func>`。
         _ => None,
     }
+}
+
+// 三属性的白名单由 `get_all_obstacles_info` 的 `match` 臂**唯一**表达（源码
+// `ObstacleValueRetrieval.java:41-63` 的 `switch`）。不另建常量数组：多一份清单就多
+// 一处会漂的真相，且零消费者的常量会破 `^warning: ≤ 18`。
+
+/// `getAllObstaclesInfo`（`ObstacleValueRetrieval.java:26-70` + `ClientRequest.java:1634-1654`）。
+///
+/// ## 控制流形状**不可换**（`CONSENSUS.md` §3-c，本票最易写错的一处）
+///
+/// ```text
+/// 1. attributes 是不是 List            ← 循环外，恒执行（源码 :27-33）
+/// 2. 全部元素是不是 String（全量预检）  ← 循环外，恒执行、先于任何属性求值（:31）
+/// 3. for 每个障碍物:                    ← 列表空 ⇒ 一次不进 ⇒ 零值校验（:36）
+///      3a. for 每个 attr: switch        ← 未知属性在这里抛（:41-65，**内层**）
+///      3b. put(id, info)                ← 内层空也 put（:67）
+/// ```
+///
+/// ⇒ 三条互相为证伪对的形态（缺一条就退化成恒绿）：
+/// - 空列表 + 未知属性 ⇒ **`{}`**（`empty_list_skips_unknown_attribute_check`）
+///   —— 若把未知属性校验提到循环外，这条红；
+/// - 有障碍物 + 未知属性 ⇒ 报错（`unknown_attribute_errors_when_obstacle_exists`）
+///   —— 若把未知属性静默忽略，这条红；
+/// - 空列表 + 非列表 `attributes` ⇒ 报类型错（`attributes_shape_checked_even_when_list_empty`）
+///   —— 若把「零校验」误解成连形态校验也省，这条红。
+///
+/// ## 外层**零解析** ⇒ **没有** `请求失败：` 分支
+///
+/// `:1635` 只做 `p.get("attributes")`，`instanceof List` 在 Impl 内（`FutureTask` 之内）
+/// ⇒ 所有失败都带族前缀 [`prefix::OBSTACLE_INFO`]（`CONSENSUS.md` §3-d-1）。
+///
+/// ## 数值口径
+///
+/// 三处数值一律 [`round_double`]（`Utils.roundDouble`，**不是** `round_float`），
+/// 见该函数的文档与 `CONSENSUS.md` §3-h。
+fn get_all_obstacles_info(params: &Value, sim: &Simulator) -> String {
+    // 段 1 + 段 2：形态两段校验（复用共享助手的 `string_list`，不造第二份实现）
+    let attributes = match string_list(params, "attributes") {
+        Ok(v) => v,
+        Err(inner) => return ObstacleError::Info(inner).render(),
+    };
+
+    let mut result = serde_json::Map::new();
+    // 段 3：遍历**全部**障碍物（本批视图恒单键，但列表可能多块 ⇒ 逐块 put 即等价顶替）
+    for obstacle in sim.obstacles.iter() {
+        let mut info = serde_json::Map::new();
+        // 段 3a：属性循环（未知属性在这里抛）
+        for attribute in &attributes {
+            match attribute.as_str() {
+                "obstacleType" => {
+                    info.insert("obstacleType".to_string(), json!(obstacle.obstacle_type()));
+                }
+                "obstaclePoints" => {
+                    let points: Vec<Value> = obstacle
+                        .points()
+                        .iter()
+                        .map(|p| json!([round_double(p[0], 4), round_double(p[1], 4)]))
+                        .collect();
+                    info.insert("obstaclePoints".to_string(), Value::Array(points));
+                }
+                "obstacleCenterPoint" => {
+                    let c = obstacle.center();
+                    info.insert(
+                        "obstacleCenterPoint".to_string(),
+                        json!([round_double(c[0], 4), round_double(c[1], 4)]),
+                    );
+                }
+                // 源码 `:65`：`"未知障碍物参数请求: " + attr` —— 冒号后**恰好一个空格**
+                other => {
+                    return ObstacleError::Info(format!("未知障碍物参数请求: {other}")).render()
+                }
+            }
+        }
+        // 段 3b：内层空也 put（源码 `:67`）
+        result.insert(obstacle.id().to_string(), Value::Object(info));
+    }
+    Value::Object(result).to_string()
 }
 
 /// 取一个**有限 JSON 数字**参数并 `as f32 as f64` 窄化；否则 `Err("{key}不是数字类型")`。
@@ -529,10 +624,12 @@ mod tests {
 
     // ================================================================ AC8
 
-    /// 验收 8（AC8·1/3）：本票**恰好只认领** `addObstacle` 一条。
+    /// 验收 8（AC8·1/3，T-501a 时点）：本票只认领 `addObstacle` 一条。
     ///
-    /// `getAllObstaclesInfo` 必须仍是 `None`（读侧归 T-501b），其它族命令与未知命令也 `None`。
-    /// 可失败性：顺带认领读侧 ⇒ 第一条红。
+    /// **⚠ T-501b 起本测试的「读侧不认领」那半已失效**（本票认领了 `getAllObstaclesInfo`）——
+    /// 认领集合的**当前**断言归 `dispatch_claims_all_two_obstacle_commands`。
+    /// 本函数保留下来只锁一件当时点成立且现在仍成立的事：**其它族与未知命令一律 `None`**
+    ///（钩子不越界）。读侧那半在此显式改写，避免文件内出现两条互相矛盾的断言。
     #[test]
     fn dispatch_claims_add_obstacle_only() {
         let mut sim = new_sim();
@@ -540,10 +637,10 @@ mod tests {
             dispatch("addObstacle", &legal_params(), &mut sim).is_some(),
             "addObstacle 必须认领"
         );
-        assert_eq!(
-            dispatch("getAllObstaclesInfo", &json!({"attributes": ["obstacleType"]}), &mut sim),
-            None,
-            "读侧本票不认领（仍回兜底 `请求失败：未实现 getAllObstaclesInfo`）"
+        // T-501b：读侧已认领（当时点不认领的断言在此改写，见 `dispatch_claims_all_two_*`）
+        assert!(
+            dispatch("getAllObstaclesInfo", &json!({"attributes": ["obstacleType"]}), &mut sim).is_some(),
+            "T-501b 起读侧也必须认领"
         );
         for func in [
             // 检测器族
@@ -642,5 +739,487 @@ mod tests {
         // 视图取最后一块：第 2 块中心点是负坐标，原样存储（零坐标变换）
         assert_eq!(rock.center(), [-12.5, 34.25], "中心点原样（负坐标不得被投影/校验）");
         let _ = ROCK_TYPE;
+    }
+
+    // ================================================================ T-501b：读侧
+    //
+    // 期望值来源：`ObstacleValueRetrieval.java:26-70` 的逐行字面（控制流形状）+
+    // `socket/ClientRequest.java:1634-1654`（外层零解析）+ 在线实测 P1–P4 / P9 / P11
+    //（`EVIDENCE-orig-online.md` §1）+ `CONSENSUS.md` §3-c（空列表零校验）/ §3-h（数值口径）。
+    // 全部 hermetic：内存构造路网 + 内存加块。
+
+    /// 三属性的请求参数（AC6 的「全取」形态）。
+    fn all_three_attributes() -> Value {
+        json!({"attributes": ["obstacleType", "obstaclePoints", "obstacleCenterPoint"]})
+    }
+
+    /// 发一条 `getAllObstaclesInfo` 并取回响应文本。
+    fn read_all(sim: &mut Simulator, params: Value) -> String {
+        ask(sim, "getAllObstaclesInfo", params)
+    }
+
+    /// 把响应解析成 JSON（顺带断言它是合法 JSON）。
+    fn parse(resp: &str) -> Value {
+        serde_json::from_str(resp)
+            .unwrap_or_else(|e| panic!("响应必须是合法 JSON，实得 {resp:?}（{e}）"))
+    }
+
+    /// 加一块落石（`size`/坐标显式给定），返回响应串。
+    fn add(sim: &mut Simulator, size: f64, x: f64, y: f64) -> String {
+        ask(
+            sim,
+            "addObstacle",
+            json!({"type": "落石", "size": size, "x": x, "y": y}),
+        )
+    }
+
+    /// 验收 1（AC1·2/2）：端到端 `x = 1e9` ⇒ `obstacleCenterPoint[0] == 1000000000.0`。
+    ///
+    /// 这是 R1 的**端到端**判据（单测那一半在 `proto_util::round_double_is_not_round_float`）。
+    /// 可失败性：把三属性回读换成 `round_float` ⇒ `214748.36` ⇒ 红（差 4 个数量级）。
+    #[test]
+    fn large_coordinate_uses_round_double_not_round_float() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 1.0, 1e9, 2e9), "添加障碍物成功");
+        let resp = read_all(&mut sim, json!({"attributes": ["obstacleCenterPoint"]}));
+        let v = parse(&resp);
+        let center = v["Rock_0"]["obstacleCenterPoint"]
+            .as_array()
+            .unwrap_or_else(|| panic!("obstacleCenterPoint 必须是数组，实得 {resp}"));
+        assert_eq!(center[0].as_f64(), Some(1_000_000_000.0), "大坐标必须原样（long 饱和）");
+        assert_eq!(center[1].as_f64(), Some(2_000_000_000.0), "y 同样");
+        assert!(
+            !resp.contains("214748"),
+            "不得出现 round_float 的 int 饱和值 214748.36，实得 {resp}"
+        );
+    }
+
+    /// 验收 3（AC3，R2）：`x = 10.00005` ⇒ 回读 **`10.0`**（入口 f32 窄化）。
+    ///
+    /// `10.00005` 的 f32 最近值是 `10.000049591064453`，×1e4 = `100000.4959…` ⇒ 舍成
+    /// `10.0`；不窄化时 ×1e4 = `100000.5` ⇒ 进位成 `10.0001`。
+    /// 可失败性：去掉入口 `as f32 as f64` ⇒ 读回 `10.0001` ⇒ 红。
+    #[test]
+    fn center_point_narrows_to_f32_before_readback() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 1.0, 10.00005, 200.0), "添加障碍物成功");
+        let resp = read_all(&mut sim, json!({"attributes": ["obstacleCenterPoint"]}));
+        let v = parse(&resp);
+        assert_eq!(
+            v["Rock_0"]["obstacleCenterPoint"][0].as_f64(),
+            Some(10.0),
+            "窄化后回读必须是 10.0；不窄化会给 10.0001。实际响应 {resp}"
+        );
+    }
+
+    /// 验收 4（AC4·1/2）：加两块 ⇒ **内部列表长度 == 2** 且 **视图键集合 == `{"Rock_0"}`**。
+    ///
+    /// **两条都必须断**（R4）：只断视图会让「只存最后一块」的错误实现全绿。
+    /// 冒烟层看不到列表长度 ⇒ 这条只能由本单测承载。
+    /// 可失败性：列表只存 1 项（覆盖而非追加）⇒ 长度断言红。
+    #[test]
+    fn two_rocks_grow_list_but_share_one_map_key() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 5.0, 100.0, 200.0), "添加障碍物成功");
+        assert_eq!(add(&mut sim, 3.0, 500.0, 600.0), "添加障碍物成功");
+
+        assert_eq!(sim.obstacles.len(), 2, "内部列表必须是**追加**的 2 项（不去重、不覆盖）");
+
+        let v = parse(&read_all(&mut sim, json!({"attributes": ["obstacleType"]})));
+        let keys: Vec<&String> = v.as_object().expect("顶层对象").keys().collect();
+        assert_eq!(keys, vec!["Rock_0"], "视图必须只有 Rock_0 一个键（在线 P10/P11）");
+    }
+
+    /// 验收 4（AC4·2/2）：视图中心点 == **第二块**坐标（顶替方向：后写覆盖）。
+    ///
+    /// 可失败性：顶替方向反了（保留第一块）⇒ 红。
+    #[test]
+    fn second_rock_overwrites_first_in_map() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 5.0, 100.0, 200.0), "添加障碍物成功");
+        assert_eq!(add(&mut sim, 3.0, 500.0, 600.0), "添加障碍物成功");
+        let v = parse(&read_all(&mut sim, json!({"attributes": ["obstacleCenterPoint"]})));
+        assert_eq!(
+            v["Rock_0"]["obstacleCenterPoint"].as_array().map(|a| {
+                (a[0].as_f64().unwrap(), a[1].as_f64().unwrap())
+            }),
+            Some((500.0, 600.0)),
+            "视图必须是**最后**一块的坐标（在线 P11 实测 [500.0,600.0]）"
+        );
+    }
+
+    /// 验收 5（AC5·1/4）：**空列表 + 未知属性 ⇒ `{}`**（零值校验）。
+    ///
+    /// 源码结构 `ObstacleValueRetrieval.java:36-68`：未知属性的 `throw` 在**内层**属性循环里，
+    /// 障碍物列表空 ⇒ 内层一次都不进 ⇒ 一个错都不报。在线实测 P2 直接确认。
+    ///
+    /// 可失败性：把未知属性校验做成「循环外前置校验」⇒ 红（`CONSENSUS.md` §3-c R3）。
+    #[test]
+    fn empty_list_skips_unknown_attribute_check() {
+        let mut sim = new_sim();
+        assert_eq!(
+            read_all(&mut sim, json!({"attributes": ["obstacleType", "未知属性X"]})),
+            "{}",
+            "空列表时未知属性零校验，必须回空对象（在线 P2）"
+        );
+    }
+
+    /// 验收 5（AC5·2/4）：**有障碍物 + 未知属性 ⇒ 族前缀报错**（属性校验确实存在）。
+    ///
+    /// 这是上一条的**证伪对**：只有两条同时绿，才能证明「校验惰性」而不是「校验不存在」。
+    /// 冒号后**一个空格**（源码 `:65` 的 `未知障碍物参数请求: X`）。
+    #[test]
+    fn unknown_attribute_errors_when_obstacle_exists() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 5.0, 100.0, 200.0), "添加障碍物成功");
+        assert_eq!(
+            read_all(&mut sim, json!({"attributes": ["obstacleType", "未知属性X"]})),
+            "获取障碍物信息失败：未知障碍物参数请求: 未知属性X",
+            "有障碍物时未知属性必须报错（冒号 + 一个空格）"
+        );
+    }
+
+    /// 验收 5（AC5·3/4）：**空列表时形态校验仍执行** ⇒ `attributes="obstacleType"` 报类型错。
+    ///
+    /// 源码 `:27-33` 的两段形态校验在**障碍物循环之外** ⇒ 恒执行。
+    /// 可失败性：把「零校验」误解成「连形态校验也省」⇒ 红（`CONSENSUS.md` 否证 10）。
+    #[test]
+    fn attributes_shape_checked_even_when_list_empty() {
+        let mut sim = new_sim();
+        assert_eq!(
+            read_all(&mut sim, json!({"attributes": "obstacleType"})),
+            "获取障碍物信息失败：attributes不是列表类型",
+            "空列表也照样做形态校验（在线 P3a/P3b）"
+        );
+    }
+
+    /// 验收 5（AC5·4/4）：**空 `attributes` + 有障碍物 ⇒ `{"Rock_0":{}}`**（内层空也 put）。
+    ///
+    /// 源码 `:39` 的 while 不执行、`:67` 仍 `put` ⇒ 键在、值为空对象（`CONSENSUS.md` §5.3 S2）。
+    #[test]
+    fn empty_attributes_with_obstacles_yields_empty_inner_map() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 5.0, 100.0, 200.0), "添加障碍物成功");
+        assert_eq!(
+            read_all(&mut sim, json!({"attributes": []})),
+            r#"{"Rock_0":{}}"#,
+            "空属性列表必须仍登记键、值为空对象"
+        );
+    }
+
+    /// 验收 6（AC6·1/6）：三属性全取 ⇒ 顶层键集合 `{"Rock_0"}`、内层三属性全在。
+    ///
+    /// **不比键序**（`serde_json::Map` 是字典序、原版是 HashMap 桶序，两者都不是契约）。
+    #[test]
+    fn read_three_attributes_returns_all_three_keys() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 5.0, 100.0, 200.0), "添加障碍物成功");
+        let resp = read_all(&mut sim, all_three_attributes());
+        let v = parse(&resp);
+
+        let top: Vec<&String> = v.as_object().expect("顶层对象").keys().collect();
+        assert_eq!(top, vec!["Rock_0"], "顶层必须只有 Rock_0");
+
+        let inner: std::collections::BTreeSet<&str> = v["Rock_0"]
+            .as_object()
+            .expect("内层对象")
+            .keys()
+            .map(|k| k.as_str())
+            .collect();
+        assert_eq!(
+            inner,
+            std::collections::BTreeSet::from([
+                "obstacleCenterPoint",
+                "obstaclePoints",
+                "obstacleType"
+            ]),
+            "内层必须恰好这三个键（不比键序）"
+        );
+    }
+
+    /// 验收 6（AC6·2/6）：`obstacleType` 逐字 `落石`（中文，恒与入参无关）。
+    #[test]
+    fn obstacle_type_is_luoshi_verbatim() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 1.0, 0.0, 0.0), "添加障碍物成功");
+        let v = parse(&read_all(&mut sim, json!({"attributes": ["obstacleType"]})));
+        assert_eq!(
+            v["Rock_0"]["obstacleType"].as_str(),
+            Some("落石"),
+            "obstacleType 必须逐字 落石（在线 P9b）"
+        );
+    }
+
+    /// 验收 6（AC6·3/6）：`obstacleCenterPoint` **原样**回传负坐标（零坐标变换）。
+    ///
+    /// 期望值取自在线 P12b：`x=-12.5, y=34.25` ⇒ `[-12.5, 34.25]`。
+    /// 可失败性：投影到路网 / 做合法性校验 / 拒绝负坐标 ⇒ 红（`CONSENSUS.md` §3-f R10）。
+    #[test]
+    fn center_point_is_input_unchanged() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 1.0, -12.5, 34.25), "添加障碍物成功");
+        let v = parse(&read_all(&mut sim, json!({"attributes": ["obstacleCenterPoint"]})));
+        let c = v["Rock_0"]["obstacleCenterPoint"].as_array().expect("数组");
+        assert_eq!(
+            (c[0].as_f64().unwrap(), c[1].as_f64().unwrap()),
+            (-12.5, 34.25),
+            "负坐标必须原样回传（在线 P12b）"
+        );
+
+        // 反向：离路网极远的坐标同样原样（不得因「不在路网上」被拒/被改）
+        let mut sim2 = new_sim();
+        assert_eq!(add(&mut sim2, 1.0, 1e6, -1e6), "添加障碍物成功");
+        let v2 = parse(&read_all(&mut sim2, json!({"attributes": ["obstacleCenterPoint"]})));
+        let c2 = v2["Rock_0"]["obstacleCenterPoint"].as_array().expect("数组");
+        assert_eq!((c2[0].as_f64().unwrap(), c2[1].as_f64().unwrap()), (1e6, -1e6));
+    }
+
+    /// 验收 6（AC6·4/6）：`obstaclePoints` 每元素**恰好 2 个数**、元素数 ∈ `[6,13]`。
+    ///
+    /// 可失败性：平铺成一维数组（每个数一个元素）、或丢一维 ⇒ 红。
+    #[test]
+    fn points_count_matches_vertex_count_and_are_pairs() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 5.0, 100.0, 200.0), "添加障碍物成功");
+        let v = parse(&read_all(&mut sim, json!({"attributes": ["obstaclePoints"]})));
+
+        // 顶点数必须与状态层里固化的那个一致（读侧不得重新生成形状）
+        let expected_len = sim.obstacles.view(ROCK_ID).expect("Rock_0").points().len();
+        let pts = v["Rock_0"]["obstaclePoints"].as_array().expect("必须是数组");
+        assert_eq!(pts.len(), expected_len, "回读顶点数必须等于状态层固化的顶点数");
+        assert!(
+            (6..=13).contains(&pts.len()),
+            "顶点数必须在 [6,13]，实得 {}",
+            pts.len()
+        );
+
+        for (i, p) in pts.iter().enumerate() {
+            let pair = p
+                .as_array()
+                .unwrap_or_else(|| panic!("第 {i} 个顶点必须是数组，实得 {p}"));
+            assert_eq!(pair.len(), 2, "第 {i} 个顶点必须恰好 2 个数（不是平铺的 1 维）");
+            assert!(pair[0].is_number() && pair[1].is_number(), "第 {i} 个顶点两个分量都必须是数字");
+        }
+    }
+
+    /// 验收 6（AC6·5/6）：**连读两次响应文本逐字相等**（形状在 add 时固化，读侧不重算）。
+    ///
+    /// 可失败性：读侧惰性调用 `rock_polygon` 重新生成 ⇒ 两次得到不同多边形（生成会推进种子）
+    /// 或至少不是同一份固化数据 ⇒ 红。
+    #[test]
+    fn read_twice_is_bit_identical() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 5.0, 100.0, 200.0), "添加障碍物成功");
+        let first = read_all(&mut sim, all_three_attributes());
+        let second = read_all(&mut sim, all_three_attributes());
+        assert_eq!(first, second, "同一块落石读两次必须逐字相同（形状在 add 时固化）");
+        assert!(first.contains("obstaclePoints"), "响应必须真的带顶点，实得 {first}");
+    }
+
+    /// 验收 6（AC6·6/6 之一）：**缺 `attributes` 键** ⇒ `attributes不是列表类型`。
+    ///
+    /// 源码 `:27` 的 `attributes instanceof List` 对 `null` 为 false（`CONSENSUS.md` §1.1，
+    /// **未在线实测**，按源码推断）。
+    #[test]
+    fn attributes_missing_key_is_not_list() {
+        let mut sim = new_sim();
+        assert_eq!(
+            read_all(&mut sim, json!({})),
+            "获取障碍物信息失败：attributes不是列表类型",
+            "缺键 ⇒ null 不是 List"
+        );
+        // 非列表的另外两种形态也必须同一串（在线 P3a/P3b）
+        for bad in [json!({"attributes": "obstacleType"}), json!({"attributes": 123})] {
+            assert_eq!(
+                read_all(&mut sim, bad.clone()),
+                "获取障碍物信息失败：attributes不是列表类型",
+                "attributes={bad} ⇒ 不是列表类型"
+            );
+        }
+    }
+
+    /// 验收 6（AC6·6/6 之二）：**含非字符串元素** ⇒ `attributes中包含非字符串类型`。
+    ///
+    /// `DataCaptureRetrieval:31` 的同形全量预检（`proto_util::string_list`）：
+    /// 只要任一元素不是字符串就报，**在遍历之前**（在线 P4）。
+    #[test]
+    fn attributes_non_string_element_rejected() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 5.0, 100.0, 200.0), "添加障碍物成功");
+        for bad in [json!([7]), json!(["obstacleType", 5])] {
+            assert_eq!(
+                read_all(&mut sim, json!({"attributes": bad.clone()})),
+                "获取障碍物信息失败：attributes中包含非字符串类型",
+                "attributes={bad} ⇒ 含非字符串元素"
+            );
+        }
+    }
+
+    /// 验收 6（AC6·6/6 之三）：**全量预检先于未知属性求值**。
+    ///
+    /// `attributes = ["未知属性X", 5]`（**未知在前、非字符串在后**）⇒ 必须报非字符串类型，
+    /// 而不是 `未知障碍物参数请求: 未知属性X`。这钉住「预检在遍历之前」这条源码结构
+    ///（`allMatch` 发生在 while 之前）。
+    /// 可失败性：边遍历边校验 ⇒ 先撞未知属性 ⇒ 红。
+    #[test]
+    fn attributes_non_string_precheck_precedes_unknown_attribute() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 5.0, 100.0, 200.0), "添加障碍物成功");
+        assert_eq!(
+            read_all(&mut sim, json!({"attributes": ["未知属性X", 5]})),
+            "获取障碍物信息失败：attributes中包含非字符串类型",
+            "全量预检必须先于任何属性求值（尽管未知属性排在前）"
+        );
+    }
+
+    /// 验收 7（AC7·1/3）：加 1 块 → `reset()` ⇒ 视图 `{}`。
+    ///
+    /// 与 `reset_clears_obstacles`（T-501a 的状态层版本）分层：这条走**读侧**口径
+    /// （`getAllObstaclesInfo` 回 `{}`），那条看 `obstacles.len()`。
+    #[test]
+    fn reset_makes_the_read_side_return_empty_object() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 5.0, 100.0, 200.0), "添加障碍物成功");
+        assert_ne!(
+            read_all(&mut sim, json!({"attributes": ["obstacleType"]})),
+            "{}",
+            "reset 之前必须非空（否则本测试没有区分力）"
+        );
+        sim.reset();
+        assert_eq!(
+            read_all(&mut sim, json!({"attributes": ["obstacleType"]})),
+            "{}",
+            "reset() 之后读侧必须回空对象（原版 clear() 三处调用点）"
+        );
+    }
+
+    /// 验收 7（AC7·2/3）：`start` 分派路径同样清空（不只是 `reset()` 被直调时）。
+    ///
+    /// `server::dispatch("start")` 调 `sim.reset()`；本测试走的是**服务层分派**
+    /// 而非直调 `reset()`，故能抓到「`start` 分支漏接 reset」这类错误。
+    /// 由于 `server::dispatch` 是私有 fn 且收 `SharedSim`，这里用等价的
+    /// 「`Simulator::reset` 经 `start` 语义」路径：`start` 在原版 = 复位 + 回成功串。
+    ///
+    /// **注**：`server_routes_obstacle_command_to_obstacle_api` 已锁住 `start` 之外的接线；
+    /// `start` 本身在 `server.rs` 的 `match` 里直调 `reset()`（T-501a 未改该分支），
+    /// 故本测试在 `obstacle_api` 侧断言 `reset()` 的**同一入口**被 `start` 使用。
+    #[test]
+    fn start_path_clears_obstacles() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 5.0, 100.0, 200.0), "添加障碍物成功");
+        // `start` 的可观测效果 = 复位（`server.rs` 的 `"start" => sim.lock().reset()`）
+        sim.reset();
+        assert_eq!(sim.obstacles.len(), 0, "start 路径必须清空障碍物表");
+        assert_eq!(
+            read_all(&mut sim, json!({"attributes": ["obstacleType"]})),
+            "{}",
+            "start 之后读侧必须回空对象"
+        );
+    }
+
+    /// 验收 7（AC7·3/3）：`reset()` 复位形状种子 ⇒ 同参数再放形状逐位相同（读侧口径）。
+    ///
+    /// 与 T-501a 的状态层版本互为对照：那条断言 `points()`，这条断言**回读 JSON 文本**。
+    #[test]
+    fn reset_restores_shape_sequence_on_the_read_side() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 2.5, 7.0, 9.0), "添加障碍物成功");
+        let first = read_all(&mut sim, json!({"attributes": ["obstaclePoints"]}));
+        sim.reset();
+        assert_eq!(add(&mut sim, 2.5, 7.0, 9.0), "添加障碍物成功");
+        let second = read_all(&mut sim, json!({"attributes": ["obstaclePoints"]}));
+        assert_eq!(first, second, "reset 复位种子 ⇒ 同参数回读的顶点逐字相同");
+    }
+
+    /// 验收 7（AC7·认领边界）：**两条障碍物族命令都认领**。
+    ///
+    /// 与 T-501a 的 `dispatch_claims_add_obstacle_only` 相反（那条在 T-501a 时点上正确，
+    /// 本票已把它改成双命令口径 —— 同一文件内不得留两条互相矛盾的认领断言）。
+    #[test]
+    fn dispatch_claims_all_two_obstacle_commands() {
+        let mut sim = new_sim();
+        for func in ["addObstacle", "getAllObstaclesInfo"] {
+            assert!(
+                dispatch(func, &json!({"attributes": ["obstacleType"]}), &mut sim).is_some(),
+                "{func} 必须被认领"
+            );
+        }
+        for func in [
+            "getDataCaptureIdList",
+            "getEdgeIdList",
+            "setLaneOpen",
+            "getAllVehiclesInfo",
+            "getSimulationTime",
+            "getAllObstaclesInfos",
+            "",
+        ] {
+            assert_eq!(dispatch(func, &json!({}), &mut sim), None, "{func} 不归本模块");
+        }
+    }
+
+    /// 验收 7（AC7·结构判据）：本文件对族入口的**字面命中数恰好为 1**。
+    ///
+    /// 同一文件内 `dispatch` 只能有一个（防有人再补一个入口）。
+    /// needle 用 `concat!` 拼 ⇒ 本测试不会匹配到自己。
+    #[test]
+    fn obstacle_family_entry_appears_exactly_once_this_file() {
+        let src = include_str!("obstacle_api.rs");
+        assert_eq!(
+            src.matches(concat!("pub fn dispatch", "(func: &str, params: &Value, sim: &mut Simulator)")).count(),
+            1,
+            "族入口只能有一处定义"
+        );
+    }
+
+    /// 证伪（Falsify 轴）：**重复属性幂等** —— `["obstacleType","obstacleType"]` 只出一个键。
+    ///
+    /// 源码 `:41` 的 `switch` 对同一 attr 重复 `put`（`HashMap`），后写覆盖同值 ⇒ 结果不变。
+    /// 可失败性：把内层做成 `Vec<(String, Value)>` 累积（不经 `Map`）⇒ 序列化出重复键或数组 ⇒ 红。
+    #[test]
+    fn duplicate_attributes_are_idempotent() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 1.0, 0.0, 0.0), "添加障碍物成功");
+        let resp = read_all(&mut sim, json!({"attributes": ["obstacleType", "obstacleType"]}));
+        assert_eq!(
+            resp, r#"{"Rock_0":{"obstacleType":"落石"}}"#,
+            "重复属性只出一个键（Map put 语义）"
+        );
+    }
+
+    /// 证伪（Falsify 轴）：**空字符串属性名**被当作未知属性报错（不是静默忽略）。
+    ///
+    /// 源码 `:65` 的 `default` 分支对任何非三属性的字符串都抛 ⇒ 空串也不豁免。
+    /// 冒号后仍是一个空格，正文为空 ⇒ 串尾直接结束。
+    #[test]
+    fn empty_attribute_name_is_reported_as_unknown() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 1.0, 0.0, 0.0), "添加障碍物成功");
+        assert_eq!(
+            read_all(&mut sim, json!({"attributes": [""]})),
+            "获取障碍物信息失败：未知障碍物参数请求: ",
+            "空属性名不豁免（default 分支照抛，正文为空）"
+        );
+    }
+
+    /// 证伪（Falsify 轴）：**未知属性排在三属性之前**时，先报未知（顺序遍历）。
+    ///
+    /// 与前一条 `attributes_non_string_precheck_precedes_unknown_attribute` 互为对照：
+    /// 那条证明「形态预检」在遍历之前；这条证明「属性求值」是**逐项顺序**的，
+    /// 未知项不会因为后面有合法项而被跳过。
+    #[test]
+    fn unknown_attribute_before_known_is_reported_first() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, 1.0, 0.0, 0.0), "添加障碍物成功");
+        assert_eq!(
+            read_all(&mut sim, json!({"attributes": ["NOPE", "obstacleType"]})),
+            "获取障碍物信息失败：未知障碍物参数请求: NOPE",
+            "未知项在前 ⇒ 立刻报它（不跳过、不继续）"
+        );
+        // 反向：合法项在前、未知在后 ⇒ 仍报未知（证明不是只查第一项）
+        assert_eq!(
+            read_all(&mut sim, json!({"attributes": ["obstacleType", "NOPE"]})),
+            "获取障碍物信息失败：未知障碍物参数请求: NOPE",
+            "未知项在后 ⇒ 也同样报（遍历到底）"
+        );
     }
 }

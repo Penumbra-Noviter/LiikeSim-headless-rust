@@ -5,8 +5,9 @@
 //! | helper | 首个消费者 | 落地票 |
 //! |---|---|---|
 //! | [`java_list`] | `detector_api::get_data_capture_id_list` | T-413 |
-//! | [`int_param`] / [`string_list`] / [`round_float`] / [`fail_with`] | `detector_api::get_single_data_capture_info` | T-414（本票） |
+//! | [`int_param`] / [`string_list`] / [`round_float`] / [`fail_with`] | `detector_api::get_single_data_capture_info` | T-414 |
 //! | `int_list` | `detector_api` 的 `getMultipleDataCapturesInfo` | T-415 |
+//! | `round_double` | `obstacle_api::get_all_obstacles_info` 的三属性回读 | T-501b |
 //!
 //! **为什么不一次落全**：任何 helper 若先于它的消费者落地，它就是 `dead_code`，
 //! 直接破 `^warning: ≤ 18`（当前基线 18 已顶格），而 `#[allow(dead_code)]` 在
@@ -173,6 +174,75 @@ pub fn round_float(value: f64, decimal_places: i32) -> f64 {
     }
     format!("{v}").parse::<f64>().unwrap_or(f64::from(v))
 }
+
+/// 复刻 `Utils.roundDouble(value, decimalPlaces)`（`…/Interface/Utils.java:15-21`）：
+///
+/// ```java
+/// double scale = Math.pow(10.0, decimalPlaces);
+/// return Double.valueOf(Math.round(value * scale) / scale);
+/// ```
+///
+/// ## ⚠ 它不是 [`round_float`]（本批第一号 Critical 风险）
+///
+/// 两者是**原版的两个不同函数**，不可互换：
+///
+/// | | 本函数 `round_double` | [`round_float`] |
+/// |---|---|---|
+/// | 原版 | `Utils.roundDouble`（`:15-21`） | `Utils.roundFloat`（`:7-13`） |
+/// | 算术精度 | 全程 `f64`（`double`） | 全程 `f32`（`float`） |
+/// | `Math.round` 返回 | `long`（饱和 `±2^63`） | `int`（饱和 `±2^31`） |
+/// | `1e9` 的结果 | **`1000000000.0`** | **`214748.36`**（差 4 个数量级） |
+///
+/// 实测分歧率（本仓 `cargo test` 内的 `round_double_is_not_round_float` 附带统计口径，
+/// 上半 `.scratch/m5-obstacles/_roundcheck.py` 的纯公式口径）：坐标 ∈ `[-1000,1000]`
+/// 时约 **13.8%~16.8%**（区间上界随是否计入 `round_float` 的 f32 文本收敛而略变）、
+/// `[-1e5,1e5]` 时 **87.35%**、`≥1e6` 时 **99.82%**。
+///
+/// **为什么必须写这条警告**：原版在线实测（P9）的 6 个坐标（`104.6015` / `200.0` /
+/// `205.0002` / `102.3191` …）恰好全部落在两函数的**无分歧带**里 ⇒ 照 P9 抄测试会
+/// 「全绿却抓不到错」。唯一一眼可辨的判别点是**大坐标**（`1e9`）。判别对由
+/// `round_double_is_not_round_float` 钉在测试里。
+///
+/// ## 三个必须照抄的语义点
+///
+/// 1. **乘法在 `f64`**：`value * scale`，不得降到 `f32`；
+/// 2. **`Math.round(double)` 返回 `long`** ⇒ 饱和到 `±2^63`（不是 `±2^31`）；
+///    `Math.round` 的规范值：`NaN ⇒ 0`、`+∞ ⇒ Long.MAX_VALUE`、`-∞ ⇒ Long.MIN_VALUE`；
+/// 3. **除法在 `f64`**：`rounded / scale`。
+///
+/// 返回值是 `f64` 数值：`serde_json` 对 4 位小数的文本在 `|v| ∈ [1e-3, 1e7)` 内与
+/// Gson `Double.toString` 逐字相同（`fmtprobe` 实跑验证）。该区间外的科学计数分叉
+/// 是**已登记的已知差异 ③**，本模块不修（`CONSENSUS.md` §3-h）。
+///
+/// 只以 `decimal_places = 4` 调用（本批唯一消费者是三属性回读）；不实现
+/// `decimal_places < 0` 的抛错路径（无调用方 ⇒ 不造投机面）。
+pub fn round_double(value: f64, decimal_places: i32) -> f64 {
+    // `double scale = Math.pow(10.0, decimalPlaces);` —— 全程 f64（**不得**降到 f32）
+    let scale = 10f64.powi(decimal_places);
+    // `Math.round(value * scale)`：返回 **long**。
+    // 规范值：NaN ⇒ 0、+∞ ⇒ Long.MAX_VALUE、-∞ ⇒ Long.MIN_VALUE；
+    // 其余等价于 `(long)Math.floor(x + 0.5)`，超 long 范围时饱和。
+    let scaled = value * scale;
+    let rounded: f64 = if scaled.is_nan() {
+        0.0
+    } else {
+        (scaled + 0.5)
+            .floor()
+            .clamp(JAVA_LONG_MIN_AS_F64, JAVA_LONG_MAX_AS_F64)
+    };
+    // `Math.round(..) / scale` —— long 转回 double 后再除，仍在 f64
+    rounded / scale
+}
+
+/// Java `Long.MAX_VALUE` 的 `f64` 值（`Math.round(double)` 的饱和上界）。
+///
+/// `2^63` 在 `f64` 里可精确表示（是 2 的幂）；`Long.MAX_VALUE = 2^63 - 1` 本身
+/// 不能精确表示，最接近的 `f64` 就是 `2^63` ⇒ 用该值表达上界。
+/// 与 [`round_float`] 用的 `JAVA_INT_MAX_AS_F64`（`2^31`）**差 32 个数量级**，
+/// 这是两个原版函数的根本区别。
+const JAVA_LONG_MAX_AS_F64: f64 = 9_223_372_036_854_775_808.0; // 2^63
+/// Java `Long.MIN_VALUE` 的 `f64` 值（`-2^63`，可精确表示）。
+const JAVA_LONG_MIN_AS_F64: f64 = -9_223_372_036_854_775_808.0;
 
 #[cfg(test)]
 mod tests {
@@ -349,5 +419,103 @@ mod tests {
             Ok(vec![i32::MAX, i32::MIN]),
             "超界饱和到 i32 极值（Java (int) 窄化）"
         );
+    }
+
+    // ============ T-501b：round_double（`Utils.roundDouble` 语义） ============
+    //
+    // 期望值来源：`…/Interface/Utils.java:15-21` 的逐行字面 + **独立 Python 复算**
+    //（`.scratch/m5-obstacles/_roundcheck.py`，与 Rust 实现无共享代码）。
+    // 全部是**写死的十进制字面量**，不由实现表达式重算。
+
+    /// 验收 1（AC1）：`round_double(1e9, 4)` == **`1000000000.0`**（f64 + **long** 饱和）。
+    ///
+    /// 这是本批第一号 Critical 风险（R1）的**正面判据**：`1e9 * 1e4 = 1e13` 已超 `i32`
+    /// 范围（`2.1e9`），故 `Math.round(float)` 的 int 饱和会把它压到 `214748.36`
+    /// （差 4 个数量级）；`Math.round(double)` 返回 `long`（`±9.2e18`）⇒ 原样保留。
+    ///
+    /// 可失败性：实现误用 `round_float`（f32 + int 饱和）⇒ 得 `214748.36` ⇒ 红。
+    #[test]
+    fn round_double_matches_java_math_round_long_saturation() {
+        assert_eq!(
+            round_double(1e9, 4),
+            1_000_000_000.0,
+            "1e9 必须原样保留（long 饱和）；int 饱和会给 214748.36"
+        );
+        // 文本层复核（AC1 的报串形态：整数补 `.0`）
+        assert_eq!(
+            serde_json::to_string(&round_double(1e9, 4)).expect("序列化"),
+            "1000000000.0",
+            "序列化文本必须是 1000000000.0（不是 214748.36）"
+        );
+
+        // 常规量级：4 位小数的舍入必须精确（期望值手算：104.6015 * 1e4 = 1046015 整）
+        assert_eq!(round_double(104.6015, 4), 104.6015, "已在 4 位内的值原样");
+        assert_eq!(round_double(205.0002, 4), 205.0002, "P9 的另一实测值");
+        assert_eq!(round_double(100.0, 4), 100.0, "整数原样");
+        assert_eq!(round_double(-12.5, 4), -12.5, "负坐标原样");
+
+        // 真的在舍入（不是恒等函数）：第 5 位起进位/截断
+        assert_eq!(round_double(1.234_54, 4), 1.2345, "第 5 位 4 ⇒ 舍");
+        assert_eq!(round_double(1.234_56, 4), 1.2346, "第 5 位 6 ⇒ 进");
+
+        // Java `Math.round` 的规范值：NaN ⇒ 0、±∞ ⇒ long 极值再除
+        assert_eq!(round_double(f64::NAN, 4), 0.0, "NaN ⇒ Math.round 规范值 0");
+        assert_eq!(
+            round_double(f64::INFINITY, 4),
+            9_223_372_036_854_775_808.0 / 10_000.0,
+            "+∞ ⇒ 饱和到 Long.MAX_VALUE 再除 1e4"
+        );
+        assert_eq!(
+            round_double(f64::NEG_INFINITY, 4),
+            -9_223_372_036_854_775_808.0 / 10_000.0,
+            "-∞ ⇒ 饱和到 Long.MIN_VALUE 再除 1e4"
+        );
+    }
+
+    /// 验收 2（AC2，**判别对**）：`round_double` 与既有 `round_float` 在 `1e9` 上**不等**，
+    /// 且后者的值是写死的 `214748.36`。
+    ///
+    /// 这条把「原版 `roundDouble` 与 `roundFloat` 是两个不同函数」这个**事实**钉在测试里，
+    /// 而不只是写在文档注释里 —— 把 `round_double` 实现成 `round_float` 的别名或复制
+    /// ⇒ 第一条断言红（本票 TDD 第一轮就是这么演示的，见证据 §1 A 行）。
+    ///
+    /// `214748.36` 的来源：`Math.round(float)` 返回 `int` ⇒ `1e9*1e4` 溢出饱和到
+    /// `Integer.MAX_VALUE = 2147483647`，再 `/1e4` 得 `214748.3647`，f32 除法舍到最近的
+    /// f32（二进制值 `214748.359375`），`round_float` 末尾的 f32 文本收敛把它写回
+    /// `214748.36`（同一函数对 `+∞` 也返回该值）。
+    #[test]
+    fn round_double_is_not_round_float() {
+        let d = round_double(1e9, 4);
+        let f = round_float(1e9, 4);
+        assert_ne!(
+            d, f,
+            "两个原版函数在 1e9 上必须不等（round_double={d}, round_float={f}）\
+             —— 若相等说明 round_double 被实现成了 round_float 的别名"
+        );
+        assert_eq!(d, 1_000_000_000.0, "正确的一侧：round_double 保留原值");
+        assert_eq!(f, 214_748.36, "错误的一侧：round_float 的 int 饱和值（写死字面量）");
+        assert_eq!(
+            serde_json::to_string(&f).expect("序列化"),
+            "214748.36",
+            "round_float 的文本形态（与 1000000000.0 差 4 个数量级）"
+        );
+
+        // **无分歧带确实存在**：P9 实测的 6 个坐标全是 f32-精确数或低精度可容 ⇒ 两侧相同。
+        // 这正是「照 P9 抄测试会全绿却抓不到错」的成因，写出来防将来有人以为可以互换。
+        for same in [100.0, 200.0, -12.5, 34.25, 104.6015, 205.0002, 102.3191] {
+            assert_eq!(
+                round_double(same, 4),
+                round_float(same, 4),
+                "{same} 落在两函数的无分歧带 ⇒ 对它零判别力（R1 的成因）"
+            );
+        }
+        // 反向：一旦离开无分歧带就立刻分叉 —— 中量级 `301.868946`（f32 精度不足以保住
+        // 第 4 位小数）：正确的 4 位结果是 `301.8689`，f32 路径给 `301.869`（少一位）。
+        assert_ne!(
+            round_double(301.868_946, 4),
+            round_float(301.868_946, 4),
+            "中量级坐标上两函数已分叉（f32 保不住第 4 位小数）"
+        );
+        assert_eq!(round_double(301.868_946, 4), 301.8689, "正确侧：4 位小数");
     }
 }
