@@ -335,6 +335,7 @@ TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与�
     （`1e7` 风格），Java 给 `1.0E7`。只影响 `addVehicleXY`/`moveSingleVehicle` **错误串里的数字文本**，
     无客户端依赖；4 位四舍五入的硬契约不受影响（真正 4 位内的数字两侧一致）。
     依据：波末审核判定「弱/不修」，见 `.scratch/parity-m1/evidence/T-108.md` §7.5 第 1 条。
+    **同源分叉、影响面更大的一处见 #33**（那一处污染的是**成功响应**而不是错误串）。
 16. **连接器相位车「自带 x/y 回填」被拒**。`x_y` 对 `pos < 0` 的分支是**沿上游路段首段向后外推**，
     与真实连接器走廊（斜向）可差约 9 m，因此把一辆连接器相位车的 x/y 原样回投给
     `addVehicleXY`/`moveSingleVehicle` 会被判「不在路网上」。修它要改 `x_y`，而 `x_y` 进轨迹 CSV
@@ -480,6 +481,57 @@ TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与�
     `dt = 1.0` 的单测构型可达 ⇒ 复刻原版行为，默认 `dt` 下不改变任何轨迹（G1 逐字节不变）。
     依据：`CONSENSUS.md` §3 假设 A3（**已改为不成立**）；证据
     `.scratch/m4-datacapture/evidence/T-419-FIX.md`。
+31. **`addObstacle` 缺必填键/坏值不断连接，返回 `请求失败：<键名>不是数字类型`**（M5，D3 的延伸）。
+    原版对缺 `size` / `size="abc"` / 缺 `x` / 缺 `y` **一律关闭 socket 连接、零错误串**
+    （在线实测 P8a–P8d **4/4 CLOSED**，`probe-jar.log` 抓到 NPE / `NumberFormatException("abc")` 栈）；
+    缺 `type` 同样关连接（T-501c 补测 P8e，亦 CLOSED）。本实现按**裁决 D3** 改成错误串，
+    与既有 #22 同一处分（`dataCaptureId` / `interval` 那两处）。
+    **影响面**：训练端拿到错误串而不是断连 —— 会话存活、后续命令照常成功
+    （冒烟 O12/O13/O14 逐条钉住）。**为什么本批不修**：「不关连接」是用户裁决的**统一纪律**，
+    不是本族可以单方面偏离的；改成关连接会让一条坏参数毒化整局训练。
+    依据：`.scratch/m5-obstacles/EVIDENCE-orig-online.md` §1（P8a–P8d）、
+    `.scratch/m5-obstacles/evidence/T-501c.md` §1.1（P8e）。
+32. **`addObstacle` 的 `type` 非字符串/缺失自定为 `请求失败：type不是字符串类型`**（M5 自定，**偏离**）。
+    原版两条路径都**没有串可抄**：缺 `type` ⇒ `p.get("type").toString()` 的 NPE ⇒ 关连接（实测 P8e）；
+    `type` 是数字/数组/对象/布尔 ⇒ `toString()` **会成功**，落到
+    `添加障碍物失败：未知的障碍物类型: 5.0` 这类**脏串**（把 Java 的 `Double.toString` 文本泄进协议面）。
+    本实现把两者统一成一条类型错误（缺键与非法形态**同一串**）。
+    **影响面**：仅影响 `type` 不是字符串时的错误文本；合法输入（`落石`/`塌方`/其它字符串）行为与原版逐字一致。
+    **为什么本批不修**：复刻 `toString()` 要一并复刻 Gson 对 `Double`/`List`/`Map` 的 `toString` 文本，
+    而客户端**从不发**这类形态 ⇒ 收益为零、脏串零依赖。
+    **该差异不进对拍语料**：原版对它**不关连接**（有串），故不落在 D3 的「原版 NPE 关连接」理由范围，
+    用 D3 放行属越权；新增白名单键会破 `m2_parity_diff.py` 的「白名单恰为 D2/D3/M4A 三键」自检
+    ⇒ 只由单元测试承载（`src/obstacle_api.rs::non_string_type_is_request_failure`）。
+    依据：`.scratch/m5-obstacles/CONSENSUS.md` §3-d-2 第 1–2 行 / §7 Q2；
+    `.scratch/m5-obstacles/evidence/T-501c.md` §7（`meta.coverage_note` 原文）。
+33. **`obstaclePoints` / `obstacleCenterPoint` 的科学计数文本与 Gson 分叉**（M5，**与 #15 同源、影响面不同**）。
+    本实现的三属性回读走 `proto_util::round_double`（复刻 `Utils.roundDouble`：f64 + `Math.round(double)`
+    的 **long** 饱和），序列化用 `serde_json`；原版是 Gson `Double.toString`。两者在
+    `|v| ∈ [1e-3, 1e7)` 内**逐字相同**（`fmtprobe` 实跑验证：`200.0` / `104.6015` / `205.0002` /
+    `-12.5` / `34.25` 全对），但在 `|v| < 1e-3` 或 `|v| ≥ 1e7` 分叉：
+    Gson 给 `1.0E-4` / `1.0E7`，`serde_json` 给 `0.0001` / `10000000.0`。
+    **与 #15 的影响面差异**：#15 只污染 `addVehicleXY`/`moveSingleVehicle` 的**错误串**里的数字文本；
+    本条污染的是 `getAllObstaclesInfo` 的**成功响应**（客户端要解析的三属性）。
+    **可达性极低**：训练路网坐标在 0~2000 m 量级，该分叉带只在「坐标恰好落在 `(0, 1e-3)` 或
+    `≥ 1e7`」时可达（例如 `x = 0.0001`）。
+    **为什么本批不修**：对齐需自写 `java_double_text`（复刻 Java 的十进制→科学计数切换规则），
+    成本远大于收益；对拍工具已按**数值语义**比这三属性（容差 0），不按文本比。
+    依据：`.scratch/m5-obstacles/CONSENSUS.md` §3-h 末（含 `fmtprobe` 实测表）/
+    `.scratch/m5-obstacles/evidence/T-501b.md` §7 第 ②③④ 行。
+34. **`isVehicleObstructed`（车辆受阻）恒 `false` 是**契约**，不是缺陷**（M5 前提 1，用户裁决）。
+    原版的受阻判定有**三条独立断链**，任一条成立都使该机制恒不生效：
+    ① 事件调度表 `EmergencyEventManager.scheduledEvents` **全仓无任何写入方**
+    （只在 `EmergencyEventManager.java` 内部被引用 4 次：`:14` 声明、`:25/:30/:38` 读取）；
+    ② 调度函数 `EmergencyEventManager.update()` **零调用点**（即使被调用，表是空的也什么都不做）；
+    ③ 车辆侧的受阻标志 `haveObstacle` **零写入点**。
+    ⇒ 原版 `LC2013ModelImpl.isVehicleObstructed()`（`:245-274`）在任何输入下都返回 `false`。
+    **为什么是契约而不是待修缺陷**：这是**双向断链**（生产者没有 + 消费者没被调），不是「本路网恰好没落石」
+    这种单点惰性 ⇒ 即便本实现实现了完整的阻挡机理，也**无法**与原版行为更接近 ——
+    只会造出原版没有的可观测差异。
+    **影响面**：落石**不改变**任何车辆动力学（不加跟驰/换道约束、不改轨迹）⇒ 默认轨迹与「无落石」逐字节相同
+    （G1 背书）。**后人不要来「修好」它**：修了会让本实现偏离原版。
+    依据：`.scratch/m5-obstacles/CONSENSUS.md` §0 第 1 条 / §6 否证 4（三条证据的逐条核实）
+    + `TECH_DEBT.md` TD-58（已按本条改写）。
 
 > **M4 的 7 条已知差异逐条处置**（`CONSENSUS.md` §7 的 G1–G7；T-418 AC5）。**逐条给判定**，
 > 可观测的登记、不可观测的写明理由；本节不重复 `CODE_WIKI.md` 的数字。

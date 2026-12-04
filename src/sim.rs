@@ -4046,7 +4046,9 @@ impl Simulator {
                 // 源码 `getTargetLane:564-574`：逃逸分支位于「受阻/加速车道」之后、
                 // 增益比较之前。条件里只保留「逃往的那一侧方向可用」
                 // （源码 `isAllow*LaneChange && !is*LaneObstructed && isVehicleTypeAllowed* && is*LaneRight`；
-                // 本路网后三项恒真 → 退化为 S3 给出的方向可用性），**不做安全判定**。
+                // 后三项中 `!is*LaneObstructed` 在原版**恒 true** —— 数据链双向断链，
+                // 见 `pick_mandatory_target` 的文档与 `PROJECT_REFERENCE.md` §4 #34 —— 限行为空时
+                // `isVehicleTypeAllowed*` 亦恒 true，故整体退化为 S3 给出的方向可用性），**不做安全判定**。
                 Some(side) => {
                     let dir_ok = if side < 0 { left_ok } else { right_ok };
                     if dir_ok {
@@ -4157,9 +4159,16 @@ impl Simulator {
     /// 按「能直达下一路段优先、同优先级取车辆数少者」的字典序选一条。
     ///
     /// **本源码两段式**（`LC2013ModelImpl`）：本函数只对应第一段——
-    /// `getTargetLane:389-393` 只要 `!isLeftLaneObstructed`（本路网恒真）就返回 `leftLane`，
+    /// `getTargetLane:389-393` 只要 `!isLeftLaneObstructed` 就返回 `leftLane`，
     /// **不查目标车道间隙**；间隙不够由第二段 `changeLane:87` 的
     /// `isSafeToChangeLane` 一票否决（否决点见 `lane_change_decisions` 的安全性段）。
+    ///
+    /// ⚠ **`!isLeftLaneObstructed` 在原版恒 `true`，且这是契约不是巧合**：车辆受阻
+    /// 机制（`isVehicleObstructed`，`LC2013ModelImpl:245-274`）的数据链是**双向断链**的 ——
+    /// ① 事件调度表 `EmergencyEventManager.scheduledEvents` 全仓无写入方；
+    /// ② 调度函数 `update()` 零调用点；③ 车辆侧受阻标志 `haveObstacle` 零写入点。
+    /// 三条任一成立都使该谓词恒真 ⇒ **不要来「修好」它**（补一套完整的阻挡机理只会造出
+    /// 原版没有的可观测差异）。详见 `PROJECT_REFERENCE.md` §4 #34 与 `TECH_DEBT.md` TD-58。
     ///
     /// 因此这里**不做安全过滤**：做了会把「不安全」错记成「无目标」（T-001c 修的记账谎言），
     /// 也让 `lc_left_unsafe` / `lc_right_unsafe` 收不到强制分支的安全拒绝。
@@ -4210,6 +4219,10 @@ impl Simulator {
         // `change_target_admissible` 内部先调 `lane_exists`，越界（如 `v.lane - 1 == 0`）
         // 返回 `false` —— 与「方向本来就不可用」等价，故 `&&` 不会引入额外语义。
         // 默认路径 `banned` 为空 ⇒ 两者恒 `true` ⇒ `left_ok && true == left_ok`，G1 不变。
+        //
+        // **上面的 `!isLeftLaneObstructed` / `!isRightLaneObstructed` 两项本实现不建模**：
+        // 原版里它们恒 `true`（数据链双向断链 ⇒ 恒 false 是契约，见 `PROJECT_REFERENCE.md` §4 #34），
+        // 故本实现的 `left_ok` / `right_ok` 只承载「方向可用 + 限行」两条 —— 逐字等价。
         let left_ok = left_ok && self.change_target_admissible(v.edge, v.lane - 1, v.params.type_id);
         let right_ok = right_ok && self.change_target_admissible(v.edge, v.lane + 1, v.params.type_id);
         let left_safe = left_ok && self.is_safe_to_change(v, v.edge, v.lane - 1, index);
@@ -9595,6 +9608,10 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
     /// ```
     /// ⇒ 限行被并入 `left`/`right` **布尔量**，之后 `:586-619` 的整个增益级联都基于它
     /// ⇒ 被限行的一侧在该分支里**没有任何回退机会**（与强制分支的分层语义不同）。
+    ///
+    /// 式中两个 `!is*LaneObstructed` 项**本实现不建模**：原版里它们恒 `true`
+    /// （数据链双向断链 ⇒ 恒 false 是契约，见 `PROJECT_REFERENCE.md` §4 #34），
+    /// 故本测试只钉「方向可用 + 限行」这两项，与源码逐字等价。
     ///
     /// 判据：把目标车道对本车型限行后，`pick_gain_target` 必须报告该侧不可用；
     /// 而不限行时同场景必须能选到该侧（对照，防伪红）。

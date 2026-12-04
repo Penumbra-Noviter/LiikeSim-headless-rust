@@ -44,7 +44,19 @@ src/
   road_api.rs    M3 路段族 4 条命令装配（参数解析 → `Simulator` 读 → 响应串）；协议侧只经自己
                  的 `dispatch`（与 `lane_api` **平级**的第二个钩子，不是内层转发）
   lane_api.rs    M3 车道族 6 条命令装配（3 读 + 3 写 → `LaneOverlay`）；协议侧只经自己的 `dispatch`
-  server.rs      socket 兼容层（13 条既有命令的分派、响应写帧、四个 `*_api::dispatch` 的 `or_else` 兜底链）
+  detector.rs    M4 采集点表：路网采集点**定义** + 逐秒统计状态（`CapturePoint` 的
+                 `vehicleNum` / `vehicleAverageSpeed` 两张逐秒表）；`rebuild()` 整表重建即丢弃写入
+  detector_api.rs M4 检测器族 4 条命令装配（参数解析 → `DetectorTable` 读 → 响应串）；
+                 两段式前缀分类（`mod prefix` + `InfoError{Param,Domain}` + `render()`）
+  obstacle.rs    M5 障碍物**状态表**（追加式列表 + 按 id 取值的视图，同 id 后写覆盖）+ 落石多边形
+                 生成（顶点数 6~13 等概率、角度精确 `2πi/n` 无抖动、半径 `size*(0.7+u*0.6)`）；
+                 **不依赖内核任何类型**，纯数据层
+  obstacle_api.rs M5 障碍物族 2 条命令装配（`addObstacle` 写侧 / `getAllObstaclesInfo` 读侧）；
+                 三个前缀（`请求失败：` / `添加障碍物失败：` / `获取障碍物信息失败：`）；
+                 三属性回读走 `round_double`（**不是** `round_float`，见 §2.10）
+  proto_util.rs  TD-51 协议工具模块（`java_list` / `fail_with` / `int_param` / `string_list` /
+                 `int_list` / `round_float` / `round_double`）；当前消费者 = `detector_api` + `obstacle_api`
+  server.rs      socket 兼容层（13 条既有命令的分派、响应写帧、六个 `*_api::dispatch` 的 `or_else` 兜底链）
   main.rs        CLI（serve / diag）
   lib.rs         库入口，只做 `pub mod` 声明
   bin/
@@ -79,9 +91,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/server.rs` | 758 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1610 |
-| `src/sim.rs` | 10376 |
+| `src/sim.rs` | 10393 |
 | `src/vehicle_api.rs` | 3607 |
-| **合计** | **28514** |
+| **合计** | **28531** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -99,21 +111,26 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `road_api.rs` | M3 路段族 4 条命令的参数解析与响应串、9 属性白名单、`dispatch`（**平级钩子**） | 不改仿真语义（只调 `Simulator` 公有读方法与 `round4_f32`）；**不转发到 `lane_api`** |
 | `lane_api.rs` | M3 车道族 6 条命令（3 读 + 3 写）的参数解析与响应串、7 属性白名单、3 条写入 → `LaneOverlay`、`dispatch`（**平级钩子**） | 不改仿真语义（只调 `Simulator` 公有方法与 `LaneOverlay` 写方法） |
 | `detector.rs` | 采集点表的**唯一存储**（`DetectorTable`：按 `(edge,lane)` 分桶 + 逐点按秒样本）与写入语义：`rebuild` / `sample`（半开区间、多命中）/ `reset`；读访问器 `id_list` / `point` / `is_empty` | 不做协议 I/O、不拼响应串、不做窗口聚合（窗口在协议层） |
-| `proto_util.rs` | 协议层共享的 Java 文本与参数解析 6 个入口：`java_list` / `fail_with` / `int_param` / `string_list` / `int_list` / `round_float` | 不含任何命令语义；**4 个既有协议 module 仍持各自副本**（TD-51 第一阶段，见 `TECH_DEBT.md`） |
+| `proto_util.rs` | 协议层共享的 Java 文本与参数解析 7 个入口：`java_list` / `fail_with` / `int_param` / `string_list` / `int_list` / `round_float` / `round_double` | 不含任何命令语义；**4 个既有协议 module 仍持各自副本**（TD-51 第一阶段，见 `TECH_DEBT.md`）；⚠ `round_float` ≠ `round_double`（两个不同原版函数，见 §2.10） |
 | `detector_api.rs` | M4 检测器族 4 条命令的参数解析与响应串、4 属性白名单、`interval` 窗口聚合、`dispatch`（**第 5 个平级钩子**） | 不改仿真语义（只调 `DetectorTable` 读访问器与 `proto_util` 纯函数） |
+| `obstacle.rs` | M5 障碍物状态的**唯一存储**（`ObstacleTable`：追加式列表 + 按 id 取值的视图）与落石形状生成（确定性 LCG，`1+n` 次抽样）；`push_rock` / `clear` / `len` / `view` / `iter` | 不做协议 I/O、不拼响应串、**不依赖内核任何类型**（`Simulator` 持它，反向不成立）；不在读侧重新生成形状 |
+| `obstacle_api.rs` | M5 障碍物族 2 条命令（1 写 + 1 读）的参数解析与响应串、3 属性白名单、`dispatch`（**第 6 个平级钩子**）；入口 `f32` 窄化、三属性回读 `round_double` | 不改仿真语义（只调 `Simulator::place_rock` 与 `ObstacleTable` 读访问器）；**不建模车辆受阻**（§2.10 末） |
 | `main.rs` | CLI 参数解析、起服务或跑诊断 | 不含业务逻辑 |
 
-依赖方向单向：`main → server → {vehicle_api, signal_api, road_api, lane_api, detector_api, sim} → {geom, signal, lane_state, detector, proto_util} → network`。
+依赖方向单向：`main → server → {vehicle_api, signal_api, road_api, lane_api, detector_api, obstacle_api, sim} → {geom, signal, lane_state, detector, obstacle, proto_util} → network`。
+`obstacle.rs` 与 `detector.rs` 同层：**内核（`sim`）依赖它、它不依赖内核**（`rock_polygon` 只收 `&mut u64` 种子，
+LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_api` 才是反向依赖 `sim` 的那一层。
 `network.rs` 与 `geom.rs` **不依赖任何上层模块**（`geom` 只依赖 `network` 的类型）；
-`vehicle_api` / `road_api` / `lane_api` / `detector_api` 不反被 `sim` 依赖（方向永远是"协议层调内核"）；
+`vehicle_api` / `road_api` / `lane_api` / `detector_api` / `obstacle_api` 不反被 `sim` 依赖（方向永远是"协议层调内核"）；
 `road_api` 与 `lane_api` **互不依赖**（两个平级钩子，见 `CONSENSUS.md` §10 的订正）；
-`proto_util` 只被 `detector_api` 消费（TD-51 第一阶段），**目前不依赖任何模块**。
+`proto_util` 只被 `detector_api` / `obstacle_api` 消费（TD-51 第一阶段），**目前不依赖任何模块**。
 
 ---
 
 ## 2. 已实现的 socket 接口
 
-**共 55 条 = 13 条既有 + 23 条 M1 车辆实体族 + 7 条 M2 信号族 + 8 条 M3 路段/车道族 + 4 条 M4 检测器族**
+**共 57 条 = 13 条既有 + 23 条 M1 车辆实体族 + 7 条 M2 信号族 + 8 条 M3 路段/车道族 + 4 条 M4 检测器族 + 2 条 M5 障碍物族**
+（算式：`13 + 23 + 7 + 8 + 4 + 2 = 57`）
 （M1 于 2026-11-27 交付、M2 于 2026-11-30、M3 于 2026-12-02、M4 于 2026-12-03 交付，批次总结均见 `DEV_LOG.md`）。
 算术：`13 + 23 + 7 + 8 + 4 = 55`；socket 功能边界 68 条的算式与「未实现 13 条」见 `TO-TICKETS.md`〈数量闭合〉。
 
@@ -396,6 +413,53 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 > 真 socket 冒烟见 `tools/proto_smoke.py` 的 detector 节（双实例）。
 
 ---
+
+### 2.10 M5 新增 2 条（`src/obstacle_api.rs::dispatch`，**第 6 个平级钩子**）
+
+| 命令 | 参数 | 成功返回 | 失败串 |
+|---|---|---|---|
+| `addObstacle` | `type`（字符串）+ `size` / `x` / `y`（数字，全必填） | 逐字 `添加障碍物成功` | 外层解析：`请求失败：<键名>不是数字类型` / `请求失败：type不是字符串类型`；族内：`添加障碍物失败：塌方事件尚未实现` / `添加障碍物失败：未知的障碍物类型: X`（**冒号 + 一个空格**） |
+| `getAllObstaclesInfo` | `attributes`（字符串数组） | JSON `{"Rock_0":{…}}` | 一律族前缀 `获取障碍物信息失败：…`（**本命令外层零解析 ⇒ 没有 `请求失败：` 分支**） |
+
+**四条不可换的契约（都踩过坑）**
+
+1. **`Rock_0` 顶替**：编号恒 `"Rock_0"`，与追加次数无关（源码 `RockfallEvent.java:40` 的
+   `"Rock_" + count.get()`，而 `count` 从不自增）。内部是**追加式列表**（加两块 = 列表 2 项）
+   但**视图恒单键**、值为**最后**一块（等价 `HashMap.put` 顶替）。在线实测 P10/P11。
+   **两层分工**：`proto_smoke` 只断视图（socket 面看不到列表长度）；
+   「列表长度 == 2」由 `src/obstacle_api.rs::two_rocks_grow_list_but_share_one_map_key` 承载。
+2. **零坐标变换**：`x`/`y` 是**屏幕坐标原样**，不投影到路网、不校验合法性
+   （那属 `addVehicleXY` 的语义）。负坐标、离路网极远的坐标都必须成功（在线 P12/P12b）。
+3. **数值口径用 `round_double`，不是 `round_float`** ⚠ 本批**第一号 Critical 风险**：
+   两者是**两个不同的原版函数** —— `round_double` = `Utils.roundDouble`（全程 `f64` +
+   `Math.round(double)` 的 **long** 饱和 `±2^63`）；`round_float` = `Utils.roundFloat`
+   （全程 `f32` + `Math.round(float)` 的 **int** 饱和 `±2^31`）。实测分歧率 **13.84%**
+   （坐标 ∈ `[-1000,1000]`）～ **99.82%**（`≥1e6`）。**判别点 `x = 1e9`**：
+   正确得 `1000000000.0`，误用 `round_float` 得 `214748.36`（差 4 个数量级）。
+   ⚠ **黄金语料里的坐标（`104.6015` / `200.0` / `-12.5` / `34.25` …）恰好全落在两函数的
+   无分歧带** ⇒ 照黄金语料写测试会「全绿却抓不到错」，判别点必须用大坐标。
+   （与 M4 C4「常量 `12345.0` 变异全绿」同类；判别对由 `proto_util::tests::round_double_is_not_round_float` 钉住。）
+   另有入口 **`as f32 as f64` 窄化**（源码 `ClientRequest:1663` 的 `.floatValue()`）：
+   不窄化时坐标第 4 位小数分歧 **10.06%**，而既有全部实测样本都是 f32-精确数 ⇒ 零判别力；
+   判别点 `x = 10.00005`（窄化得 `10.0` / 不窄化 `10.0001`）。
+4. **「空列表零值校验」的控制流形状**（`ObstacleValueRetrieval.java:27-70`，**三条互为证伪对**）：
+   ```text
+   1. attributes 是不是 List            ← 循环外，恒执行
+   2. 全部元素是不是 String（全量预检）  ← 循环外，恒执行、先于任何属性求值
+   3. for 每个障碍物:                    ← 列表空 ⇒ 一次不进 ⇒ 零值校验
+        3a. for 每个 attr: switch        ← 未知属性在这里抛（内层）
+        3b. put(id, info)                ← 内层空也 put
+   ```
+   ⇒ 空列表 + 未知属性 ⇒ `{}`（**不报错**）；有障碍物 + 未知属性 ⇒ 报错；
+   空列表 + 非列表 `attributes` ⇒ **仍报形态错**。三条同时绿才证明该结构，缺一条就退化成恒绿。
+
+**本族零新增开关**（仍 25 个 `LS_*`）：能力面由**命令调用**触发，不调用即零行为 ——
+默认路径（`traj_diag`）从不调 `addObstacle` ⇒ 障碍物表恒空、不碰任何车辆字段 ⇒
+**轨迹逐字节不变**（G1 背书）。这与 `AGENTS.md` §3.1「新增偏离必须有开关」**不冲突**：
+那一条管的是「不依赖命令调用、会改变默认运行行为」的偏离（M1 车辆族同理）。
+
+**车辆受阻不建模**：`isVehicleObstructed` 在原版**恒 `false`**（数据链双向断链，
+是契约不是缺陷）⇒ 落石**不改变**任何车辆动力学。详见 `PROJECT_REFERENCE.md` §4 #34。
 
 ## 3. 关键实现约束（踩过的坑）
 
@@ -689,9 +753,16 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 > **与 `AGENTS.md` §3.1 的边界澄清（两者不互斥）**：§3.1 的「偏离源码的行为必须给 `LS_*` 开关」
 > 义务适用于**会进入默认路径**的标定补偿——`min_gap_extra`、`entry_gap_extra`、`ZIP_APPROACH_ZONE`、
 > `adjustSpeed` 复刻那一类：不设开关就会改变**每一次**默认运行的机理，所以必须能关掉做对照。
-> M1 的能力面由**命令调用**触发，不调用即零行为，其默认轨迹**逐字节不变**（由 G1 轨迹 hash 背书）
+> **M1 的能力面由**命令调用**触发，不调用即零行为，其默认轨迹**逐字节不变**（由 G1 轨迹 hash 背书）
 > ⇒ 不属于 §3.1 的适用范围。**反之仍然适用**：任何**不依赖命令调用**、会改变默认运行行为的新偏离，
 > 一律按 §3.1 给开关 + 实测，不得援引本节绕过。
+>
+> **M5（障碍物族）同样没有新增任何开关，计数仍是 25**：2 条命令的触发面是**协议调用本身**
+> （`addObstacle` 不调用 ⇒ 障碍物表恒空 ⇒ 不碰任何车辆字段）。形状随机性**不走开关**而走
+> `Simulator` 的**私有** `obstacle_rng` 字段（固定常量种子，`reset()` 复位）——
+> 理由是「命令即触发面」比「默认关闭的开关」更强：不调用即零行为，且同一批命令序列永远
+> 对应同一批多边形（可逐位断言），不需要为它维护配置面。落石**零动力学影响**
+> （`isVehicleObstructed` 恒 false 是契约，见 `PROJECT_REFERENCE.md` §4 #34）⇒ G1 逐字节不变。
 
 <!-- doc_sync:begin env_switch_count -->
 源码中出现的 `LS_*` 开关名去重后共 **25** 个，本文件登记 **25** 个。
@@ -1265,164 +1336,164 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `set_phase_duration_does_not_hang_on_broken_chain` | `src/signal_api.rs:1113` |
 | `set_phase_duration_keeps_lights` | `src/signal_api.rs:1141` |
 | `set_phase_duration_survives_hostile_params` | `src/signal_api.rs:1175` |
-| `connector_position_extrapolates_upstream` | `src/sim.rs:4651` |
-| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:4661` |
-| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:4670` |
-| `interpolate_follows_per_segment_normal_on_multi_segment_road` | `src/sim.rs:4705` |
-| `interpolate_uses_true_last_segment_when_tail_vertex_reappears_mid_polyline` | `src/sim.rs:4735` |
-| `interpolate_skips_zero_length_segments_and_handles_empty_geometry` | `src/sim.rs:4747` |
-| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:4769` |
-| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:4795` |
-| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:4833` |
-| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:4865` |
-| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:4882` |
-| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:4914` |
-| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:4928` |
-| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:4942` |
-| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:4954` |
-| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:4965` |
-| `first_seen_candidates_carry_no_vehicle_count` | `src/sim.rs:4975` |
-| `fewer_vehicles_treats_unknown_count_as_most_crowded` | `src/sim.rs:4999` |
-| `leftmost_lane_has_no_left_direction` | `src/sim.rs:5060` |
-| `rightmost_lane_has_no_right_direction` | `src/sim.rs:5069` |
-| `middle_lane_has_both_directions` | `src/sim.rs:5078` |
-| `solid_line_at_position_blocks_only_that_side` | `src/sim.rs:5087` |
-| `solid_line_within_lookahead_blocks_even_when_position_is_clear` | `src/sim.rs:5097` |
-| `solid_line_behind_position_does_not_block` | `src/sim.rs:5107` |
-| `road_length_bound_none_falls_back_to_solid_line_semantics` | `src/sim.rs:5117` |
-| `road_length_bound_blocks_both_directions_outside_road` | `src/sim.rs:5143` |
-| `single_lane_road_disables_both_directions` | `src/sim.rs:5160` |
-| `solid_directions_ignore_road_bound_while_final_directions_apply_it` | `src/sim.rs:5173` |
-| `road_bound_field_requires_an_actually_vetoed_direction` | `src/sim.rs:5192` |
-| `line_bound_off_leaves_final_directions_equal_to_solid` | `src/sim.rs:5208` |
-| `accel_escape_moves_away_from_occupied_right_acceleration_lane` | `src/sim.rs:5236` |
-| `accel_escape_moves_away_from_occupied_left_acceleration_lane` | `src/sim.rs:5242` |
-| `accel_escape_checks_left_neighbour_first_when_both_sides_occupied` | `src/sim.rs:5250` |
-| `accel_escape_does_not_trigger_without_occupied_acceleration_lane` | `src/sim.rs:5256` |
-| `new_simulator_has_inert_extensions` | `src/sim.rs:5317` |
-| `set_inject_speed_writes_next_frame_speed` | `src/sim.rs:5335` |
-| `set_final_target_lane_writes_and_accepts_none` | `src/sim.rs:5354` |
-| `set_route_plan_writes_plan_and_preserves_route_edge` | `src/sim.rs:5375` |
-| `set_route_edge_writes_three_states` | `src/sim.rs:5400` |
-| `freeze_is_idempotent_and_keeps_speed` | `src/sim.rs:5419` |
-| `reset_gives_round_two_the_same_trajectory_as_a_fresh_sim` | `src/sim.rs:5444` |
-| `write_methods_are_order_independent` | `src/sim.rs:5495` |
-| `reset_clears_extensions` | `src/sim.rs:5523` |
-| `reset_leaves_no_command_written_state_for_next_round` | `src/sim.rs:5573` |
-| `step_clears_departed_tick` | `src/sim.rs:5608` |
-| `veh_stats_records_entrance_and_sample` | `src/sim.rs:5619` |
-| `arrived_tick_only_on_exit` | `src/sim.rs:5638` |
-| `interpolate_uses_geom_lane_center_offset` | `src/sim.rs:5664` |
-| `controlled_vehicle_ignores_target_lane_for_one_step` | `src/sim.rs:5677` |
-| `frozen_vehicle_keeps_position_and_speed` | `src/sim.rs:5699` |
-| `frozen_vehicle_applies_injected_speed_without_moving` | `src/sim.rs:5723` |
-| `unfrozen_vehicle_with_injection_still_moves` | `src/sim.rs:5760` |
-| `veh_stats_samples_once_per_step` | `src/sim.rs:5776` |
-| `lane_speed_cap_matches_type_cap_at_default` | `src/sim.rs:5837` |
-| `lane_speed_cap_reads_overlay_after_set_speed_limit` | `src/sim.rs:5871` |
-| `lane_speed_cap_overlay_respects_type_cap` | `src/sim.rs:5903` |
-| `free_flow_speed_is_capped_by_overlay_limit` | `src/sim.rs:5941` |
-| `classify_forced_lc_matches_source_semantics` | `src/sim.rs:6072` |
-| `no_final_target_leaves_mandatory_decision_untouched` | `src/sim.rs:6092` |
-| `final_target_lane_hook_moves_one_neighbour_per_step` | `src/sim.rs:6110` |
-| `final_target_lane_survives_edge_change` | `src/sim.rs:6140` |
-| `arrived_target_suppresses_lane_change` | `src/sim.rs:6170` |
-| `route_between_prefers_fewest_hops_and_is_deterministic` | `src/sim.rs:6212` |
-| `route_between_handles_degenerate_nets_without_panic` | `src/sim.rs:6248` |
-| `refresh_route_applies_only_when_plan_hits_current_edge` | `src/sim.rs:6272` |
-| `route_edge_distinguishes_planned_minus_one_from_exhausted` | `src/sim.rs:6320` |
-| `route_plan_takes_effect_on_edge_entry_and_survives_plan_exhaustion` | `src/sim.rs:6360` |
-| `plan_with_unknown_edges_never_fires` | `src/sim.rs:6412` |
-| `internal_id_generation_skips_ids_taken_by_external_vehicles` | `src/sim.rs:6440` |
-| `blocked_target_keeps_mandatory_without_changing_side` | `src/sim.rs:6474` |
-| `env_flag_tristate_semantics` | `src/sim.rs:6524` |
-| `env_flag_default_on_tristate_semantics` | `src/sim.rs:6555` |
-| `env_switches_wire_to_correct_polarity` | `src/sim.rs:6596` |
-| `injected_vehicle_keeps_initial_speed_for_four_steps` | `src/sim.rs:6796` |
-| `naturally_spawned_vehicle_accelerates_from_step_one` | `src/sim.rs:6837` |
-| `injected_vehicles_hold_speed_independently` | `src/sim.rs:6871` |
-| `reinjected_vehicle_restarts_hold_counter` | `src/sim.rs:6904` |
-| `sim_stats_field_names_and_order_match_pre_macro_declaration` | `src/sim.rs:6967` |
-| `add_assign_is_equivalent_to_hand_written_fieldwise_sum` | `src/sim.rs:7012` |
-| `merge_stats_accumulates_like_add_assign` | `src/sim.rs:7082` |
-| `esc_prob_drop_stays_zero_when_escape_switch_is_off` | `src/sim.rs:7128` |
-| `esc_prob_drop_ignores_non_escape_probability_drops` | `src/sim.rs:7165` |
-| `esc_prob_drop_counts_escape_attempts_discarded_by_probability_gate` | `src/sim.rs:7188` |
-| `esc_start_and_prob_drop_are_disjoint` | `src/sim.rs:7213` |
-| `krauss_stop_speed_reproduces_documented_gap10_solution` | `src/sim.rs:7258` |
-| `krauss_follow_speed_at_rest_uses_closed_form_over_gap_minus_min_gap` | `src/sim.rs:7284` |
-| `krauss_follow_speed_emergency_branch_clamps_to_max_decel` | `src/sim.rs:7322` |
-| `krauss_follow_speed_boundaries_stay_finite_and_non_negative` | `src/sim.rs:7350` |
-| `lc_probability_normal_branch_matches_source_closed_form` | `src/sim.rs:7383` |
-| `lc_probability_with_zero_gap2pred_skips_division_and_stays_finite` | `src/sim.rs:7410` |
-| `lc_probability_exp_overflow_saturates_without_nan` | `src/sim.rs:7447` |
-| `lc_probability_floor_clamps_small_probability_to_half` | `src/sim.rs:7490` |
-| `conn_progress_maps_negative_position_to_clamped_progress` | `src/sim.rs:7522` |
-| `conn_progress_survives_malformed_connector_length` | `src/sim.rs:7547` |
-| `conn_progress_round_trips_within_connector` | `src/sim.rs:7561` |
-| `zipper_constraints_order_by_remaining_distance_to_merge_point` | `src/sim.rs:7626` |
-| `zipper_constraints_tie_breaks_by_id_not_hashmap_order` | `src/sim.rs:7656` |
-| `phase_flips_on_21st_whole_second_tick` | `src/sim.rs:7735` |
-| `new_simulator_builds_signal_table` | `src/sim.rs:7765` |
-| `phase_cycle_wraps_at_cycle_time` | `src/sim.rs:7788` |
-| `duration_unit_is_sim_seconds_not_steps` | `src/sim.rs:7814` |
-| `reset_rebuilds_signal_table` | `src/sim.rs:7842` |
-| `phase_change_is_inert_on_default_network` | `src/sim.rs:7870` |
-| `gating_stops_at_len_minus_5_5_when_red` | `src/sim.rs:7985` |
-| `gating_blocks_crossing_when_red` | `src/sim.rs:8015` |
-| `gating_releases_when_green` | `src/sim.rs:8031` |
-| `gating_is_inert_when_all_green` | `src/sim.rs:8060` |
-| `gating_skips_connector_vehicles_and_non_leaders` | `src/sim.rs:8082` |
-| `green_light_lookahead_only_when_under_3s` | `src/sim.rs:8150` |
-| `gating_survives_node_without_signal_timing` | `src/sim.rs:8194` |
-| `gating_with_negative_gap_stops_without_panic` | `src/sim.rs:8222` |
-| `gating_survives_absurdly_short_lane` | `src/sim.rs:8252` |
-| `gating_treats_yellow_like_red` | `src/sim.rs:8283` |
-| `zipper_ignores_red_connectors` | `src/sim.rs:8383` |
-| `zipper_keeps_all_when_green` | `src/sim.rs:8415` |
-| `zipper_skips_when_filter_leaves_one` | `src/sim.rs:8467` |
-| `zipper_ignores_red_connector_vehicles` | `src/sim.rs:8497` |
-| `zipper_inert_on_default_network` | `src/sim.rs:8582` |
-| `conn_index_matches_linear_scan_on_real_network` | `src/sim.rs:8649` |
-| `conn_index_first_wins_on_duplicate_quadruple` | `src/sim.rs:8717` |
-| `zipper_gate_filter_is_safe_on_unmapped_lights` | `src/sim.rs:8768` |
-| `zipper_prunes_every_non_green_and_survives_all_red` | `src/sim.rs:8871` |
-| `green_lookahead_does_not_overflow_on_huge_duration` | `src/sim.rs:8931` |
-| `new_simulator_has_empty_time_series_and_overlay` | `src/sim.rs:9033` |
-| `entrance_count_counts_spawns_per_edge_and_bucket` | `src/sim.rs:9051` |
-| `entrance_count_ignores_entering_a_new_edge` | `src/sim.rs:9073` |
-| `exit_travel_time_equals_leave_minus_enter` | `src/sim.rs:9103` |
-| `time_average_speed_is_zero_for_empty_edge_and_mean_for_loaded_edge` | `src/sim.rs:9151` |
-| `speed_accel_written_every_step_including_all_zero` | `src/sim.rs:9196` |
-| `reset_clears_all_three_time_series_tables` | `src/sim.rs:9219` |
-| `reset_clears_lane_overlay` | `src/sim.rs:9250` |
-| `falsify_spawn_at_time_zero_lands_in_bucket_zero` | `src/sim.rs:9279` |
-| `falsify_extreme_times_do_not_overflow_or_panic` | `src/sim.rs:9296` |
-| `falsify_same_second_buckets_merge_despite_float_error` | `src/sim.rs:9334` |
-| `falsify_unknown_edge_returns_empty_without_panic` | `src/sim.rs:9411` |
-| `lane_availability_predicates_have_three_distinct_truth_tables` | `src/sim.rs:9471` |
-| `closed_lane_is_not_a_departure_lane` | `src/sim.rs:9510` |
-| `closed_current_lane_blocks_both_change_directions` | `src/sim.rs:9533` |
-| `closed_target_lane_still_accepts_a_lane_change` | `src/sim.rs:9560` |
-| `banned_lane_is_not_a_gain_change_target` | `src/sim.rs:9601` |
-| `banned_lane_is_still_a_mandatory_change_target` | `src/sim.rs:9687` |
-| `closed_lane_is_not_a_next_hop` | `src/sim.rs:9713` |
-| `empty_overlay_leaves_every_predicate_true_on_every_lane` | `src/sim.rs:9779` |
-| `falsify_all_lanes_closed_spawns_nothing_without_hanging` | `src/sim.rs:9806` |
-| `falsify_non_positive_lane_numbers_are_rejected` | `src/sim.rs:9828` |
-| `falsify_unknown_edge_is_rejected_by_all_predicates` | `src/sim.rs:9849` |
-| `falsify_banned_types_with_duplicates_and_extremes_are_deterministic` | `src/sim.rs:9863` |
-| `closing_a_lane_does_not_evict_its_vehicles` | `src/sim.rs:9886` |
-| `ac1_passing_vehicle_is_counted_at_the_capture_point` | `src/sim.rs:9965` |
-| `c4_same_second_average_uses_this_step_speed_per_vehicle` | `src/sim.rs:10013` |
-| `ac2_reset_zeroes_samples_but_keeps_current_points` | `src/sim.rs:10050` |
-| `ac3_one_step_across_two_points_records_both` | `src/sim.rs:10080` |
-| `ac4_step_below_guard_produces_no_sample` | `src/sim.rs:10111` |
-| `ac5_crossing_node_samples_up_to_road_end_only` | `src/sim.rs:10148` |
-| `ac3_exit_step_samples_up_to_road_end` | `src/sim.rs:10222` |
-| `ac4_landing_step_samples_overflow_on_downstream_edge` | `src/sim.rs:10260` |
-| `ac6_reset_equals_freshly_constructed_simulator` | `src/sim.rs:10315` |
-| `ac7_network_without_points_keeps_table_empty_throughout` | `src/sim.rs:10354` |
+| `connector_position_extrapolates_upstream` | `src/sim.rs:4664` |
+| `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:4674` |
+| `degenerate_geometry_falls_back_to_first_point` | `src/sim.rs:4683` |
+| `interpolate_follows_per_segment_normal_on_multi_segment_road` | `src/sim.rs:4718` |
+| `interpolate_uses_true_last_segment_when_tail_vertex_reappears_mid_polyline` | `src/sim.rs:4748` |
+| `interpolate_skips_zero_length_segments_and_handles_empty_geometry` | `src/sim.rs:4760` |
+| `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim.rs:4782` |
+| `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim.rs:4808` |
+| `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim.rs:4846` |
+| `gain_choice_reports_both_directions_blocked_when_neither_side_is_legal` | `src/sim.rs:4878` |
+| `gain_choice_picks_the_sole_legal_side_when_it_is_also_willing` | `src/sim.rs:4895` |
+| `pick_lane_candidate_prefers_reaching_lane_over_crowded_one` | `src/sim.rs:4927` |
+| `pick_lane_candidate_picks_fewer_vehicles_when_priority_ties` | `src/sim.rs:4941` |
+| `pick_lane_candidate_keeps_first_seen_on_full_tie` | `src/sim.rs:4955` |
+| `pick_lane_candidate_tie_break_semantics_stay_distinct` | `src/sim.rs:4967` |
+| `pick_lane_candidate_returns_none_for_empty_candidates` | `src/sim.rs:4978` |
+| `first_seen_candidates_carry_no_vehicle_count` | `src/sim.rs:4988` |
+| `fewer_vehicles_treats_unknown_count_as_most_crowded` | `src/sim.rs:5012` |
+| `leftmost_lane_has_no_left_direction` | `src/sim.rs:5073` |
+| `rightmost_lane_has_no_right_direction` | `src/sim.rs:5082` |
+| `middle_lane_has_both_directions` | `src/sim.rs:5091` |
+| `solid_line_at_position_blocks_only_that_side` | `src/sim.rs:5100` |
+| `solid_line_within_lookahead_blocks_even_when_position_is_clear` | `src/sim.rs:5110` |
+| `solid_line_behind_position_does_not_block` | `src/sim.rs:5120` |
+| `road_length_bound_none_falls_back_to_solid_line_semantics` | `src/sim.rs:5130` |
+| `road_length_bound_blocks_both_directions_outside_road` | `src/sim.rs:5156` |
+| `single_lane_road_disables_both_directions` | `src/sim.rs:5173` |
+| `solid_directions_ignore_road_bound_while_final_directions_apply_it` | `src/sim.rs:5186` |
+| `road_bound_field_requires_an_actually_vetoed_direction` | `src/sim.rs:5205` |
+| `line_bound_off_leaves_final_directions_equal_to_solid` | `src/sim.rs:5221` |
+| `accel_escape_moves_away_from_occupied_right_acceleration_lane` | `src/sim.rs:5249` |
+| `accel_escape_moves_away_from_occupied_left_acceleration_lane` | `src/sim.rs:5255` |
+| `accel_escape_checks_left_neighbour_first_when_both_sides_occupied` | `src/sim.rs:5263` |
+| `accel_escape_does_not_trigger_without_occupied_acceleration_lane` | `src/sim.rs:5269` |
+| `new_simulator_has_inert_extensions` | `src/sim.rs:5330` |
+| `set_inject_speed_writes_next_frame_speed` | `src/sim.rs:5348` |
+| `set_final_target_lane_writes_and_accepts_none` | `src/sim.rs:5367` |
+| `set_route_plan_writes_plan_and_preserves_route_edge` | `src/sim.rs:5388` |
+| `set_route_edge_writes_three_states` | `src/sim.rs:5413` |
+| `freeze_is_idempotent_and_keeps_speed` | `src/sim.rs:5432` |
+| `reset_gives_round_two_the_same_trajectory_as_a_fresh_sim` | `src/sim.rs:5457` |
+| `write_methods_are_order_independent` | `src/sim.rs:5508` |
+| `reset_clears_extensions` | `src/sim.rs:5536` |
+| `reset_leaves_no_command_written_state_for_next_round` | `src/sim.rs:5586` |
+| `step_clears_departed_tick` | `src/sim.rs:5621` |
+| `veh_stats_records_entrance_and_sample` | `src/sim.rs:5632` |
+| `arrived_tick_only_on_exit` | `src/sim.rs:5651` |
+| `interpolate_uses_geom_lane_center_offset` | `src/sim.rs:5677` |
+| `controlled_vehicle_ignores_target_lane_for_one_step` | `src/sim.rs:5690` |
+| `frozen_vehicle_keeps_position_and_speed` | `src/sim.rs:5712` |
+| `frozen_vehicle_applies_injected_speed_without_moving` | `src/sim.rs:5736` |
+| `unfrozen_vehicle_with_injection_still_moves` | `src/sim.rs:5773` |
+| `veh_stats_samples_once_per_step` | `src/sim.rs:5789` |
+| `lane_speed_cap_matches_type_cap_at_default` | `src/sim.rs:5850` |
+| `lane_speed_cap_reads_overlay_after_set_speed_limit` | `src/sim.rs:5884` |
+| `lane_speed_cap_overlay_respects_type_cap` | `src/sim.rs:5916` |
+| `free_flow_speed_is_capped_by_overlay_limit` | `src/sim.rs:5954` |
+| `classify_forced_lc_matches_source_semantics` | `src/sim.rs:6085` |
+| `no_final_target_leaves_mandatory_decision_untouched` | `src/sim.rs:6105` |
+| `final_target_lane_hook_moves_one_neighbour_per_step` | `src/sim.rs:6123` |
+| `final_target_lane_survives_edge_change` | `src/sim.rs:6153` |
+| `arrived_target_suppresses_lane_change` | `src/sim.rs:6183` |
+| `route_between_prefers_fewest_hops_and_is_deterministic` | `src/sim.rs:6225` |
+| `route_between_handles_degenerate_nets_without_panic` | `src/sim.rs:6261` |
+| `refresh_route_applies_only_when_plan_hits_current_edge` | `src/sim.rs:6285` |
+| `route_edge_distinguishes_planned_minus_one_from_exhausted` | `src/sim.rs:6333` |
+| `route_plan_takes_effect_on_edge_entry_and_survives_plan_exhaustion` | `src/sim.rs:6373` |
+| `plan_with_unknown_edges_never_fires` | `src/sim.rs:6425` |
+| `internal_id_generation_skips_ids_taken_by_external_vehicles` | `src/sim.rs:6453` |
+| `blocked_target_keeps_mandatory_without_changing_side` | `src/sim.rs:6487` |
+| `env_flag_tristate_semantics` | `src/sim.rs:6537` |
+| `env_flag_default_on_tristate_semantics` | `src/sim.rs:6568` |
+| `env_switches_wire_to_correct_polarity` | `src/sim.rs:6609` |
+| `injected_vehicle_keeps_initial_speed_for_four_steps` | `src/sim.rs:6809` |
+| `naturally_spawned_vehicle_accelerates_from_step_one` | `src/sim.rs:6850` |
+| `injected_vehicles_hold_speed_independently` | `src/sim.rs:6884` |
+| `reinjected_vehicle_restarts_hold_counter` | `src/sim.rs:6917` |
+| `sim_stats_field_names_and_order_match_pre_macro_declaration` | `src/sim.rs:6980` |
+| `add_assign_is_equivalent_to_hand_written_fieldwise_sum` | `src/sim.rs:7025` |
+| `merge_stats_accumulates_like_add_assign` | `src/sim.rs:7095` |
+| `esc_prob_drop_stays_zero_when_escape_switch_is_off` | `src/sim.rs:7141` |
+| `esc_prob_drop_ignores_non_escape_probability_drops` | `src/sim.rs:7178` |
+| `esc_prob_drop_counts_escape_attempts_discarded_by_probability_gate` | `src/sim.rs:7201` |
+| `esc_start_and_prob_drop_are_disjoint` | `src/sim.rs:7226` |
+| `krauss_stop_speed_reproduces_documented_gap10_solution` | `src/sim.rs:7271` |
+| `krauss_follow_speed_at_rest_uses_closed_form_over_gap_minus_min_gap` | `src/sim.rs:7297` |
+| `krauss_follow_speed_emergency_branch_clamps_to_max_decel` | `src/sim.rs:7335` |
+| `krauss_follow_speed_boundaries_stay_finite_and_non_negative` | `src/sim.rs:7363` |
+| `lc_probability_normal_branch_matches_source_closed_form` | `src/sim.rs:7396` |
+| `lc_probability_with_zero_gap2pred_skips_division_and_stays_finite` | `src/sim.rs:7423` |
+| `lc_probability_exp_overflow_saturates_without_nan` | `src/sim.rs:7460` |
+| `lc_probability_floor_clamps_small_probability_to_half` | `src/sim.rs:7503` |
+| `conn_progress_maps_negative_position_to_clamped_progress` | `src/sim.rs:7535` |
+| `conn_progress_survives_malformed_connector_length` | `src/sim.rs:7560` |
+| `conn_progress_round_trips_within_connector` | `src/sim.rs:7574` |
+| `zipper_constraints_order_by_remaining_distance_to_merge_point` | `src/sim.rs:7639` |
+| `zipper_constraints_tie_breaks_by_id_not_hashmap_order` | `src/sim.rs:7669` |
+| `phase_flips_on_21st_whole_second_tick` | `src/sim.rs:7748` |
+| `new_simulator_builds_signal_table` | `src/sim.rs:7778` |
+| `phase_cycle_wraps_at_cycle_time` | `src/sim.rs:7801` |
+| `duration_unit_is_sim_seconds_not_steps` | `src/sim.rs:7827` |
+| `reset_rebuilds_signal_table` | `src/sim.rs:7855` |
+| `phase_change_is_inert_on_default_network` | `src/sim.rs:7883` |
+| `gating_stops_at_len_minus_5_5_when_red` | `src/sim.rs:7998` |
+| `gating_blocks_crossing_when_red` | `src/sim.rs:8028` |
+| `gating_releases_when_green` | `src/sim.rs:8044` |
+| `gating_is_inert_when_all_green` | `src/sim.rs:8073` |
+| `gating_skips_connector_vehicles_and_non_leaders` | `src/sim.rs:8095` |
+| `green_light_lookahead_only_when_under_3s` | `src/sim.rs:8163` |
+| `gating_survives_node_without_signal_timing` | `src/sim.rs:8207` |
+| `gating_with_negative_gap_stops_without_panic` | `src/sim.rs:8235` |
+| `gating_survives_absurdly_short_lane` | `src/sim.rs:8265` |
+| `gating_treats_yellow_like_red` | `src/sim.rs:8296` |
+| `zipper_ignores_red_connectors` | `src/sim.rs:8396` |
+| `zipper_keeps_all_when_green` | `src/sim.rs:8428` |
+| `zipper_skips_when_filter_leaves_one` | `src/sim.rs:8480` |
+| `zipper_ignores_red_connector_vehicles` | `src/sim.rs:8510` |
+| `zipper_inert_on_default_network` | `src/sim.rs:8595` |
+| `conn_index_matches_linear_scan_on_real_network` | `src/sim.rs:8662` |
+| `conn_index_first_wins_on_duplicate_quadruple` | `src/sim.rs:8730` |
+| `zipper_gate_filter_is_safe_on_unmapped_lights` | `src/sim.rs:8781` |
+| `zipper_prunes_every_non_green_and_survives_all_red` | `src/sim.rs:8884` |
+| `green_lookahead_does_not_overflow_on_huge_duration` | `src/sim.rs:8944` |
+| `new_simulator_has_empty_time_series_and_overlay` | `src/sim.rs:9046` |
+| `entrance_count_counts_spawns_per_edge_and_bucket` | `src/sim.rs:9064` |
+| `entrance_count_ignores_entering_a_new_edge` | `src/sim.rs:9086` |
+| `exit_travel_time_equals_leave_minus_enter` | `src/sim.rs:9116` |
+| `time_average_speed_is_zero_for_empty_edge_and_mean_for_loaded_edge` | `src/sim.rs:9164` |
+| `speed_accel_written_every_step_including_all_zero` | `src/sim.rs:9209` |
+| `reset_clears_all_three_time_series_tables` | `src/sim.rs:9232` |
+| `reset_clears_lane_overlay` | `src/sim.rs:9263` |
+| `falsify_spawn_at_time_zero_lands_in_bucket_zero` | `src/sim.rs:9292` |
+| `falsify_extreme_times_do_not_overflow_or_panic` | `src/sim.rs:9309` |
+| `falsify_same_second_buckets_merge_despite_float_error` | `src/sim.rs:9347` |
+| `falsify_unknown_edge_returns_empty_without_panic` | `src/sim.rs:9424` |
+| `lane_availability_predicates_have_three_distinct_truth_tables` | `src/sim.rs:9484` |
+| `closed_lane_is_not_a_departure_lane` | `src/sim.rs:9523` |
+| `closed_current_lane_blocks_both_change_directions` | `src/sim.rs:9546` |
+| `closed_target_lane_still_accepts_a_lane_change` | `src/sim.rs:9573` |
+| `banned_lane_is_not_a_gain_change_target` | `src/sim.rs:9618` |
+| `banned_lane_is_still_a_mandatory_change_target` | `src/sim.rs:9704` |
+| `closed_lane_is_not_a_next_hop` | `src/sim.rs:9730` |
+| `empty_overlay_leaves_every_predicate_true_on_every_lane` | `src/sim.rs:9796` |
+| `falsify_all_lanes_closed_spawns_nothing_without_hanging` | `src/sim.rs:9823` |
+| `falsify_non_positive_lane_numbers_are_rejected` | `src/sim.rs:9845` |
+| `falsify_unknown_edge_is_rejected_by_all_predicates` | `src/sim.rs:9866` |
+| `falsify_banned_types_with_duplicates_and_extremes_are_deterministic` | `src/sim.rs:9880` |
+| `closing_a_lane_does_not_evict_its_vehicles` | `src/sim.rs:9903` |
+| `ac1_passing_vehicle_is_counted_at_the_capture_point` | `src/sim.rs:9982` |
+| `c4_same_second_average_uses_this_step_speed_per_vehicle` | `src/sim.rs:10030` |
+| `ac2_reset_zeroes_samples_but_keeps_current_points` | `src/sim.rs:10067` |
+| `ac3_one_step_across_two_points_records_both` | `src/sim.rs:10097` |
+| `ac4_step_below_guard_produces_no_sample` | `src/sim.rs:10128` |
+| `ac5_crossing_node_samples_up_to_road_end_only` | `src/sim.rs:10165` |
+| `ac3_exit_step_samples_up_to_road_end` | `src/sim.rs:10239` |
+| `ac4_landing_step_samples_overflow_on_downstream_edge` | `src/sim.rs:10277` |
+| `ac6_reset_equals_freshly_constructed_simulator` | `src/sim.rs:10332` |
+| `ac7_network_without_points_keeps_table_empty_throughout` | `src/sim.rs:10371` |
 | `all_22_attributes_present` | `src/vehicle_api.rs:1379` |
 | `is_transfer_is_integer` | `src/vehicle_api.rs:1394` |
 | `transfer_edge_is_upstream` | `src/vehicle_api.rs:1409` |
