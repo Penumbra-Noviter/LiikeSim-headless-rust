@@ -149,6 +149,21 @@ DEFAULT_DCP_PORT = 7036
 #: 采集点族的全属性组（原版实测入参逐字，见 `orig_responses.json` 的 `params`）。
 DETECTOR_ALL_ATTRS: list[str] = ["edgeId", "laneId", "vehicleNumber", "vehicleAverageSpeed"]
 
+# ---------------------------------------------------------------- T-501d：obstacle 节入参
+#: 障碍物族的三个合法属性名（源码 `ObstacleValueRetrieval.java:41-63` 的 switch 三 case）。
+OBSTACLE_ALL_ATTRS: list[str] = ["obstacleType", "obstaclePoints", "obstacleCenterPoint"]
+
+#: 第一块落石的入参（与 T-501c 入库语料 `add_rock_success` / `read_three_attributes`
+#: 的 `params` **逐字相同** —— 期望值才有出处，不是拿本实现重算）。
+OBSTACLE_ROCK1: dict[str, Any] = {"type": "落石", "size": 5.0, "x": 100.0, "y": 200.0}
+
+#: 第二块落石的入参（同上，对应语料 `add_second_rock_success` /
+#: `two_rocks_single_key_second_value`）。坐标与第一块**不同**，才能验顶替方向。
+OBSTACLE_ROCK2: dict[str, Any] = {"type": "落石", "size": 3.0, "x": 500.0, "y": 600.0}
+
+#: `obstaclePoints` 顶点数区间（源码 `RockfallEvent.java:45` 的 `(int)(rand*8.0)+6`）。
+OBSTACLE_MIN_VERTICES, OBSTACLE_MAX_VERTICES = 6, 13
+
 EXIT_OK, EXIT_FAILED, EXIT_ENV = 0, 1, 2
 
 
@@ -1681,6 +1696,172 @@ class Smoke:
         self._assert("err_dc_conn_alive", "getSimulationTime",
                      expected if ok else f"{expected}；原因={why}", resp, ok)
 
+    # ---------------------------------------------------------------- obstacle 节（T-501d）
+    def run_obstacles(self) -> None:
+        """obstacle 节 · **障碍物族 2 条命令**（第二实例，接在 detector 带采集点侧之后、同一连接）。
+
+        ## 为什么挂在第二实例
+
+        障碍物命令**不依赖路网 XML 的任何内容**（`x`/`y` 是屏幕坐标、零变换、不投影到路网，
+        `CONSENSUS.md` §3-f），故不需要第三个服务实例 —— 第三个实例会让启停复杂度与端口
+        复核翻倍而无收益（票面「高不确定点 1」）。
+
+        但**必须先 `start` 一次**：`start` 在实现里等价 `reset()` ⇒ 清空障碍物表 + 复位形状
+        种子（`SimulationScene.clear():249` → `EmergencyEventManager.clear()`）。不 `start`
+        就继承 detector 节留下的状态，本节的「空场景」断言会依赖上一节是否加过落石。
+
+        ## 期望值来源（不是「按实现重算」）
+
+        全部来自 **T-501c 入库的原版实测语料** `tools/golden/m5_obstacles/orig_responses.json`
+        （原版 jar 在线采集；语料 `tools/golden/m5_obstacles/m5_obstacles.json` 由它机械派生）：
+
+        | 断言 | 原版实测 case |
+        |---|---|
+        | O2/O3 | `P1_empty_valid_attrs` / `P2_empty_unknown_attr` |
+        | O4 | `P3a_attrs_is_string` |
+        | O5 | `P5_add_rock` |
+        | O6 | `P9_read_after_1_rock`（**形状只断形态**，见下） |
+        | O7 | 语料 `unknown_attribute_errors_when_obstacle_exists` 的串（`ObstacleValueRetrieval.java:65`） |
+        | O8/O9 | `P10_add_rock2` / `P11_read_after_2_rocks` |
+        | O10/O11 | `P6_add_collapse` / `P7_add_unknown_type` |
+        | O12/O13 | `P8a_missing_size`（原版**关连接**，本实现按裁决 D3 回错误串） |
+
+        ## 本层**故意不覆盖**的两件事（两层分工）
+
+        1. **内部列表长度**：socket 面看不到 `ObstacleTable::len()` ⇒「加两块后列表仍是 2 项」
+           只能由 `src/obstacle_api.rs::two_rocks_grow_list_but_share_one_map_key` 承载。
+           本层只断**视图**（单键 + 值为第二块），即原版 `HashMap.put` 顶替的可观测后果。
+        2. **`obstaclePoints` 的具体坐标**：原版用 `Math.random()`、本仓用确定性 LCG ⇒
+           两侧形状必然不同。本层只断形态（元素数 ∈ `[6,13]`、每元素恰 2 个数字）。
+        """
+        self.note("--- obstacle 节（第二实例，真 socket）---")
+        # O1 锚点：start 清空障碍物表 + 复位形状种子（不留 detector 节的状态）
+        self._exact("O1", "start", {}, "开启仿真成功")
+
+        # O2 空场景读合法属性 ⇒ 空对象（原版 P1）
+        self._exact("O2", "getAllObstaclesInfo", {"attributes": ["obstacleType"]}, "{}")
+        # O3 空场景 + **未知属性** ⇒ 仍是 `{}`（**零值校验**：未知属性校验在障碍物循环内层，
+        #    列表空则一次不进 —— 原版 P2 实测，`CONSENSUS.md` §3-c）
+        self._exact("O3", "getAllObstaclesInfo",
+                    {"attributes": ["obstacleType", "未知属性X"]}, "{}")
+        # O4 空场景 + attributes 非列表 ⇒ 形态校验**恒执行**（原版 P3a）——
+        #    与 O3 互为证伪对：O3 证明值校验惰性、O4 证明形态校验不惰性
+        self._exact("O4", "getAllObstaclesInfo", {"attributes": "obstacleType"},
+                    "获取障碍物信息失败：attributes不是列表类型")
+
+        # O5 加落石 ⇒ 逐字成功串（原版 P5）
+        self._exact("O5", "addObstacle", dict(OBSTACLE_ROCK1), "添加障碍物成功")
+        # O6 读三属性（原版 P9）
+        self._check_obstacle_three_attrs("O6")
+
+        # O7 有障碍 + 未知属性 ⇒ 族前缀 + 冒号后**一个空格**（源码 `:65`）
+        self._exact("O7", "getAllObstaclesInfo",
+                    {"attributes": ["obstacleType", "未知属性X"]},
+                    "获取障碍物信息失败：未知障碍物参数请求: 未知属性X")
+
+        # O8 加第二块（坐标与第一块不同）⇒ 逐字成功串（原版 P10）
+        self._exact("O8", "addObstacle", dict(OBSTACLE_ROCK2), "添加障碍物成功")
+        # O9 顶替：视图恒单键、值为**第二块**（原版 P11 逐字 `{"Rock_0":{"obstacleCenterPoint":[500.0,600.0]}}`）
+        self._exact("O9", "getAllObstaclesInfo", {"attributes": ["obstacleCenterPoint"]},
+                    '{"Rock_0":{"obstacleCenterPoint":[500.0,600.0]}}')
+
+        self.note("--- obstacle 负例：族内 2 条 + 外层解析 2 条 ---")
+        # O10 塌方 ⇒ 族前缀（原版 P6）
+        self._exact("O10", "addObstacle",
+                    {"type": "塌方", "size": 5.0, "x": 1.0, "y": 2.0},
+                    "添加障碍物失败：塌方事件尚未实现")
+        # O11 未知类型 ⇒ 冒号 + 一个空格 + 类型名（原版 P7）
+        self._exact("O11", "addObstacle",
+                    {"type": "陨石", "size": 5.0, "x": 1.0, "y": 2.0},
+                    "添加障碍物失败：未知的障碍物类型: 陨石")
+        # O12 缺 size ⇒ 参数解析失败（原版关连接、无串可抄 ⇒ 裁决 D3 的 `请求失败：` 前缀）
+        self._exact("O12", "addObstacle", {"type": "落石", "x": 1.0, "y": 2.0},
+                    "请求失败：size不是数字类型")
+        # O13 **顺序判别**：`{type:"塌方"}` 缺 size ⇒ 必须报 size 的错，**不是**「塌方尚未实现」。
+        #     源码 `ClientRequest.java:1657-1660` 的四个外层解析全在 FutureTask 之前
+        #     ⇒ 族内 switch 的两条串**有前置条件**（`CONSENSUS.md` 否证 9）。
+        #     可失败性：把族内 switch 提到外层解析之前 ⇒ 本条红。
+        self._exact("O13", "addObstacle", {"type": "塌方"},
+                    "请求失败：size不是数字类型")
+
+        self._obstacle_connection_alive()
+
+    def _check_obstacle_three_attrs(self, seq: str) -> None:
+        """O6：读三属性 —— 结构与形态断言（期望值出处见 [`Smoke.run_obstacles`]）。
+
+        四条判据（缺一即红）：
+        1. 顶层键集合**恰为** `{"Rock_0"}`（原版 `RockfallEvent.count` 零自增 ⇒ 恒该 id）；
+        2. 内层键集合恰为三个合法属性；
+        3. `obstacleType` **逐字** `落石`（源码 `RockObstacleDto.java:27` 硬编码，与入参无关）；
+        4. `obstacleCenterPoint` **逐值** `[100.0, 200.0]`（入口 `x`/`y` 原样，零坐标变换）；
+        5. `obstaclePoints` **只断形态**：是数组、每元素恰 2 个数字、元素数 ∈ `[6,13]`。
+
+        **不断具体坐标**（随机源不同）—— 票面「不得使用」第 3 条。
+        """
+        resp = self._send("getAllObstaclesInfo", {"attributes": list(OBSTACLE_ALL_ATTRS)})
+        parsed = _json_or_none(resp)
+        expected_text = ('{"Rock_0":{obstacleType:"落石", obstacleCenterPoint:[100.0,200.0], '
+                         'obstaclePoints:[[num,num],…] 顶点数∈[6,13]}}')
+        why = ""
+        if not isinstance(parsed, dict):
+            why = f"响应不是 JSON 对象：{_clip(resp)}"
+        elif sorted(parsed) != ["Rock_0"]:
+            why = f"顶层键集合不是 {{'Rock_0'}}：{sorted(parsed)}"
+        else:
+            inner = parsed["Rock_0"]
+            if not isinstance(inner, dict):
+                why = f"Rock_0 的值不是对象：{type(inner).__name__}"
+            elif sorted(inner) != sorted(OBSTACLE_ALL_ATTRS):
+                why = f"内层键集合不符：{sorted(inner)} != {sorted(OBSTACLE_ALL_ATTRS)}"
+            elif inner["obstacleType"] != "落石":
+                why = f"obstacleType 不是逐字 落石：{inner['obstacleType']!r}"
+            elif inner["obstacleCenterPoint"] != [100.0, 200.0]:
+                why = (f"obstacleCenterPoint 不是原样 [100.0, 200.0]："
+                       f"{inner['obstacleCenterPoint']!r}")
+            else:
+                points = inner["obstaclePoints"]
+                n = len(points) if isinstance(points, list) else -1
+                if not isinstance(points, list):
+                    why = f"obstaclePoints 不是数组：{type(points).__name__}"
+                elif not (OBSTACLE_MIN_VERTICES <= n <= OBSTACLE_MAX_VERTICES):
+                    why = (f"顶点数 {n} 不在 [{OBSTACLE_MIN_VERTICES},{OBSTACLE_MAX_VERTICES}]"
+                           f"（源码 (int)(rand*8)+6）")
+                else:
+                    for i, pair in enumerate(points):
+                        if not isinstance(pair, list) or len(pair) != 2:
+                            why = f"第 {i} 个顶点不是二元数组：{pair!r}"
+                            break
+                        if not all(isinstance(v, (int, float)) and not isinstance(v, bool)
+                                   for v in pair):
+                            why = f"第 {i} 个顶点含非数字分量：{pair!r}"
+                            break
+        ok = not why
+        self._assert(seq, "getAllObstaclesInfo",
+                     expected_text if ok else f"{expected_text}；原因={why}", resp, ok)
+
+    def _obstacle_connection_alive(self) -> None:
+        """O14 · D3 续活：obstacle 4 条负例之后 `getSimulationTime` 仍返回可解析非负 Float。
+
+        与 signal / road / detector 三节的同名断言同构但**不重复其覆盖面**：那三条各在
+        自己那一族负例之后跑，这一条在 obstacle 负例之后跑 —— 四条各自证明「本族的失败
+        命令没弄断会话」。原版对这些输入**直接关连接**（实测 P8a–P8e 5/5），本实现契约是
+        永不主动关连接；若任何一条把会话弄断，`_send` 会抛 `ConnectionError`（归退出码 2）。
+        """
+        resp = self._send("getSimulationTime")
+        expected = "可解析 Float 文本（≥0）：obstacle 4 条负例之后会话仍活（D3）"
+        ok, why = False, ""
+        try:
+            value = float(resp)
+        except ValueError:
+            why = f"不是 Float 文本：{resp!r}"
+        else:
+            if value < 0.0:
+                why = f"时间为负：{value}"
+            else:
+                ok = True
+        self._assert("O14", "getSimulationTime",
+                     expected if ok else f"{expected}；原因={why}", resp, ok)
+
     # ---------------------------------------------------------------- 报告
     def report(self) -> int:
         """打印逐条表与结论、落日志，返回退出码（0 全绿 / 1 有失败）。"""
@@ -1698,7 +1879,8 @@ class Smoke:
         self.note(f"通过 {passed}/{total}（车辆 23 条命令 + 后置断言 + 负例；"
                   f"signal 节 7 条命令 + 17 条负例 + D3 续活 + 隔离性；"
                   f"road 节 10 条命令 + 3 条写入的写/读/复原/读 + 21 条负例/契约项；"
-                  f"detector 节：空表侧 4 + 带采集点侧 5 + 负例 7 + D3 续活 1）")
+                  f"detector 节：空表侧 4 + 带采集点侧 5 + 负例 7 + D3 续活 1；"
+                  f"obstacle 节：2 条命令 6 项 + 负例 4 项 + D3 续活 1）")
         self.note(self.counts_line(total))
         self.note("ALL GREEN" if not failed else f"FAILED {self.fail_count()}")
         self.write_log()
@@ -1713,7 +1895,8 @@ class Smoke:
         if self.legacy_count is None:
             return f"计数：旧（未分段统计）+ 新增 {total} = 总 {total}"
         return (f"计数：旧 {self.legacy_count}（车辆 + signal + road 三节，T-416 基线 112）"
-                f" + 新增 {total - self.legacy_count}（detector 节，T-417）= 总 {total}")
+                f" + 新增 {total - self.legacy_count}（detector 节 T-417 + obstacle 节 T-501d）"
+                f" = 总 {total}")
 
     def write_log(self) -> None:
         """把整段输出落日志（失败也落，便于定位）。"""
@@ -1861,6 +2044,7 @@ def main(argv: list[str] | None = None) -> int:
     print("T-109 协议冒烟：23 条车辆命令 + 5 条负例（真 socket）")
     print("          + T-211 signal 节：7 条信号命令 + 17 条负例 + D3 续活断言")
     print("          + T-417 detector 节：4 条检测器命令 × 2 种路网构型（两个服务实例）")
+    print("          + T-501d obstacle 节：2 条障碍物命令（接在 detector 带采集点侧之后，同一实例）")
     print(f"exe={exe}")
     print(f"net={net}")
     print(f"port={args.port}  dt={args.dt}  log={log_path}")
@@ -1912,6 +2096,10 @@ def main(argv: list[str] | None = None) -> int:
         smoke.use_client(client_dcp,
                          f"第二实例（pid={proc_dcp.pid}，端口 {args.port_dcp}，net={net_dcp.name}）")
         smoke.run_detector_dcp()
+        # ---- T-501d obstacle 节：同一第二实例、同一连接，**先 start 一次**清空障碍物
+        # 表 + 复位形状种子（`start` 等价 `reset()`），再按「加 → 读 → 再加 → 再读」断言。
+        # 不新增第三实例：本族命令不依赖路网内容（票面「高不确定点 1」）。
+        smoke.run_obstacles()
         exit_code = smoke.report()
     except (RuntimeError, ConnectionError, OSError) as exc:
         print(f"[env] 冒烟中止：{exc}", file=sys.stderr)
