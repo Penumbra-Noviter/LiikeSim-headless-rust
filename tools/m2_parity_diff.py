@@ -94,6 +94,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import socket
@@ -217,6 +218,9 @@ class Case:
     covers: list[str] = field(default_factory=list)
     expect_prefix: str = ""
     note: str = ""
+    #: `shape` 模式的自述上下文（`{"size": 5.0, "center": [100.0, 200.0]}`）：
+    #: 半径区间判据由它算出。只有 `mode == "shape"` 的 case 需要它。
+    shape: dict[str, Any] = field(default_factory=dict)
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Case:
@@ -234,6 +238,7 @@ class Case:
             covers=list(raw.get("covers") or []),
             expect_prefix=str(raw.get("expect_prefix") or ""),
             note=str(raw.get("note") or ""),
+            shape=raw.get("shape") or {},
         )
 
 
@@ -486,6 +491,202 @@ def compare_set_text(expected: Any, actual: Any) -> tuple[bool, str]:
     return True, ""
 
 
+# --------------------------------------------------------------------------- shape 模式
+#: `obstaclePoints` 形态判据的角度容差（弧度）。
+#:
+#: **不是** `1e-6`，原因是数学上不可达：两侧都把顶点序列化成 **4 位小数文本**
+#: （`roundDouble(v, 4)`）⇒ 坐标被量化到 `1e-4 m`。半径 `r` 处由该量化引入的极角误差上界
+#: 约 `(1e-4/2)/r`；`r` 最小 `0.7·size`，`size = 5` ⇒ `r_min = 3.5` ⇒ 上界 ≈ `1.4e-5 rad`。
+#: 实测原版多边形最大角度偏差 **1.19e-5 rad**（见 evidence/T-501c.md §5）。
+#: 取 `1e-4 rad`（≈7 倍余量）：仍远严于该不变量的判据力 —— 真加了抖动会到 `1e-2` 量级。
+SHAPE_ANGLE_TOL = 1e-4
+
+#: 半径判据的相对容差（4 位小数舍入在 `r ≈ 6.5` 处约 `7e-5 m`，相对 `1.1e-5`）。
+SHAPE_RADIUS_TOL = 1e-4
+
+#: 顶点数的合法区间（源码 `(int)(Math.random()*8.0)+6`）。
+SHAPE_MIN_VERTICES, SHAPE_MAX_VERTICES = 6, 13
+
+#: 半径系数区间（源码 `rockSize * (0.7 + Math.random()*0.6)`）。
+SHAPE_RADIUS_LO, SHAPE_RADIUS_HI = 0.7, 1.3
+
+
+def _is_number(value: Any) -> bool:
+    """JSON 数字（`bool` 不算数字 —— 与 [`_json_type_name`] 同口径）。"""
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def check_points_shape(points: Any, size: float, center: tuple[float, float] | None,
+                       where: str) -> tuple[bool, str]:
+    """验一串 `obstaclePoints` 的三条**源码级不变量**（[`compare_shape`] 的内核）。
+
+    这是 `shape` 模式的全部判据力所在。三条不变量（`CONSENSUS.md` §3-b / §4.3）：
+
+    1. **顶点数 ∈ `[6,13]`** —— 源码 `(int)(Math.random()*8.0)+6`；
+    2. **相邻顶点极角差 == `2π/n`**（容差 [`SHAPE_ANGLE_TOL`]）—— 角度 `2πi/n` **无抖动**；
+    3. **每顶点到中心点的距离 ∈ `[0.7·size, 1.3·size]`**（容差 [`SHAPE_RADIUS_TOL`]）
+       —— 源码 `rockSize * (0.7 + Math.random()*0.6)`。中心点缺省取首顶点的参照原点
+       （即局部坐标原点）时不判半径。
+
+    **不检验**「具体顶点坐标」：原版用 `Math.random()`、本仓用确定性 LCG ⇒ 两侧形状
+    必然不同，逐位比会把 LCG 种子写死进黄金语料，失去与原版对照的意义（票面契约 C）。
+
+    返回 `(ok, 原因)`；`原因` 指明**哪条不变量**在哪失败。
+    """
+    if not isinstance(points, list):
+        return False, f"{where}: 不是数组（{_json_type_name(points)}）"
+    n = len(points)
+    if n == 0:
+        return False, f"{where}: 空顶点数组"
+    if not (SHAPE_MIN_VERTICES <= n <= SHAPE_MAX_VERTICES):
+        return False, (f"{where}: 顶点数 {n} 不在 [{SHAPE_MIN_VERTICES},{SHAPE_MAX_VERTICES}]"
+                       f"（源码 (int)(rand*8)+6）")
+
+    # ① 每个元素必须是二元数字对
+    pairs: list[tuple[float, float]] = []
+    for i, item in enumerate(points):
+        if not isinstance(item, list):
+            return False, f"{where}[{i}]: 不是数组（{_json_type_name(item)}）"
+        if len(item) != 2:
+            return False, f"{where}[{i}]: 元素数 {len(item)} != 2（每顶点必须是 [x, y]）"
+        if not (_is_number(item[0]) and _is_number(item[1])):
+            return False, (f"{where}[{i}]: 分量不是数字"
+                           f"（{_json_type_name(item[0])} / {_json_type_name(item[1])}）")
+        pairs.append((float(item[0]), float(item[1])))
+
+    # ② 相邻顶点极角差 == 2π/n
+    #    用「中心点」作参照：有 center 用它，否则用首顶点所在的原点（point - center）
+    ref = center if center is not None else (0.0, 0.0)
+    angles: list[float] = []
+    for x, y in pairs:
+        dx, dy = x - ref[0], y - ref[1]
+        a = math.atan2(dy, dx)
+        if a < 0:
+            a += 2.0 * math.pi
+        angles.append(a)
+    step = 2.0 * math.pi / n
+    for i in range(n):
+        # 相邻差按 (a[i+1] - a[i]) mod 2π 取，末项回绕到首项
+        delta = (angles[(i + 1) % n] - angles[i]) % (2.0 * math.pi)
+        if abs(delta - step) > SHAPE_ANGLE_TOL:
+            return False, (f"{where}: 第 {i}→{(i + 1) % n} 个顶点的极角差 {delta:.9f} rad "
+                           f"!= 2π/{n} = {step:.9f} rad（容差 {SHAPE_ANGLE_TOL:g}）"
+                           f" —— 角度必须等分、无抖动")
+
+    # ③ 每顶点半径 ∈ [0.7·size, 1.3·size]
+    if size is not None and center is not None:
+        lo, hi = SHAPE_RADIUS_LO * size, SHAPE_RADIUS_HI * size
+        tol = SHAPE_RADIUS_TOL * max(abs(size), 1.0)
+        for i, (x, y) in enumerate(pairs):
+            r = math.hypot(x - center[0], y - center[1])
+            if not (lo - tol <= r <= hi + tol):
+                return False, (f"{where}[{i}]: 半径 {r:.6f} 不在 "
+                               f"[{SHAPE_RADIUS_LO}·size, {SHAPE_RADIUS_HI}·size] = "
+                               f"[{lo:.6f}, {hi:.6f}]（容差 {tol:g}）"
+                               f" —— size={size}、center={list(center)}")
+    return True, ""
+
+
+def _shape_context(case: "Case") -> tuple[float | None, tuple[float, float] | None]:
+    """从语料的 `shape` 自述里取 `(size, center)`（缺失则返回 `(None, None)`）。
+
+    `shape` 是**语料自述**：`{"size": 5.0, "center": [100.0, 200.0]}`。
+    缺 `size` 或 `center` ⇒ 半径判据跳过（角度与顶点数仍判）——
+    宁可少一条判据，也不许用猜出来的 size 制造假红。
+    """
+    raw = getattr(case, "shape", None) or {}
+    if not isinstance(raw, dict):
+        return None, None
+    size = raw.get("size")
+    center = raw.get("center")
+    size = float(size) if _is_number(size) else None
+    if isinstance(center, list) and len(center) == 2 and all(_is_number(v) for v in center):
+        return size, (float(center[0]), float(center[1]))
+    return size, None
+
+
+def compare_shape(case: "Case", expected: Any, actual: Any) -> tuple[bool, str]:
+    """`shape` 口径：**形态级**比对（第 4 种模式，T-501c 新增）。
+
+    ## 为什么不逐位比
+
+    `obstaclePoints` 的形状由**随机源**决定：原版是 `Math.random()`、本仓是确定性 LCG
+    ⇒ 同样输入两侧得到**必然不同**的多边形。逐位比会把本仓的 LCG 种子写死进黄金语料，
+    从此语料只能证明「实现没变」，不能证明「与原版一致」（`CONSENSUS.md` §4.3）。
+
+    ## 判据
+
+    * 两侧都必须是**单层 JSON 对象**，键集合相等（多键/少键即不一致）；
+    * 键值为 `obstaclePoints` 形态（`[[num,num],…]`）⇒ 只断三条不变量
+      （顶点数 / 角度等分 / 半径区间，见 [`check_points_shape`]）；**两侧各自验**，
+      任一侧违约都判不一致；
+    * 其它键 ⇒ 退化为 `json_semantic` 的逐值比较（**不放松**：
+      `obstacleType` / `obstacleCenterPoint` 必须逐值相等）。
+
+    >>> class _C: shape = {"size": 5.0, "center": [0.0, 0.0]}
+    >>> compare_shape(_C(), '{"Rock_0":{"obstacleType":"落石"}}',
+    ...               '{"Rock_0":{"obstacleType":"落石"}}')
+    (True, '')
+    """
+    def parse(value: Any, side: str) -> tuple[Any, str]:
+        """把一侧取值解析成 JSON 树；已是 dict/list 则原样返回。"""
+        if isinstance(value, (dict, list)):
+            return value, ""
+        text = str(value).strip()
+        try:
+            return json.loads(text), ""
+        except (json.JSONDecodeError, TypeError) as exc:
+            return None, f"{side}不是合法 JSON（{exc}）：{text[:80]!r}"
+
+    exp, err_e = parse(expected, "黄金值")
+    if err_e:
+        return False, err_e
+    act, err_a = parse(actual, "实际值")
+    if err_a:
+        return False, err_a
+
+    if not isinstance(exp, dict) or not isinstance(act, dict):
+        return False, (f"shape 模式要求两侧都是单层 JSON 对象，实得 "
+                       f"{_json_type_name(exp)} / {_json_type_name(act)}")
+
+    missing = sorted(set(exp) - set(act))
+    extra = sorted(set(act) - set(exp))
+    if missing:
+        return False, f"$: 缺键 {missing}"
+    if extra:
+        return False, f"$: 多键 {extra}"
+
+    size, center = _shape_context(case)
+    # `obstaclePoints` 的路径识别：顶层 id → 内层 "obstaclePoints"
+    for top_key in sorted(exp):
+        inner_e, inner_a = exp[top_key], act[top_key]
+        if not isinstance(inner_e, dict) or not isinstance(inner_a, dict):
+            ok, why = compare_json_semantic(inner_e, inner_a)
+            if not ok:
+                return False, f"$.{top_key}: {why}"
+            continue
+        keys_e, keys_a = sorted(inner_e), sorted(inner_a)
+        if keys_e != keys_a:
+            return False, (f"$.{top_key}: 内层键集合不符（期望 {keys_e}，实际 {keys_a}）")
+        for attr in keys_e:
+            path = f"$.{top_key}.{attr}"
+            if attr == "obstaclePoints":
+                # 形态级：两侧各自验三条不变量
+                for side, value in (("黄金值", inner_e[attr]), ("实际值", inner_a[attr])):
+                    ok, why = check_points_shape(value, size, center, f"{path}（{side}）")
+                    if not ok:
+                        return False, why
+            else:
+                # 其它属性**不放松**：逐值比。
+                # 这里两侧都已是**解析后的 JSON 值**（字符串 / 数组），`compare_json_semantic`
+                # 对非 str/dict/list 的标量会尝试 `json.loads`（它假定入参是响应文本），
+                # 故用 `_json_diff` 直接递归比 —— 与它同一套类型严格口径，但接受已解析值。
+                diffs = _json_diff(inner_e[attr], inner_a[attr], path)
+                if diffs:
+                    return False, "；".join(diffs[:6]) + ("…" if len(diffs) > 6 else "")
+    return True, ""
+
+
 def compare_case(case: Case, actual: str) -> Row:
     """按 `case.mode` 选择口径比一条，返回分类后的 [`Row`]。
 
@@ -517,6 +718,9 @@ def compare_case(case: Case, actual: str) -> Row:
         "exact": compare_exact,
         "json_semantic": compare_json_semantic,
         "set_text": compare_set_text,
+        # T-501c 新增第 4 种：形态级比对（`obstaclePoints` 的随机形状只断不变量）。
+        # 它需要 `case` 本体（取 `shape.size` / `shape.center`），故用 lambda 绑定。
+        "shape": lambda e, a: compare_shape(case, e, a),
     }.get(case.mode)
     if comparator is None:
         return Row(case.id, case.cmd, case.mode, case.expected, actual, CAT_MISMATCH,
@@ -563,7 +767,7 @@ def validate_golden(golden: Golden) -> list[str]:
     因此 M2 语料的判定结果与 T-212 基线一致（AC4）。
     """
     problems: list[str] = []
-    modes = {"exact", "json_semantic", "set_text"}
+    modes = {"exact", "json_semantic", "set_text", "shape"}
     kkinds = {"success", "negative"}
     commands = golden.commands
 
@@ -721,6 +925,93 @@ def run_self_test(golden: Golden | None = None, log: Any = print) -> int:
           compare_case(d3_case, "请求失败：state不是字符串类型").category == CAT_EXPECTED)
     check("D3 前缀不符仍判不一致（白名单不吞普通差异）",
           compare_case(d3_case, "设置信号灯相位状态成功2").category == CAT_MISMATCH)
+
+    # --- T-501c：`shape` 模式（第 4 种）的五条**可失败性**自检 ---
+    # 这段是本票的判据力证明：`shape` 若被写成「只要元素是数组就过」，下面五条里至少三条
+    # 会红（自检本身失败）⇒ 模式无判据力这件事会被工具当场抓住，而不是靠人工 review。
+    def _poly(n: int, scale: float = 5.0, angle_jitter: float = 0.0,
+              radius_scale: float = 1.0) -> list[list[float]]:
+        """造一个 n 顶点多边形：角度 `2πi/n + jitter`、半径 `scale·radius_scale`。
+
+        4 位小数舍入，模拟真实响应文本（判据必须在量化后仍成立）。
+        """
+        out: list[list[float]] = []
+        for i in range(n):
+            a = 2.0 * math.pi * i / n + angle_jitter
+            r = scale * radius_scale
+            out.append([round(r * math.cos(a), 4), round(r * math.sin(a), 4)])
+        return out
+
+    def _wrap(points: list[list[float]]) -> dict[str, Any]:
+        """把顶点串包成真实响应形态：`{"Rock_0": {"obstaclePoints": [...]}}`。"""
+        return {"Rock_0": {"obstaclePoints": points}}
+
+    shape_case = Case(id="shape", cmd="getAllObstaclesInfo",
+                      params={"attributes": ["obstaclePoints"]}, mode="shape",
+                      kind="success", expected=None,
+                      shape={"size": 5.0, "center": [0.0, 0.0]})
+
+    # ① 合法形态必须判一致（否则下面四条「判不一致」可能是恒红 —— 那就没有判据力）
+    ok, why = compare_shape(shape_case, _wrap(_poly(8)), _wrap(_poly(8, angle_jitter=0.0)))
+    check("shape/合法 8 顶点等分多边形判一致（前置：下面四条不是恒红）", ok, why)
+
+    # ② 顶点数 5（越界下）
+    ok, why = compare_shape(shape_case, _wrap(_poly(5)), _wrap(_poly(5)))
+    check("shape/顶点数 5 判不一致（不在 [6,13]）", not ok and "顶点数" in why, why)
+
+    # ③ 顶点数 14（越界上）
+    ok, why = compare_shape(shape_case, _wrap(_poly(14)), _wrap(_poly(14)))
+    check("shape/顶点数 14 判不一致（不在 [6,13]）", not ok and "顶点数" in why, why)
+
+    # ④ 相邻角度差 ≠ 2π/n（前 3 个顶点人为挪位）
+    jittered = _poly(8)
+    jittered[2] = [round(5.0 * math.cos(2.0 * math.pi * 2 / 8 + 0.05), 4),
+                   round(5.0 * math.sin(2.0 * math.pi * 2 / 8 + 0.05), 4)]
+    ok, why = compare_shape(shape_case, _wrap(_poly(8)), _wrap(jittered))
+    check("shape/角度不等分判不一致（相邻极角差 ≠ 2π/n）", not ok and "极角差" in why, why)
+
+    # ⑤ 半径 0.5·size（越界下）—— 用 radius_scale 把全部顶点压到 0.5 倍半径
+    ok, why = compare_shape(shape_case, _wrap(_poly(8)),
+                            _wrap(_poly(8, radius_scale=0.5)))
+    check("shape/半径 0.5·size 判不一致（不在 [0.7,1.3]）", not ok and "半径" in why, why)
+
+    # ⑥ 元素是 3 元组
+    triples = [[1.0, 2.0, 3.0] for _ in range(8)]
+    ok, why = compare_shape(shape_case, _wrap(_poly(8)), _wrap(triples))
+    check("shape/元素是 3 元组判不一致（每顶点必须 [x, y]）",
+          not ok and "元素数" in why, why)
+
+    # ⑦ 非数字分量
+    bad_num = _poly(8)
+    bad_num[0] = ["a", "b"]
+    ok, why = compare_shape(shape_case, _wrap(_poly(8)), _wrap(bad_num))
+    check("shape/分量不是数字判不一致", not ok and "不是数字" in why, why)
+
+    # ⑧ 其它属性**不放松**：`obstacleType` 改一个字必须判不一致（shape 不得把非点属性也放松）
+    def _with_type(t: str) -> dict[str, Any]:
+        """带 `obstacleType` 的响应形态（用于验 shape 不放松非点属性）。"""
+        return {"Rock_0": {"obstacleType": t, "obstaclePoints": _poly(8)}}
+
+    ok, why = compare_shape(shape_case, _with_type("落石"), _with_type("落石"))
+    check("shape/非点属性逐值相等时判一致", ok, why)
+    ok, why = compare_shape(shape_case, _with_type("落石"), _with_type("落石2"))
+    check("shape/非点属性改一个字判不一致（不得放松 obstacleType）",
+          not ok and "obstacleType" in why, why)
+
+    # ⑨ 整数 vs 浮点：`[[1,2],…]` 与 `[[1.0,2.0],…]` 在 shape 下等价（形态判据不看具体值），
+    #    但 `exact`/`json_semantic` 仍严格 —— 这条只锁「shape 的判据是形态而非类型」
+    ok, _ = compare_shape(shape_case, _wrap(_poly(6)), _wrap([[round(x, 4), round(y, 4)]
+                                                              for x, y in _poly(6)]))
+    check("shape/同构但不同旋转/半径的多边形判一致（形态口径，非逐位）", ok)
+
+    # ⑩ `shape` 模式在语料校验器里合法（AC4 的 mode 白名单）
+    shape_golden = Golden(meta={"commands": ["getAllObstaclesInfo"],
+                                "require_success_per_command": False,
+                                "min_negatives": 0},
+                          cases=[shape_case])
+    check("shape 在 validate_golden 的 mode 白名单内",
+          not [p for p in validate_golden(shape_golden) if "mode=" in p],
+          "；".join(validate_golden(shape_golden)))
 
     # --- 回归断言：前置复位失败必须是 `不一致`，不得降级成「未覆盖」 ---
     # （防复发：本工具首版把复位失败归 `未覆盖`，于是「成功串被改」只让 37 项全变

@@ -1,0 +1,493 @@
+{
+  "meta": {
+    "title": "T-501c 黄金响应对拍：M5 障碍物族 2 条命令（真 socket）",
+    "feature": "M5 障碍物族 2 条命令（addObstacle / getAllObstaclesInfo）的黄金响应语料",
+    "ticket": "T-501c",
+    "source_of_truth": "tools/golden/m5_obstacles/orig_responses.json（tools/m5_probe.py 在线采集原版 jar 的全部 raw；`obstaclePoints` 的形状因原版用 Math.random() 而**每次采集不同**，故语料对该字段只做形态比对）",
+    "generated_from": "tools/golden/m5_obstacles/derive_corpus.py（按 PLAN 表机械搬运实测 raw；脚本内不含任何响应字面量 ⇒ 改原版响应必须重跑 --write，语料才会变）",
+    "net": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+    "net_note": "**外部资产，不复制入库**（沿用 M4 既有做法）：该路网属训练程序（base64 包装的 XML），复制进 tools/golden/ 会重复入库 21 KB 二进制；`meta.net` 逐字沿用原版 `start` 的入参路径。重建语料时须保证该路径存在（SHA256 记在 .scratch/m5-obstacles/evidence/T-501c.md）。",
+    "step": 0.1,
+    "port": 7038,
+    "log": "runs/m5_parity_diff.log",
+    "commands": [
+      "addObstacle",
+      "getAllObstaclesInfo"
+    ],
+    "required_covers": [
+      "read_empty_list",
+      "empty_list_zero_validation",
+      "attributes_not_list",
+      "attributes_non_string",
+      "attributes_missing_key",
+      "add_rock",
+      "three_attributes",
+      "points_shape",
+      "obstacle_type_luoshi",
+      "add_rock_twice",
+      "rock0_overwrite",
+      "collapse_not_implemented",
+      "unknown_type_name",
+      "negative_coordinates",
+      "missing_size",
+      "size_not_number",
+      "missing_x",
+      "missing_y",
+      "missing_type"
+    ],
+    "min_negatives": 11,
+    "require_success_per_command": true,
+    "coverage_note": "**已知缺口（唯一一处）**：`addObstacle{type: 5}`（`type` 是**非字符串**而非缺失）**不进本语料**。理由两条：① 原版对该输入**不关连接** —— `p.get(\"type\").toString()` 对数字会成功，落到 `添加障碍物失败：未知的障碍物类型: 5.0`，故它不落在 D3 的「原版 NPE 关连接、无串可抄」理由范围内，用 D3 放行属越权；② 新增白名单键会破坏 `m2_parity_diff.py::run_self_test` 的「白名单恰为 D2/D3/M4A 三键」精确相等断言。⇒ 该差异**只由单元测试承载**（`src/obstacle_api.rs::non_string_type_is_request_failure`），此处如实登记、不硬凑。另：`obstaclePoints` 只做形态比对（原版用 Math.random()，两侧形状本来不同），判据见 m2_parity_diff.py::compare_shape。",
+    "reset": []
+  },
+  "cases": [
+    {
+      "id": "empty_list_valid_attr",
+      "cmd": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleType"
+        ]
+      },
+      "mode": "exact",
+      "kind": "success",
+      "expected": "{}",
+      "covers": [
+        "read_empty_list"
+      ]
+    },
+    {
+      "id": "empty_list_unknown_attr_skipped",
+      "cmd": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleType",
+          "未知属性X"
+        ]
+      },
+      "mode": "exact",
+      "kind": "success",
+      "expected": "{}",
+      "covers": [
+        "empty_list_zero_validation"
+      ]
+    },
+    {
+      "id": "attrs_is_string_rejected",
+      "cmd": "getAllObstaclesInfo",
+      "params": {
+        "attributes": "obstacleType"
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取障碍物信息失败：attributes不是列表类型",
+      "covers": [
+        "attributes_not_list"
+      ]
+    },
+    {
+      "id": "attrs_is_number_rejected",
+      "cmd": "getAllObstaclesInfo",
+      "params": {
+        "attributes": 123
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取障碍物信息失败：attributes不是列表类型",
+      "covers": [
+        "attributes_not_list"
+      ]
+    },
+    {
+      "id": "attrs_has_nonstring_rejected",
+      "cmd": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleType",
+          5
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取障碍物信息失败：attributes中包含非字符串类型",
+      "covers": [
+        "attributes_non_string"
+      ]
+    },
+    {
+      "id": "attrs_missing_key_rejected",
+      "cmd": "getAllObstaclesInfo",
+      "params": {},
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取障碍物信息失败：attributes不是列表类型",
+      "covers": [
+        "attributes_missing_key"
+      ],
+      "note": "源码推断未实测项（CONSENSUS §5.2 U2）；T-501c 起改为在线实测"
+    },
+    {
+      "id": "add_rock_success",
+      "cmd": "addObstacle",
+      "params": {
+        "type": "落石",
+        "size": 5.0,
+        "x": 100.0,
+        "y": 200.0
+      },
+      "mode": "exact",
+      "kind": "success",
+      "expected": "添加障碍物成功",
+      "covers": [
+        "add_rock"
+      ]
+    },
+    {
+      "id": "read_three_attributes",
+      "cmd": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleType",
+          "obstaclePoints",
+          "obstacleCenterPoint"
+        ]
+      },
+      "mode": "shape",
+      "kind": "success",
+      "expected": {
+        "Rock_0": {
+          "obstaclePoints": [
+            [
+              104.9242,
+              200.0
+            ],
+            [
+              103.4311,
+              203.4311
+            ],
+            [
+              100.0,
+              205.318
+            ],
+            [
+              97.2397,
+              202.7603
+            ],
+            [
+              94.4515,
+              200.0
+            ],
+            [
+              95.8498,
+              195.8498
+            ],
+            [
+              100.0,
+              193.5278
+            ],
+            [
+              103.8284,
+              196.1716
+            ]
+          ],
+          "obstacleType": "落石",
+          "obstacleCenterPoint": [
+            100.0,
+            200.0
+          ]
+        }
+      },
+      "covers": [
+        "three_attributes",
+        "points_shape"
+      ],
+      "setup": [
+        {
+          "cmd": "addObstacle",
+          "params": {
+            "type": "落石",
+            "size": 5.0,
+            "x": 100.0,
+            "y": 200.0
+          }
+        }
+      ],
+      "note": "含 obstaclePoints ⇒ shape 模式（只在形态上比，不逐位比）",
+      "shape": {
+        "size": 5.0,
+        "center": [
+          100.0,
+          200.0
+        ]
+      }
+    },
+    {
+      "id": "read_type_only",
+      "cmd": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleType"
+        ]
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": {
+        "Rock_0": {
+          "obstacleType": "落石"
+        }
+      },
+      "covers": [
+        "obstacle_type_luoshi"
+      ],
+      "setup": [
+        {
+          "cmd": "addObstacle",
+          "params": {
+            "type": "落石",
+            "size": 5.0,
+            "x": 100.0,
+            "y": 200.0
+          }
+        }
+      ]
+    },
+    {
+      "id": "add_second_rock_success",
+      "cmd": "addObstacle",
+      "params": {
+        "type": "落石",
+        "size": 3.0,
+        "x": 500.0,
+        "y": 600.0
+      },
+      "mode": "exact",
+      "kind": "success",
+      "expected": "添加障碍物成功",
+      "covers": [
+        "add_rock_twice"
+      ],
+      "setup": [
+        {
+          "cmd": "addObstacle",
+          "params": {
+            "type": "落石",
+            "size": 5.0,
+            "x": 100.0,
+            "y": 200.0
+          }
+        }
+      ]
+    },
+    {
+      "id": "two_rocks_single_key_second_value",
+      "cmd": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleCenterPoint"
+        ]
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": {
+        "Rock_0": {
+          "obstacleCenterPoint": [
+            500.0,
+            600.0
+          ]
+        }
+      },
+      "covers": [
+        "rock0_overwrite"
+      ],
+      "setup": [
+        {
+          "cmd": "addObstacle",
+          "params": {
+            "type": "落石",
+            "size": 5.0,
+            "x": 100.0,
+            "y": 200.0
+          }
+        },
+        {
+          "cmd": "addObstacle",
+          "params": {
+            "type": "落石",
+            "size": 3.0,
+            "x": 500.0,
+            "y": 600.0
+          }
+        }
+      ],
+      "note": "顶替契约：列表 2 项但 Map 只剩 Rock_0、值为**第 2 块**"
+    },
+    {
+      "id": "add_collapse_not_implemented",
+      "cmd": "addObstacle",
+      "params": {
+        "type": "塌方",
+        "size": 5.0,
+        "x": 1.0,
+        "y": 2.0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "添加障碍物失败：塌方事件尚未实现",
+      "covers": [
+        "collapse_not_implemented"
+      ]
+    },
+    {
+      "id": "add_unknown_type",
+      "cmd": "addObstacle",
+      "params": {
+        "type": "陨石",
+        "size": 5.0,
+        "x": 1.0,
+        "y": 2.0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "添加障碍物失败：未知的障碍物类型: 陨石",
+      "covers": [
+        "unknown_type_name"
+      ]
+    },
+    {
+      "id": "add_negative_coord_success",
+      "cmd": "addObstacle",
+      "params": {
+        "type": "落石",
+        "size": 1.0,
+        "x": -12.5,
+        "y": 34.25
+      },
+      "mode": "exact",
+      "kind": "success",
+      "expected": "添加障碍物成功",
+      "covers": [
+        "negative_coordinates"
+      ]
+    },
+    {
+      "id": "negative_coord_roundtrip",
+      "cmd": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleCenterPoint"
+        ]
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": {
+        "Rock_0": {
+          "obstacleCenterPoint": [
+            -12.5,
+            34.25
+          ]
+        }
+      },
+      "covers": [
+        "negative_coordinates"
+      ],
+      "setup": [
+        {
+          "cmd": "addObstacle",
+          "params": {
+            "type": "落石",
+            "size": 1.0,
+            "x": -12.5,
+            "y": 34.25
+          }
+        }
+      ]
+    },
+    {
+      "id": "add_missing_size_d3",
+      "cmd": "addObstacle",
+      "params": {
+        "type": "落石",
+        "x": 1.0,
+        "y": 2.0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "missing_size"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "add_size_not_number_d3",
+      "cmd": "addObstacle",
+      "params": {
+        "type": "落石",
+        "size": "abc",
+        "x": 1.0,
+        "y": 2.0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "size_not_number"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "add_missing_x_d3",
+      "cmd": "addObstacle",
+      "params": {
+        "type": "落石",
+        "size": 5.0,
+        "y": 2.0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "missing_x"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "add_missing_y_d3",
+      "cmd": "addObstacle",
+      "params": {
+        "type": "落石",
+        "size": 5.0,
+        "x": 1.0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "missing_y"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "add_missing_type_d3",
+      "cmd": "addObstacle",
+      "params": {
+        "size": 5.0,
+        "x": 1.0,
+        "y": 2.0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "missing_type"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败：",
+      "note": "原版关连接（T-501c 实测 P8e）；本实现自定 `请求失败：type不是字符串类型`"
+    }
+  ]
+}

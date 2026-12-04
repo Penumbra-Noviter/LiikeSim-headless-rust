@@ -1,0 +1,244 @@
+{
+  "schema": 1,
+  "side": "orig",
+  "net": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+  "port": 7000,
+  "step": 0.1,
+  "cases": [
+    {
+      "id": "P1_empty_valid_attrs",
+      "function": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleType"
+        ]
+      },
+      "raw": "{}",
+      "conn": "alive"
+    },
+    {
+      "id": "P2_empty_unknown_attr",
+      "function": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleType",
+          "未知属性X"
+        ]
+      },
+      "raw": "{}",
+      "conn": "alive"
+    },
+    {
+      "id": "P3a_attrs_is_string",
+      "function": "getAllObstaclesInfo",
+      "params": {
+        "attributes": "obstacleType"
+      },
+      "raw": "获取障碍物信息失败：attributes不是列表类型",
+      "conn": "alive"
+    },
+    {
+      "id": "P3b_attrs_is_number",
+      "function": "getAllObstaclesInfo",
+      "params": {
+        "attributes": 123
+      },
+      "raw": "获取障碍物信息失败：attributes不是列表类型",
+      "conn": "alive"
+    },
+    {
+      "id": "P4_attrs_has_nonstring",
+      "function": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleType",
+          5
+        ]
+      },
+      "raw": "获取障碍物信息失败：attributes中包含非字符串类型",
+      "conn": "alive"
+    },
+    {
+      "id": "P13_missing_attrs",
+      "function": "getAllObstaclesInfo",
+      "params": {},
+      "raw": "获取障碍物信息失败：attributes不是列表类型",
+      "conn": "alive"
+    },
+    {
+      "id": "P5_add_rock",
+      "function": "addObstacle",
+      "params": {
+        "type": "落石",
+        "size": 5.0,
+        "x": 100.0,
+        "y": 200.0
+      },
+      "raw": "添加障碍物成功",
+      "conn": "alive"
+    },
+    {
+      "id": "P9_read_after_1_rock",
+      "function": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleType",
+          "obstaclePoints",
+          "obstacleCenterPoint"
+        ]
+      },
+      "raw": "{\"Rock_0\":{\"obstaclePoints\":[[104.9242,200.0],[103.4311,203.4311],[100.0,205.318],[97.2397,202.7603],[94.4515,200.0],[95.8498,195.8498],[100.0,193.5278],[103.8284,196.1716]],\"obstacleType\":\"落石\",\"obstacleCenterPoint\":[100.0,200.0]}}",
+      "conn": "alive"
+    },
+    {
+      "id": "P9b_read_type_only",
+      "function": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleType"
+        ]
+      },
+      "raw": "{\"Rock_0\":{\"obstacleType\":\"落石\"}}",
+      "conn": "alive"
+    },
+    {
+      "id": "P10_add_rock2",
+      "function": "addObstacle",
+      "params": {
+        "type": "落石",
+        "size": 3.0,
+        "x": 500.0,
+        "y": 600.0
+      },
+      "raw": "添加障碍物成功",
+      "conn": "alive"
+    },
+    {
+      "id": "P11_read_after_2_rocks",
+      "function": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleCenterPoint"
+        ]
+      },
+      "raw": "{\"Rock_0\":{\"obstacleCenterPoint\":[500.0,600.0]}}",
+      "conn": "alive"
+    },
+    {
+      "id": "P6_add_collapse",
+      "function": "addObstacle",
+      "params": {
+        "type": "塌方",
+        "size": 5.0,
+        "x": 1.0,
+        "y": 2.0
+      },
+      "raw": "添加障碍物失败：塌方事件尚未实现",
+      "conn": "alive"
+    },
+    {
+      "id": "P7_add_unknown_type",
+      "function": "addObstacle",
+      "params": {
+        "type": "陨石",
+        "size": 5.0,
+        "x": 1.0,
+        "y": 2.0
+      },
+      "raw": "添加障碍物失败：未知的障碍物类型: 陨石",
+      "conn": "alive"
+    },
+    {
+      "id": "P12_add_rock_then_center",
+      "function": "addObstacle",
+      "params": {
+        "type": "落石",
+        "size": 1.0,
+        "x": -12.5,
+        "y": 34.25
+      },
+      "raw": "添加障碍物成功",
+      "conn": "alive"
+    },
+    {
+      "id": "P12b_read_center",
+      "function": "getAllObstaclesInfo",
+      "params": {
+        "attributes": [
+          "obstacleCenterPoint"
+        ]
+      },
+      "raw": "{\"Rock_0\":{\"obstacleCenterPoint\":[-12.5,34.25]}}",
+      "conn": "alive"
+    },
+    {
+      "id": "P8a_missing_size",
+      "function": "addObstacle",
+      "params": {
+        "type": "落石",
+        "x": 1.0,
+        "y": 2.0
+      },
+      "raw": null,
+      "conn": "CLOSED",
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "P8b_size_not_number",
+      "function": "addObstacle",
+      "params": {
+        "type": "落石",
+        "size": "abc",
+        "x": 1.0,
+        "y": 2.0
+      },
+      "raw": null,
+      "conn": "CLOSED",
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "P8c_missing_x",
+      "function": "addObstacle",
+      "params": {
+        "type": "落石",
+        "size": 5.0,
+        "y": 2.0
+      },
+      "raw": null,
+      "conn": "CLOSED",
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "P8d_missing_y",
+      "function": "addObstacle",
+      "params": {
+        "type": "落石",
+        "size": 5.0,
+        "x": 1.0
+      },
+      "raw": null,
+      "conn": "CLOSED",
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "P8e_missing_type",
+      "function": "addObstacle",
+      "params": {
+        "size": 5.0,
+        "x": 1.0,
+        "y": 2.0
+      },
+      "raw": null,
+      "conn": "CLOSED",
+      "error": "ConnectionError: socket 关闭"
+    }
+  ],
+  "notes": [
+    "start ok on attempt 2",
+    "P8a_missing_size 关连接 ⇒ 已重连并重 start：start ok on attempt 1",
+    "P8b_size_not_number 关连接 ⇒ 已重连并重 start：start ok on attempt 1",
+    "P8c_missing_x 关连接 ⇒ 已重连并重 start：start ok on attempt 1",
+    "P8d_missing_y 关连接 ⇒ 已重连并重 start：start ok on attempt 1",
+    "P8e_missing_type 关连接 ⇒ 已重连并重 start：start ok on attempt 1"
+  ]
+}
