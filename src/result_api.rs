@@ -153,6 +153,13 @@ fn write_result_file(
             return None;
         }
     };
+    // 未覆盖（如实登记，T-801-10 复核 A-2）：下面这一支**没有测试覆盖**。
+    // 写入中途失败（磁盘满 / 句柄被外部关闭 / 介质掉线）在测试环境里**不可注入** ——
+    // `write_all` 的错误只能由真实 IO 故障触发，没有可构造的把柄（对照：创建失败那一支
+    // 可以用「目标名是已存在目录」构造，见 `create_failure_...` 用例）。
+    // 这一支仍然有结构性护栏（不是靠测试）：错误被吞掉、返回值恒为 [`SUCCESS_TEXT`]
+    // —— `show_simulation_result` 没有任何 early return；且本文件生产段有「不得 panic」
+    // 的检索断言。故这里的缺口是**错误路径行为未实测**，不是「静默成功」的缺陷。
     if let Err(e) = file.write_all(kind.text(recorder).as_bytes()) {
         eprintln!("[liikesim-rs] 写{}结果文件失败：{e}", kind.label());
         return None;
@@ -526,6 +533,85 @@ mod tests {
             2,
             "失败之后换到合法目录必须仍能写出 2 个文件"
         );
+    }
+
+    /// AC4（T-801-10，复核 A-2）：`File::create` 失败分支 —— 目标**文件名被同名目录占住**。
+    ///
+    /// 为什么这样构造（票面 U3 选型）：落盘函数内部先 `fresh_file_path` 让位、再 `File::create`，
+    /// 只占住**一个**候选名只会让它让位到下一个空闲名、反而写成功 —— 那测的不是失败分支。
+    /// 故把整段候选毫秒戳 `[base, base + MAX_NAME_BUMP]`（共 `MAX_NAME_BUMP + 1` = 1001 个）
+    /// 都建成**同名目录**：无论让位多少次、还是退回兜底的 `base + MAX_NAME_BUMP`，取到的路径
+    /// 都必定是一个已存在的目录，而 `File::create(<已存在目录>)` 在 Windows 上是
+    /// `ERROR_ACCESS_DENIED`、在类 Unix 上是 `EISDIR` —— **两种平台都必然 `Err`**。
+    /// 刻意不用「只读目录 / 拒绝写 ACL」那条路：Windows 下 ACL 语义不稳定（票面 U3 已否）。
+    ///
+    /// 时序：候选起点来自 `now_millis()`（不可注入），故窗口开在**将来**的 `base = now + LEAD`，
+    /// 建完占位目录后自旋等到 `now >= base` 再调用。建目录本身要花毫秒级时间 ⇒ 留 `SLACK`
+    /// 覆盖「窗口起点 → 真正调用」的延迟；万一 `LEAD` 不够（机器慢到窗口都过期了）就放大
+    /// `LEAD` 重试，**不**让用例因为速度假红。
+    ///
+    /// 断言四件事：① 命令仍回**逐字**成功串（威胁模型 R1）；② 不 panic（能走到断言即证明）；
+    /// ③ 该次调用**不产生**任何 `-simQueue.csv`（`TempDir::file_names` 只数**文件**、不数目录
+    /// ⇒ 上面建的 1001 个占位目录不干扰这条）；④ 占位窗口本身没被写坏（目录数守恒）。
+    ///
+    /// 可失败性：把 `create` 的 `Err` 分支改成 `unwrap` ⇒ `dispatch` 当场 panic ⇒ 本用例红
+    /// （实测原文见 `evidence/T-801-10.md` 突变③）。
+    #[test]
+    fn create_failure_still_returns_success_and_writes_no_queue_file() {
+        /// 窗口尾部余量（毫秒）：覆盖「自旋退出 → `fresh_file_path` 取时间」之间的调度延迟。
+        const SLACK: u128 = 64;
+        /// 首轮窗口起点相对现在的提前量（毫秒）：须大于「建 1001 个占位目录」的耗时。
+        const LEAD: u128 = 1_000;
+
+        let tmp = TempDir::new("create-fail");
+        // 不放轨迹采样 ⇒ 一次调用只尝试写**队列**这一份，失败分支单一。
+        let mut rec = ResultRecorder::default();
+
+        let mut lead = LEAD;
+        let mut attempt = 0u8;
+        loop {
+            attempt += 1;
+            let base = now_millis() + lead;
+            let placeholders = MAX_NAME_BUMP + SLACK + 1;
+            for bump in 0..placeholders {
+                // 重试时可能撞上上一轮已建的窗口 ⇒ `AlreadyExists` 是预期结果，忽略。
+                let _ = std::fs::create_dir(
+                    tmp.path()
+                        .join(format!("{}{}", base + bump, ResultFileKind::Queue.suffix())),
+                );
+            }
+
+            // 建目录太慢（窗口起点已过期）⇒ 放大 LEAD 重试，而不是让断言假红。
+            if now_millis() > base + SLACK {
+                assert!(attempt < 4, "占位窗口连续 3 次没赶上（%TEMP% 建目录异常慢？）");
+                lead *= 4;
+                continue;
+            }
+            while now_millis() < base {
+                std::hint::spin_loop();
+            }
+
+            let resp = dispatch("showSimulationResult", &json!({}), &mut rec, tmp.path())
+                .expect("本族必须认领该命令");
+            let files = tmp.file_names();
+            if files.is_empty() {
+                assert_eq!(resp, WANT_SUCCESS, "创建结果文件失败仍必须回逐字成功串（R1）");
+                assert_eq!(
+                    std::fs::read_dir(tmp.path()).expect("读目录").count() as u128,
+                    placeholders,
+                    "占位目录数必须守恒（本次调用不得额外建出/删掉条目）"
+                );
+                return;
+            }
+            // 写出了文件 ⇒ 要么极端调度让窗口滑出，要么 `create` 失败分支真的没被走到。
+            assert!(
+                attempt < 3,
+                "create 失败分支没被走到：已建 {placeholders} 个同名目录占位，仍写出 {files:?}\
+                 （上限毫秒 {base}..{}，响应 {resp:?}）",
+                base + placeholders - 1
+            );
+            lead *= 4;
+        }
     }
 
     /// AC7（评审项的机器佐证 / R2）：落盘路径上**不得**出现会 panic 的错误处理写法。
