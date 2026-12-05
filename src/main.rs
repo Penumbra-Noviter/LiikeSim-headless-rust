@@ -37,15 +37,15 @@ mod nmv_api;
 // 回收前后 `^warning:` 都是 **18**（模块级 allow → 两个方法级 allow，净增 0）。
 mod obstacle;
 mod obstacle_api;
-// 行人状态表：bin target 经 `sim.rs` 用到 `clear()` / `has_id()` / `push_add()` /
-// `process_pending()`；`len()` / `ids()` 的消费者是**读侧**（`getPeopleIdList` /
-// `getSinglePeopleInfo`，`T-601c` 才落地）⇒ bin target 侧先按 `detector` / `lane_state`
-// 既有做法标注。
-//
-// **这是全仓唯一的模块级 `#[allow(dead_code)]` 授权位**（票面「高不确定实现点」#1 明定，
-// 不得加宽到 `people_api` 或其它模块）：`PeopleTable` 的读访问器无生产消费者是
-// 「写侧先落地」这一时点的必然结果，**`T-601c` 落地读侧后必须回收本行**并贴
-// `^warning:` 前后计数（与 T-501b 回收 obstacle 模块级 allow 的处置同型）。
+// 行人状态表：bin target 经 `sim.rs` 用 `clear()` / `process_pending()`，经 `people_api` 用
+// `has_id()` / `push_add()` / `push_move()` / `push_remove()`；`len()` / `ids()` / `get()` /
+// `pending_counts()` 的消费者是**读侧**（`T-601c` 的 `getPeopleIdList` / `getSinglePeopleInfo`）
+// 与单测 ⇒ bin target 侧先按 `detector` / `lane_state` 既有做法标注。
+// **本仓的模块级 `#[allow(dead_code)]` 现有三处**：`detector`（本文件上方）、`lane_state`（同）、
+// 本处 `people` ⇒ 本处**不是**「全仓唯一的模块级授权位」（旧注释如此断言，是假的：`T-601f` F-01）；
+// 引用前先按本句读，别把「回收 people 这一处」误解成「回收后模块级 allow == 0」。
+// **本处（`people`）的回收条件**：`len()` / `ids()` / `get()` 一旦获得生产消费者（即 `T-601c` 的
+// 两条读命令落地、接进 `people_api`）就删本行、不保留模块级 allow；`^warning:` 回收前后都要贴。
 #[allow(dead_code)]
 mod people;
 mod people_api;
