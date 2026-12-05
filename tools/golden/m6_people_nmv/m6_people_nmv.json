@@ -1,0 +1,988 @@
+{
+  "meta": {
+    "title": "T-601d1 黄金响应对拍：M6 行人族 5 条 + 非机动车族 5 条（真 socket）",
+    "feature": "M6 行人族 5 条 + 非机动车族 5 条命令的黄金响应语料",
+    "ticket": "T-601d1",
+    "source_of_truth": "tools/golden/m6_people_nmv/orig_responses.json（tools/m6_probe.py 在线采集原版 jar 的全部 raw：262 条 case，含 111 条 aux 与 1 条 invalid；`gen` 段记录 net 身份哈希）",
+    "generated_from": "tools/golden/m6_people_nmv/derive_corpus.py（按 PLAN 表机械搬运实测 raw；脚本内不含任何响应字面量 ⇒ 改原版响应必须重跑 --write，语料才会变）",
+    "net": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+    "net_note": "**外部资产，不复制入库**（沿用 M4/M5 既有做法）：该路网属训练程序（base64 包装的 XML，原版 `start` 只吃 base64 形态），`meta.net` 逐字沿用实测产物 `net` 字段。重建语料时须保证该路径存在（解码后 SHA256 见 orig_responses.json 的 env.net_identity）。",
+    "step": 0.1,
+    "port": 7039,
+    "log": "runs/m6_parity_diff.log",
+    "commands": [
+      "addPeopleXY",
+      "moveSinglePeople",
+      "removePeople",
+      "getPeopleIdList",
+      "getSinglePeopleInfo",
+      "getNonMotorIdList",
+      "getSingleNonMotorInfo",
+      "addNonMotorXY",
+      "moveSingleNonMotor",
+      "removeNonMotor"
+    ],
+    "required_covers": [
+      "people_list_empty",
+      "people_list_after_step",
+      "people_list_duplicate_ids",
+      "add_not_visible_until_step",
+      "remove_not_effective_until_step",
+      "remove_effective_after_step",
+      "add_people_success",
+      "add_people_big_coords",
+      "move_people_success",
+      "remove_people_success",
+      "add_duplicate_people",
+      "move_missing_people",
+      "remove_missing_people",
+      "info_unknown_id",
+      "info_id_before_attributes_shape",
+      "info_attributes_not_list",
+      "info_attributes_non_string",
+      "info_unknown_attribute",
+      "info_four_attributes",
+      "info_angle_wrapped",
+      "info_f32_narrowed_x",
+      "info_round_double_y",
+      "people_id_not_string",
+      "people_type_id_missing",
+      "people_type_id_not_number",
+      "people_coord_missing",
+      "people_coord_not_number",
+      "nmv_id_list_unbound",
+      "nmv_single_unbound",
+      "nmv_add_unbound",
+      "nmv_move_unbound",
+      "nmv_remove_unbound",
+      "nmv_missing_id",
+      "nmv_missing_x",
+      "nmv_attributes_not_list",
+      "nmv_missing_attributes",
+      "nmv_attributes_non_string"
+    ],
+    "min_negatives": 24,
+    "require_success_per_command": false,
+    "coverage_note": "① **NMV 5 条无成功项**：原版 runtime 只在 GUI 写入 `RootLayout.allNMVInputs` 后才绑定，纯 socket 会话恒未绑定 ⇒ `IllegalStateException` ⇒ 关连接、无串可抄（共识 §2.4 / §12 Q1-A）⇒ 语料用 D3 形态，`require_success_per_command` 必须 False（否则 validate_golden 会拒）。② **`y=1e9` 的文本差异**：原版 `Double.toString` 给 `1.0E9`、本实现给 `1000000000.0` ⇒ 数值语义相等，故 `getSinglePeopleInfo` 一律 `json_semantic`，**不仿 Java 序列化**。③ **`P35_speed_4` 排除**：该条 `invalid:\"scene-reset\"`（原版换道 NPE 把整场景重置，`getEdgeIdList` 回 `[]`）⇒ 该段断言作废，不进语料（AC3 明令）。④ **Phase H（P34/P35/P36 速度序列）排除**：依赖原版车辆动力学（TD-16 让行顾问），本实现按裁决 Q2-A 不复刻让行 ⇒ 必然不同，属已登记已知差异（PROJECT_REFERENCE §4）。⑤ **Phase I（P37 `peopleId:\"abc\"`）排除**：原版返回成功串后**永久毒化**该 jar 会话的行人子系统（`simulationStep` 恒报 `For input string`），本实现按裁决 Q3-A 早失败（`请求失败：peopleId不是整数`）—— 原版在此**有串**，不落在 D3「关连接、无串可抄」的理由内，不许靠白名单放行，也不许伪造 expected ⇒ 只由单测承载。⑥ **票面 `people_list_duplicate_ids` 的证伪**：票面原意是「同一 pending 窗口内同 id 加两次 ⇒ `[1, 1]`」，但实测 12 条 `getPeopleIdList` 的 raw 全为 `[]` / `[1]`，**无 `[1, 1]` 样本** ⇒ 该形态无法机械派生。替代覆盖 = `people_list_no_duplicate_ids`：setup 重放 P12 （实测 `添加行人失败：行人 1 已存在，无法重复生成`）后列表仍只有一个 id（expected 取 P7 实测 `[1]`；表状态相同）—— 它仍能抓住「重复添加被误放行」。⑦ **`remove_not_effective_until_step` 的半帧**：实测快照里没有「remove 成功后、step 之前」的列表帧（探针在 remove 后直接 step）⇒ 该 case 的 expected 取 P7 实测 `[1]`（此时表状态相同：id 在表、移除还在 pending），因此它**能**抓住「移除立即生效」这一误实现；反方向（`remove_effective_after_step`）由 Phase B 清理三元组的实测帧 `[]` 覆盖。⑧ **`nmv_missing_attributes` / `nmv_attributes_non_string` 的入参是实测入参的机械变形**（删 `attributes` / 换 P16 实测的非字符串元素表）：原版对 NMV 的每种失败都关连接、协议面不可区分是哪个参数错（共识 §10 否证 13）⇒ 两条与其余 NMV 参数错 case 一样只钉「`请求失败：` 前缀 + 连接不断」，不钉校验顺序。",
+    "reset": [
+      {
+        "cmd": "start",
+        "params": {
+          "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+          "signalTimingXmlFilePath": "",
+          "timeStep": 0.1
+        },
+        "expected": "开启仿真成功"
+      }
+    ],
+    "reset_note": "每个 case 前重放 `start`（入参与响应均取实测 0_boot_start_2）：本实现 `start` = `reset()`（清行人表 + 三个 pending 队列，裁决 Q4-A），故每个 case 都从「零行人」的同一状态起跑。"
+  },
+  "cases": [
+    {
+      "id": "people_list_empty",
+      "cmd": "getPeopleIdList",
+      "params": {},
+      "mode": "exact",
+      "kind": "success",
+      "expected": "[]",
+      "covers": [
+        "people_list_empty"
+      ],
+      "note": "空表形态：Java `ArrayList.toString()` = `[]`（不是 `null`/`{}`）"
+    },
+    {
+      "id": "people_list_after_add_before_step",
+      "cmd": "getPeopleIdList",
+      "params": {},
+      "mode": "exact",
+      "kind": "success",
+      "expected": "[]",
+      "covers": [
+        "add_not_visible_until_step"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 10.5,
+            "y": 20.25,
+            "z": 0,
+            "angle": 0
+          }
+        }
+      ],
+      "note": "**pending 边界**：`addPeopleXY` 成功后立即读列表仍为空（共识 §0 第 4 条）"
+    },
+    {
+      "id": "people_list_after_step",
+      "cmd": "getPeopleIdList",
+      "params": {},
+      "mode": "exact",
+      "kind": "success",
+      "expected": "[1]",
+      "covers": [
+        "people_list_after_step"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 10.5,
+            "y": 20.25,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        }
+      ],
+      "note": "一步之后才可见；顺序是契约（`Simulation.pedestrians2` 是 ArrayList）"
+    },
+    {
+      "id": "people_list_no_duplicate_ids",
+      "cmd": "getPeopleIdList",
+      "params": {},
+      "mode": "exact",
+      "kind": "success",
+      "expected": "[1]",
+      "covers": [
+        "people_list_duplicate_ids"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 10.5,
+            "y": 20.25,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        },
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 50.0,
+            "y": 50.0,
+            "z": 0,
+            "angle": 0
+          }
+        }
+      ],
+      "note": "重复添加被拒（P12 实测拒绝串由 setup 重放）⇒ 列表仍只有一个 id。**票面原意的 `[1, 1]`（同一 pending 窗口内同 id 加两次）无 raw 样本**：实测 12 条 `getPeopleIdList` 全是 `[]` / `[1]`，已在 meta.coverage_note 登记"
+    },
+    {
+      "id": "people_list_before_remove_step",
+      "cmd": "getPeopleIdList",
+      "params": {},
+      "mode": "exact",
+      "kind": "success",
+      "expected": "[1]",
+      "covers": [
+        "remove_not_effective_until_step"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 10.5,
+            "y": 20.25,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        },
+        {
+          "cmd": "removePeople",
+          "params": {
+            "peopleId": "1"
+          }
+        }
+      ],
+      "note": "**移除侧的 pending 边界**：移除成功后、step 之前列表仍含该 id。expected 取 P7 实测值（此时表状态相同：id 在表、移除还在 pending）；若本实现立即移除 ⇒ 列表变空 ⇒ 判不一致（这条有真判别力）"
+    },
+    {
+      "id": "people_list_after_remove_step",
+      "cmd": "getPeopleIdList",
+      "params": {},
+      "mode": "exact",
+      "kind": "success",
+      "expected": "[]",
+      "covers": [
+        "remove_effective_after_step"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 10.5,
+            "y": 20.25,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        },
+        {
+          "cmd": "removePeople",
+          "params": {
+            "peopleId": "1"
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        }
+      ],
+      "note": "Phase B 清理三元组的第三帧（原样重放）：移除 + step 之后列表为空。**唯一的 aux 例外**：探针把 Phase B 的 `_CLN_*` 标成辅助调用（它们是探针自己的清理步骤），但该帧的 raw 是**唯一**实测的「remove + step 后列表为空」样本，且形态与其它列表帧相同 ⇒ 显式放行，不作为通用做法"
+    },
+    {
+      "id": "add_people_success",
+      "cmd": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": 1,
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "mode": "exact",
+      "kind": "success",
+      "expected": "添加行人成功",
+      "covers": [
+        "add_people_success"
+      ]
+    },
+    {
+      "id": "add_people_big_coords_success",
+      "cmd": "addPeopleXY",
+      "params": {
+        "peopleId": "2",
+        "peopleTypeId": 1,
+        "x": 1000000.05,
+        "y": 1000000000.0,
+        "z": 0,
+        "angle": 0
+      },
+      "mode": "exact",
+      "kind": "success",
+      "expected": "添加行人成功",
+      "covers": [
+        "add_people_big_coords"
+      ],
+      "note": "`x=1000000.05` / `y=1e9` 也照常成功：`addPeopleXY` 不做任何范围/投影校验（共识 §1.3 第三行）"
+    },
+    {
+      "id": "move_people_success",
+      "cmd": "moveSinglePeople",
+      "params": {
+        "peopleId": "1",
+        "x": 30.5,
+        "y": 40.5,
+        "z": 0,
+        "angle": 270
+      },
+      "mode": "exact",
+      "kind": "success",
+      "expected": "移动行人成功",
+      "covers": [
+        "move_people_success"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 10.5,
+            "y": 20.25,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        }
+      ]
+    },
+    {
+      "id": "remove_people_success",
+      "cmd": "removePeople",
+      "params": {
+        "peopleId": "2"
+      },
+      "mode": "exact",
+      "kind": "success",
+      "expected": "移除行人成功",
+      "covers": [
+        "remove_people_success"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "2",
+            "peopleTypeId": 1,
+            "x": 1000000.05,
+            "y": 1000000000.0,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        }
+      ]
+    },
+    {
+      "id": "info_big_coords",
+      "cmd": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "2",
+        "attributes": [
+          "xCoordinate",
+          "yCoordinate",
+          "zCoordinate",
+          "angle"
+        ]
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": {
+        "xCoordinate": 1000000.0625,
+        "yCoordinate": 1000000000.0,
+        "zCoordinate": 0.0,
+        "angle": 0.0
+      },
+      "covers": [
+        "info_f32_narrowed_x",
+        "info_round_double_y"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "2",
+            "peopleTypeId": 1,
+            "x": 1000000.05,
+            "y": 1000000000.0,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        }
+      ],
+      "note": "两个判别点合在一例（M5 教训 1：语料必须落在有分歧带）：① `x=1000000.05` 经 f32 窄化 ⇒ `1000000.0625`（不窄化会给 `1000000.05`）；② `y` 回读文本是 Java `Double.toString` 的 `1.0E9`、本实现是 `1000000000.0` ⇒ 数值语义相等，故用 json_semantic（**不仿 Java 序列化**）"
+    },
+    {
+      "id": "info_four_attributes",
+      "cmd": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "1",
+        "attributes": [
+          "xCoordinate",
+          "yCoordinate",
+          "zCoordinate",
+          "angle"
+        ]
+      },
+      "mode": "json_semantic",
+      "kind": "success",
+      "expected": {
+        "xCoordinate": 30.5,
+        "yCoordinate": 40.5,
+        "zCoordinate": 0.0,
+        "angle": -90.0
+      },
+      "covers": [
+        "info_four_attributes",
+        "info_angle_wrapped"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 10.5,
+            "y": 20.25,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        },
+        {
+          "cmd": "moveSinglePeople",
+          "params": {
+            "peopleId": "1",
+            "x": 30.5,
+            "y": 40.5,
+            "z": 0,
+            "angle": 270
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        }
+      ],
+      "note": "四属性齐备 + 角度环绕判别点：入参 `angle=270` ⇒ 回读 `-90.0`（`atan2` 值域 `(-180,180]`，给 `270.0` 就是没复刻）。键序不作判据"
+    },
+    {
+      "id": "info_unknown_id",
+      "cmd": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "9",
+        "attributes": [
+          "xCoordinate"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取行人信息失败：行人9不在路网中",
+      "covers": [
+        "info_unknown_id"
+      ],
+      "note": "**段 1**：id 不在表内 ⇒ `行人{id}不在路网中`（**无空格**，与写侧三条的`行人 {id} …` 空格不对称）"
+    },
+    {
+      "id": "info_unknown_id_before_attributes",
+      "cmd": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "9",
+        "attributes": "x"
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取行人信息失败：行人9不在路网中",
+      "covers": [
+        "info_id_before_attributes_shape"
+      ],
+      "note": "**段 1 先于段 2**：id 错 + attributes 形态错同时存在时报 id 错"
+    },
+    {
+      "id": "info_attributes_not_list",
+      "cmd": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "1",
+        "attributes": "x"
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取行人信息失败：attributes不是列表类型",
+      "covers": [
+        "info_attributes_not_list"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 10.5,
+            "y": 20.25,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        }
+      ],
+      "note": "**段 2**"
+    },
+    {
+      "id": "info_attributes_non_string",
+      "cmd": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "1",
+        "attributes": [
+          "xCoordinate",
+          7
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取行人信息失败：attributes中包含非字符串类型",
+      "covers": [
+        "info_attributes_non_string"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 10.5,
+            "y": 20.25,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        }
+      ],
+      "note": "**段 3**：全量预检（先于任何属性求值）"
+    },
+    {
+      "id": "info_unknown_attribute",
+      "cmd": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "1",
+        "attributes": [
+          "nope"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "获取行人信息失败：未知行人参数请求: nope",
+      "covers": [
+        "info_unknown_attribute"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 10.5,
+            "y": 20.25,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        }
+      ],
+      "note": "**段 4**：冒号后**恰好一个空格** —— `未知行人参数请求: nope`"
+    },
+    {
+      "id": "add_duplicate_people",
+      "cmd": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": 1,
+        "x": 50.0,
+        "y": 50.0,
+        "z": 0,
+        "angle": 0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "添加行人失败：行人 1 已存在，无法重复生成",
+      "covers": [
+        "add_duplicate_people"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 10.5,
+            "y": 20.25,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        }
+      ],
+      "note": "id 两侧各一个空格（与读侧 `行人{id}不在路网中` 相反）"
+    },
+    {
+      "id": "move_missing_people",
+      "cmd": "moveSinglePeople",
+      "params": {
+        "peopleId": "9",
+        "x": 1.0,
+        "y": 2.0,
+        "z": 0,
+        "angle": 0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "移动行人失败：行人 9 不在路网中",
+      "covers": [
+        "move_missing_people"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 10.5,
+            "y": 20.25,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        }
+      ]
+    },
+    {
+      "id": "remove_missing_people",
+      "cmd": "removePeople",
+      "params": {
+        "peopleId": "9"
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": "移除行人失败：行人 9 不在路网中，无法移除",
+      "covers": [
+        "remove_missing_people"
+      ],
+      "setup": [
+        {
+          "cmd": "addPeopleXY",
+          "params": {
+            "peopleId": "1",
+            "peopleTypeId": 1,
+            "x": 10.5,
+            "y": 20.25,
+            "z": 0,
+            "angle": 0
+          }
+        },
+        {
+          "cmd": "simulationStep",
+          "params": {}
+        }
+      ]
+    },
+    {
+      "id": "add_missing_people_id_d3",
+      "cmd": "addPeopleXY",
+      "params": {
+        "peopleTypeId": 1,
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "people_id_not_string"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败：",
+      "note": "实测形态是「**缺** peopleId」（原版 NPE）；非字符串形态（`peopleId: 1`）原版不关连接而是毒化（裁决 Q3-A）⇒ 不入语料，两者共用本 D3 分支"
+    },
+    {
+      "id": "add_missing_people_type_id_d3",
+      "cmd": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "people_type_id_missing"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "add_missing_x_d3",
+      "cmd": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": 1,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "people_coord_missing"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "add_missing_angle_d3",
+      "cmd": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": 1,
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "people_coord_missing"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败：",
+      "note": "`z`/`angle` 必须给但给了没用（共识 §0 第 7 条）：缺任一个原版都关连接"
+    },
+    {
+      "id": "add_x_not_number_d3",
+      "cmd": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": 1,
+        "x": "abc",
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "people_coord_not_number"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败：",
+      "note": "`x:\"abc\"` ⇒ `Float.parseFloat` 抛 NFE ⇒ 关连接（与缺键同一判据）"
+    },
+    {
+      "id": "add_people_type_id_not_number_d3",
+      "cmd": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": "abc",
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "people_type_id_not_number"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "nmv_id_list_unbound",
+      "cmd": "getNonMotorIdList",
+      "params": {},
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "nmv_id_list_unbound"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "nmv_single_unbound",
+      "cmd": "getSingleNonMotorInfo",
+      "params": {
+        "nonMotorId": "1",
+        "attributes": [
+          "xCoordinate"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "nmv_single_unbound"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "nmv_add_unbound",
+      "cmd": "addNonMotorXY",
+      "params": {
+        "nonMotorId": "1",
+        "nonMotorTypeId": 1,
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "nmv_add_unbound"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "nmv_move_unbound",
+      "cmd": "moveSingleNonMotor",
+      "params": {
+        "nonMotorId": "1",
+        "x": 30.5,
+        "y": 40.5,
+        "z": 0,
+        "angle": 270
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "nmv_move_unbound"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "nmv_remove_unbound",
+      "cmd": "removeNonMotor",
+      "params": {
+        "nonMotorId": "1"
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "nmv_remove_unbound"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "nmv_missing_id",
+      "cmd": "getSingleNonMotorInfo",
+      "params": {
+        "attributes": [
+          "xCoordinate"
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "nmv_missing_id"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "nmv_missing_x",
+      "cmd": "addNonMotorXY",
+      "params": {
+        "nonMotorId": "1",
+        "nonMotorTypeId": 1,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "nmv_missing_x"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "nmv_attributes_not_list",
+      "cmd": "getSingleNonMotorInfo",
+      "params": {
+        "nonMotorId": "1",
+        "attributes": "x"
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "nmv_attributes_not_list"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败："
+    },
+    {
+      "id": "nmv_missing_attributes",
+      "cmd": "getSingleNonMotorInfo",
+      "params": {
+        "nonMotorId": "1"
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "nmv_missing_attributes"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败：",
+      "note": "入参 = P27 实测入参删 `attributes`；原版不可区分（§10 否证 13）"
+    },
+    {
+      "id": "nmv_attributes_non_string",
+      "cmd": "getSingleNonMotorInfo",
+      "params": {
+        "nonMotorId": "1",
+        "attributes": [
+          "xCoordinate",
+          7
+        ]
+      },
+      "mode": "exact",
+      "kind": "negative",
+      "expected": null,
+      "covers": [
+        "nmv_attributes_non_string"
+      ],
+      "expected_diff": "D3",
+      "expect_prefix": "请求失败：",
+      "note": "入参 = P27 实测入参 + P16 实测的非字符串元素表；原版不可区分（§10 否证 13）"
+    }
+  ]
+}

@@ -41,6 +41,24 @@ _OUT = os.path.join(_HERE, "m5_obstacles.json")
 
 EXIT_OK, EXIT_DRIFT = 0, 1
 
+
+def normalize_newlines(text: str) -> str:
+    """把文本的换行统一成 LF（TD-74 的那一处实现：`--check` 读入即归一化）。
+
+    存在理由：本仓 `core.autocrlf=true` ⇒ git 在 Windows 工作区把**入库的 LF** 语料
+    checkout 成 **CRLF**，而 `--write` 按 `\\n` 落盘。若 `--check` 拿「读入原文」与
+    「渲染结果」逐字节比，就会**对同一逻辑内容恒报不一致** ⇒ 真漂移与假红无法区分
+    （守卫恒红 = 等于没有守卫）。
+
+    只折叠 `\\r\\n` / `\\r` → `\\n`，**保留原文本是否以换行结尾**：末尾少一个换行仍算漂移，
+    不放松 `--write` 的落盘形态。
+    """
+    body = "\n".join(text.splitlines())
+    if text.endswith(("\n", "\r")):
+        body += "\n"
+    return body
+
+
 #: `obstaclePoints` 形态判据的角度容差（弧度）。
 #:
 #: **不是**票面写的 `1e-6`，原因是数学上不可达：原版与本实现都把顶点序列化成
@@ -342,13 +360,14 @@ def main(argv: list[str] | None = None) -> int:
         print(f"已写入 {args.out}（{len(corpus['cases'])} cases）")
         return EXIT_OK
 
-    # --check：逐字节比（任何手工改动都会被这里抓到）
+    # --check：归一化换行后逐字比（任何手工改动都会被这里抓到；TD-74 的修法）
     try:
         with open(args.out, encoding="utf-8", newline="") as fh:
             current = fh.read()
     except OSError as exc:
         print(f"读不到语料 {args.out}：{exc}（先跑 --write）", file=sys.stderr)
         return EXIT_DRIFT
+    current, text = normalize_newlines(current), normalize_newlines(text)
     if current != text:
         # 给出第一条差异位置，便于定位（不打印全文，避免刷屏）
         for i, (a, b) in enumerate(zip(current, text)):
