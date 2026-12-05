@@ -54,9 +54,17 @@ src/
   obstacle_api.rs M5 障碍物族 2 条命令装配（`addObstacle` 写侧 / `getAllObstaclesInfo` 读侧）；
                  三个前缀（`请求失败：` / `添加障碍物失败：` / `获取障碍物信息失败：`）；
                  三属性回读走 `round_double`（**不是** `round_float`，见 §2.10）
-  proto_util.rs  TD-51 协议工具模块（`java_list` / `fail_with` / `int_param` / `string_list` /
-                 `int_list` / `round_float` / `round_double`）；当前消费者 = `detector_api` + `obstacle_api`
-  server.rs      socket 兼容层（13 条既有命令的分派、响应写帧、六个 `*_api::dispatch` 的 `or_else` 兜底链）
+  people.rs      行人**状态表**（`PeopleTable`：id 顺序列表 + 三个 pending 队列 adds/removals/moves）
+                 + 落地语义 `process_pending`（顺序恒 adds → removals → moves）；
+                 **不依赖内核任何类型**；外部行人从不由内核推进（位置只被 `moveSinglePeople` 改）
+  people_api.rs  行人族 5 条命令装配（3 写 + 2 读），五个前缀（`请求失败：` / `添加行人失败：` /
+                 `移动行人失败：` / `移除行人失败：` / `获取行人信息失败：`）；四属性回读走 `round_double`
+  nmv_api.rs     非机动车族 5 条命令装配（**零状态**：只复刻参数校验顺序，全部通过后一律
+                 `请求失败：非机动车运行管理器尚未绑定`）；**不实现** runtime / 属性白名单（原版不可达）
+  proto_util.rs  TD-51 协议工具模块（`java_list` / `fail_with` / `int_param` / `finite_f32_param` /
+                 `string_list` / `int_list` / `round_float` / `round_double`）；当前消费者 =
+                 `detector_api` + `obstacle_api` + `people_api` + `nmv_api`
+  server.rs      socket 兼容层（13 条既有命令的分派、响应写帧、八个 `*_api::dispatch` 的 `or_else` 兜底链）
   main.rs        CLI（serve / diag）
   lib.rs         库入口，只做 `pub mod` 声明
   bin/
@@ -114,30 +122,34 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `road_api.rs` | M3 路段族 4 条命令的参数解析与响应串、9 属性白名单、`dispatch`（**平级钩子**） | 不改仿真语义（只调 `Simulator` 公有读方法与 `round4_f32`）；**不转发到 `lane_api`** |
 | `lane_api.rs` | M3 车道族 6 条命令（3 读 + 3 写）的参数解析与响应串、7 属性白名单、3 条写入 → `LaneOverlay`、`dispatch`（**平级钩子**） | 不改仿真语义（只调 `Simulator` 公有方法与 `LaneOverlay` 写方法） |
 | `detector.rs` | 采集点表的**唯一存储**（`DetectorTable`：按 `(edge,lane)` 分桶 + 逐点按秒样本）与写入语义：`rebuild` / `sample`（半开区间、多命中）；读访问器 `id_list` / `point` / `is_empty` | 不做协议 I/O、不拼响应串、不做窗口聚合（窗口在协议层） |
-| `proto_util.rs` | 协议层共享的 Java 文本与参数解析 7 个入口：`java_list` / `fail_with` / `int_param` / `string_list` / `int_list` / `round_float` / `round_double` | 不含任何命令语义；**4 个既有协议 module 仍持各自副本**（TD-51 第一阶段，见 `TECH_DEBT.md`）；⚠ `round_float` ≠ `round_double`（两个不同原版函数，见 §2.10） |
+| `proto_util.rs` | 协议层共享的 Java 文本与参数解析 8 个入口：`java_list` / `fail_with` / `int_param` / `finite_f32_param` / `string_list` / `int_list` / `round_float` / `round_double` | 不含任何命令语义；**4 个既有协议 module 仍持各自副本**（TD-51 第二阶段未结束，清单见 `TECH_DEBT.md`）；⚠ `round_float` ≠ `round_double`（两个不同原版函数，见 §2.10） |
 | `detector_api.rs` | M4 检测器族 4 条命令的参数解析与响应串、4 属性白名单、`interval` 窗口聚合、`dispatch`（**第 5 个平级钩子**） | 不改仿真语义（只调 `DetectorTable` 读访问器与 `proto_util` 纯函数） |
 | `obstacle.rs` | M5 障碍物状态的**唯一存储**（`ObstacleTable`：追加式列表 + 按 id 取值的视图）与落石形状生成（确定性 LCG，`1+n` 次抽样）；`push_rock` / `clear` / `len` / `view` / `iter` | 不做协议 I/O、不拼响应串、**不依赖内核任何类型**（`Simulator` 持它，反向不成立）；不在读侧重新生成形状 |
 | `obstacle_api.rs` | M5 障碍物族 2 条命令（1 写 + 1 读）的参数解析与响应串、3 属性白名单、`dispatch`（**第 6 个平级钩子**）；入口 `f32` 窄化、三属性回读 `round_double` | 不改仿真语义（只调 `Simulator::place_rock` 与 `ObstacleTable` 读访问器）；**不建模车辆受阻**（§2.10 末） |
+| `people.rs` | 行人状态的**唯一存储**（`PeopleTable`：顺序 id 列表 + 三队列）与落地语义 `process_pending`；`push_add` / `push_remove` / `push_move` / `land` / `get` / `id_list` / `clear` | 不做协议 I/O、不拼响应串、**不依赖内核任何类型**；**不推进行人**（外部行人只由命令改位置） |
+| `people_api.rs` | M6 行人族 5 条命令（3 写 + 2 读）的参数解析与响应串、四属性白名单、`dispatch`（**第 7 个平级钩子**）；`peopleId` 只收 JSON 字符串 + 早失败；入口 `f32` 窄化、四属性回读 `round_double` | 不改仿真语义（只调 `Simulator::people` 的写/读方法与 `Simulator::place_person`）；**不做 vehicle 让行**（§2.11） |
+| `nmv_api.rs` | M6 非机动车族 5 条命令的**参数校验顺序**（零状态）+ `dispatch`（**第 8 个平级钩子**）：全部通过后一律 `请求失败：非机动车运行管理器尚未绑定` | 不实现 runtime / 状态机 / 几何 / 属性白名单；**不物化成功串**（原版不可达，无消费者的 `const` 会破 `^warning:` 门） |
 | `main.rs` | CLI 参数解析、起服务或跑诊断 | 不含业务逻辑 |
 
-依赖方向单向：`main → server → {vehicle_api, signal_api, road_api, lane_api, detector_api, obstacle_api, sim} → {geom, signal, lane_state, detector, obstacle, proto_util} → network`。
-`obstacle.rs` 与 `detector.rs` 同层：**内核（`sim`）依赖它、它不依赖内核**（`rock_polygon` 只收 `&mut u64` 种子，
-LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_api` 才是反向依赖 `sim` 的那一层。
+依赖方向单向：`main → server → {vehicle_api, signal_api, road_api, lane_api, detector_api, obstacle_api, people_api, nmv_api, sim} → {geom, signal, lane_state, detector, obstacle, people, proto_util} → network`。
+`obstacle.rs` / `detector.rs` / `people.rs` 同层：**内核（`sim`）依赖它们、它们不依赖内核**（`rock_polygon` 只收 `&mut u64` 种子，
+LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_api` / `people_api` 才是反向依赖 `sim` 的那一层。
 `network.rs` 与 `geom.rs` **不依赖任何上层模块**（`geom` 只依赖 `network` 的类型）；
-`vehicle_api` / `road_api` / `lane_api` / `detector_api` / `obstacle_api` 不反被 `sim` 依赖（方向永远是"协议层调内核"）；
+`vehicle_api` / `road_api` / `lane_api` / `detector_api` / `obstacle_api` / `people_api` 不反被 `sim` 依赖（方向永远是"协议层调内核"）；
+`nmv_api` **不读仿真状态**（终态串与参数无关，只走 `proto_util::fail_with`），故不属"协议层调内核"那一条也不构成例外；
 `road_api` 与 `lane_api` **互不依赖**（两个平级钩子，见 `CONSENSUS.md` §10 的订正）；
-`proto_util` 只被 `detector_api` / `obstacle_api` 消费（TD-51 第一阶段），**目前不依赖任何模块**。
+`proto_util` 被 `detector_api` / `obstacle_api` / `people_api` / `nmv_api` 消费（TD-51 第一 + 第二阶段），**目前不依赖任何模块**。
 
 ---
 
 ## 2. 已实现的 socket 接口
 
-**共 57 条 = 13 条既有 + 23 条 M1 车辆实体族 + 7 条 M2 信号族 + 8 条 M3 路段/车道族 + 4 条 M4 检测器族 + 2 条 M5 障碍物族**
-（算式：`13 + 23 + 7 + 8 + 4 + 2 = 57`）
-（M1 于 2026-11-27 交付、M2 于 2026-11-30、M3 于 2026-12-02、M4 于 2026-12-03 交付，批次总结均见 `DEV_LOG.md`）。
-算术：`13 + 23 + 7 + 8 + 4 + 2 = 57`（**与上一行同一算式**）；socket 功能边界 68 条中未实现的 **11** 条
-（`57 + 11 = 68`）见 `TO-TICKETS.md`〈数量闭合〉（当前口径在批次 16 节末；该文件 L38-43 是
-**M4 收尾时点快照** 55/13，已就地标注，读数字时以批次 16 的 57/11 为准）。
+**共 67 条 = 13 条既有 + 23 条 M1 车辆实体族 + 7 条 M2 信号族 + 8 条 M3 路段/车道族 + 4 条 M4 检测器族 + 2 条 M5 障碍物族 + 10 条 M6 行人/非机动车族**
+（算式：`13 + 23 + 7 + 8 + 4 + 2 + 10 = 67`）
+（M1 于 2026-11-27 交付、M2 于 2026-11-30、M3 于 2026-12-02、M4 于 2026-12-03、M5 于 2026-12-04、M6 于 2026-12-05 交付，批次总结均见 `DEV_LOG.md`）。
+socket 功能边界 68 条中未实现的 **1** 条（`67 + 1 = 68`，仅剩 T-801 的 `showSimulationResult`）
+见 `TO-TICKETS.md`〈数量闭合〉（当前口径在批次 17 节末；该文件 L38-43 是
+**M4 收尾时点快照** 55/13，已就地标注，读数字时以批次 17 的 67/1 为准）。
 
 > **M3 的算术（`43 + 8 = 51`，不是 53）**：M3 从路线图的 31 条里取 **8** 条新增
 > （`getMultipleEdgesInfo` / `getAllEdgesInfo` / `getLaneIdList` / `getSingleLaneInfo` /
@@ -233,8 +245,8 @@ M2/M3/M4 各自追加自己的节后，**断言数与命令数只在 §7.6 的�
 | 形态 | 命令 | 样例 |
 |---|---|---|
 | **中文成功串** | 写入 10 条 + 增删摆位 5 条（M1）+ 写入 3 条（M2） | `设置车辆速度成功` / `添加车辆成功` / `设置信号灯相位持续时间成功`；失败一律 `前缀：内层消息` |
-| **JSON** | `getAllVehiclesInfo`、`getSingleVehicleInfo`、`getMultipleVehiclesInfo`、`getAllVehiclesStatistics` + M2 读取 3 条 | `{"1_0_1": {"speed": 17.37, "isTransfer": 0, …}}`；车辆族数值全部 4 位四舍五入，**信号族全是整数/字符串，无 4 位舍入问题** |
-| **Java List 文本** | `getDepartedVehicleIdList`、`getArrivedVehicleIdList`、`getSingleVehicleForwardPathPoints`、`getTrafficLightIdList` | `[1_0_1, 5_1_1]` / `[1, 2]`（逗号 + 空格、**无引号**）、空 `[]`；嵌套 `[[x, y, z], …]` |
+| **JSON** | `getAllVehiclesInfo`、`getSingleVehicleInfo`、`getMultipleVehiclesInfo`、`getAllVehiclesStatistics` + M2 读取 3 条 + `getSinglePeopleInfo`（M6） | `{"1_0_1": {"speed": 17.37, "isTransfer": 0, …}}`；车辆族数值全部 4 位四舍五入，**信号族全是整数/字符串，无 4 位舍入问题**；行人族只回 4 个属性（`xCoordinate` / `yCoordinate` / `zCoordinate` / `angle`） |
+| **Java List 文本** | `getDepartedVehicleIdList`、`getArrivedVehicleIdList`、`getSingleVehicleForwardPathPoints`、`getTrafficLightIdList` + `getPeopleIdList`（M6） | `[1_0_1, 5_1_1]` / `[1, 2]`（逗号 + 空格、**无引号**）、空 `[]`；嵌套 `[[x, y, z], …]` |
 | **Float 文本** | `getSingleVehicleDistanceToLane{Left,Right,Center}` | `1.75` / `0.0` / `-1.0`（整数值带 `.0`） |
 
 要点：**Java List 文本必须让 `json.loads` 失败**（训练程序用 `strip("[]").split(",")` 解析，
@@ -466,6 +478,83 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 **车辆受阻不建模**：`isVehicleObstructed` 在原版**恒 `false`**（数据链双向断链，
 是契约不是缺陷）⇒ 落石**不改变**任何车辆动力学。详见 `PROJECT_REFERENCE.md` §4 #34。
 
+### 2.11 M6 新增 10 条（`src/people_api.rs::dispatch` / `src/nmv_api.rs::dispatch`，**第 7、第 8 个平级钩子**）
+
+> 行人 5 条（**真实现，状态在内核**）+ 非机动车 5 条（**忠实复刻的退化族，零状态**）。
+> 返回形态按 §2.5 分类：`getPeopleIdList` 属「Java List 文本」、`getSinglePeopleInfo` 属「JSON」、
+> 其余 8 条属「中文成功串 / 失败串」。**协议面 57 → 67**。
+
+**行人族 5 条（`src/people_api.rs`）**
+
+| 命令 | 参数 | 成功返回 | 失败串 |
+|---|---|---|---|
+| `addPeopleXY` | `peopleId`（**JSON 字符串**，必填）+ `peopleTypeId`（整数）+ `x` / `y` / `z` / `angle`（数字，全必填） | 逐字 `添加行人成功`，且**只在 `pending_adds` 里多一条**（表不变） | 外层解析：`请求失败：peopleId不是字符串类型` / `请求失败：peopleId不是整数` / `请求失败：<键名>不是数字类型` / `请求失败：peopleTypeId不是数字类型`；族内：`添加行人失败：行人 {原始串} 已存在，无法重复生成` |
+| `moveSinglePeople` | `peopleId` + `x` / `y` / `z` / `angle`（同必填；`angle` 参与合成 velocity，`z` 读后丢弃） | 逐字 `移动行人成功`，**只入 `pending_moves`** | 外层解析同上；族内：`移动行人失败：行人 {原始串} 不在路网中` |
+| `removePeople` | `peopleId`（必填） | 逐字 `移除行人成功`，**只入 `pending_removals`** | 外层解析同上；族内：`移除行人失败：行人 {原始串} 不在路网中，无法移除` |
+| `getPeopleIdList` | 无 | **Java List 文本**，顺序 = 入队序（如 `[3, 1]`、`[]`） | **无失败分支**（见下「不可达」） |
+| `getSinglePeopleInfo` | `peopleId` + `attributes`（字符串数组） | **JSON 对象**：`{"xCoordinate":…, "yCoordinate":…, "zCoordinate":0.0, "angle":…}`（键序升序，见 `PROJECT_REFERENCE.md` §4 #39） | 五段顺序见下 |
+
+**`getSinglePeopleInfo` 的五段校验顺序（不可换，`Impl/PedestrianValueRetrieval.java:35-71`）**
+
+```text
+1. peopleId 是 JSON 字符串？                      否 ⇒ 请求失败：peopleId不是字符串类型          （D3 改写，原版关连接）
+2. parse::<i32>() 成功 且 表内找到首个同 id？      否 ⇒ 获取行人信息失败：行人{原始串}不在路网中   （id 两侧无空格）
+3. attributes 是数组？（proto_util::string_list）  否 ⇒ 获取行人信息失败：attributes不是列表类型
+4. 全部元素是字符串？（同一函数内的**全量预检**）  否 ⇒ 获取行人信息失败：attributes中包含非字符串类型
+5. 逐属性 match 四白名单                          未知 ⇒ 获取行人信息失败：未知行人参数请求: {attr} （冒号 + 恰好一个空格）
+```
+
+**空格不对称是契约**（在线 P12–P14 / P3 实测）：取值侧 `行人{id}不在路网中` **无空格**；
+改状态侧 `行人 {id} 已存在，无法重复生成` / `行人 {id} 不在路网中` **id 两侧各一空格**。
+第 1 段先于第 3 段是**实测结论**（P18：不存在 id + 坏 `attributes` ⇒ 报 id 错而不是形态错）。
+
+**非机动车族 5 条（`src/nmv_api.rs`）——退化族：只复刻校验顺序，终态串恒「未绑定」**
+
+| 命令 | 校验顺序（不可换） |
+|---|---|
+| `getNonMotorIdList` | **零校验**（连参数都不读） |
+| `getSingleNonMotorInfo` | `nonMotorId` → `attributes` 缺失 → 非列表 → 元素类型 |
+| `addNonMotorXY` | `nonMotorId` → `nonMotorTypeId` → `x` → `y` → `z` → `angle` |
+| `moveSingleNonMotor` | `nonMotorId` → `x` → `y` → `z` → `angle` |
+| `removeNonMotor` | `nonMotorId` |
+
+全部通过后**一律** `请求失败：非机动车运行管理器尚未绑定`（原版 `NonMotorRuntimeRegistry.java:29-35`
+抛 `IllegalStateException`，未捕获异常 ⇒ 关连接零响应；本仓按 D3 改写成 `请求失败：` + 内层串）。
+参数错的四类内层串：`缺少字符串参数` / `缺少整数参数` / `缺少数值参数` / `缺少attributes参数` /
+`attributes必须是列表` / `attributes中包含非字符串类型`（复刻 `ClientRequest.java:1646-1862` 的外层助手）。
+`nonMotorId` 支持 `nonMotorId` / `non_motor_id` 两种键（`first_present` 别名）；NMV 的整数取值是
+`Number.intValue()` 语义（**向零截断 + 饱和**），**不是**行人族的 `Integer.parseInt`（只收整值浮点）——
+两族刻意不同，不可抽公共 helper。
+
+**四条不可换的契约（都踩过坑）**
+
+1. **pending 边界**：`add` / `move` / `remove` 在**命令时刻只查表、只入队**，落地发生在下一次
+   `step()` 的**单点**（§3 第 19 条）。⇒ 同一窗口两次 `add("1")` **都成功**（族内查重看表不看 pending），
+   落地成两条同 id；`move(1)`+`remove(1)` 同窗口 ⇒ removals 先删人、moves 静默跳过。
+2. **`peopleId` 只收 JSON 字符串 + 早失败**：数字形态（`1`）⇒ `请求失败：peopleId不是字符串类型`；不可解析整数
+   （`"abc"` / `"1.0"` / `""`）⇒ `请求失败：peopleId不是整数`，**绝不毒化整局**。原版这条手误是**永久毒化**
+   （在线 P37：`add` 回成功 → 此后每步 `仿真步进失败：For input string: "abc"` → 连 `simulationRestart` 都救不回）。
+3. **f32 窄化 + `round_double`**：入口 `x`/`y`/`z`/`angle` 走 `proto_util::finite_f32_param`
+   （`as f32 as f64`），四属性回读走 `round_double`（不是 `round_float`）。判别点
+   `x=1000000.05 ⇒ 1000000.0625`（f32 间距 0.125）；`angle=270 ⇒ -90.0`（`atan2` 值域 + `1.14` 速度常量）。
+4. **跨 `start` / `simulationRestart` 都清空**：`Simulator::reset()` 同时清 `people` 与三个 pending 队列
+   —— 与原版「`start` 不清 `pedestrians2`」相反，属**已知差异**（`PROJECT_REFERENCE.md` §4 #37，理由同 M4 G2）。
+
+**不可达 / 不复刻的面（明确不实现，不造投机面）**
+
+| 面 | 为什么不实现 |
+|---|---|
+| `获取行人列表失败：` 前缀 | `getPeopleIdList` 只遍历列表 + `String.valueOf`，抛不出异常（`PedestrianValueRetrieval.java:24-31`） |
+| `getSinglePeopleInfo` 的 `-2^30` 缺省坐标 | 四个取值函数只在该命令内调用，而段 2 已做存在性校验 ⇒ 不可达 |
+| NMV 的 `attributes不是列表类型`（行人族那条串） | 外层 `listValue` 已保证是 `List` ⇒ NMV 侧的形态判断恒假；两族串**不同层不同义** |
+| NMV 的 `nonMotorTypeId == null ⇒ 1` 兜底 | socket 面 `intValue(null)` 先抛 `缺少整数参数`，兜底拿不到 null |
+| NMV 的 3 条成功串 | 必须先绑定 runtime（原版唯一绑定点是 GUI 输入表，本架构无该通道）⇒ 永不可达；不物化 `const`（会破 `^warning:` 门） |
+| 行人 social-force 推进 / 车辆让行顾问 / `externalControlled` 标志 | 见 `PROJECT_REFERENCE.md` §4 #35 / #38；前者会让默认路径出现原版没有的分叉，后两者在原版本路网无消费者 |
+
+**本族零新增开关**（仍 25 个 `LS_*`）：能力面由命令调用触发，不调用即零行为 ——
+默认路径（`traj_diag`）从不调行人/NMV 命令 ⇒ 三个 pending 队列恒空、`process_pending()` 是空表上的
+空操作 ⇒ **轨迹逐字节不变**（G1 背书）。机制级论证见 `CONSENSUS.md` §4。
+
 ## 3. 关键实现约束（踩过的坑）
 
 1. **响应必须「内容 + 换行」一次 `write_all`，且封帧时把内容里的裸 `\r`/`\n` 换成空格**。
@@ -593,6 +682,23 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
     「位移与样本同源」，不另存字段（否则两处可以漂移）。配套测试：
     `detector::tests::*`（解析 + 表语义）、`sim::tests::*`（SC6/SC7 接线）——「写进表」和
     「表里的值影响协议输出」分两条断言，不等价。
+19. **行人三个 pending 队列只能在 `step()` 的**单点**落地（`process_pending()`），协议层不得自己推进**（T-601b1/b2）。
+    三个写命令（`addPeopleXY` / `moveSinglePeople` / `removePeople`）在**命令时刻只查表、只入队**，
+    返回成功串时表**一字未变**；真正的落地发生在 `Simulator::step()` 末尾那一次
+    `self.people.process_pending()`。落地顺序恒为 **adds → removals → moves**（原版
+    `Simulation.java:165-168` 三条语句的次序），三个队列语义**互不相同、不可"统一"**：
+
+    | 队列 | 去重口径 | 同窗口语义后果 |
+    |---|---|---|
+    | `pending_adds` | **不去重**（查重看表不看队列） | 两次 `add(1)` 都成功 ⇒ 落地成**两条同 id** |
+    | `pending_removals` | 按**原始字符串**去重（`List<String>.contains`） | `"1"` 与 `"01"` 是两条 ⇒ 两次都入队 |
+    | `pending_moves` | 不存 `z`（源码读了不用） | 同一 id 被 remove 时，落地阶段静默跳过 |
+
+    为什么必须单点：三队列的**相互可见性**只在 `step()` 那一刻成立 —— `move(1)`+`remove(1)` 同窗口时
+    removals 先删人，moves 落在**已删的 id** 上只能静默跳过；`remove(1)`+`add(1)` 同窗口时 adds 先落地，
+    下一步表里是「删掉的那条」而不是「刚加的那条」。**任意一个命令"顺手立即生效"都会破掉这两条**
+    （b1 的变异 B「立即落地」实测杀 3 条、b2 的变异 A「顺序改成 moves→removals→adds」实测杀 2 条）。
+    另：`clear()`（`reset()` 内）必须**同时**清表与三队列，否则重启后残留行人会在下一回合凭空出现。
 
 ---
 
@@ -779,10 +885,10 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 
 ## 7. 诊断工具全表
 
-> **工具数口径**（M3 收尾实测，勿混用）：`doc_sync` 的 `tools()` 计 **35** =
-> `tools/` **顶层** `*.py`（**34** 个）+ `*.ps1`（1 个），**不含** `tools/shadow/`；
-> 若按「`tools/*.py` **递归**」数则是 34（`shadow/src` 下的辅助文件不计）。
-> 本文件 §7 登记数与 `doc_sync` 的 **35** 对齐（机械标记见 §7 末）。
+> **工具数口径**（M3 收尾实测，勿混用）：`doc_sync` 的 `tools()` 计 **38** =
+> `tools/` **顶层** `*.py`（**37** 个）+ `*.ps1`（1 个），**不含** `tools/shadow/`；
+> 若按「`tools/*.py` **递归**」数则是 37（`shadow/src` 下的辅助文件不计）。
+> 本文件 §7 登记数与 `doc_sync` 的 **38** 对齐（机械标记见 §7 末）。
 
 **连接器样本口径（贯穿所有轨迹对照工具）**：原版 `is_transfer=1` 时**保留 `from_edge/from_lane`
 （上游）**，`position` 是**连接器进度**（正数，0–40 m）；本实现记 `pos < 0`，而 `edge` 是
@@ -810,7 +916,7 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 | `tools/orig_traj.py` | 从原版（HTTP 8010）抓逐车位置轨迹（**教育版 jar，无 OBU，只适合看位置**） |
 | `tools/orig_probe.py` | 用**官方 socket 协议**采集扩展属性（`lastSpeed/acceleration/nextEdgeId/routeEdgeId`）；并证明该协议里没有 `gap2pred` |
 | `tools/m5_probe.py` | **M5 障碍物族 2 条命令的原版在线探针**（T-501c）：起 `simapp-socket.jar` → `start` 重试 → 采 20 个 case（读侧四形态 / 加落石 / 三属性回读 / 第二块顶替 / 塌方 / 未知类型 / 五条缺键坏值 / 负坐标原样），落 `tools/golden/m5_obstacles/orig_responses.json`（**受版本控制**，是语料的唯一来源）。**case 顺序是契约**：会让原版关连接的 `P8*` 必须排在全部读侧 case 之后（否则后续用例拿到假空响应），脚本内 `assert_case_order()` 把这条钉成断言。环境不可用 ⇒ 退出码 `3` + `UNAVAILABLE.log`，**不伪造数据** |
-| `tools/m6_probe.py` | **M6 行人族 + 非机动车族 10 条命令的原版在线探针**（T-601a，派生自 `m5_probe.py`）：起 `simapp-socket.jar` → `start` 重试 → **一个会话**跑 Phase 0–I 覆盖 P1–P37（读侧四形态 / 加人 / 大坐标 f32 判别 / 角度环绕 / 缺 id 三串 / `attributes` 三段 / 关连接 14 条 / 让行可达性 / 永久毒化），落 `tools/golden/m6_people_nmv/orig_responses.json`（**受版本控制**，是 M6 语料的唯一来源）。`--phases` 可按 phase 独立重跑；`assert_case_order()` 把「关连接段位置」与「毒化段必为末例」钉成断言；脚本内零响应字面量；环境不可用 ⇒ 退出码 `3` + `UNAVAILABLE.log`，**不伪造数据** |
+| `tools/m6_probe.py` | **M6 行人族 + 非机动车族 10 条命令的原版在线探针**（T-601a，派生自 `m5_probe.py`）：起 `simapp-socket.jar` → `start` 重试 → **一个会话**跑 Phase 0–I 覆盖 P1–P37，落 **262 条 case** 到 `tools/golden/m6_people_nmv/orig_responses.json`（**受版本控制**，是 M6 语料的唯一来源）：读侧四形态 / 加人 / 大坐标 f32 判别 / 角度环绕 / 缺 id 三串 / `attributes` 三段 / 关连接 14 条 / 让行可达性 / 永久毒化。`--phases` 可按 phase 独立重跑；`assert_case_order()` 把「关连接段位置」与「毒化段必为末例」钉成断言；脚本内零响应字面量；环境不可用 ⇒ 退出码 `3` + `UNAVAILABLE.log`，**不伪造数据** |
 | `tools/make_port_variants.py` | 生成不同 socket 端口的 `simapp-socket-<port>.jar` 副本（并行跑原版对照用，逐条目校验） |
 | `tools/shadow/` | **原版插桩工具链**（类遮蔽，不改 jar 本体）：在 `KraussModelImpl.followSpeed` 入口打印运行时 `gap2pred/predVehicle`。重建步骤见其 `README.md` |
 
@@ -881,6 +987,22 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 > `m4_dcp.json` / `m4_empty.json`（由 `tools/golden/m4_datacapture/derive_corpus.py --check|--write`
 > **机械搬运**派生，脚本里不含任何响应字面量）+ 两份 base64 路网 `m4_with_dcp.xml` / `m4_with_dcp_sparse.xml`
 > （原版 `start` 只吃 base64，E11；空采集点表那份语料沿用训练程序的 `ramp_merge_2_zadao_highM.xml`）。
+> **M5 / M6 沿用同一落点规则，语料清单当前共 5 份**（`m2_parity_diff.py` 一条命令吃全部语料）：
+>
+> | # | 语料（入库路径） | 来源 | case 数 | 派生脚本 |
+> |---|---|---|---|---|
+> | 1 | `tools/golden/m2_signals.json`（默认，M2 信号族 7 条） | T-212 | 37 | 无（手写后冻结） |
+> | 2 | `tools/golden/m4_datacapture/m4_dcp.json`（带采集点） | T-416 | 32 | `tools/golden/m4_datacapture/derive_corpus.py` |
+> | 3 | `tools/golden/m4_datacapture/m4_empty.json`（空采集点表） | T-416 | 4 | 同上 |
+> | 4 | `tools/golden/m5_obstacles/m5_obstacles.json` | T-501c | 20 | `tools/golden/m5_obstacles/derive_corpus.py` |
+> | 5 | `tools/golden/m6_people_nmv/m6_people_nmv.json`（M6 行人 5 + NMV 5） | T-601d1 | **36** | `tools/golden/m6_people_nmv/derive_corpus.py` |
+>
+> 「派生」= 语料由 `derive_corpus.py --write` 从**已入库的原版实测 raw**（`orig_responses.json`）**机械搬运**，
+> 脚本里零响应字面量；`--check` 逐字节自校验（读入即归一化换行，TD-74 修复后恒 exit 0）。
+> M6 语料 36 case 的分布：行人 **26** / NMV **10**（`addPeopleXY` 9 / `getSinglePeopleInfo` 7 / `getPeopleIdList` 6 /
+> `moveSinglePeople` 2 / `removePeople` 2；NMV 侧 `getSingleNonMotorInfo` 5 / `addNonMotorXY` 2 / 其余 3 条各 1）。
+> NMV 的 5 条终态串属 D3（原版关连接、无串可抄）⇒ **不**把 console 串当 `expected`（`CONSENSUS.md` §1.4 的诚实性边界）。
+>
 > 把语料从 `runs/` 搬进 `tools/golden/` 的理由与 M2 同源（`/runs` 在 `.gitignore` 里 ⇒ 环境重建后不可复跑）。
 >
 > **历史教训（勿重犯）**：M2 的共识 §6 G5 原先设想把语料放 `runs/` 下

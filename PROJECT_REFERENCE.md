@@ -76,10 +76,18 @@ M2–M6 路线图（31 条）按原计划推进，**不得**以「教育版没�
 都是「明知原版如此，仍不照抄」。本节把这个原则从**个别决定**上升为**总体验收口径**，
 但**只针对限制与缺陷**，不针对真实行为。
 
-**不适用范围**：本节**不**放宽对「原版真实行为」的复刻义务——§4 登记的 23 条已知差异里，
+**不适用范围**：本节**不**放宽对「原版真实行为」的复刻义务——§4 登记的已知差异里，
 凡属**实现细节**（浮点文本格式、`maxSpeed` 共享粒度、统计口径等）而非**版本限制**的，
 仍按原判处置。本批已修的三条（TD-16 注入车加速延迟 / TD-20 路径命令校验顺序 /
 TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与版本限制无关，不因本节回退。
+
+**2026-12-05 增补（M6 收尾）——NMV 能力依赖 GUI 输入表，本架构无该通道**：非机动车 5 条命令的
+**真能力**在本项目里恒不可用，原因是**通道不存在**而不是「因限制砍功能」：原版把 runtime 绑到 GUI 的
+「非机动车输入表」（`SimulationScene.java:75-79` 的 `RootLayout.allNMVInputs`，初值空表、只由
+`NonMotorizedVehService:361` / `RouteEventsUtils:244` 两个 GUI 路径填充），而本项目是**无头服务、不做 GUI**
+⇒ 该表恒空 ⇒ runtime 恒未绑定 ⇒ 5 条命令一律 `请求失败：非机动车运行管理器尚未绑定`。
+按本节口径，处置仍是**功能一律做全**：5 条命令全部认领、参数校验顺序逐条复刻、
+协议面仍 67 条一条不少；只是「runtime 生效」这条通道在本架构里不存在。登记见 §4 #38。
 
 ### 2.1 八项验收（目标带来自原版实测）
 
@@ -532,6 +540,64 @@ TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与�
     （G1 背书）。**后人不要来「修好」它**：修了会让本实现偏离原版。
     依据：`.scratch/m5-obstacles/CONSENSUS.md` §0 第 1 条 / §6 否证 4（三条证据的逐条核实）
     + `TECH_DEBT.md` TD-58（已按本条改写）。
+35. **车辆对行人「不让行」**（M6 用户裁决 Q2-A：「不复刻 + 登记」）。原版每步对车辆跑行人让行顾问
+    （`PedestrianYieldAdvisorImpl`），本实现**不改任何车辆动力学**；行人只做协议面状态
+    （加/移/读），既不自走也不影响车。**影响面是实测的、不是推断的**：车头正前方
+    **3 / 6 / 10 m** 处放一个静态行人，原版车辆**第 1 步即分叉**（`speed 16.7786` vs 无行人对照 `16.67`），
+    表现为**抑制加速**（全程 `speed` 单调不降、**没有**观测到刹车），10 步累积差
+    **−1.29 m/s（3 m）/ −3.56 m/s（10 m）**；且行人离开走廊后原版**保持当前速度约 4–5 步**才恢复加速
+    （`clearFrameCount < 5` 分支）。⇒ 只要客户端加的行人落在车辆前方约 10 m 走廊内，
+    两侧速度序列**从第 1 步起**就不同，差异随时间累积。
+    **默认路径零行人 ⇒ 零分叉**（`traj_diag` 从不调 `addPeopleXY`，G1 逐字节不变）。
+    出处：源码 `PedestrianYieldAdvisorImpl.java:43-50`（`candidates.isEmpty() ⇒ clearFrameCount++ ⇒ <5 时返回当前速度`）、
+    `simulation/car/dto/VehicleDto.java:85`（`pedClearFrameCount = 0`，**对所有车**成立）、`VehicleFollower.java:46/75-86`（`yieldToPedestrians()` 的调用点与全体车循环）；
+    实测见 `.scratch/m6-people-nmv/evidence/T-601a.md` §6（P34–P36 三个距离 × 11 步序列 + H0 无行人对照
+    + 与 TD-16 基线 8 步逐值比对）。**机理层**（`clearFrameCount` 对所有自然车生效 ⇒ 忠实实现会与 G1
+    冻结基线互斥）已按裁决登记为 `TECH_DEBT.md` TD-78，**本批不做**。
+36. **行人 `peopleId` 只收 JSON 字符串，且在解析层早失败（D3 型自定契约）**。数字形态（`1`）⇒
+    `请求失败：peopleId不是字符串类型`；不可解析整数（`"abc"` / `"1.0"` / `" 1"`）⇒
+    `请求失败：peopleId不是整数`，**不毒化整局**。`move` / `remove` / `getSinglePeopleInfo` 对
+    「能解析但不在表内」按原版语义回 `不在路网中` 并**回显原始串**（`"01"` 命中 `id=1`，
+    错误串里回显的是 `01`）。
+    **这是 D3 改写，不是原版可观测串**：原版该类输入直接关连接（外层参数解析异常逃出族前缀 `catch`），
+    且 `addPeopleXY` 的 `peopleId` 在**入队时**不解析、只在落地时 `Integer.parseInt` ⇒ 一条手误
+    **永久毒化**整个行人子系统（`add` 回成功 → 此后每步 `仿真步进失败：For input string: "abc"` →
+    连 `simulationRestart` 都救不回，实测 P37 四次同形堆栈）。用户裁决 Q3-A 选择「早失败」，
+    收益由此可量：原版这条输入毁掉的是整个进程的行人子系统。
+    出处：源码 `ClientRequest.java` 的 `addPeopleXY` 参数块（反编译 `:1684-1689`，jar 栈实测 `:1512-1519`，
+    行号有整体偏移，按类名/方法名定位）、`Interface/StateChanging/Impl/ChangePedestrianState.java:88`
+    （反编译；jar 栈实测 `:132`）；实测见 `evidence/T-601a.md` §7 与 §10.4 的行号偏移表。
+37. **跨 `start` / `simulationRestart` 不保留行人（本实现两条复位都清）**。原版 `start` 只清
+    `allPedestrianInput`（GUI 需求输入），`Simulation.pedestrians2` 要等 `resetSimulation()` 才清 ⇒
+    **socket 加的行人跨 `start` 残留**（探针实测：六次重连 + 重 start 之后仍能对同一张表加/删，
+    Phase F 以此为前提）。本实现 `start` 与 `simulationRestart` 都走 `Simulator::reset()` ⇒
+    表与三个 pending 队列**一起清空**。
+    理由与 M4 G2（#26「跨 `start` 累积不复刻」）同源：本架构的 `start` 是「新一回合」的唯一入口，
+    保留上一回合的外部注入状态会让回放不可复现。**代价**：跨 `start` 的残留行为不可观测，
+    对拍语料因此声明 `meta.reset = [start]`。
+    出处：源码 `InitUtils.reset:204`、`Simulation.resetSimulation:273`；实测见 `evidence/T-601a.md` §3.1 末段。
+38. **非机动车 5 条恒报 `请求失败：非机动车运行管理器尚未绑定`**（原版对这类失败**关连接、零响应**）。
+    原版 5 条命令都先 `NonMotorRuntimeRegistry.requireRuntime()`，而 runtime 的唯一绑定点是 GUI 输入表
+    （`SimulationScene.java:75-79`）⇒ 纯 socket 会话下**恒未绑定**；原版抛未捕获
+    `IllegalStateException`，`ClientHandler.java:29-43` 只捕 `IOException` ⇒ 连接被终结，
+    8/8 条（含 3 条参数错误）在协议面**完全不可区分**。本仓按 D3 改写成 `请求失败：` + 内层串，
+    并**复刻参数校验顺序**（NMV 的四类内层串 `缺少字符串参数` / `缺少整数参数` / `缺少数值参数` /
+    `缺少attributes参数` 都是外层助手在 `requireRuntime()` **之前**抛的）。
+    **不是缺陷**：换成有 GUI 输入表的形态才会生效；本架构无该通道（§2.0 的 2026-12-05 增补段）。
+    出处：源码 `SimulationScene.java:75-79`、`NonMotorRuntimeRegistry.java:29-35`（jar 栈实测 `:30`）、
+    `ClientRequest.java:1646-1862`；实测见 `evidence/T-601a.md` §5（8/8 CLOSED + jar console 逐字栈）。
+39. **`getSinglePeopleInfo` 的 JSON 键序是确定升序，大数文本形态可能与原版分叉**。
+    本实现按键名升序输出（`angle` / `xCoordinate` / `yCoordinate` / `zCoordinate`）；原版是 Gson 迭代
+    `HashMap` 的**桶序**（实测 `xCoordinate,yCoordinate,zCoordinate,angle`）。桶序**不是契约**（依赖容量与
+    哈希实现）⇒ 与 #27（M4 G3「列表/JSON 不锁桶序」）**同一处分**：**拒绝复刻实现细节**，对拍语料
+    用 `json_semantic`（键序无关）比。
+    另有一处**文本形态**差异：`y = 1e9` 原版回读 `1.0E9`（Java `Double.toString` 在 `|x| ≥ 10^7` 切科学计数法），
+    本实现回 `1000000000.0` —— 数值相同、`json.loads` 结果相等，属于 #15（`java_double` 同族）的既有口径，
+    同样**不**仿 Java 的文本形态。判别力不受影响：`round_double` 与 `round_float` 的分歧是
+    `1000000000.0` vs `214748.36`（差 4 个数量级），不会被文本形态掩盖。
+    出处：源码 `Interface/ValueRetrieval/Impl/PedestrianValueRetrieval.java:24-31`（列表文本）/
+    `:102-116`（四属性取值与 `roundDouble`）；实测见 `evidence/T-601a.md` §3.3
+    （P8d 原文 `{"xCoordinate":1000000.0625,"yCoordinate":1.0E9,…}`）与 §2 Phase D 的键序记录。
 
 > **M4 的 7 条已知差异逐条处置**（`CONSENSUS.md` §7 的 G1–G7；T-418 AC5）。**逐条给判定**，
 > 可观测的登记、不可观测的写明理由；本节不重复 `CODE_WIKI.md` 的数字。
