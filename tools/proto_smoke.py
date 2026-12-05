@@ -110,6 +110,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, TextIO
 
+from _spawn import no_window
+
 __all__ = ["Check", "Fixture", "ProtoSocket", "Smoke", "main"]
 
 # 22 个车辆属性名（`CONSENSUS.md` §1.4 原文，与 `src/vehicle_api.rs::VEHICLE_ATTRS` 同源）。
@@ -462,7 +464,7 @@ def _port_report(port: int) -> tuple[list[str], list[str]]:
     """
     try:
         out = subprocess.run(
-            ["netstat", "-ano"], capture_output=True, text=True, timeout=60,
+            ["netstat", "-ano"], capture_output=True, text=True, timeout=60, **no_window(),
         ).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         return [f"netstat 执行失败: {exc}"], []
@@ -535,12 +537,14 @@ def _start_server(exe: Path, net: Path, port: int, dt: float, sink: TextIO) -> s
         stdout=sink,
         stderr=subprocess.STDOUT,
         env=_clean_env(),
+        **no_window(),
     )
 
 
 def _kill_tree(pid: int) -> None:
     """按 PID 树强制结束服务进程（`taskkill /F /T /PID`）。"""
-    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, text=True)
+    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, text=True,
+                   **no_window())
 
 
 def _connect(port: int, timeout: float = 25.0) -> ProtoSocket:

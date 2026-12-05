@@ -33,6 +33,8 @@ import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from _spawn import no_window
+
 __all__ = [
     "DocRef",
     "RunEntry",
@@ -456,7 +458,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"执行：{cmd}")
         try:
             proc = subprocess.run(["pwsh", "-NoProfile", "-File", safe_rm, *chunk],
-                                  capture_output=True, text=True, check=False)
+                                  capture_output=True, text=True, check=False, **no_window())
         except OSError as exc:  # pwsh 缺失等
             print(f"  safe-rm 启动失败：{exc}", file=sys.stderr)
             return 2

@@ -885,10 +885,16 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 
 ## 7. 诊断工具全表
 
-> **工具数口径**（M3 收尾实测，勿混用）：`doc_sync` 的 `tools()` 计 **38** =
-> `tools/` **顶层** `*.py`（**37** 个）+ `*.ps1`（1 个），**不含** `tools/shadow/`；
-> 若按「`tools/*.py` **递归**」数则是 37（`shadow/src` 下的辅助文件不计）。
-> 本文件 §7 登记数与 `doc_sync` 的 **38** 对齐（机械标记见 §7 末）。
+> **工具数口径**（M3 收尾实测，勿混用）：`doc_sync` 的 `tools()` 计 **39** =
+> `tools/` **顶层** `*.py`（**38** 个）+ `*.ps1`（1 个），**不含** `tools/shadow/`；
+> 若按「`tools/*.py` **递归**」数则是 38（`shadow/src` 下的辅助文件不计）。
+> 本文件 §7 登记数与 `doc_sync` 的 **39** 对齐（机械标记见 §7 末）。
+
+### 7.0 公共入口（被 §7 其它工具 import，本身不是诊断工具）
+
+| 模块 | 用途 |
+|---|---|
+| `tools/_spawn.py` | **Windows 无窗启动的唯一入口**：`no_window()` 在 Windows 上返回 `{"creationflags": subprocess.CREATE_NO_WINDOW}`、其它平台返回 `{}`，调用点统一写 `**no_window()`；治的是「Python 工具召唤 `liikesim-rs.exe serve` / `taskkill` / `java.exe` 时闪过黑色控制台窗口」（T-801-08）。判定逻辑只此一处，不在各工具里复制 `os.name == "nt"` 三元式（TD-51/53/82 同族的「第 N 份副本」防治）。`python tools/_spawn.py` 是它的自检（exit 0/1） |
 
 **连接器样本口径（贯穿所有轨迹对照工具）**：原版 `is_transfer=1` 时**保留 `from_edge/from_lane`
 （上游）**，`position` 是**连接器进度**（正数，0–40 m）；本实现记 `pos < 0`，而 `edge` 是
@@ -1040,7 +1046,7 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 > 别在别处另抄一份。`m2_parity_diff.py` **不启动 jar**（只读入库的黄金语料）。
 
 <!-- doc_sync:begin tools_count -->
-`tools/` 下脚本共 **38** 个，本文件 §7 登记 **38** 个。
+`tools/` 下脚本共 **39** 个，本文件 §7 登记 **39** 个。
 
 登记完整。
 <!-- doc_sync:end -->

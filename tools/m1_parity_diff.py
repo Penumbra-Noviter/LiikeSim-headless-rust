@@ -41,6 +41,7 @@ import time
 from dataclasses import dataclass
 from typing import Any, Sequence
 
+from _spawn import no_window
 from orig_cmd_probe import (
     DEFAULT_NET,
     DEFAULT_OUT,
@@ -227,7 +228,7 @@ def _launch_ours(exe: str, net: str, port: int, log_path: str, timeout: float = 
     os.makedirs(os.path.dirname(os.path.abspath(log_path)), exist_ok=True)
     fh = open(log_path, "w", encoding="utf-8")
     proc = subprocess.Popen([exe, "serve", "--net", net, "--dt", "0.1", "--port", str(port)],
-                            stdout=fh, stderr=subprocess.STDOUT)
+                            stdout=fh, stderr=subprocess.STDOUT, **no_window())
     deadline = time.time() + timeout
     while time.time() < deadline:
         try:
