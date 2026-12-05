@@ -97,23 +97,23 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/lane_api.rs` | 1612 |
 | `src/lane_state.rs` | 348 |
 | `src/lib.rs` | 22 |
-| `src/main.rs` | 133 |
-| `src/network.rs` | 1187 |
+| `src/main.rs` | 144 |
+| `src/network.rs` | 1258 |
 | `src/nmv_api.rs` | 652 |
 | `src/obstacle.rs` | 489 |
 | `src/obstacle_api.rs` | 1179 |
 | `src/people.rs` | 443 |
 | `src/people_api.rs` | 1598 |
-| `src/proto_util.rs` | 973 |
+| `src/proto_util.rs` | 996 |
 | `src/result.rs` | 912 |
-| `src/result_api.rs` | 747 |
+| `src/result_api.rs` | 912 |
 | `src/road_api.rs` | 1897 |
 | `src/server.rs` | 2334 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1610 |
 | `src/sim.rs` | 10418 |
 | `src/vehicle_api.rs` | 3609 |
-| **合计** | **35155** |
+| **合计** | **35425** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -1375,23 +1375,24 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `clear_restores_all_three_fields` | `src/lane_state.rs:290` |
 | `partial_write_keeps_other_fields_on_caller_defaults` | `src/lane_state.rs:313` |
 | `hostile_keys_do_not_collide` | `src/lane_state.rs:332` |
-| `decodes_base64_and_parses_roads` | `src/network.rs:743` |
-| `route_name_attribute_is_preserved_per_road` | `src/network.rs:754` |
-| `route_name_defaults_to_empty_when_attribute_absent` | `src/network.rs:771` |
-| `pos_within_road_covers_closed_interval_boundaries` | `src/network.rs:791` |
-| `pos_within_road_treats_nan_as_outside` | `src/network.rs:804` |
-| `parse_connector_records_link_index_and_kind` | `src/network.rs:845` |
-| `highm_connectors_expose_link_index_and_kind` | `src/network.rs:871` |
-| `signal_phase_records_offset_and_int_duration` | `src/network.rs:904` |
-| `connector_and_signal_timing_fall_back_on_missing_or_malformed_values` | `src/network.rs:923` |
-| `capture_point_specs_are_parsed_field_by_field` | `src/network.rs:962` |
-| `absent_data_capture_points_section_leaves_capture_points_empty` | `src/network.rs:995` |
-| `malformed_capture_point_attributes_fall_back_without_panic` | `src/network.rs:1013` |
-| `capture_point_id_list_is_ascending_and_independent_of_xml_order` | `src/network.rs:1042` |
-| `real_network_connector_signal_facts_match_sample` | `src/network.rs:1076` |
-| `lane_node_id_is_parsed_from_the_lane_attribute` | `src/network.rs:1114` |
-| `lane_node_ids_are_all_zero_without_lane_elements` | `src/network.rs:1143` |
-| `real_network_lane_node_ids_match_the_ticket_set` | `src/network.rs:1164` |
+| `decodes_base64_and_parses_roads` | `src/network.rs:755` |
+| `route_name_attribute_is_preserved_per_road` | `src/network.rs:766` |
+| `route_name_defaults_to_empty_when_attribute_absent` | `src/network.rs:783` |
+| `pos_within_road_covers_closed_interval_boundaries` | `src/network.rs:803` |
+| `pos_within_road_treats_nan_as_outside` | `src/network.rs:816` |
+| `parse_connector_records_link_index_and_kind` | `src/network.rs:857` |
+| `highm_connectors_expose_link_index_and_kind` | `src/network.rs:883` |
+| `signal_phase_records_offset_and_int_duration` | `src/network.rs:916` |
+| `connector_and_signal_timing_fall_back_on_missing_or_malformed_values` | `src/network.rs:935` |
+| `capture_point_specs_are_parsed_field_by_field` | `src/network.rs:974` |
+| `absent_data_capture_points_section_leaves_capture_points_empty` | `src/network.rs:1007` |
+| `malformed_capture_point_attributes_fall_back_without_panic` | `src/network.rs:1025` |
+| `capture_point_id_list_is_ascending_and_independent_of_xml_order` | `src/network.rs:1054` |
+| `real_network_connector_signal_facts_match_sample` | `src/network.rs:1088` |
+| `lane_node_id_is_parsed_from_the_lane_attribute` | `src/network.rs:1126` |
+| `every_parsed_lane_has_a_lane_node_ids_entry` | `src/network.rs:1161` |
+| `lane_node_ids_are_all_zero_without_lane_elements` | `src/network.rs:1214` |
+| `real_network_lane_node_ids_match_the_ticket_set` | `src/network.rs:1235` |
 | `nmv_commands_are_all_claimed` | `src/nmv_api.rs:261` |
 | `dispatch_does_not_claim_other_families_or_unknown_commands` | `src/nmv_api.rs:272` |
 | `nmv_commands_always_report_unbound` | `src/nmv_api.rs:291` |
@@ -1495,19 +1496,19 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `attributes_shape_and_precheck` | `src/people_api.rs:1450` |
 | `unknown_attribute_reports_one_space_after_colon` | `src/people_api.rs:1506` |
 | `dispatch_claims_all_five_people_commands` | `src/people_api.rs:1545` |
-| `java_list_matches_java_arraylist_to_string` | `src/proto_util.rs:427` |
-| `round_float_uses_f32_arithmetic_and_f32_text` | `src/proto_util.rs:470` |
-| `int_param_matches_java_parse_int_surface` | `src/proto_util.rs:509` |
-| `string_list_pre_checks_all_elements` | `src/proto_util.rs:526` |
-| `int_list_converts_numbers_via_java_int_value` | `src/proto_util.rs:564` |
-| `round_double_matches_java_math_round_long_saturation` | `src/proto_util.rs:607` |
-| `round_double_half_values_go_toward_positive_infinity` | `src/proto_util.rs:658` |
-| `round_double_is_not_round_float` | `src/proto_util.rs:706` |
-| `finite_f32_param_narrows_at_1e6` | `src/proto_util.rs:758` |
-| `java_float_text_keeps_java_float_to_string_shape` | `src/proto_util.rs:833` |
-| `java_double_text_keeps_java_double_to_string_shape` | `src/proto_util.rs:861` |
-| `java_number_text_entries_are_not_interchangeable` | `src/proto_util.rs:890` |
-| `java_number_text_non_finite_forms` | `src/proto_util.rs:931` |
+| `java_list_matches_java_arraylist_to_string` | `src/proto_util.rs:448` |
+| `round_float_uses_f32_arithmetic_and_f32_text` | `src/proto_util.rs:491` |
+| `int_param_matches_java_parse_int_surface` | `src/proto_util.rs:530` |
+| `string_list_pre_checks_all_elements` | `src/proto_util.rs:547` |
+| `int_list_converts_numbers_via_java_int_value` | `src/proto_util.rs:585` |
+| `round_double_matches_java_math_round_long_saturation` | `src/proto_util.rs:628` |
+| `round_double_half_values_go_toward_positive_infinity` | `src/proto_util.rs:679` |
+| `round_double_is_not_round_float` | `src/proto_util.rs:727` |
+| `finite_f32_param_narrows_at_1e6` | `src/proto_util.rs:779` |
+| `java_float_text_keeps_java_float_to_string_shape` | `src/proto_util.rs:854` |
+| `java_double_text_keeps_java_double_to_string_shape` | `src/proto_util.rs:882` |
+| `java_number_text_entries_are_not_interchangeable` | `src/proto_util.rs:911` |
+| `java_number_text_non_finite_forms` | `src/proto_util.rs:954` |
 | `headers_are_the_verbatim_source_text` | `src/result.rs:445` |
 | `both_files_are_exactly_header_plus_crlf` | `src/result.rs:462` |
 | `recorder_accumulates_then_clear_empties_both_tables` | `src/result.rs:489` |
@@ -1527,17 +1528,18 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `queue_columns_use_float_text_for_time_and_length` | `src/result.rs:836` |
 | `queue_aggregation_survives_degenerate_lanes_and_threshold_edges` | `src/result.rs:864` |
 | `real_network_queue_rows_cover_exactly_nine_lanes` | `src/result.rs:893` |
-| `one_call_creates_exactly_two_correctly_named_non_empty_files` | `src/result_api.rs:328` |
-| `on_disk_bytes_are_header_plus_crlf_for_both_files` | `src/result_api.rs:366` |
-| `two_calls_produce_four_distinct_names_and_never_overwrite` | `src/result_api.rs:413` |
-| `client_params_never_change_where_files_land` | `src/result_api.rs:456` |
-| `unwritable_target_still_returns_success_and_recovers_afterwards` | `src/result_api.rs:502` |
-| `create_failure_still_returns_success_and_writes_no_queue_file` | `src/result_api.rs:559` |
-| `write_path_contains_no_panicking_error_handling` | `src/result_api.rs:628` |
-| `family_claims_exactly_show_simulation_result` | `src/result_api.rs:651` |
-| `no_samples_means_no_trajectory_file_but_queue_is_always_written` | `src/result_api.rs:674` |
-| `name_collision_bumps_the_millisecond_until_free` | `src/result_api.rs:706` |
-| `default_result_dir_is_the_hardcoded_windows_path` | `src/result_api.rs:741` |
+| `one_call_creates_exactly_two_correctly_named_non_empty_files` | `src/result_api.rs:333` |
+| `on_disk_bytes_are_header_plus_crlf_for_both_files` | `src/result_api.rs:371` |
+| `two_calls_produce_four_distinct_names_and_never_overwrite` | `src/result_api.rs:418` |
+| `client_params_never_change_where_files_land` | `src/result_api.rs:461` |
+| `unwritable_target_still_returns_success_and_recovers_afterwards` | `src/result_api.rs:507` |
+| `create_failure_still_returns_success_and_writes_no_queue_file` | `src/result_api.rs:565` |
+| `write_failure_still_returns_success_and_leaves_an_empty_file` | `src/result_api.rs:657` |
+| `write_path_contains_no_panicking_error_handling` | `src/result_api.rs:793` |
+| `family_claims_exactly_show_simulation_result` | `src/result_api.rs:816` |
+| `no_samples_means_no_trajectory_file_but_queue_is_always_written` | `src/result_api.rs:839` |
+| `name_collision_bumps_the_millisecond_until_free` | `src/result_api.rs:871` |
+| `default_result_dir_is_the_hardcoded_windows_path` | `src/result_api.rs:906` |
 | `edge_id_list_is_java_list_text_verbatim` | `src/road_api.rs:630` |
 | `edge_id_list_empty_network_is_exactly_empty_brackets` | `src/road_api.rs:641` |
 | `edge_id_list_is_sorted_ascending_regardless_of_insertion_order` | `src/road_api.rs:650` |
@@ -1922,7 +1924,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3557` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3577` |
 
-共 **644** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **646** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
