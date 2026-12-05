@@ -218,6 +218,66 @@ pub(crate) fn lane_point_at(road: &Road, lane: i32, pos: f64) -> Option<(f64, f6
     Some((a.0 + dx * t + nx * off, a.1 + dy * t + ny * off))
 }
 
+/// 车道中心折线上里程 `pos` 处**所在段**的纵向方向角 `atan2(Δy, Δx)`（弧度）。
+///
+/// 源码依据 `simulation/car/sprite/Road.java:88-105`（`calculateSegmentProperties`）：
+/// 原版按折线**逐段**算 `atan2(p2.y - p1.y, p2.x - p1.x)` 存进
+/// `segmentLongitudinalRadianMap`，车辆取的是「当前所在段」的那一个值
+/// （`simulation/car/execute/UpdateVehicleLocation.java:346-360` 的 `throughLane`：
+/// 命中 `segmentPos.start <= pos <= segmentPos.end` 的段后 `radian = segmentLongitudinalRadianMap.get(segment)`）。
+///
+/// 三点口径：
+/// - **段**按 [`segment_at`] 选（与 [`lane_point_at`] 同一套「逐段累计里程」判据）⇒ `x`/`y` 与该角度
+///   永远出自同一段，横向偏移不参与（原版横向偏移只平移坐标：`throughLane` 里
+///   `x += lateralOffset * cos(...)`，`radian` 不变）。
+/// - **里程为负**（连接器相位，本实现用负里程表示）⇒ 取**首段**方向：这正是
+///   `sim.rs::x_y` 的 `extrapolate_back` 外推坐标所用的同一段（首段），故角与坐标自洽。
+/// - **里程越过折线末端** ⇒ 取**末段**方向（[`segment_at`] 沿末段外推）。
+///
+/// 未实测点（`spec.md` §4.9 U1/U2，票面要求保留标记）：U1「段方向角 vs 相邻采样点位移方向」在本路网
+/// （5 条路全是单段直线）不可判别；U2 连接器内的原版角度走连接器弦/贝塞尔逐步方向，本实现没有
+/// 连接器形状点，按上面「首段方向」兜底。判别样本：多段折线路上取车辆在**段交界处**的连续两行
+/// —— 段方向角在交界处阶跃、位移方向角平滑。
+///
+/// 退化（不 panic）：单点 / 全零长折线 ⇒ `0.0`（没有方向可谈）；非有限里程按 [`segment_at`] 的
+/// 同一路径处理（`pos.max(0.0)` 后仍非有限时取末段）。
+pub fn segment_longitudinal_radian(road: &Road, pos: f64) -> f64 {
+    if road.points.len() < 2 {
+        return 0.0;
+    }
+    let Some((i, _)) = segment_at(&road.points, pos) else { return 0.0 };
+    let (a, b) = (road.points[i], road.points[i + 1]);
+    let radian = (b.1 - a.1).atan2(b.0 - a.0);
+    if radian.is_finite() { radian } else { 0.0 }
+}
+
+/// 路段折线的**几何总长**（米）：逐段 `hypot` 累加。
+///
+/// 源码依据 `simulation/car/sprite/Road.java:88-105`：原版 `Road.length` 是构造路网时
+/// 逐段 `p1.distance(p2)` 累加出来的**几何值**，与路网 XML 的 `length` 属性无关。
+///
+/// 注意本实现 `Road::length` 字段是 **XML 属性值**（动力学标定用，`CONSENSUS.md` §3.2
+/// 明令不动）⇒ 需要「原版里程口径」的调用方必须走本函数，不能读该字段：
+/// - `lane_api` 的 `laneLength` 属性（开放项 O6：本路网 road1 属性 `209.24` vs 几何 `209.2325`、
+///   road5 `150.0` vs `150.0036`）；
+/// - 队列口径的「车道长 − 车里程」（`VehicleDto.getTravelPosRe` 读的是原版几何 `Road.length`）。
+///
+/// **本函数是全库唯一实现**：`lane_api::lane_polyline_len` 自 T-801-05 起删除，改为调用这里。
+///
+/// 非有限或退化的段（长度 0 / `NaN`）**跳过**：`hypot` 对它们本就贡献 0，显式跳过只是
+/// 让 `NaN` 顶点不会把总长污染成 `NaN`（原版 `Point.distance` 遇 NaN 顶点同样给 NaN，
+/// 但本路网无此输入；这里取更保守的一侧并在测试里锁住）。
+pub fn lane_polyline_len(road: &Road) -> f64 {
+    let mut total = 0.0;
+    for pair in road.points.windows(2) {
+        let seg = (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1);
+        if seg.is_finite() {
+            total += seg;
+        }
+    }
+    total
+}
+
 /// 连接器走廊几何：上游车道末端中心点 → 下游车道起点中心点，返回 `(走廊段, 半宽)`。
 ///
 /// `ponytail:` 原版用 JavaFX 路口多边形 + 最近 `Connection` 绑定；本路网连接器就是两段路
@@ -519,6 +579,98 @@ mod tests {
         let mut single = straight_road(1, 10.0, 10.0, 100.0, 2, 3.5);
         single.points = vec![(10.0, 20.0)];
         assert!(forward_path_points(&single, 1, 0.0, 100.0).is_empty());
+    }
+
+    // ---------------- 路段段方向角（`radian` 列的唯一来源） ----------------
+    //
+    // 期望值是**手算的方向角**（不是拿实现重算）：沿 +x 的段 ⇒ `0.0`；沿 +y 的段 ⇒ `π/2`；
+    // 沿 −x 的段 ⇒ `π`（`atan2(0, -1)`）。依据 `Road.calculateSegmentProperties` 的
+    // `atan2(p2.y - p1.y, p2.x - p1.x)`（`simulation/car/sprite/Road.java:99`）。
+
+    /// 多段折线：角度按**里程所在段**取，段交界处阶跃（`spec.md` §4.9 U1 的判别样本形态）。
+    ///
+    /// 折线 `(0,0) → (100,0) → (100,100)`：第 1 段沿 +x（角 0）、第 2 段沿 +y（角 π/2）。
+    /// 可失败性：恒取首段 ⇒ `pos=150` 得 0.0 ⇒ 红；取「相邻采样点位移方向」而把横向偏移算进去 ⇒
+    /// 车道 2（偏移 +1.75）在该折线上的角仍应不变 ⇒ 该口径只有在偏移参与时才红。
+    #[test]
+    fn segment_longitudinal_radian_follows_the_segment_of_the_position() {
+        let mut road = straight_road(1, 0.0, 100.0, 100.0, 2, 3.5);
+        road.points = vec![(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)];
+        let half_pi = std::f64::consts::FRAC_PI_2;
+        for (pos, expect) in [
+            (0.0, 0.0),       // 第 1 段起点
+            (50.0, 0.0),      // 第 1 段内（沿 +x）
+            (100.0, 0.0),     // 交界处：`segment_at` 判据是 `remaining <= len` ⇒ 归第 1 段（起点侧，闭）
+            (100.5, half_pi), // 第 2 段内（沿 +y）
+            (150.0, half_pi),
+            (999.0, half_pi), // 越过末端 ⇒ 沿末段外推，角仍是末段方向
+        ] {
+            let got = segment_longitudinal_radian(&road, pos);
+            assert!((got - expect).abs() < 1e-12, "pos={pos} got={got} expect={expect}");
+        }
+    }
+
+    /// 负里程（连接器相位）= **首段**方向，与 `sim::x_y` 的向后外推所用段一致（自洽性）。
+    /// 单点 / 空几何 / 非有限里程不得 panic。
+    ///
+    /// 可失败性：负里程取末段方向 ⇒ 首条断言红（本 fixture 首末段方向不同）。
+    #[test]
+    fn segment_longitudinal_radian_handles_negative_and_degenerate_positions() {
+        let mut road = straight_road(1, 0.0, 100.0, 100.0, 2, 3.5);
+        road.points = vec![(0.0, 0.0), (100.0, 0.0), (100.0, 100.0)];
+        assert_eq!(
+            segment_longitudinal_radian(&road, -30.0),
+            0.0,
+            "连接器相位（负里程）必须取首段方向（与 extrapolate_back 同段）"
+        );
+        assert_eq!(segment_longitudinal_radian(&road, f64::NEG_INFINITY), 0.0);
+
+        // 单点几何：没有方向可谈 ⇒ 0.0（不 panic）
+        let mut single = straight_road(1, 10.0, 10.0, 100.0, 2, 3.5);
+        single.points = vec![(10.0, 20.0)];
+        assert_eq!(segment_longitudinal_radian(&single, 0.0), 0.0);
+        // 全零长折线（重复点）⇒ 0.0，不是 NaN
+        let mut zero = straight_road(1, 0.0, 0.0, 100.0, 2, 3.5);
+        zero.points = vec![(5.0, 5.0), (5.0, 5.0)];
+        assert_eq!(segment_longitudinal_radian(&zero, 0.0), 0.0);
+    }
+
+    // ---------------- 折线几何总长（`laneLength` 与队列口径共用） ----------------
+
+    /// 两点直线：长度 = 两端距离；折线：逐段累加（**手算**：3-4-5 勾股 + 4）。
+    ///
+    /// 可失败性：把 `hypot(dx, dy)` 写成 `dx.abs() + dy.abs()`（曼哈顿距离）⇒ 9 变 11 ⇒ 红；
+    /// 只算首段 ⇒ 5 ⇒ 红；读 `Road::length` 属性 ⇒ 本 fixture 属性 1.0 ≠ 几何 9.0 ⇒ 红。
+    #[test]
+    fn lane_polyline_len_is_the_geometric_polyline_length() {
+        // 单段：(0,0) → (3,4) ⇒ 5
+        let rect = straight_road(1, 0.0, 3.0, 4.0, 1, 3.5); // 注意 straight_road 造的是直线，下面直接改几何
+        let mut single = rect.clone();
+        single.points = vec![(0.0, 0.0), (3.0, 4.0)];
+        assert!((lane_polyline_len(&single) - 5.0).abs() < 1e-12);
+
+        // 折线：(0,0) → (3,4) → (3,8) ⇒ 5 + 4 = 9；属性长故意写成 1.0（证明不读属性）
+        let mut poly = rect;
+        poly.length = 1.0;
+        poly.points = vec![(0.0, 0.0), (3.0, 4.0), (3.0, 8.0)];
+        assert!((lane_polyline_len(&poly) - 9.0).abs() < 1e-12, "折线长必须是 5 + 4 = 9");
+    }
+
+    /// 退化与坏输入：单点 / 空几何 ⇒ `0.0`；含 `NaN` 顶点的段**跳过**（不得污染成 `NaN`）。
+    ///
+    /// 可失败性：把跳过分支写成无条件 `total += seg` ⇒ 第三条断言红（总长变 NaN）。
+    #[test]
+    fn lane_polyline_len_survives_degenerate_geometry() {
+        let mut road = straight_road(1, 0.0, 10.0, 10.0, 1, 3.5);
+        road.points = vec![(5.0, 5.0)];
+        assert_eq!(lane_polyline_len(&road), 0.0, "单点几何 ⇒ 0.0");
+        road.points.clear();
+        assert_eq!(lane_polyline_len(&road), 0.0, "空几何 ⇒ 0.0");
+        road.points = vec![(0.0, 0.0), (f64::NAN, 0.0), (30.0, 0.0)];
+        let len = lane_polyline_len(&road);
+        assert!(len.is_finite(), "含 NaN 顶点的段必须跳过，长度不得是 NaN：{len}");
+        // 两条段都接触 NaN 顶点 ⇒ 都跳过 ⇒ 总长 0（不是 30：`hypot(30 - NaN, 0)` 也是 NaN）
+        assert_eq!(len, 0.0, "接触 NaN 顶点的段全部跳过 ⇒ 0.0，且有限");
     }
 
     //

@@ -409,7 +409,15 @@ fn dispatch(req: &str, state: &ServerState) -> String {
             "开启仿真成功".to_string()
         }
         "simulationStep" => {
-            state.sim.lock().unwrap().step();
+            // 每步**无条件**记账（`CONSENSUS.md` D3b / `spec.md` §4.2）：采样点在本步
+            // `step()` 返回之后（原版顺序：`vehicleCalculate` → 统计 → 轨迹）。
+            // 记账是**只读观察**：`ResultRecorder::record_step` 只读 `&Simulator`，
+            // 不写仿真器任何字段（`src/sim.rs` 全批零 diff）。
+            // 锁序固定 sim → recorder（全文件同序 ⇒ 不会死锁）。
+            let mut sim = state.sim.lock().unwrap();
+            sim.step();
+            state.recorder.lock().unwrap().record_step(&sim);
+            drop(sim);
             "仿真步进成功".to_string()
         }
         "simulationRestart" => {
@@ -1721,6 +1729,10 @@ mod tests {
     #[test]
     fn server_routes_result_command_to_result_api() {
         let (state, tmp) = state_and_dir();
+        // T-801-04 收窄了 03 的恒写：轨迹**没有采样就不建文件** ⇒ 先放一条采样，
+        // 这样「一次调用恰 2 个文件」仍是本测试要锁的副作用（空场景语义由
+        // `empty_scene_does_not_create_a_trajectory_file` 单独锁）。
+        state.recorder.lock().unwrap().push_trajectory("1_1_1", sample_trajectory());
 
         assert_eq!(
             ask(&state, "showSimulationResult", "{}"),
@@ -1769,6 +1781,9 @@ mod tests {
     #[test]
     fn client_params_never_change_where_result_files_land() {
         let (state, tmp) = state_and_dir();
+        // 同 `server_routes_result_command_to_result_api`：先放一条轨迹采样，
+        // 让每次调用都真的写 2 个文件（T-801-04 起「无采样不建轨迹文件」）。
+        state.recorder.lock().unwrap().push_trajectory("1_1_1", sample_trajectory());
         let variants = [
             r#"{"path":"D:\\tmp"}"#,
             r#"{"dir":".."}"#,
@@ -1861,5 +1876,272 @@ mod tests {
         let rec = state.recorder.lock().unwrap();
         assert!(rec.is_empty(), "simulationRestart 必须清空结果记账");
         assert_eq!((rec.trajectory_row_count(), rec.queue_row_count()), (0, 0));
+    }
+
+    // ============ T-801-04：轨迹行（每步每车采样 + 序列化）============
+
+    /// 合成路网：沿 +x 的两点直线（`(0,0) → (100,0)`），2 条 3.5 m 车道。
+    /// 车道中心 y = −1.75 / +1.75（手算期望坐标用，不复用实现表达式）。
+    fn row_test_net() -> Network {
+        let mut net = Network::default();
+        net.roads.insert(
+            1,
+            crate::network::Road {
+                edge: 1,
+                length: 100.0,
+                lane_num: 2,
+                width: 7.0,
+                points: vec![(0.0, 0.0), (100.0, 0.0)],
+                lane_widths: vec![3.5, 3.5],
+                lane_numbers: vec![1, 2],
+                lanes: Vec::new(),
+                speed_limit: 30.0,
+                name: String::new(),
+            },
+        );
+        net.edge_order = vec![1];
+        net
+    }
+
+    /// 在服务端状态里插一辆**静止**车（速度 0 ⇒ 采样值只由落位决定）。
+    fn put_vehicle(state: &SharedState, id: &str, lane: i32, pos: f64) {
+        let mut sim = state.sim.lock().unwrap();
+        sim.insert_external_vehicle(
+            id,
+            &crate::sim::VehicleParams::default(),
+            crate::sim::Landing::on_road(1, lane, pos),
+        );
+        let v = sim.vehicles.get_mut(id).expect("刚插入的车必须在网");
+        v.speed = 0.0;
+        v.pos = pos;
+    }
+
+    /// 目录里指定后缀的文件名（升序）。
+    fn files_with(tmp: &TempDir, suffix: &str) -> Vec<String> {
+        tmp.file_names().into_iter().filter(|n| n.ends_with(suffix)).collect()
+    }
+
+    /// 读一个结果文件并按 CRLF 切行（去掉末尾空段）。
+    fn lines_of(tmp: &TempDir, name: &str) -> Vec<Vec<String>> {
+        std::fs::read_to_string(tmp.path().join(name))
+            .expect("结果文件必须可读")
+            .split("\r\n")
+            .filter(|l| !l.is_empty())
+            .map(|l| l.split(',').map(str::to_string).collect())
+            .collect()
+    }
+
+    /// AC1 + AC6（形态）：2 辆车站稳后跑 3 步调用 ⇒ 轨迹文件行数 == `1 + 3×2`，
+    /// 同一编号的行**连续**；队列文件（05 之前只有表头）仍**恒写**。
+    ///
+    /// 可失败性：只在调用时刻采一次 ⇒ 行数 3 ⇒ 红；按时间交错（不分车）⇒ 连续性断言红；
+    /// 未接线 `record_step`（不采样）⇒ 轨迹文件不存在 ⇒ 红。
+    #[test]
+    fn trajectory_file_has_one_row_per_vehicle_per_step() {
+        let (state, tmp) = state_and_dir_with(row_test_net());
+        put_vehicle(&state, "a", 1, 30.0);
+        put_vehicle(&state, "b", 2, 60.0);
+        assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
+        assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
+        assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
+        assert_eq!(ask(&state, "showSimulationResult", "{}"), "显示仿真结果成功");
+
+        let traj = files_with(&tmp, "-simTrajectory.csv");
+        assert_eq!(traj.len(), 1, "必须写出 1 份轨迹文件：{:?}", tmp.file_names());
+        let lines = lines_of(&tmp, &traj[0]);
+        assert_eq!(lines.len(), 1 + 3 * 2, "表头 + 3 步 × 2 车 = 7 行，实际 {lines:?}");
+        assert_eq!(lines[0], vec!["simTime", "vehicleId", "x", "y", "z", "radian", "speed"]);
+        let ids: Vec<&str> = lines[1..].iter().map(|l| l[1].as_str()).collect();
+        assert_eq!(ids, vec!["a", "a", "a", "b", "b", "b"], "同编号的行必须连续（字典序分组）");
+
+        // 队列文件恒写（无数据时只有表头）——05 会在表头下补数据行
+        let queue = files_with(&tmp, "-simQueue.csv");
+        assert_eq!(queue.len(), 1, "队列文件必须恒写：{:?}", tmp.file_names());
+    }
+
+    /// AC2：编号 `b` / `a` / `10` / `9` 四辆车 ⇒ 文件里首次出现顺序为 `10`, `9`, `a`, `b`。
+    ///
+    /// 字典序 `10 < 9 < a < b` 与数值序（`9 < 10`）、插入序（`b,a,10,9`）都不同 ⇒
+    /// 任何非字典序实现都会被这条判红。依据 `SimResultUtilsV3.java:167`。
+    ///
+    /// 可失败性：按插入序 ⇒ 首现顺序 `b,a,10,9` ⇒ 红；按数值序 ⇒ `9,10,a,b` ⇒ 红。
+    #[test]
+    fn trajectory_groups_are_lexicographic_by_vehicle_id() {
+        let (state, tmp) = state_and_dir_with(row_test_net());
+        put_vehicle(&state, "b", 1, 10.0);
+        put_vehicle(&state, "a", 1, 20.0);
+        put_vehicle(&state, "10", 2, 30.0);
+        put_vehicle(&state, "9", 2, 40.0);
+        assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
+        assert_eq!(ask(&state, "showSimulationResult", "{}"), "显示仿真结果成功");
+
+        let traj = files_with(&tmp, "-simTrajectory.csv");
+        let lines = lines_of(&tmp, &traj[0]);
+        let mut first_seen: Vec<&str> = Vec::new();
+        for l in &lines[1..] {
+            let id = l[1].as_str();
+            if !first_seen.contains(&id) {
+                first_seen.push(id);
+            }
+        }
+        assert_eq!(first_seen, vec!["10", "9", "a", "b"], "分组序必须是 vehicleId 字典序");
+    }
+
+    /// AC4：连续 5 步**不调用命令**，第 6 步后调用 ⇒ 文件含第 1–6 步的全部时刻（6 个不同时刻）。
+    ///
+    /// 与 AC1 的区别：AC1 只要求「每步每车一行」，这条专门打死「把采样挪进命令里
+    /// （调用时快照）」的实现 —— 那种实现只有 1 个时刻。
+    ///
+    /// 可失败性：采样挪进命令 ⇒ 时刻集合只有 1 个 ⇒ 红。
+    #[test]
+    fn every_step_is_recorded_without_any_command_call() {
+        let (state, tmp) = state_and_dir_with(row_test_net());
+        put_vehicle(&state, "a", 1, 10.0);
+        put_vehicle(&state, "b", 2, 20.0);
+        for _ in 0..6 {
+            assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
+        }
+        assert_eq!(ask(&state, "showSimulationResult", "{}"), "显示仿真结果成功");
+
+        let traj = files_with(&tmp, "-simTrajectory.csv");
+        let lines = lines_of(&tmp, &traj[0]);
+        assert_eq!(lines.len(), 1 + 6 * 2, "表头 + 6 步 × 2 车，实际 {lines:?}");
+        let mut times: Vec<&str> = Vec::new();
+        for l in &lines[1..] {
+            if !times.contains(&l[0].as_str()) {
+                times.push(l[0].as_str());
+            }
+        }
+        assert_eq!(times.len(), 6, "必须留下 6 个不同时刻，实际 {times:?}");
+        assert_eq!(times, vec!["0.1", "0.2", "0.3", "0.4", "0.5", "0.6"], "时刻是 float 文本");
+    }
+
+    /// AC3（服务层，逐列）：`simTime` 是 float 文本、`z` 恒 `0.0`、`x`/`y`/`radian`
+    /// 与本实现**同一口径**（全精度 double，不是 4 位舍入），且直线段上同一辆车的 `radian` 恒定。
+    ///
+    /// 做法：只跑 1 步 ⇒ 文件里每车恰好 1 行 ⇒ 该行必须等于「当前在网车状态」按同一路径算出的
+    /// 期望值（`x_y` + 段方向角），同时**逐字**锁 `z == "0.0"` 与 `speed == "0.0"`。
+    ///
+    /// 可失败性：`z` 写成 0 / 用 `v.pos` 代替 `z` ⇒ 第 2 条断言红；`x`/`y` 走 4 位舍入口径 ⇒
+    /// 首车坐标断言红（`30.0` 恰好不变，故另用 radian≠0 的折线路网在 `result.rs` 单测里锁全精度）；
+    /// 采样在 `step()` **之前**（读到上一步的状态）⇒ x 差 1 步位移 ⇒ 红。
+    #[test]
+    fn trajectory_columns_match_the_current_vehicle_state() {
+        let (state, tmp) = state_and_dir_with(row_test_net());
+        put_vehicle(&state, "a", 1, 30.0);
+        assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
+        assert_eq!(ask(&state, "showSimulationResult", "{}"), "显示仿真结果成功");
+
+        let traj = files_with(&tmp, "-simTrajectory.csv");
+        let lines = lines_of(&tmp, &traj[0]);
+        assert_eq!(lines.len(), 2, "1 车 1 步 ⇒ 表头 + 1 行，实际 {lines:?}");
+        let row = &lines[1];
+
+        // 期望值：本步之后仍在网的那辆车的当前状态（同一实现路径，全精度）
+        let sim = state.sim.lock().unwrap();
+        let v = sim.vehicles.get("a").expect("车仍在网");
+        let (x, y) = v.x_y(&sim.net);
+        assert_eq!(row[0], "0.1", "simTime 是 float 文本（0.1 而不是 0 或 0.1000）");
+        assert_eq!(row[1], "a", "vehicleId 原样");
+        assert_eq!(row[2], crate::proto_util::java_double_text(x), "x 必须是全精度 double 文本");
+        assert_eq!(row[3], crate::proto_util::java_double_text(y), "y 必须是全精度 double 文本");
+        assert_eq!(row[4], "0.0", "z 恒 0.0（原版 Point4D 的 z 由常量 0 构造）");
+        assert_eq!(row[6], "0.0", "speed 是 float 文本（0.0 而不是 0）");
+        assert_eq!(row.len(), 7, "7 列");
+        // 直线段上 radian 恒定（沿 +x ⇒ atan2(0, 100) = 0）
+        assert_eq!(row[5], "0.0", "沿 +x 段的段方向角必须逐字 0.0");
+        // 车道 1 中心 y = −1.75（手算，与 lane_center_offset 的既有约定同口径）
+        assert_eq!(row[3], "-1.75", "车道 1 中心线 y = −1.75（手算期望）");
+    }
+
+    /// AC5（清空语义）：`start` → 3 步 → 调用（文件 A）→ `start` → 1 步 → 调用（文件 B）
+    /// ⇒ B 的采样行数 == `1 + 1×N`，且 B 的 `simTime` 集合不含 A 独有的时刻。
+    ///
+    /// 可失败性：`start` 不清记账 ⇒ B 里出现 0.1/0.2/0.3 ⇒ 红（原版 `clear()` 不清
+    /// `carTrajectoryMap` 的泄漏 **不复刻**，`CONSENSUS.md` D7(a)）。
+    #[test]
+    fn start_clears_trajectory_samples_between_rounds() {
+        let (state, tmp) = state_and_dir_with(row_test_net());
+        put_vehicle(&state, "a", 1, 10.0);
+        for _ in 0..3 {
+            assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
+        }
+        assert_eq!(ask(&state, "showSimulationResult", "{}"), "显示仿真结果成功");
+        let first = files_with(&tmp, "-simTrajectory.csv");
+        assert_eq!(lines_of(&tmp, &first[0]).len(), 1 + 3, "A：表头 + 3 步 × 1 车");
+
+        // 第二局：start 清空（原版这里的轨迹表**不会**被 clear() 清掉 ⇒ 泄漏未复刻）
+        assert_eq!(ask(&state, "start", "{}"), "开启仿真成功");
+        put_vehicle(&state, "a", 1, 10.0);
+        assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
+        assert_eq!(ask(&state, "showSimulationResult", "{}"), "显示仿真结果成功");
+        let all = files_with(&tmp, "-simTrajectory.csv");
+        assert_eq!(all.len(), 2, "两局各 1 份轨迹文件");
+        let second = all.iter().find(|n| **n != first[0]).expect("第二份文件");
+        let lines = lines_of(&tmp, second);
+        assert_eq!(lines.len(), 1 + 1, "B：表头 + 1 步 × 1 车（旧采样不得残留）");
+        let times: Vec<&str> = lines[1..].iter().map(|l| l[0].as_str()).collect();
+        assert_eq!(times, vec!["0.1"], "B 的时刻集合不得含 A 独有的 0.2 / 0.3");
+    }
+
+    /// AC6（泄漏不复刻 + 无采样不建文件）：`start` 后**不步进**直接调用 ⇒ 目标目录只新增
+    /// **1** 个文件（队列，表头），**没有** `-simTrajectory.csv`；同一进程里先跑一局、
+    /// 再 `start` 不步进再调用 ⇒ 轨迹文件依然**不出现**。
+    ///
+    /// 可失败性：无条件建轨迹文件（03 的恒写）⇒ 计数 2 ⇒ 红；复刻 `clear()` 泄漏 ⇒
+    /// 第二次调用出现上一局的轨迹文件（此时它非空）⇒ 红。
+    #[test]
+    fn empty_scene_does_not_create_a_trajectory_file() {
+        let (state, tmp) = state_and_dir_with(row_test_net());
+        assert_eq!(ask(&state, "start", "{}"), "开启仿真成功");
+        assert_eq!(ask(&state, "showSimulationResult", "{}"), "显示仿真结果成功");
+        assert_eq!(tmp.file_names().len(), 1, "空场景只该有队列文件，实际 {:?}", tmp.file_names());
+        assert_eq!(files_with(&tmp, "-simQueue.csv").len(), 1, "队列文件恒写");
+        assert!(files_with(&tmp, "-simTrajectory.csv").is_empty(), "无采样 ⇒ 不建轨迹文件");
+
+        // 先跑一局（产生轨迹），再 start 清空、不步进就调用
+        put_vehicle(&state, "a", 1, 10.0);
+        assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
+        assert_eq!(ask(&state, "showSimulationResult", "{}"), "显示仿真结果成功");
+        assert_eq!(files_with(&tmp, "-simTrajectory.csv").len(), 1, "第一局必须留下 1 份轨迹");
+        assert_eq!(ask(&state, "start", "{}"), "开启仿真成功");
+        let before = tmp.file_names().len();
+        assert_eq!(ask(&state, "showSimulationResult", "{}"), "显示仿真结果成功");
+        assert_eq!(
+            tmp.file_names().len(),
+            before + 1,
+            "重启后空场景只新增队列文件，实际 {:?}",
+            tmp.file_names()
+        );
+        assert_eq!(
+            files_with(&tmp, "-simTrajectory.csv").len(),
+            1,
+            "轨迹文件只能有第一局那一份（重启后的旧数据不得写出）"
+        );
+    }
+
+    /// AC7（威胁模型 R4）：`vehicleId` 含 `\n` / `,` / `"` ⇒ 命令仍回成功串、进程不 panic、
+    /// 文件仍生成，且文件内容**原样**写入（不消毒、不转义 —— 与原版同构，行结构会破，
+    /// 这条如实登记为已知行为）。
+    ///
+    /// 可失败性：对 id 做解析并 `unwrap` ⇒ panic ⇒ 测试进程直接失败；id 被消毒（去掉 `\n`）
+    /// ⇒ 最后一条断言红。
+    #[test]
+    fn vehicle_id_with_newline_or_comma_does_not_break_the_command() {
+        let (state, tmp) = state_and_dir_with(row_test_net());
+        let nasty = "a\nb,c\"d";
+        put_vehicle(&state, nasty, 1, 10.0);
+        assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
+        assert_eq!(
+            ask(&state, "showSimulationResult", "{}"),
+            "显示仿真结果成功",
+            "含换行/逗号的 id 不得让命令回到失败串或 panic"
+        );
+        let traj = files_with(&tmp, "-simTrajectory.csv");
+        assert_eq!(traj.len(), 1, "文件仍必须生成");
+        let body = std::fs::read_to_string(tmp.path().join(&traj[0])).expect("读文件");
+        assert!(body.contains(nasty), "id 必须**原样**写入（不消毒、不转义）：{body:?}");
+        // 命令之后连接仍可用（同一 state 上的后续请求照常应答）
+        assert_eq!(ask(&state, "getSimulationTime", "{}"), "0.1000");
     }
 }
