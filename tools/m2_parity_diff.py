@@ -49,8 +49,10 @@ case**（防止语料与它自称覆盖的命令集脱节）。M2 满足该判�
 - `set_text` —— Java `List.toString()` 文本：先验**形态**（`^\\[.*\\]$`、逗号+空格、**无引号**），
   再**按集合**比（原版顺序是 `HashMap.keySet()`，不可依赖）。
 
-**白名单纪律**：`EXPECTED_DIFFS` 只有三个键 —— D2 / D3 / M4A（`:667` 的自检断言同此）。
-D3 只放行「`请求失败：`前缀」这一条自定契约（原版 NPE 关连接、无串可抄）；
+**白名单纪律**：`EXPECTED_DIFFS` 只有三个键 —— D2 / D3 / M4A（自检里的精确相等断言同此）。
+D3 只放行「`请求失败：`前缀」这一条自定契约，其判据是「**原版关连接、无串可抄**」
+（`ClientHandler` 只捕 `IOException`）—— NPE / NFE / ISE 三类都落在其中，M6 的行人外层
+解析失败与非机动车恒未绑定据此沿用 D3（T-601d1 推广；白名单**不扩键**）；
 D2 在默认路网不可触发，标 `untriggerable` 归「未覆盖」；
 M4A 只放行 M4 检测器族的**跨 `start` 累积残留 + Java HashMap 桶序**两类非契约差异
 （理由须同时给出这两条依据，自检强制）。
@@ -142,8 +144,13 @@ DEFAULT_MIN_NEGATIVES = 11
 EXPECTED_DIFFS: dict[str, str] = {
     "D2": "共识 §10-D2：`setPhaseDuration` 相位环断裂时原版死循环/NPE，无串可抄；"
           "本实现返回 `设置信号灯相位持续时间失败：相位配置错误：相位{id}的下一相位不存在`",
-    "D3": "共识 §10-D3：缺必填键时原版 NPE 直接关闭 socket 连接，无串可抄；"
-          "本实现返回 `请求失败：<键名>不是数字类型`（不 panic、不断连接）",
+    "D3": "共识 §10-D3（M2 立、M6 T-601d1 推广判据）：D3 的判据**不是**「缺必填键」这一种形态，"
+          "而是「**原版关连接、无串可抄**」—— `ClientHandler` 只捕 `IOException`"
+          "（`socket/ClientHandler.java:29-43`），任何未捕获的 `RuntimeException` 都会终结该连接、"
+          "客户端读到 EOF、**零响应**。NPE（缺键）/ `NumberFormatException`（坏值）/ "
+          "`IllegalStateException`（非机动车运行管理器恒未绑定）三类都落在同一判据内 ⇒ "
+          "本实现一律返回 `请求失败：<原因>`（不 panic、不断连接）。M6 的行人外层解析失败与"
+          "非机动车 5 条据此沿用 D3，**不新增白名单键**。",
     "M4A": "spec §10.1 把「跨 `start` 累积」列为 Out of Scope + 共识 §2.2「本架构无路网重载 ⇒ "
            "该场景不可观测」：原版 `[17, 5, 7, 8, 9, 30]` 是前三个路网 dcNo 的**累积残留**"
            "（`7/8/9` 来自 with_dcp 路网，见 orig_responses.json 的 cross_insert 相位），"
@@ -880,6 +887,12 @@ def run_self_test(golden: Golden | None = None, log: Any = print) -> int:
           "累积" in EXPECTED_DIFFS["M4A"] and ("桶序" in EXPECTED_DIFFS["M4A"]
                                               or "HashMap" in EXPECTED_DIFFS["M4A"]),
           EXPECTED_DIFFS["M4A"][:60])
+    # T-601d1：D3 的判据从「缺必填键」推广为「原版关连接、无串可抄」（M6 的 NPE/NFE/ISE 三类
+    # 都落在其中）。这条自检把「推广后的表述」钉住 —— 理由文本退回旧措辞（只说 NPE）就红，
+    # 于是「D3 覆盖三类」这件事有机械证据，而不是只靠 review 读一遍。
+    check("D3 理由给出「关连接」与「无串可抄」两条依据（T-601d1 推广后的判据表述）",
+          "关连接" in EXPECTED_DIFFS["D3"] and "无串可抄" in EXPECTED_DIFFS["D3"],
+          EXPECTED_DIFFS["D3"][:60])
 
     # --- 语料驱动入口（T-416 AC5）：键缺失 ⇒ 逐字退回 M2 基线；键存在 ⇒ 以语料为准 ---
     bare = Golden(meta={}, cases=[])
