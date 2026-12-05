@@ -243,6 +243,7 @@ fn dispatch(req: &str, sim: &SharedSim) -> String {
                     .or_else(|| crate::lane_api::dispatch(func, &params, &mut guard))
                     .or_else(|| crate::detector_api::dispatch(func, &params, &mut guard))
                     .or_else(|| crate::obstacle_api::dispatch(func, &params, &mut guard))
+                    .or_else(|| crate::people_api::dispatch(func, &params, &mut guard))
             };
             handled.unwrap_or_else(|| format!("请求失败：未实现 {func}"))
         }
@@ -806,5 +807,98 @@ mod tests {
             1,
             "本文件对障碍物族入口的字面命中数必须恰好为 1（与检测器族同口径）"
         );
+    }
+
+    // ============ T-601b1：第 7 个钩子（行人族）============
+
+    /// 一条合法的 `addPeopleXY` 参数（六个必填键；形态 = 官方客户端
+    /// `interface_socket.py:2951-2956`：`peopleId` 是字符串、坐标是 `float`）。
+    const LEGAL_ADD_PEOPLE: &str =
+        r#"{"peopleId":"1","peopleTypeId":1,"x":10.5,"y":20.25,"z":0,"angle":0}"#;
+
+    /// T-601b1 验收 8（AC8）第 1 条：行人族命令经 `server::dispatch` **端到端可达**。
+    ///
+    /// 判别式两层（缺一不可，口径同 `server_routes_obstacle_command_to_obstacle_api`）：
+    /// 1. **不含** `未实现` —— 证明被第 7 个 `.or_else` 认领（接线生效）；
+    /// 2. **逐字等于** `添加行人成功` —— 证明路由到的是**行人族**，而不是被别的族
+    ///    误认领后给出了形态碰巧相似的响应。
+    ///
+    /// 内容正确性（解析顺序 / pending 边界 / 族内错串）归 `people_api` 的单测；这条只锁**路由**。
+    #[test]
+    fn server_routes_people_command_to_people_api() {
+        let sim = empty_sim();
+        let resp = ask(&sim, "addPeopleXY", LEGAL_ADD_PEOPLE);
+        assert!(
+            !resp.contains("未实现"),
+            "行人族命令必须已被第 7 个钩子认领，实际得到 {resp:?}"
+        );
+        assert_eq!(resp, "添加行人成功", "必须路由到行人族并返回逐字成功串");
+        // 且真未知命令的兜底串未被改动（同一匹配臂 —— 这条才是「兜底串确实存在」的判据）
+        assert_eq!(ask(&sim, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
+    }
+
+    /// T-601b1 验收 8（AC8）第 2 条：本文件对行人族入口的**字面命中数必须恰好为 1**。
+    ///
+    /// 同检测器族/障碍物族口径（M2 T-204 起）：防有人为了「确保生效」再补一个钩子，
+    /// 导致同族入口两处并存。needle 用 `concat!` 在编译期拼出来 ⇒ 源码里**不出现**
+    /// 该完整字面量，否则本测试会把自己数成第 2 处（假命中）。
+    #[test]
+    fn people_family_entry_appears_exactly_once_this_file() {
+        let needle = concat!("people_api", "::dispatch");
+        let src = include_str!("server.rs");
+        assert_eq!(
+            src.matches(needle).count(),
+            1,
+            "本文件对行人族入口的字面命中数必须恰好为 1（与检测器族/障碍物族同口径）"
+        );
+    }
+
+    /// T-601b1 验收 8（AC8）第 3 条 / 用户裁决 Q4-A：`start` 臂经 `reset()` **同时**清
+    /// 已落地的表与**未落地的 pending**。
+    ///
+    /// 为什么必须锁「pending 也清」：本票的 `addPeopleXY` **不立即落地**，所以
+    /// 「清表」与「清 pending」是两件事 —— 只清表时，`start` 之后的第一次 `simulationStep`
+    /// 会把早先入队的行人在新一局里「复活」。这条断言是本票唯一能抓到该形态的地方。
+    ///
+    /// 可失败性：把 `src/sim.rs` 的 `reset()` 里 `self.people.clear()` 换成
+    /// `self.people` 的「只清表」形态、或把 `server.rs` 的 `"start"` 臂 `reset()` 换成空语句
+    /// ⇒ 对应断言红（与 M5 的 `server_start_clears_obstacles` 同型）。
+    #[test]
+    fn server_start_clears_people() {
+        let sim = empty_sim();
+        // 前置 1：一条**已落地**的行人（add → step）
+        assert_eq!(ask(&sim, "addPeopleXY", LEGAL_ADD_PEOPLE), "添加行人成功");
+        assert_eq!(ask(&sim, "simulationStep", "{}"), "仿真步进成功");
+        // 前置 2：一条**只入队未落地**的 pending
+        assert_eq!(
+            ask(
+                &sim,
+                "addPeopleXY",
+                r#"{"peopleId":"2","peopleTypeId":1,"x":1,"y":2,"z":0,"angle":0}"#
+            ),
+            "添加行人成功"
+        );
+        // 前置非空断言：否则「清零后为空」恒真，本测试没有区分力
+        {
+            let guard = sim.lock().unwrap();
+            assert_eq!(guard.people.ids(), vec![1], "前置：id=1 已落地");
+        }
+
+        assert_eq!(ask(&sim, "start", "{}"), "开启仿真成功", "必须走 dispatch 的 \"start\" 臂");
+        {
+            let guard = sim.lock().unwrap();
+            assert_eq!(guard.people.len(), 0, "start 分支必须清空行人表（漏接 reset 时此处红）");
+        }
+
+        // 关键一步：再走一步 —— pending 若没被清，id=2 会在新一局里复活
+        assert_eq!(ask(&sim, "simulationStep", "{}"), "仿真步进成功");
+        {
+            let guard = sim.lock().unwrap();
+            assert!(
+                guard.people.ids().is_empty(),
+                "start 之后 pending 不得复活（只清表、不清 pending 的写法会在这里红），实得 {:?}",
+                guard.people.ids()
+            );
+        }
     }
 }

@@ -8,6 +8,7 @@
 //! | [`int_param`] / [`string_list`] / [`round_float`] / [`fail_with`] | `detector_api::get_single_data_capture_info` | T-414 |
 //! | `int_list` | `detector_api` 的 `getMultipleDataCapturesInfo` | T-415 |
 //! | `round_double` | `obstacle_api::get_all_obstacles_info` 的三属性回读 | T-501b |
+//! | [`finite_f32_param`] | `people_api::add_people_xy` 的 `x`/`y`/`z`/`angle`（`obstacle_api::add_obstacle` 的私有副本同时迁入） | T-601b1 |
 //!
 //! **为什么不一次落全**：任何 helper 若先于它的消费者落地，它就是 `dead_code`，
 //! 直接破 `^warning: ≤ 18`（当前基线 18 已顶格），而 `#[allow(dead_code)]` 在
@@ -67,6 +68,48 @@ pub fn int_param(params: &Value, key: &str) -> Result<i32, String> {
         }
     }
     Err(err())
+}
+
+/// 取一个**有限 JSON 数字**参数并 `as f32 as f64` 窄化；否则 `Err("{key}不是数字类型")`。
+///
+/// 接受面的三条边界（`CONSENSUS.md` §1.2 / §3.4 + 用户裁决 D3 的项目口径）：
+///
+/// | 输入 | 结果 | 理由 |
+/// |---|---|---|
+/// | 有限 `Number`，且 `as f32` 仍有限 | 窄化后接受 | 复刻原版 `Float.parseFloat` 后形参是 `float` 的窄化（`ClientRequest:1663` / `:1686-1689`） |
+/// | 缺失 / 字符串 / 字符串数字 `"22.5"` / `null` / 数组 / 对象 / 布尔 | `Err` | 只接受 JSON 数字（与 `vehicle_api::coord_param`、`lane_api::set_lane_speed_limit` 同口径） |
+/// | `NaN` / `±∞` / **超 f32 范围**（`1e300`） | `Err` | `NaN`/`∞` 进状态后 Gson 序列化会抛（不可复刻）；超 f32 范围窄化后成 `±∞`，必须在此拒，不得静默存 `inf` |
+///
+/// ## ⚠ 它**不做舍入**，也不是 [`round_float`]
+///
+/// 本函数只做一次 `as f32 as f64`（**窄化**：换成 f32 能表示的最近值），不乘 `10^4`、
+/// 不做 `Math.round`。判别点 `x = 1000000.05 ⇒ 1000000.0625`：
+/// 该量级 f32 的间距是 `2^-4 = 0.0625`，最近可表示值就是 `1000000.0625`；
+/// 若漏掉 `as f32` 会得原值 `1000000.05`，若误用 [`round_float`] 会得 `1000000.0625`
+/// 但**量级一大就散**（`1e9` 的 `round_float` 是 `214748.36`，见
+/// `round_double_is_not_round_float`）。判别对由 `finite_f32_param_narrows_at_1e6` 钉住。
+///
+/// **`as f32 as f64` 不可省**：不窄化时坐标的第 4 位小数分歧率实测 10.06%（`_narrowcheck.py`），
+/// 而既有大量实测样本（`100.0`/`200.0`/`-12.5`/`34.25`）都是 f32-精确数 ⇒ 黄金语料
+/// 对它**零判别力**（`CONSENSUS.md` §7.1 探针 P8 专为大坐标而设）。
+///
+/// 首个消费者是 `people_api::add_people_xy`（T-601b1）；同票把 `obstacle_api` 的私有副本
+/// 迁到这里（**零行为变化**：既有 obstacle 测试一字不改全绿即证，`CONSENSUS.md` §3.4）。
+pub fn finite_f32_param(params: &Value, key: &str) -> Result<f64, String> {
+    let err = || format!("{key}不是数字类型");
+    // `as_f64` 只对 `Value::Number` 成功 ⇒ 字符串/布尔/null/数组/对象一律到这里就 Err。
+    let Some(value) = params.get(key).and_then(Value::as_f64) else {
+        return Err(err());
+    };
+    if !value.is_finite() {
+        return Err(err());
+    }
+    let narrowed = value as f32;
+    // 超 f32 范围会窄化成 ±∞：那不是「原版 float 能表示的数」，按类型错误拒
+    if !narrowed.is_finite() {
+        return Err(err());
+    }
+    Ok(f64::from(narrowed))
 }
 
 /// 取参数里的字符串列表（`attributes`）：
@@ -567,5 +610,84 @@ mod tests {
             "中量级坐标上两函数已分叉（f32 保不住第 4 位小数）"
         );
         assert_eq!(round_double(301.868_946, 4), 301.8689, "正确侧：4 位小数");
+    }
+
+    // ============ T-601b1：finite_f32_param（`Float.parseFloat` 的 f32 窄化面） ============
+
+    /// 验收 7（AC7，T-601b1）：`finite_f32_param` 只做 `as f32 as f64` **窄化** ——
+    /// 既不是舍入，也不是 [`round_float`]。
+    ///
+    /// 四个判别点各有独立来源（期望值是**写死的十进制字面量**，不由实现表达式重算）：
+    ///
+    /// | 输入 | 期望 | 手算依据 |
+    /// |---|---|---|
+    /// | `1000000.05` | `1000000.0625` | 该量级（`∈[2^19,2^20)`）f32 间距 `2^(19-23)=0.0625`；`1000000.05/0.0625 = 16000000.8` ⇒ 最近 `16000001` 档 |
+    /// | `1e9` | `1000000000.0` | `1e9 = 15625000 × 64` 精确可表示（`round_float` 会给 `214748.36`） |
+    /// | `"22.5"` / `null` | `Err` | 只收 JSON 数字（不复刻 `Float.parseFloat` 的宽容面） |
+    /// | `1e300` | `Err` | 窄化后成 `+∞` ⇒ 必须在入口拒，不得静默存 `inf` |
+    ///
+    /// 可失败性：漏 `as f32` ⇒ 第一例得 `1000000.05` ⇒ 红；用 `round_float`/加舍入
+    /// ⇒ 第二例得 `214748.36` ⇒ 红；把 `1e300` 收下 ⇒ 第四例红。
+    #[test]
+    fn finite_f32_param_narrows_at_1e6() {
+        let p = json!({
+            "narrow": 1000000.05,
+            "big": 1e9,
+            "str_num": "22.5",
+            "huge": 1e300,
+            "exact": 22.5,
+            "f32max": f32::MAX as f64,
+            "null": null,
+        });
+
+        // ① f32 窄化判别点：1000000.05 ⇒ 1000000.0625
+        let narrowed = finite_f32_param(&p, "narrow").expect("合法有限数字必须接受");
+        assert_eq!(narrowed, 1000000.0625, "f32 最近值必须是 1000000.0625（间距 0.0625）");
+        assert_ne!(
+            narrowed, 1000000.05,
+            "等于原值说明漏了 `as f32` 窄化（f32 窄化判别点，SPEC R5 指定）"
+        );
+
+        // ② f32 可表示的大数原样保留（同时是「不是 round_float」的判别点：后者给 214748.36）
+        assert_eq!(finite_f32_param(&p, "big"), Ok(1_000_000_000.0), "1e9 可精确表示");
+        assert_ne!(finite_f32_param(&p, "big"), Ok(round_float(1e9, 4)), "不得退化成 round_float");
+
+        // ③ f32-精确数窄化前后不变（对照组：证明窄化不是乱改）
+        assert_eq!(finite_f32_param(&p, "exact"), Ok(22.5), "22.5 是 f32 精确数");
+        assert_eq!(
+            finite_f32_param(&p, "f32max"),
+            Ok(f64::from(f32::MAX)),
+            "f32::MAX 可表示 ⇒ 必须接受（否则「拒大数」退化成一律拒）"
+        );
+
+        // ④ 拒绝面：字符串数字 / null / 缺失 / 超 f32 范围
+        assert_eq!(
+            finite_f32_param(&p, "str_num"),
+            Err("str_num不是数字类型".to_string()),
+            "字符串数字不转（不复刻 parseFloat 的宽容面）"
+        );
+        assert_eq!(
+            finite_f32_param(&p, "null"),
+            Err("null不是数字类型".to_string()),
+            "null 不是数字"
+        );
+        assert_eq!(
+            finite_f32_param(&p, "缺"),
+            Err("缺不是数字类型".to_string()),
+            "缺失键"
+        );
+        assert_eq!(
+            finite_f32_param(&p, "huge"),
+            Err("huge不是数字类型".to_string()),
+            "1e300 超出 f32 范围 ⇒ 窄化成 inf ⇒ 必须拒"
+        );
+        // `NaN`/`±∞` 走的是「非 `Value::Number` ⇒ 拒」这条结构性路径：`serde_json` 的
+        // `Number` 无法表示它们，`json!(f64::NAN)` 到本层已是 `null`（诚实注记，同
+        // `obstacle_api::nan_and_infinite_are_rejected_as_type_errors`）。
+        assert_eq!(
+            finite_f32_param(&json!({"nan": f64::NAN}), "nan"),
+            Err("nan不是数字类型".to_string()),
+            "NaN 在 JSON 层即不可表示 ⇒ 结构性拒"
+        );
     }
 }

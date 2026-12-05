@@ -41,7 +41,7 @@
 
 use serde_json::{json, Value};
 
-use crate::proto_util::{fail_with, round_double, string_list};
+use crate::proto_util::{fail_with, finite_f32_param, round_double, string_list};
 use crate::sim::Simulator;
 
 /// 障碍物族失败串前缀的**唯一声明点**。
@@ -195,40 +195,10 @@ fn get_all_obstacles_info(params: &Value, sim: &Simulator) -> String {
     Value::Object(result).to_string()
 }
 
-/// 取一个**有限 JSON 数字**参数并 `as f32 as f64` 窄化；否则 `Err("{key}不是数字类型")`。
-///
-/// 接受面的三条边界（`CONSENSUS.md` §7 Q3 的用户裁决 + §3-h）：
-///
-/// | 输入 | 结果 | 理由 |
-/// |---|---|---|
-/// | 有限 `Number`，且 `as f32` 仍有限 | 窄化后接受 | 复刻原版 `x.floatValue()` 再宽化（`ClientRequest:1663`） |
-/// | 缺失 / 字符串 / 字符串数字 `"22.5"` / `null` / 数组 / 对象 / 布尔 | `Err` | 只接受 JSON 数字（与 `vehicle_api::coord_param`、`lane_api::set_lane_speed_limit` 同口径） |
-/// | `NaN` / `±∞` / **超 f32 范围**（`1e300`） | `Err` | `NaN`/`∞` 进状态后 Gson 序列化会抛（不可复刻）；超 f32 范围窄化后成 `±∞`，必须在此拒，不得静默存 `inf` |
-///
-/// **`as f32 as f64` 不可省**：原版形参是 `float`（`Float.parseFloat` 之后再
-/// `.floatValue()`），不窄化时坐标的第 4 位小数分歧率实测 10.06%（`_narrowcheck.py`），
-/// 而既有全部实测样本（`100.0`/`200.0`/`-12.5`/`34.25`）都是 f32-精确数 ⇒ 黄金语料
-/// 对它**零判别力**（`CONSENSUS.md` §5.4 R2）。窄化判别样本见
-/// `f32_narrowing_changes_the_stored_value`。
-///
-/// 不复刻原版 `Float.parseFloat` 的宽容面（接受 `"22.5"` 与 `"NaN"`）：那会让非字符串
-/// JSON 数字之外的输入也能进状态，而客户端从不发这种形态。
-fn finite_f32_param(params: &Value, key: &str) -> Result<f64, String> {
-    let err = || format!("{key}不是数字类型");
-    // `as_f64` 只对 `Value::Number` 成功 ⇒ 字符串/布尔/null/数组/对象一律到这里就 Err。
-    let Some(value) = params.get(key).and_then(Value::as_f64) else {
-        return Err(err());
-    };
-    if !value.is_finite() {
-        return Err(err());
-    }
-    let narrowed = value as f32;
-    // 超 f32 范围会窄化成 ±∞：那不是「原版 float 能表示的数」，按类型错误拒
-    if !narrowed.is_finite() {
-        return Err(err());
-    }
-    Ok(f64::from(narrowed))
-}
+// `finite_f32_param` 已**升格**进 `crate::proto_util`（T-601b1，TD-51 附带迁移，零行为变化）：
+// 本文件与 `people_api` 现在共用同一份实现，语义与三条边界见该函数的文档、
+// 判别对见 `proto_util::tests::finite_f32_param_narrows_at_1e6`。
+// 行为不变的证据 = 本文件既有测试一字不改全绿 + `m2_parity_diff` 的 m5 语料 exit 0。
 
 /// `addObstacle`（`socket/ClientRequest.java:1656-1681`）。
 ///

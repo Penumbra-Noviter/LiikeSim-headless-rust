@@ -823,6 +823,21 @@ pub struct Simulator {
     ///
     /// `pub`：协议层（T-501a 起的 `obstacle_api`）要读列表长度与按 id 取三属性。
     pub obstacles: ObstacleTable,
+    /// 行人状态表（socket 加进来的外部行人 + 待落地的加人队列）。
+    ///
+    /// 与 `obstacles` / `detector` 同一纪律：`new()` 建空表、`reset()` 清空；唯一的写入方是
+    /// 协议层（`people_api::add_people_xy` 入队，`step()` 末尾
+    /// `PeopleTable::process_pending` 落地）。源码依据：原版
+    /// `Simulation.pedestrians2` 由 `Simulation.step:166-168` 的三个 pending 队列消费，
+    /// 而该 `step()` 在车辆步**之后**执行（`SetSimulation:186-192`）⇒ 落地点在 `step()` 末尾。
+    ///
+    /// **G1 结构性护栏**：默认路径（`traj_diag`）从不发 `addPeopleXY` ⇒ 表与 pending 恒空 ⇒
+    /// `process_pending()` 是空表上的空操作，且它**不接收** `&mut Simulator`/RNG（签名即证据）
+    /// ⇒ 不碰 `time`/`rng`/车辆表 ⇒ 轨迹逐字节不变（`CONSENSUS.md` §4）。
+    ///
+    /// **全限定路径**：本字段只在这里与 `new_with_config` 各出现一次，为它加一行 `use`
+    /// 会多出一个「语句位」（票面 DoD：本票 `src/sim.rs` 只允许 4 处改动）。
+    pub people: crate::people::PeopleTable,
     /// 障碍物形状的**独立**随机种子（私有：种子不出现在协议面）。
     ///
     /// 协议层经 [`Self::place_rock`] 放入一块落石 —— 内核把种子借给
@@ -1592,6 +1607,9 @@ impl Simulator {
             detector: DetectorTable::default(),
             // 障碍物表：**空表起步**，只由 `addObstacle` 命令写入（默认路径恒空 ⇒ G1 不变）
             obstacles: ObstacleTable::default(),
+            // 行人表：**空表起步**，只由 `addPeopleXY` 命令入队、`step()` 末尾落地
+            //（默认路径恒空 ⇒ `process_pending` 零次进入 ⇒ G1 不变）
+            people: crate::people::PeopleTable::default(),
             // 形状种子：独立常量（与 `rng` 可辨识地不同），`reset()` 复位成同一常量
             obstacle_rng: OBSTACLE_RNG_SEED,
             time: 0.0,
@@ -1803,6 +1821,9 @@ impl Simulator {
         // 正是这条的证伪测试；来源 `CONSENSUS.md` §3-i「reset() 里必须加的两件事」）。
         self.obstacles.clear();
         self.obstacle_rng = OBSTACLE_RNG_SEED;
+        // 行人表**清表 + 清 pending 两半都清**（用户裁决 Q4-A：`start` 与 `simulationRestart`
+        // 都走 `reset()` ⇒ 两条命令都清空；原版 `start` 不清 `pedestrians2`，已登记为已知差异）。
+        self.people.clear();
     }
 
     /// 放入一块落石（**障碍物写入的唯一内核入口**）。
@@ -1982,6 +2003,10 @@ impl Simulator {
         // 在 `director.vehicleCalculate()` 之后调 `vehicleCountStatistics()`，顺序同此）。
         // 放在 `update_vehicles` 之后：统计的是**本步位移后**的在网车状态。
         self.stat_edge_time_series();
+        // 最后消化行人 pending 队列（原版 `SetSimulation:186-192` 里 `Simulation.step()` 在
+        // 车辆步**之后**执行，`Simulation.step:166-168` 才清理三个 pending 队列）。
+        // 默认路径队列恒空 ⇒ 零次迭代、不碰任何字段 ⇒ G1 逐字节不变（`CONSENSUS.md` §4 第 3 条）。
+        self.people.process_pending();
     }
 
     // ---------------------------------------------------------------- 需求层

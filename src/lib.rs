@@ -8,6 +8,8 @@ pub mod lane_state;
 pub mod network;
 pub mod obstacle;
 pub mod obstacle_api;
+pub mod people;
+pub mod people_api;
 pub mod proto_util;
 pub mod road_api;
 pub mod server;
