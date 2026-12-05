@@ -194,16 +194,25 @@ fn double_value(value: Option<&Value>, key: &str) -> Result<f64, String> {
     }
 }
 
-/// `listValue(v)`（`:1853-1862`）：缺失 ⇒ `缺少attributes参数`；非列表 ⇒ `attributes必须是列表`。
+/// `listValue(v)`（`:1853-1862`）：**缺失或显式 null** ⇒ `缺少attributes参数`；非列表 ⇒
+/// `attributes必须是列表`。
 ///
-/// ⚠ **与行人族刻意不同**：行人族用 `proto_util::string_list`，形态串是「`attributes` +
-/// 不是列表类型」（Impl 内层，与上表动词**不同层**）。两串形态相近但是**两个原版函数**的产物，
-/// 票面「高不确定实现点」#2 明令不得抽公共 helper。
+/// ⚠ **null 即缺失**（W3 审核 F-01）：源码该函数**第一行**就是 `if (value == null) throw …`，
+/// 而唯一调用点的实参是 `parameter.get("attributes")` —— Java `Map.get` 对**缺键**与
+/// **显式 null** 都返回 `null` ⇒ 两形态不可区分，必须同串。故这里与同文件
+/// `string_value` / `int_value` / `double_value` 三处**同形**：先 `.filter(|v| !v.is_null())`
+/// 归一，再判形态。
+///
+/// ⚠ **与行人族刻意不同**：行人族的取属性是 Impl 内层、**没有 null 特判**（`instanceof List`
+/// 对 null 为假）⇒ 它的 `attributes: null` 落的是**形态错**串，不是缺参数串。两串形态相近但是
+/// **两个原版函数**的产物，票面「高不确定实现点」#2 明令不得抽公共 helper，也不得互相「对齐」。
 fn list_value(value: Option<&Value>) -> Result<&Vec<Value>, &'static str> {
-    match value {
-        Some(Value::Array(items)) => Ok(items),
-        Some(_) => Err("attributes必须是列表"),
-        None => Err("缺少attributes参数"),
+    let Some(v) = value.filter(|v| !v.is_null()) else {
+        return Err("缺少attributes参数");
+    };
+    match v {
+        Value::Array(items) => Ok(items),
+        _ => Err("attributes必须是列表"),
     }
 }
 
@@ -216,6 +225,23 @@ mod tests {
     fn ask(func: &str, params: Value) -> String {
         let mut sim = crate::sim::Simulator::new(crate::network::Network::default(), 0.1);
         dispatch(func, &params, &mut sim).unwrap_or_else(|| panic!("{func} 必须被认领"))
+    }
+
+    /// 把**原始请求帧体**（socket 收到的那一行文本）送进本族入口，返回逐字响应。
+    ///
+    /// 为什么不复用 [`ask`]：`ask` 用 `json!` 宏直接造 `Value`，**跳过了文本→JSON 解码**；
+    /// 而 F-01 的缺陷恰好在于「JSON `null` 解码成 `Value::Null` 之后落进哪条臂」。
+    /// 本条助手从**字符串**起步，与 socket 侧的 `serde_json::from_str` 同路径。
+    ///
+    /// `server::dispatch` 是**私有**的（`src/server.rs:180`），故这里复刻它的解码两步：
+    /// `clientRequestFunction` → 命令名、`clientRequestParameter` → 参数对象 ——
+    /// 与该函数第 8 个 `.or_else` 钩子调 [`dispatch`] 时**完全一致**。
+    fn socket_ask(frame: &str) -> String {
+        let parsed: Value = serde_json::from_str(frame).expect("帧体必须是合法 JSON");
+        let func = parsed["clientRequestFunction"].as_str().expect("必须给 clientRequestFunction");
+        let mut sim = crate::sim::Simulator::new(crate::network::Network::default(), 0.1);
+        dispatch(func, &parsed["clientRequestParameter"], &mut sim)
+            .unwrap_or_else(|| panic!("{func} 必须被本族认领"))
     }
 
     /// 5 条命令名（顺序同 `ClientRequest.java:252-269`）。
@@ -549,7 +575,14 @@ mod tests {
 
         // list_value：缺失 ⇒ 缺少attributes参数；非数组 ⇒ attributes必须是列表
         assert_eq!(list_value(None), Err("缺少attributes参数"), "缺失");
-        assert_eq!(list_value(Some(&json!(null))), Err("attributes必须是列表"), "null 不是列表（外层已判存在）");
+        // 显式 null ⇒ **同缺失**。旧断言写「外层已判存在」是错的：`list_value` 自己就是外层
+        // （对应 `ClientRequest.listValue`），源码该函数**首行**就 null 判
+        // （`ClientRequest.java:1853-1856`），而 `Map.get` 对缺键与显式 null 都返回 null。
+        assert_eq!(
+            list_value(Some(&json!(null))),
+            Err("缺少attributes参数"),
+            "显式 null 等同缺键（源码 listValue 首行 null 判）"
+        );
         assert_eq!(list_value(Some(&json!("x"))), Err("attributes必须是列表"), "标量不是列表");
         assert_eq!(list_value(Some(&json!({"a": 1}))), Err("attributes必须是列表"), "对象不是列表");
         assert_eq!(list_value(Some(&json!([]))), Ok(&Vec::<Value>::new()), "空数组合法");
@@ -560,6 +593,48 @@ mod tests {
         assert_eq!(string_value(Some(&json!(false))), Ok(()), "布尔也通过");
         assert_eq!(string_value(Some(&json!(null))), Err("缺少字符串参数"), "null ⇒ 缺参数");
         assert_eq!(string_value(None), Err("缺少字符串参数"), "缺失 ⇒ 缺参数");
+    }
+
+    /// 回归（W3 审核 **F-01**）：`attributes` 显式 JSON `null` 必须归入**缺失**分支。
+    ///
+    /// 源码事实：`socket/ClientRequest.java:1853-1856` 的 `listValue(Object)` **第一行**就是
+    /// `if (value == null) throw new IllegalArgumentException("缺少attributes参数")`；而唯一调用点是
+    /// `:256` 的 `ClientRequest.listValue(parameter.get("attributes"))` —— Java 的 `Map.get`
+    /// 对**缺键**与**显式 null** 都返回 `null` ⇒ 两种形态在源码里**不可区分**，必须同串。
+    ///
+    /// 修前实测（基线 `80a5f47`，真 socket）：`attributes:null` 被 `Some(_)` 臂吃掉 ⇒
+    /// `请求失败：attributes必须是列表`（错 —— `list_value` 自己就是外层，没有「外层已判存在」）。
+    ///
+    /// 可失败性：`list_value` 退回不过滤 null ⇒ ① 红（`Some(Value::Null)` 落 `Some(_)`）；
+    /// 修复过头（把非 null 的非列表也归缺失）⇒ ③ 红。
+    #[test]
+    fn nmv_attributes_explicit_null_is_missing_at_socket_layer() {
+        // ① 显式 null ⇒ 缺失串（F-01 主判据；帧体逐字照 socket 收到的那一行）
+        let null_resp = socket_ask(
+            r#"{"clientRequestFunction":"getSingleNonMotorInfo","clientRequestParameter":{"nonMotorId":"1","attributes":null}}"#,
+        );
+        assert_eq!(
+            null_resp, "请求失败：缺少attributes参数",
+            "显式 null 必须与缺键同串（源码 listValue 首行 null 判；Map.get 两者都回 null）"
+        );
+
+        // ② 缺键 ⇒ **同一个**串（判据是「不可区分」，不是「各自碰巧同串」）
+        let missing = socket_ask(
+            r#"{"clientRequestFunction":"getSingleNonMotorInfo","clientRequestParameter":{"nonMotorId":"1"}}"#,
+        );
+        assert_eq!(missing, null_resp, "缺键与显式 null 在源码里不可区分");
+
+        // ③ 反向判别：非 null 的非列表仍是形态错 ⇒ 修复没有把「必须是列表」一并吞掉
+        let not_list = socket_ask(
+            r#"{"clientRequestFunction":"getSingleNonMotorInfo","clientRequestParameter":{"nonMotorId":"1","attributes":"x"}}"#,
+        );
+        assert_eq!(not_list, "请求失败：attributes必须是列表", "非 null 非列表不得被归入缺失分支");
+
+        // ④ 空数组仍合法（越过形态校验，落到未绑定）⇒ 修复没破坏正路
+        let empty = socket_ask(
+            r#"{"clientRequestFunction":"getSingleNonMotorInfo","clientRequestParameter":{"nonMotorId":"1","attributes":[]}}"#,
+        );
+        assert_eq!(empty, "请求失败：非机动车运行管理器尚未绑定", "空数组仍是合法列表");
     }
 
     /// 验收 AC8 第 2 条：本模块**零状态** —— 正文对 `sim` 的字段访问零命中。
