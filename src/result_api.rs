@@ -116,11 +116,17 @@ pub fn dispatch(
 /// 两次落盘**各自独立容错**（`spec.md` §4.7）：一份失败不影响另一份，也不用 `?` 串联
 /// —— 任何 `?` 都会把错误漏出命令边界（那就是 R1 的违例形态）。
 ///
+/// **空数据语义**（`spec.md` §4.6，T-801-04 收窄 03 的恒写）：队列**恒写**（可只有表头），
+/// 轨迹**没有任何采样时不建文件**。这不是「省一次 IO」，而是把「`clear()` 不清轨迹表
+/// 导致重启后写出上一局旧数据」的泄漏**结构性地**变成不可观测：表为空 ⇒ 没有文件可写。
+///
 /// 返回值恒为 [`SUCCESS_TEXT`]：这是 R1 的直接实现（写盘失败仍回成功串），
 /// 也是「失败串不可达」的结构原因（本函数没有任何 early return 分支）。
 fn show_simulation_result(recorder: &ResultRecorder, result_dir: &Path) -> String {
     let _ = write_result_file(ResultFileKind::Queue, recorder, result_dir);
-    let _ = write_result_file(ResultFileKind::Trajectory, recorder, result_dir);
+    if recorder.trajectory_row_count() > 0 {
+        let _ = write_result_file(ResultFileKind::Trajectory, recorder, result_dir);
+    }
     SUCCESS_TEXT.to_string()
 }
 
@@ -267,7 +273,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{is_millis_name, TempDir};
     use super::*;
-    use crate::result::{ResultRecorder, CRLF, QUEUE_HEADER, TRAJECTORY_HEADER};
+    use crate::result::{ResultRecorder, TrajectorySample, CRLF, QUEUE_HEADER, TRAJECTORY_HEADER};
     use serde_json::json;
 
     /// 期望的成功串**字面量**（独立来源：`socket/ClientRequest.java:1513` 的 `\uXXXX` 串）。
@@ -287,6 +293,22 @@ mod tests {
         (resp, dir.file_names())
     }
 
+    /// 放一条轨迹采样：T-801-04 起「无采样不建轨迹文件」（`spec.md` §4.6），
+    /// 故凡是要断言「一次调用 2 个文件」的用例都必须先有采样，否则只有队列文件。
+    fn seed_trajectory(rec: &mut ResultRecorder) {
+        rec.push_trajectory(
+            "1_11_1",
+            TrajectorySample {
+                sim_time: 11.0,
+                x: 2615.0041627524874,
+                y: 1980.045829831799,
+                z: 0.0,
+                radian: -0.004922772450190918,
+                speed: 28.828125,
+            },
+        );
+    }
+
     /// AC3：一次调用在目标目录**恰好新增 2 个文件**，名字形如
     /// `<13 位毫秒戳>-simQueue.csv` / `<13 位毫秒戳>-simTrajectory.csv`，且两文件非空。
     ///
@@ -300,6 +322,7 @@ mod tests {
     fn one_call_creates_exactly_two_correctly_named_non_empty_files() {
         let tmp = TempDir::new("ac3");
         let mut rec = ResultRecorder::default();
+        seed_trajectory(&mut rec);
         let (resp, names) = call(&mut rec, &tmp, &json!({}));
 
         assert_eq!(resp, WANT_SUCCESS, "成功串必须逐字");
@@ -324,23 +347,33 @@ mod tests {
         }
     }
 
-    /// AC4（字节级）：两份文件的**真实字节**等于「表头 UTF-8 + `0x0D 0x0A`」。
+    /// AC4（字节级）：两份文件的**真实字节**等于「表头 + 数据行（若有）+ `0x0D 0x0A`」。
     ///
     /// 与 `result.rs` 的同名断言分工：那条锁字符串层（容器产出），这条锁**写盘层**
-    /// （文件里到底落了什么字节）—— 中间任何一步（编码、换行转换、多写一行）都能被它抓到。
+    /// （文件里到底落了什么字节）—— 中间任何一步（编码、换行转换、多写一行、
+    /// 把 CRLF 换成 LF）都能被它抓到。轨迹侧的期望行是原版实测首行的**字面量**
+    /// （`evidence/orig_show_result_probe.json` 的 `head_text[1]`），不是实现重算。
     ///
     /// 可失败性：写盘时用 `\n`（`writeln!` 在 Rust 里就是 `\n`）⇒ 字节断言红；
-    /// 表头改一个字 ⇒ 红；文件末尾多一个空行 ⇒ 红。
+    /// 表头改一个字 ⇒ 红；文件末尾多一个空行 ⇒ 红；行里少一列 ⇒ 红。
     #[test]
     fn on_disk_bytes_are_header_plus_crlf_for_both_files() {
         let tmp = TempDir::new("ac4");
         let mut rec = ResultRecorder::default();
+        seed_trajectory(&mut rec);
         let _ = call(&mut rec, &tmp, &json!({}));
 
         let mut want_queue = QUEUE_HEADER.as_bytes().to_vec();
         want_queue.extend_from_slice(&[0x0D, 0x0A]);
-        let mut want_traj = TRAJECTORY_HEADER.as_bytes().to_vec();
-        want_traj.extend_from_slice(&[0x0D, 0x0A]);
+        let want_traj_text = concat!(
+            "simTime,vehicleId,x,y,z,radian,speed\r\n",
+            "11.0,1_11_1,2615.0041627524874,1980.045829831799,0.0,-0.004922772450190918,28.828125\r\n",
+        );
+        let want_traj = want_traj_text.as_bytes().to_vec();
+        assert!(
+            want_traj.starts_with(TRAJECTORY_HEADER.as_bytes()),
+            "期望字节必须以逐字表头开头（防期望值写错后恒真）"
+        );
 
         let queue_name = tmp
             .file_names()
@@ -361,7 +394,7 @@ mod tests {
         assert_eq!(
             std::fs::read(tmp.path().join(&traj_name)).expect("读轨迹文件"),
             want_traj,
-            "轨迹文件字节必须恰好 == `{TRAJECTORY_HEADER}` + CRLF"
+            "轨迹文件字节必须恰好 == 表头 + 实测首行 + CRLF"
         );
     }
 
@@ -374,6 +407,7 @@ mod tests {
     fn two_calls_produce_four_distinct_names_and_never_overwrite() {
         let tmp = TempDir::new("ac5");
         let mut rec = ResultRecorder::default();
+        seed_trajectory(&mut rec);
 
         let (r1, first) = call(&mut rec, &tmp, &json!({}));
         assert_eq!(r1, WANT_SUCCESS);
@@ -416,6 +450,7 @@ mod tests {
     fn client_params_never_change_where_files_land() {
         let tmp = TempDir::new("ac6");
         let mut rec = ResultRecorder::default();
+        seed_trajectory(&mut rec);
 
         let variants = [
             json!({"path": "D:\\tmp"}),
@@ -466,6 +501,7 @@ mod tests {
         assert!(!bad_dir.exists(), "前提：非法目录此时不存在");
 
         let mut rec = ResultRecorder::default();
+        seed_trajectory(&mut rec);
         let first = dispatch("showSimulationResult", &json!({}), &mut rec, &bad_dir)
             .expect("本族必须认领该命令");
         assert_eq!(first, WANT_SUCCESS, "写盘失败仍必须回成功串（R1）");
@@ -530,6 +566,7 @@ mod tests {
     fn family_claims_exactly_show_simulation_result() {
         let tmp = TempDir::new("claim");
         let mut rec = ResultRecorder::default();
+        seed_trajectory(&mut rec);
         assert!(dispatch("showSimulationResult", &json!({}), &mut rec, tmp.path()).is_some());
         for other in ["showSimulationResults", "ShowSimulationResult", "不存在的命令", ""] {
             assert!(
@@ -539,6 +576,37 @@ mod tests {
         }
         // 认领集合测试本身**不得**触碰落盘：上面 4 个 None 调用没有写文件
         assert_eq!(tmp.file_names().len(), 2, "只有一次真实命令调用写出了 2 个文件");
+    }
+
+    /// AC6（T-801-04，收窄 03 的恒写）：**没有轨迹采样时不建轨迹文件**，队列文件仍恒写。
+    ///
+    /// 这是「原版 `clear()` 不清 `carTrajectoryMap` 导致重启后写出上一局轨迹」这条泄漏
+    /// （`CONSENSUS.md` D7(a)）在落盘层的**结构性**不可达：表空 ⇒ 没有文件可产出。
+    ///
+    /// 可失败性：恢复「无条件写两份」⇒ 文件数 2 ⇒ 红；连队列文件也跳过 ⇒ 队列断言红
+    /// （`spec.md` §4.6 明确「队列恒产出文件」）。
+    #[test]
+    fn no_samples_means_no_trajectory_file_but_queue_is_always_written() {
+        let tmp = TempDir::new("empty");
+        let mut rec = ResultRecorder::default();
+        let (resp, names) = call(&mut rec, &tmp, &json!({}));
+        assert_eq!(resp, WANT_SUCCESS, "空数据仍必须回成功串");
+        assert_eq!(names.len(), 1, "空数据只写队列文件，实际 {names:?}");
+        assert!(names[0].ends_with("-simQueue.csv"), "唯一文件必须是队列文件：{names:?}");
+        assert_eq!(
+            std::fs::read(tmp.path().join(&names[0])).expect("读队列文件"),
+            {
+                let mut want = QUEUE_HEADER.as_bytes().to_vec();
+                want.extend_from_slice(&[0x0D, 0x0A]);
+                want
+            },
+            "空队列文件必须恰好是表头 + CRLF"
+        );
+
+        // 有采样之后才出现轨迹文件（证明上面的「不写」不是因为落盘路径坏了）
+        seed_trajectory(&mut rec);
+        let (_, names2) = call(&mut rec, &tmp, &json!({}));
+        assert_eq!(names2.len(), 3, "第二次调用必须新增队列 + 轨迹两份，实际 {names2:?}");
     }
 
     /// 撞名让位分支的**确定性**复现（`two_calls_...` 只在真撞上毫秒时才走到这条分支 ⇒ 概率性覆盖）。
