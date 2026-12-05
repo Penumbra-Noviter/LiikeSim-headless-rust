@@ -119,14 +119,13 @@ impl ResultRecorder {
         self.queue_rows.clear();
     }
 
-    /// **每步记账**：把这一步的在网车辆全部采样进轨迹表（队列聚合在 T-801-05 接入同一函数）。
-    ///
-    /// 调用点是 socket 路径的 `simulationStep` 臂（`server::dispatch`），**每步无条件调用**
-    /// —— 而不是「命令调用时才快照」（`CONSENSUS.md` D3b / `spec.md` §4.2）。原版顺序是
-    /// 「每步 `vehicleCalculate` → 统计 → 轨迹」（`SimulationScene.simulationStep:157`），
+    /// **每步记账**：把这一步的在网车辆全部采样进轨迹表、把每条信控车道的排队长度
+    /// 追加进队列表。调用点是 socket 路径的 `simulationStep` 臂（`server::dispatch`），
+    /// **每步无条件调用** —— 而不是「命令调用时才快照」（`CONSENSUS.md` D3b / `spec.md` §4.2）。
+    /// 原版顺序是「每步 `vehicleCalculate` → 统计 → 轨迹」（`SimulationScene.simulationStep:157`），
     /// 故这里取的是**本步位移之后**的在网车状态。
     ///
-    /// # 各列的来源（逐列对应源码事实）
+    /// # 轨迹各列的来源（逐列对应源码事实）
     ///
     /// | 列 | 取值 | 依据 |
     /// |---|---|---|
@@ -138,6 +137,17 @@ impl ResultRecorder {
     /// | `speed` | `v.speed` 收窄成 `f32` | `CarTrajectory.speed` 是 `Float` |
     ///
     /// 分组靠 `BTreeMap`（字典序），故这里的遍历顺序（`HashMap` 迭代序）**不影响文件行序**。
+    ///
+    /// # 排队长度（`spec.md` §4.3，源码 `VehicleStatistics.java:386-399` + `:577-587`）
+    ///
+    /// `queue = floor(max over 参与车 (几何折线长 − 车里程))`，起点 `0.0`（只增不减 ⇒ 里程越过
+    /// 末端时结果仍是 0 而非负数）。四项逐条照抄源码：
+    /// 1. **只覆盖 `lane.nodeId != 0` 的车道**（`if (laneDto.getLane().getNodeId() != 0)`）；
+    /// 2. **长度用几何折线长**（`getTravelPosRe` 读原版 `Road.length`，那是逐段累加的几何值）
+    ///    ⇒ 走 [`crate::geom::lane_polyline_len`]，**不**读 `Road::length`（那是 XML 属性值）；
+    /// 3. 参与条件 = `isActive() && getSpeed().floatValue() < 0.1` —— 本实现的等价判据是
+    ///    「在车道上（里程非负）+ 速度 < 0.1」。里程为负 = 连接器相位（原版车已被移出车道表）；
+    /// 4. 每步**每车道一行**（含无车的车道，值为 `0.0`）。
     ///
     /// 只读观察：不写 `Simulator` 的任何字段（`src/sim.rs` 全批零 diff 的结构性护栏）。
     ///
@@ -165,6 +175,46 @@ impl ResultRecorder {
                 },
             );
         }
+        self.record_queue(sim, sim_time);
+    }
+
+    /// 队列聚合（[`Self::record_step`] 的第二张表）：`(时刻, 路段号, 车道号)` 升序产行。
+    ///
+    /// 路号取自 `BTreeMap` 的键序、车道号显式排序 ⇒ 行序与 `HashMap` 迭代序、路网登记顺序
+    /// 都无关（原版来自哈希遍历序、无契约；确定化才能 diff）。
+    fn record_queue(&mut self, sim: &Simulator, sim_time: f32) {
+        for (edge, road) in &sim.net.roads {
+            // 几何折线长与车道无关 ⇒ 提到车道循环外（每步每路只算一次）。
+            let lane_len = crate::geom::lane_polyline_len(road);
+            let mut lanes = road.lane_numbers.clone();
+            lanes.sort_unstable();
+            for lane in lanes {
+                if sim.net.lane_node_id(*edge, lane) == 0 {
+                    continue; // 原版：`lane.getNodeId() != 0` 才统计
+                }
+                let mut max = 0.0_f32;
+                for v in sim.vehicles.values() {
+                    if v.edge != *edge || v.lane != lane || v.pos < 0.0 {
+                        continue; // 不在该车道 / 连接器相位
+                    }
+                    // 原版：`(double) speed.floatValue() < 0.1`（f32 收窄再与 double 字面量比）
+                    let narrowed = f64::from(v.speed as f32);
+                    if narrowed >= 0.1 {
+                        continue;
+                    }
+                    let left = (lane_len - v.pos) as f32;
+                    if left > max {
+                        max = left;
+                    }
+                }
+                self.push_queue_row(QueueRow {
+                    sim_time,
+                    edge_id: *edge,
+                    lane_id: lane,
+                    queue_length: max.floor(),
+                });
+            }
+        }
     }
 
     /// 两张表是否都为空（`start` 清空的断言口径）。
@@ -182,11 +232,35 @@ impl ResultRecorder {
         self.queue_rows.len()
     }
 
-    /// 队列结果文件的全文：表头 + CRLF（数据行在 T-801-05 接入）。
+    /// 队列结果文件的全文：表头 + 数据行（每步每信控车道一行，CRLF 结尾）。
+    ///
+    /// 行序按 `(时刻, 路段编号, 车道编号)` 升序 —— 这是**本实现确定化的选择**（原版来自
+    /// `edgeDtoToLaneDto` / `laneVehicleNum` 两个 `HashMap` 的遍历序，无契约；确定化才能 diff）。
+    /// 数值文本：时刻与排队长度走 `java_float_text`（`11.0`/`3.0` 不是 `11`/`3`），
+    /// 路段号与车道号是**整数文本**（`getEdgeId()` / `getLaneId()` 都是 `int`）。
     pub fn queue_csv_text(&self) -> String {
-        let mut out = String::with_capacity(QUEUE_HEADER.len() + CRLF.len());
+        let mut out = String::with_capacity(
+            QUEUE_HEADER.len() + CRLF.len() + self.queue_rows.len() * 24,
+        );
         out.push_str(QUEUE_HEADER);
         out.push_str(CRLF);
+        let mut rows: Vec<&QueueRow> = self.queue_rows.iter().collect();
+        rows.sort_by(|a, b| {
+            a.sim_time
+                .total_cmp(&b.sim_time)
+                .then(a.edge_id.cmp(&b.edge_id))
+                .then(a.lane_id.cmp(&b.lane_id))
+        });
+        for r in rows {
+            out.push_str(&java_float_text(r.sim_time));
+            out.push(',');
+            out.push_str(&r.edge_id.to_string());
+            out.push(',');
+            out.push_str(&r.lane_id.to_string());
+            out.push(',');
+            out.push_str(&java_float_text(r.queue_length));
+            out.push_str(CRLF);
+        }
         out
     }
 
@@ -296,6 +370,56 @@ mod tests {
             .filter(|l| !l.is_empty())
             .map(|l| l.split(',').map(str::to_string).collect())
             .collect()
+    }
+
+    /// 排队文件的数据行（口径同 [`rows`]，另一份表）。
+    fn qrows(rec: &ResultRecorder) -> Vec<Vec<String>> {
+        rec.queue_csv_text()
+            .split(CRLF)
+            .skip(1)
+            .filter(|l| !l.is_empty())
+            .map(|l| l.split(',').map(str::to_string).collect())
+            .collect()
+    }
+
+    /// 合成路网：每条路沿 +x、`geom` 是**几何长**、`attr` 是 XML `length` 属性值（两者可不同），
+    /// `node` 非 0 时写入 `lane_node_ids`（= 参与队列统计的信控车道）。
+    ///
+    /// `spec` 的每项 = `(edge, 几何长, 属性长, 车道数, 节点编号)`。
+    fn queue_net(spec: &[(i32, f64, f64, usize, i32)]) -> Network {
+        let mut net = Network::default();
+        for &(edge, geom, attr, lanes, node) in spec {
+            net.roads.insert(
+                edge,
+                Road {
+                    edge,
+                    length: attr,
+                    lane_num: lanes,
+                    width: 3.5 * lanes as f64,
+                    points: vec![(0.0, 0.0), (geom, 0.0)],
+                    lane_widths: vec![3.5; lanes],
+                    lane_numbers: (1..=lanes as i32).collect(),
+                    lanes: Vec::new(),
+                    speed_limit: 30.0,
+                    name: String::new(),
+                },
+            );
+            if node != 0 {
+                for lane in 1..=lanes as i32 {
+                    net.lane_node_ids.insert((edge, lane), node);
+                }
+            }
+        }
+        net.edge_order = spec.iter().map(|s| s.0).collect();
+        net
+    }
+
+    /// 在指定 `(edge, lane, pos)` 放一辆给定速度的车（`pos < 0` = 连接器相位）。
+    fn put(sim: &mut Simulator, id: &str, edge: i32, lane: i32, pos: f64, speed: f64) {
+        sim.insert_external_vehicle(id, &VehicleParams::default(), Landing::on_road(edge, lane, pos));
+        let v = sim.vehicles.get_mut(id).expect("刚插入的车必须在网");
+        v.pos = pos;
+        v.speed = speed;
     }
 
     /// 采集一条最小合法采样（值全部来自原版实测首行，见
@@ -515,7 +639,11 @@ mod tests {
         );
     }
 
-    /// 空仿真（无车）⇒ 一条采样都不产生（AC6「无采样不建文件」的容器层前提）。
+    /// 空仿真（无车）⇒ **轨迹表**一条采样都不产生（AC6「无采样不建文件」的容器层前提）。
+    ///
+    /// 队列侧是另一条契约（「恒写」）：本 fixture 的车道 `node_id` 全 0 ⇒ 队列也不产行；
+    /// 有信控车道时空场景仍逐行产 `0.0`，由
+    /// `queue_rows_only_cover_signalized_lanes_and_render_float_text` 锁住。
     ///
     /// 可失败性：为「每步固定写 N 条」之类的实现 ⇒ 行数红。
     #[test]
@@ -560,5 +688,225 @@ mod tests {
         );
         // (a) 路段不存在：坐标退化 (0,0)、角 0.0（不 panic、不产出 NaN）
         assert_eq!(rows(&rec)[1], vec!["0.0", "ghost", "0.0", "0.0", "0.0", "0.0", "16.67"]);
+    }
+
+    // ============ 队列行（`record_step` 的第二张表，T-801-05）============
+    //
+    // 口径（`spec.md` §4.3，源码 `VehicleStatistics.java:386-399` + `:577-587`）：
+    // 只覆盖 `lane.nodeId != 0` 的车道；`queue = floor(max(几何折线长 − 车里程))`，
+    // 参与车 = 在车道上（`pos >= 0`，即不含连接器相位）且 `speed < 0.1`；无车 ⇒ 0.0。
+
+    /// AC1 + AC6 + AC7：只有 `node_id != 0` 的车道产行，无车车道逐字 `0.0`，
+    /// 列形态是「float 文本时刻 + 整数路段/车道 + float 文本排队长度」。
+    ///
+    /// fixture：road1 两条车道 node=1（产行）、road2 两条车道 node=0（**不**产行）。
+    ///
+    /// 可失败性：忽略节点编号筛选 ⇒ 出现 4 条 ⇒ 红；排队长度走整数入口 ⇒ `0` ⇒ 红；
+    /// 路段号走 float 入口 ⇒ `1.0` ⇒ 红；跳过空车道 ⇒ 行数红。
+    #[test]
+    fn queue_rows_only_cover_signalized_lanes_and_render_float_text() {
+        let net = queue_net(&[(1, 100.0, 100.0, 2, 1), (2, 50.0, 50.0, 2, 0)]);
+        let sim = Simulator::new(net, 0.1);
+        let mut rec = ResultRecorder::default();
+        rec.record_step(&sim);
+
+        assert_eq!(rec.queue_row_count(), 2, "只有 road1 的两条信控车道产行（road2 node=0）");
+        assert_eq!(
+            qrows(&rec),
+            vec![
+                vec!["0.0", "1", "1", "0.0"],
+                vec!["0.0", "1", "2", "0.0"],
+            ],
+            "空车道也逐行产出、排队长度是 `0.0`、路段/车道是整数文本"
+        );
+        // 表头逐字（`SimResultUtilsV3.java:619`）
+        assert!(rec.queue_csv_text().starts_with(&format!("{QUEUE_HEADER}{CRLF}")));
+    }
+
+    /// AC2：跑 5 步 ⇒ 行数 == `1 + 5 × 信控车道数`，时刻非降、同一步内 `(路段, 车道)` 升序。
+    ///
+    /// fixture：road 2 与 road 1 故意**倒序**登记（`queue_net` 的 spec 顺序影响 `edge_order`，
+    /// 但 `record_step` 必须按 `BTreeMap` 的路号升序产行）⇒ 若按 HashMap 迭代序或 spec 顺序，
+    /// 行序断言红。
+    ///
+    /// 可失败性：每车道只写一行（快照式）⇒ 行数红；用哈希序 ⇒ 行序红。
+    #[test]
+    fn queue_rows_are_one_per_lane_per_step_in_ascending_order() {
+        let net = queue_net(&[(2, 80.0, 80.0, 2, 2), (1, 100.0, 100.0, 1, 1)]);
+        let mut sim = Simulator::new(net, 0.1);
+        put(&mut sim, "a", 1, 1, 90.0, 0.0);
+        let mut rec = ResultRecorder::default();
+        for _ in 0..5 {
+            sim.step();
+            rec.record_step(&sim);
+        }
+        let rows = qrows(&rec);
+        assert_eq!(rows.len(), 5 * 3, "5 步 × 3 条信控车道 = 15 行");
+        let mut last_key: Option<(f32, i32, i32)> = None;
+        for r in &rows {
+            let key = (
+                r[0].parse::<f32>().expect("时刻可解析"),
+                r[1].parse::<i32>().expect("路段号是整数文本"),
+                r[2].parse::<i32>().expect("车道号是整数文本"),
+            );
+            if let Some(prev) = last_key {
+                assert!(prev <= key, "行序必须按 (时刻, 路段, 车道) 升序：{prev:?} 后出现 {key:?}");
+            }
+            last_key = Some(key);
+        }
+        // 同一步内路段升序（1 在 2 之前，尽管 spec 里 2 先登记）
+        let step1: Vec<&str> = rows.iter().take(3).map(|r| r[1].as_str()).collect();
+        assert_eq!(step1, vec!["1", "2", "2"], "同一步内按路段号升序，与登记顺序无关");
+    }
+
+    /// AC3（阈值判据，**必须让「漏掉阈值」能红**）：几何长 100 的车道上放 3 辆车 ——
+    /// 里程 92 速度 0、里程 85 速度 0.05、里程 **70 速度 5.0**（快车在上游更远处）。
+    ///
+    /// 期望 = `floor(max(100−92, 100−85)) = floor(15) = 15`；若把快车也算进来会得
+    /// `floor(30) = 30`。样本刻意让快车在上游更远处，否则两种实现同值、判据无判别力。
+    ///
+    /// 可失败性：漏掉 `speed < 0.1` ⇒ 30.0 ⇒ 红；用 `<=` 而非 `<`（0.05 仍算）⇒ 不影响本条，
+    /// 但把阈值写成 `speed < 5.0` ⇒ 快车被算入 ⇒ 红。
+    #[test]
+    fn queue_length_ignores_vehicles_at_or_above_the_speed_threshold() {
+        let net = queue_net(&[(1, 100.0, 100.0, 1, 7)]);
+        let mut sim = Simulator::new(net, 0.1);
+        put(&mut sim, "stopped", 1, 1, 92.0, 0.0);
+        put(&mut sim, "slow", 1, 1, 85.0, 0.05);
+        put(&mut sim, "fast", 1, 1, 70.0, 5.0);
+        let mut rec = ResultRecorder::default();
+        rec.record_step(&sim);
+        assert_eq!(qrows(&rec), vec![vec!["0.0", "1", "1", "15.0"]], "只算两辆低速车 ⇒ floor(15) = 15.0");
+    }
+
+    /// AC4（几何长度口径）：几何长 `100.0075`、属性长 `100.0`（本路网同款 0.0075 m 差），
+    /// 车在里程 `97.004` ⇒
+    /// - 几何口径：`100.0075 − 97.004 = 3.0035` ⇒ `floor = 3`；
+    /// - 属性口径：`100.0 − 97.004 = 2.996` ⇒ `floor = 2`。
+    ///
+    /// 这一对里程是**刻意跨整数边界**的（票面 U5 的判别样本形态）。
+    ///
+    /// 可失败性：改用 `Road::length` 属性长 ⇒ 得 `2.0` ⇒ 红。
+    #[test]
+    fn queue_length_uses_the_geometric_lane_length_not_the_xml_attribute() {
+        let net = queue_net(&[(1, 100.0075, 100.0, 1, 1)]);
+        let mut sim = Simulator::new(net, 0.1);
+        put(&mut sim, "a", 1, 1, 97.004, 0.0);
+        let mut rec = ResultRecorder::default();
+        rec.record_step(&sim);
+        assert_eq!(
+            qrows(&rec),
+            vec![vec!["0.0", "1", "1", "3.0"]],
+            "几何长口径给 3.0；属性长口径会给 2.0"
+        );
+    }
+
+    /// AC5（连接器相位排除）：一辆车在连接器里（本实现用**负里程**表示）且速度为 0
+    /// ⇒ 该车道的排队长度 == 不含它时的值（这里是 0.0）。
+    ///
+    /// 若把连接器相位车当参与车：长度 −(−5) = 105 ⇒ `floor = 105` ⇒ 明显变大。
+    ///
+    /// 可失败性：漏掉 `pos >= 0` 判据 ⇒ 105.0 ⇒ 红。
+    #[test]
+    fn queue_length_excludes_vehicles_in_the_connector_phase() {
+        let net = queue_net(&[(1, 100.0, 100.0, 1, 1)]);
+        let mut sim = Simulator::new(net, 0.1);
+        put(&mut sim, "in_connector", 1, 1, -5.0, 0.0);
+        let mut rec = ResultRecorder::default();
+        rec.record_step(&sim);
+        assert_eq!(
+            qrows(&rec),
+            vec![vec!["0.0", "1", "1", "0.0"]],
+            "连接器相位的车不计入 ⇒ 与不含它时同值"
+        );
+
+        // 反例（证明上面的 0.0 不是因为「车队根本找不到」）：同一车道放一辆真停着的车 ⇒ 有值
+        put(&mut sim, "stopped", 1, 1, 60.0, 0.0);
+        let mut rec2 = ResultRecorder::default();
+        rec2.record_step(&sim);
+        assert_eq!(qrows(&rec2), vec![vec!["0.0", "1", "1", "40.0"]], "在车道上的停驶车计入 ⇒ 40.0");
+    }
+
+    /// AC7（数值文本）：时刻与排队长度都是 float 文本（`N.0`），路段/车道是整数文本。
+    ///
+    /// 用 10 步 ⇒ 时刻 `1.0`（整数值必须带 `.0`，不是 `1`）；排队长度同为整数值。
+    ///
+    /// 可失败性：排队长度走整数入口 ⇒ `40` ⇒ 红；时刻走整数步数 ⇒ `1` ⇒ 红；
+    /// 路段号走 float 入口 ⇒ `1.0` ⇒ 红。
+    #[test]
+    fn queue_columns_use_float_text_for_time_and_length() {
+        let net = queue_net(&[(1, 100.0, 100.0, 1, 1)]);
+        let mut sim = Simulator::new(net, 0.1);
+        put(&mut sim, "a", 1, 1, 60.0, 0.0);
+        let mut rec = ResultRecorder::default();
+        for _ in 0..10 {
+            sim.step();
+            rec.record_step(&sim);
+        }
+        let rows = qrows(&rec);
+        assert_eq!(rows.len(), 10);
+        let last = rows.last().expect("至少一行");
+        assert_eq!(last[0], "1.0", "时刻必须是 float 文本（1.0 而不是 1）");
+        assert_eq!(last[1], "1", "路段号是整数文本（无 `.0`）");
+        assert_eq!(last[2], "1", "车道号是整数文本（无 `.0`）");
+        assert!(
+            last[3].ends_with(".0") && !last[3].contains('e'),
+            "排队长度必须是 float 文本形态：{}",
+            last[3]
+        );
+    }
+
+    /// Falsify（队列侧）：`lane_numbers` 为空的路段 ⇒ 不产行且不 panic；车里程 `NaN` ⇒
+    /// 不参与（不得让排队长度变 `NaN`）；速度**恰为 0.1** ⇒ 不计入（判据是严格小于）。
+    ///
+    /// 可失败性：把 `left > max` 写成 `max = left.max(max)` 的 NaN 传导形态 ⇒ NaN 断言红；
+    /// 把 `>= 0.1` 写成 `> 0.1` ⇒ 速度 0.1 的车被计入 ⇒ 最后一条断言红。
+    #[test]
+    fn queue_aggregation_survives_degenerate_lanes_and_threshold_edges() {
+        // (a) 空车道表：节点编号表里有键也不得产行（`lane_numbers` 是遍历源）
+        let mut net = queue_net(&[(1, 100.0, 100.0, 1, 1)]);
+        net.roads.get_mut(&1).expect("路 1").lane_numbers.clear();
+        let sim = Simulator::new(net, 0.1);
+        let mut rec = ResultRecorder::default();
+        rec.record_step(&sim);
+        assert_eq!(rec.queue_row_count(), 0, "没有车道编号 ⇒ 不产行（不 panic）");
+
+        // (b) 里程 NaN ⇒ 该车不参与；速度恰 0.1 ⇒ 不计入 ⇒ 队列仍 0.0
+        let net = queue_net(&[(1, 100.0, 100.0, 1, 1)]);
+        let mut sim = Simulator::new(net, 0.1);
+        put(&mut sim, "nan", 1, 1, 10.0, 0.0);
+        sim.vehicles.get_mut("nan").expect("在网").pos = f64::NAN;
+        put(&mut sim, "edge_speed", 1, 1, 50.0, 0.1);
+        let mut rec = ResultRecorder::default();
+        rec.record_step(&sim);
+        assert_eq!(
+            qrows(&rec),
+            vec![vec!["0.0", "1", "1", "0.0"]],
+            "NaN 里程不参与、速度恰 0.1 不计入（严格小于）⇒ 0.0，且不得是 NaN"
+        );
+    }
+
+    /// 真实路网（**默认跳过**，设 `NET_REAL_NET=<路网.xml>` 时执行）：AC1 的「恰 9 条」。    ///
+    /// 期望集合是 `runs/highM_decoded.xml` 的 `<lane nodeId>` 属性逐字摘录
+    /// （road1=1 / road2=2 / road3=2 / road4=0 / road5=1）：
+    /// `(1,1)(1,2)(2,1)(2,2)(2,3)(3,1)(3,2)(3,3)(5,1)`，`road4` 两条**不**出现。
+    #[test]
+    fn real_network_queue_rows_cover_exactly_nine_lanes() {
+        let Ok(path) = std::env::var("NET_REAL_NET") else { return };
+        let net = crate::network::load_network(std::path::Path::new(&path)).expect("路网可解析");
+        let sim = Simulator::new(net, 0.1);
+        let mut rec = ResultRecorder::default();
+        rec.record_step(&sim);
+        let mut lanes: Vec<(i32, i32)> = qrows(&rec)
+            .iter()
+            .map(|r| (r[1].parse().expect("路段号"), r[2].parse().expect("车道号")))
+            .collect();
+        lanes.sort_unstable();
+        assert_eq!(
+            lanes,
+            vec![(1, 1), (1, 2), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2), (3, 3), (5, 1)],
+            "队列行必须恰覆盖 9 条信控车道"
+        );
+        assert!(!lanes.contains(&(4, 1)) && !lanes.contains(&(4, 2)), "road4 的 nodeId=0 ⇒ 不产行");
     }
 }

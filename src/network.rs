@@ -123,6 +123,16 @@ impl Road {
     }
 }
 
+impl Network {
+    /// 车道所属节点编号（`<lane nodeId>`）：无该车道 / 缺属性 / 坏值 / 兜底构造 ⇒ `0`。
+    ///
+    /// 队列口径的唯一判据（`VehicleStatistics.java:388` 的 `getNodeId() != 0`）读它；
+    /// 语义说明与「为什么不是 `LaneInfo` 字段」见 [`Network::lane_node_ids`]。
+    pub fn lane_node_id(&self, edge: i32, lane: i32) -> i32 {
+        self.lane_node_ids.get(&(edge, lane)).copied().unwrap_or(0)
+    }
+}
+
 /// 连接器类别：决定它是否参与信号判定。
 ///
 /// 逆向事实（`VehicleDto:302` / `:419`）：原版只在连接器 `type == "Connection"` 时找停车线，
@@ -318,6 +328,21 @@ pub struct Network {
     /// 默认路网无该段 ⇒ 空 vec；消费方只有 `crate::detector::DetectorTable::rebuild`。
     /// 表恒空 ⇒ 采样链路走 `is_empty()` 快路径 ⇒ 默认轨迹逐字节不变（G1 护栏）。
     pub capture_points: Vec<CapturePointSpec>,
+    /// 车道所属**节点编号**（`<lane nodeId="…">`）：`(roadsegId, laneNo) → node_id`。
+    ///
+    /// 语义是「该车道归属的信控节点」；`0` = 无节点。队列结果只覆盖 `node_id != 0` 的车道
+    /// （源码事实：`VehicleStatistics.vehicleCountStatistics` 的
+    /// `if (laneDto.getLane().getNodeId() != 0)`，`simulation/car/statistics/VehicleStatistics.java:388`）。
+    ///
+    /// **为什么是侧表而不是 `LaneInfo` 的字段**（偏离票面的实测理由，见 T-801-05 证据 F-05-1）：
+    /// 给 `LaneInfo` 加字段会让 `src/sim.rs` 的 **11 处** `LaneInfo { … }` 字面量编译失败
+    /// （还有 `src/road_api.rs` / `src/vehicle_api.rs` 各 1 处，两个文件都不在本票范围内），
+    /// 与本批硬门「`src/sim.rs` 全批零 diff」直接冲突。`Network` 全库只有
+    /// `Network::default()` 与一处 `..Network::default()` 构造 ⇒ 加字段零破坏。
+    ///
+    /// 缺属性 / 坏值 / 无 `<lane>` 元素（兜底构造路径）⇒ **表里没有该键** ⇒ 查询回 `0`，
+    /// 与票面 AC8 的期望一致。
+    pub lane_node_ids: HashMap<(i32, i32), i32>,
     /// 主链（供简化路由用；真实路由以 static_routes 为准）
     pub edge_order: Vec<i32>,
     /// 仿真结束时刻 = 所有 carInput.endTime 最大值（docs/03 §1）
@@ -426,6 +451,8 @@ fn handle_element(
             lane_speeds.entry(seg).or_default().push(speed);
             lane_widths.entry(seg).or_default().push(w);
             lane_nums.entry(seg).or_default().push(lane);
+            // `<lane nodeId>`：所属信控节点编号（坏值/缺属性 ⇒ 0，见 `Network::lane_node_ids`）。
+            net.lane_node_ids.insert((seg, lane), attr_i32(&attrs, "nodeId").unwrap_or(0));
             lane_infos.entry(seg).or_default().push(LaneInfo {
                 no: lane,
                 width: w,
@@ -1073,5 +1100,88 @@ mod tests {
             "[network] 真实路网信号前置事实：{} Connection + {} RdConnector，{} 条配时",
             connections.len(), rd.len(), net.signal_phases.len()
         );
+    }
+
+    // ---------------- 车道所属节点编号（`<lane nodeId>`，T-801-05） ----------------
+    //
+    // 队列结果只覆盖 `node_id != 0` 的车道（源码事实 `VehicleStatistics.java:388`）。
+    // 期望值全部是 XML **属性字面量**，不是实现重算。
+
+    /// `<lane nodeId="…">` 的三类取值：正常 / 显式 0 / 坏值；缺属性与不存在的车道回 0。
+    ///
+    /// 可失败性：不解析该属性（恒 0）⇒ 第 1 条断言红；坏值走 `unwrap` ⇒ 本用例 panic ⇒ 红；
+    /// 把「车道号」当键（错位一行）⇒ 各条断言交叉红。
+    #[test]
+    fn lane_node_id_is_parsed_from_the_lane_attribute() {
+        let xml = r#"<root>
+  <routes>
+    <route roadNo="1" laneNum="2" length="100.0" width="7.0" geom="[0,0,0;100,0,0]"/>
+    <route roadNo="2" laneNum="1" length="50.0" width="3.5" geom="[100,0,0;150,0,0]"/>
+    <route roadNo="3" laneNum="1" length="50.0" width="3.5" geom="[150,0,0;200,0,0]"/>
+  </routes>
+  <lanes>
+    <lane roadsegId="1" laneNo="1" nodeId="3" speed="30.0" width="3.5"/>
+    <lane roadsegId="1" laneNo="2" nodeId="0" speed="30.0" width="3.5"/>
+    <lane roadsegId="2" laneNo="1" nodeId="x" speed="30.0" width="3.5"/>
+    <lane roadsegId="3" laneNo="1" speed="30.0" width="3.5"/>
+  </lanes>
+</root>"#;
+        let net = parse_xml(xml).expect("合成 XML 应能解析");
+        assert_eq!(net.lane_node_id(1, 1), 3, "nodeId=\"3\" 必须原样保留");
+        assert_eq!(net.lane_node_id(1, 2), 0, "显式 nodeId=\"0\" ⇒ 0");
+        assert_eq!(net.lane_node_id(2, 1), 0, "坏值 nodeId=\"x\" ⇒ 0（不 panic）");
+        assert_eq!(net.lane_node_id(3, 1), 0, "缺 nodeId 属性 ⇒ 0");
+        assert_eq!(net.lane_node_id(9, 9), 0, "不存在的车道 ⇒ 0（不 panic）");
+    }
+
+    /// AC8：**无 `<lane>` 元素**的兜底构造路径 ⇒ 全 0（队列文件只有表头）。
+    ///
+    /// 本路网走的是「有 `<lane>`」的主路径，故必须用合成 XML 覆盖兜底路径
+    /// （`parse_xml` 回填段的 `road.lanes.is_empty()` 分支）。
+    ///
+    /// 可失败性：兜底路径凭空给出节点号（例如按路号猜）⇒ 红。
+    #[test]
+    fn lane_node_ids_are_all_zero_without_lane_elements() {
+        let xml = r#"<root>
+  <routes>
+    <route roadNo="1" laneNum="2" length="100.0" width="7.0" geom="[0,0,0;100,0,0]"/>
+  </routes>
+</root>"#;
+        let net = parse_xml(xml).expect("合成 XML 应能解析");
+        assert_eq!(net.roads[&1].lane_numbers, vec![1, 2], "前提：兜底路径造出了 2 条车道");
+        for lane in [1, 2] {
+            assert_eq!(net.lane_node_id(1, lane), 0, "无 <lane> 元素 ⇒ 车道 {lane} 的节点编号必须为 0");
+        }
+        assert!(net.lane_node_ids.is_empty(), "兜底路径不该往侧表里写任何项");
+    }
+
+    /// 真实路网（**默认跳过**，设 `NET_REAL_NET=<路网.xml>` 时执行）：本路网 11 条车道里
+    /// **恰好 9 条** `node_id != 0`，集合逐条等于票面 AC1 的清单，且 `(4,1)`/`(4,2)` 为 0
+    /// —— 这两条不产队列行的**唯一理由**就是节点编号为 0。
+    ///
+    /// 期望值是 `runs/highM_decoded.xml` 的 `<lane nodeId>` 属性**逐字摘录**
+    /// （road1=1、road2=2、road3=2、road4=0、road5=1），不是实现重算。
+    #[test]
+    fn real_network_lane_node_ids_match_the_ticket_set() {
+        let Ok(path) = std::env::var("NET_REAL_NET") else { return };
+        let net = load_network(std::path::Path::new(&path)).expect("路网可解析");
+        let mut signalized: Vec<(i32, i32)> = net
+            .lane_node_ids
+            .iter()
+            .filter(|(_, node)| **node != 0)
+            .map(|(key, _)| *key)
+            .collect();
+        signalized.sort_unstable();
+        assert_eq!(
+            signalized,
+            vec![(1, 1), (1, 2), (2, 1), (2, 2), (2, 3), (3, 1), (3, 2), (3, 3), (5, 1)],
+            "本路网恰 9 条信控车道（road1×2 + road2×3 + road3×3 + road5×1）"
+        );
+        assert_eq!(net.lane_node_ids.len(), 11, "路网共 11 条车道（含 road4 两条）");
+        assert_eq!(net.lane_node_id(4, 1), 0, "road4 lane1 的 nodeId=0 ⇒ 不产队列行");
+        assert_eq!(net.lane_node_id(4, 2), 0, "road4 lane2 的 nodeId=0 ⇒ 不产队列行");
+        assert_eq!(net.lane_node_id(1, 1), 1);
+        assert_eq!(net.lane_node_id(2, 3), 2);
+        assert_eq!(net.lane_node_id(5, 1), 1);
     }
 }
