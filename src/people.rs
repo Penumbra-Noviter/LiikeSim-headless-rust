@@ -57,9 +57,11 @@ const PEDESTRIAN_SPEED: f64 = 1.14;
 /// `speed`（构造后永不改）、`vx`/`vy`（只在 moves 落地时写成 `cos/sin(rad)·speed`，
 /// 加人后恒 `(0,0)`）、`dvx`/`dvy`（`desiredVelocity`，外部行人恒 `(0,0)`，读取方在 c 票）。
 ///
-/// **`dvx`/`dvy` 在 b2 内没有读取方**是刻意的（票面「高不确定实现点」#7）：它们唯一的
-/// 读取点属 `T-601c` 的 angle 回退分支，现在不写（越界）。bin target 内这两个字段只有写
-/// 没有读 ⇒ 由 `src/main.rs` 的 `#[allow(dead_code)] mod people;` 兜住（b1 留下、c 票回收）。
+/// **`dvx`/`dvy` 的读取点是 `people_api::person_angle` 的第二档回退分支**（`T-601c`）：
+/// 外部行人的 `desiredVelocity` 恒 `(0,0)` ⇒ 该分支不可观测，但结构必须写全
+/// （源码 `PedestrianValueRetrieval.java:108-113`）。`T-601c` 起这两个字段有读取方，
+/// 模块级 `#[allow(dead_code)]` 已回收（回收后仍无生产消费者的 `len()` /
+/// `pending_counts()` 改挂方法级 allow，见各自文档）。
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Person {
     /// 解析后的整数 id（`peopleId` 的**原始字符串**不入表：比较键是 i32，
@@ -236,25 +238,34 @@ impl PeopleTable {
 
     /// 已落地行人的条数（**不是**「表 + pending」）。
     ///
-    /// bin target 内本票没有消费者（写侧只入队，读侧归 `T-601c`）⇒ 由
-    /// `src/main.rs` 的 `mod people` 临时 `#[allow(dead_code)]` 兜住（票面「高不确定实现点」#1）。
+    /// **bin target 内没有生产消费者**（`getPeopleIdList` 用的是 [`Self::ids`]，
+    /// `getSinglePeopleInfo` 用的是 [`Self::get`]）⇒ 本方法的判据由单测承载
+    /// （`src/server.rs` 的 `server_start_clears_people` /
+    /// `server_simulation_restart_clears_people` 与 `people_api` 的落地断言都在读它）。
+    ///
+    /// `T-601c` 回收了 `src/main.rs` 的模块级 `#[allow(dead_code)]`，故本方法与
+    /// [`Self::pending_counts`] 改挂**方法级** `#[cfg_attr(not(test), allow(dead_code))]`
+    /// —— 与 `obstacle.rs` 的 `len` / `view` 的 `T-501b` 处置同型（净警告增量 0）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn len(&self) -> usize {
         self.people.len()
     }
 
     /// 已落地行人的 id 列表（**插入序**）。
     ///
-    /// `getPeopleIdList` 的返回形态（Java List 文本）归 `T-601c`，但**顺序契约**
-    /// 从 b1 起就成立（票面契约 A 末条），故这里直接给插入序的 `Vec<i32>`。
+    /// `getPeopleIdList` 的**唯一数据来源**（`T-601c`）：返回形态（Java List 文本 `[1, 2]`）
+    /// 由 `people_api::get_people_id_list` + `proto_util::java_list` 决定，本方法只保证
+    /// **顺序契约**（插入序，重复 id 保留）。
     pub fn ids(&self) -> Vec<i32> {
         self.people.iter().map(|p| p.id).collect()
     }
 
     /// 按 id 取**首个**匹配的行人（重复 id 时取最先落地那条）。
     ///
-    /// 与 `has_id` 同口径（只查表）。`T-601c` 的四属性回读与 `move`/`remove` 的
-    /// 「命令时刻存在性校验」都走这里（现在只有测试在读；bin 侧由
-    /// `src/main.rs` 的模块级 allow 兜住，c 票回收）。
+    /// 与 `has_id` 同口径（只查表）。`T-601c` 起有三类生产消费者：
+    /// `getSinglePeopleInfo` 的四属性回读（`people_api::single_people_info_for`）
+    /// 与 `move` / `remove` 的「命令时刻存在性校验」（`people_api::move_person` /
+    /// `remove_person`，它们走 `has_id`）。
     pub fn get(&self, id: i32) -> Option<&Person> {
         self.people.iter().find(|p| p.id == id)
     }
@@ -264,6 +275,10 @@ impl PeopleTable {
     /// 存在的唯一理由是**可观测性**：`clear()` 的 `Q4-A` 契约要求「表空 + 三队列空」，
     /// 而 `len()` 只看表。没有这个访问器，「漏清某个 pending 队列」只能在下一个
     /// `step()` 之后才间接暴露（且 `moves` 漏清时**完全不可观测**——它不新建任何行）。
+    ///
+    /// **读者只有单测**（`people.rs` / `people_api.rs` / `server.rs` 的复位断言）⇒
+    /// 与 [`Self::len`] 同款方法级 allow（`T-601c` 回收模块级 allow 后的同型处置）。
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn pending_counts(&self) -> (usize, usize, usize) {
         (
             self.pending_adds.len(),

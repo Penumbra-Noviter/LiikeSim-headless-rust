@@ -38,15 +38,16 @@ mod nmv_api;
 mod obstacle;
 mod obstacle_api;
 // 行人状态表：bin target 经 `sim.rs` 用 `clear()` / `process_pending()`，经 `people_api` 用
-// `has_id()` / `push_add()` / `push_move()` / `push_remove()`；`len()` / `ids()` / `get()` /
-// `pending_counts()` 的消费者是**读侧**（`T-601c` 的 `getPeopleIdList` / `getSinglePeopleInfo`）
-// 与单测 ⇒ bin target 侧先按 `detector` / `lane_state` 既有做法标注。
-// **本仓的模块级 `#[allow(dead_code)]` 现有三处**：`detector`（本文件上方）、`lane_state`（同）、
-// 本处 `people` ⇒ 本处**不是**「全仓唯一的模块级授权位」（旧注释如此断言，是假的：`T-601f` F-01）；
-// 引用前先按本句读，别把「回收 people 这一处」误解成「回收后模块级 allow == 0」。
-// **本处（`people`）的回收条件**：`len()` / `ids()` / `get()` 一旦获得生产消费者（即 `T-601c` 的
-// 两条读命令落地、接进 `people_api`）就删本行、不保留模块级 allow；`^warning:` 回收前后都要贴。
-#[allow(dead_code)]
+// `has_id()` / `push_add()` / `push_move()` / `push_remove()` / `ids()` / `get()`。
+// **`T-601c` 读侧（`getPeopleIdList` / `getSinglePeopleInfo`）落地 ⇒ 本处的模块级
+// `#[allow(dead_code)]` 已按回收条件删除**（回收条件见 `T-601f` 的注释版本：读访问器获得
+// 生产消费者即删）。回收前后 `^warning:` 都是 **18**：模块级 allow 换成了 `src/people.rs`
+// 里 `len()` / `pending_counts()` 两处**方法级** `#[cfg_attr(not(test), allow(dead_code))]`
+// —— 这两个访问器只有单测在读（`len()` 的消费者是 `server.rs` / `people_api.rs` 的断言，
+// `pending_counts()` 的唯一存在理由是 `clear()` 的可观测性），净警告增量 0。
+// 处置同型先例：`T-501b` 回收 `obstacle` 模块级 allow 后给 `len` / `view` 挂方法级 allow。
+// **本仓的模块级 `#[allow(dead_code)]` 现有两处**：`detector`（本文件上方）、`lane_state`（同）。
+// 别再写成「唯一」—— `T-601f` 的 F-01 已证伪过这个断言。
 mod people;
 mod people_api;
 mod proto_util;

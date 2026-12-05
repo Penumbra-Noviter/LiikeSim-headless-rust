@@ -1,11 +1,11 @@
-//! 行人族的协议层：认领**三条写命令**（`addPeopleXY` / `moveSinglePeople` / `removePeople`）。
+//! 行人族的协议层：**五条命令全部认领**（3 条写命令 + 2 条读命令）。
 //!
 //! 与 `obstacle_api::dispatch` / `vehicle_api::dispatch` 等同签名同语义：`None` = 这条命令
 //! 不归本模块，交回 `server::dispatch` 的既有兜底串 `请求失败：未实现 <func>`。
-//! 认领集合：上表三条（入 `pending_adds` / `pending_moves` / `pending_removals`）；
-//! 读侧两条（`getPeopleIdList` / `getSinglePeopleInfo`）仍 `None`，归 `T-601c`。
-//! 前缀声明 4 个（[`prefix::REQUEST`] / [`prefix::ADD`] / [`prefix::MOVE`] / [`prefix::REMOVE`]）；
-//! 读侧 `获取行人信息失败：` 仍不声明（无消费者即 `dead_code` ⇒ 破 `^warning: ≤ 18`）。
+//! 认领集合：写侧三条（入 `pending_adds` / `pending_moves` / `pending_removals`，`T-601b1/b2`）；
+//! 读侧两条（`getPeopleIdList` 返 **Java List 文本** / `getSinglePeopleInfo` 返 **Gson JSON**，
+//! `T-601c`）。前缀声明 **5 个**（[`prefix::REQUEST`] / [`prefix::ADD`] / [`prefix::MOVE`] /
+//! [`prefix::REMOVE`] / [`prefix::INFO`]）—— 终态齐全，每个都有写入点 ⇒ 无 `dead_code`。
 //!
 //! ## 三条写命令的**控制流差异**（逐条照抄，不可「统一」）
 //!
@@ -29,12 +29,15 @@
 
 use serde_json::Value;
 
-use crate::proto_util::{fail_with, finite_f32_param, int_param};
+use crate::people::Person;
+use crate::proto_util::{
+    fail_with, finite_f32_param, int_param, java_list, round_double, string_list,
+};
 use crate::sim::Simulator;
 
 /// 行人族失败串前缀的**唯一声明点**。
 ///
-/// 终态 5 个（读侧落地后才齐全）；本票起写侧 4 个都有写入点。
+/// 终态 5 个（`T-601c` 补齐读侧那一个）；每个都有写入点 ⇒ 无 `dead_code`。
 mod prefix {
     /// **参数解析失败**的前缀（`请求失败：`，全角冒号；**不带**族前缀）。
     ///
@@ -56,6 +59,17 @@ mod prefix {
     /// `removePeople` 的族内失败前缀（`移除行人失败：`，`:1747`）。
     /// 内层串 `行人 {id} 不在路网中，无法移除`（`ChangePedestrianState.java:53`，**全角逗号**）。
     pub const REMOVE: &str = "移除行人失败：";
+
+    /// `getSinglePeopleInfo` 的族内失败前缀（`获取行人信息失败：`，全角冒号）。
+    ///
+    /// `T-601c` 是它的**首个写入点**。源码 `ClientRequest.java:1793`：五段校验（存在性 /
+    /// 列表形态 / 全量预检 / 未知属性）全在 `FutureTask` **之内**抛 `IllegalArgumentException`
+    /// ⇒ 一律带本前缀（`CONSENSUS.md` §1.1 的「五段校验顺序」表）。
+    ///
+    /// **`getPeopleIdList` 没有对应前缀**：`获取行人列表失败：`（`:1770`）不可达
+    /// —— 实现只是遍历 `ArrayList` 拼 `String.valueOf(Integer)`，抛不出异常
+    /// （`CONSENSUS.md` §1.3 第 1 行）⇒ 不声明、不实现，避免造投机面。
+    pub const INFO: &str = "获取行人信息失败：";
 }
 
 /// 内层错误的**类别** —— 决定外层加哪个前缀（与 `obstacle_api::ObstacleError` 同构）。
@@ -72,6 +86,11 @@ enum PeopleError {
     Move(String),
     /// `removePeople` 的族内校验失败（不在路网中）⇒ `移除行人失败：`。
     Remove(String),
+    /// `getSinglePeopleInfo` 的族内校验失败（存在性 / `attributes` 形态 / 未知属性）
+    /// ⇒ `获取行人信息失败：`。`T-601c` 新增：该命令的五段**全在** `FutureTask` 之内
+    /// （源码 `PedestrianValueRetrieval.java:35-71`），故没有 `请求失败：` 分支
+    /// 覆盖这四段（只有 `peopleId` 的外层类型校验走 [`Self::Param`]）。
+    Info(String),
 }
 
 impl PeopleError {
@@ -82,20 +101,24 @@ impl PeopleError {
             Self::Add(inner) => fail_with(prefix::ADD, inner),
             Self::Move(inner) => fail_with(prefix::MOVE, inner),
             Self::Remove(inner) => fail_with(prefix::REMOVE, inner),
+            Self::Info(inner) => fail_with(prefix::INFO, inner),
         }
     }
 }
 
 /// 行人族协议入口：认领则返回响应文本，不认领返回 `None`。
 ///
-/// 本票起认领**三条写命令**。读侧两条（`getPeopleIdList` / `getSinglePeopleInfo`）
-/// 与其它全部命令一律 `None`，交回 `server::dispatch` 的兜底串 —— `T-601c` 才扩这张表。
+/// `T-601c` 起认领**五条**（3 写 + 2 读）。其余命令一律 `None`，交回
+/// `server::dispatch` 的兜底串 —— 本族范围内**没有**可交回的了。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
     match func {
         "addPeopleXY" => Some(add_people_xy(params, sim)),
         "moveSinglePeople" => Some(move_single_people(params, sim)),
         "removePeople" => Some(remove_people(params, sim)),
-        // 其余命令（含本族读侧 2 条）一律交回 `server::dispatch` 的兜底 `请求失败：未实现 <func>`。
+        // 读侧两条只读表：`&Simulator` 就够（签名即「不写状态」的类型级证据）。
+        "getPeopleIdList" => Some(get_people_id_list(sim)),
+        "getSinglePeopleInfo" => Some(get_single_people_info(params, sim)),
+        // 其余命令（其它族 / 未知 / 空串）交回 `server::dispatch` 的兜底。
         _ => None,
     }
 }
@@ -243,6 +266,167 @@ fn remove_person(params: &Value, sim: &mut Simulator) -> Result<(), PeopleError>
     // 去重在状态层：**原始串**判等（`"1"` 与 `"01"` 是两条），重复入队静默忽略。
     sim.people.push_remove(raw_id.to_string());
     Ok(())
+}
+
+// ================================================================ 读侧（T-601c）
+
+/// `getPeopleIdList`（`socket/ClientRequest.java:1764-1783` +
+/// `…/ValueRetrieval/Impl/PedestrianValueRetrieval.java:24-31`）。
+///
+/// ## 返回 **Java `ArrayList.toString()` 文本**，不是 JSON
+///
+/// 源码 `return task.get().toString()`（`:1775`）—— `task.get()` 是 `ArrayList<String>`，
+/// `.toString()` 就是 `AbstractCollection.toString()` ⇒ `[1, 2]`：元素**无引号**、
+/// 分隔符是「逗号 + **恰好一个空格**」、空表 `[]`。本实现直接复用
+/// [`proto_util::java_list`]（与 `detector_api::get_data_capture_id_list` 同一处口径）。
+///
+/// **判别力**：若误写成 `serde_json::to_string`（`["1","2"]` 带引号 / `[1,2]` 无空格）、
+/// 或误用 `BTreeMap` 排序（`[1, 3]` 而非插入序 `[3, 1]`）、或空表写 `null` ⇒
+/// `get_people_id_list_returns_java_list_text` 逐条红。
+///
+/// ## 顺序 = **插入序**
+///
+/// `Simulation.pedestrians2` 是 `ArrayList` 且本路网零内部行人（`<pedInputs/>` 等三者全空，
+/// `CONSENSUS.md` §2.3）⇒ 落地序即入队序，`ids()` 直接就是这个顺序。
+/// 重复 id **保留**（同一窗口两次 `add(1)` 落地成两条 ⇒ `[1, 1]`，源码不查 pending）。
+///
+/// ## 零解析：**没有** `获取行人列表失败：` 分支
+///
+/// 源码形参表为空（`:1764`），实现只遍历 `ArrayList` + `String.valueOf(Integer)`、
+/// **抛不出异常** ⇒ `获取行人列表失败：`（`:1770`）不可达（`CONSENSUS.md` §1.3 第 1 行）。
+/// 本函数因此**不接收 `params`** —— 签名即「不读任何参数」的类型级证据。
+fn get_people_id_list(sim: &Simulator) -> String {
+    java_list(&sim.people.ids())
+}
+
+/// `getSinglePeopleInfo`（`ClientRequest.java:1785-1806` +
+/// `PedestrianValueRetrieval.java:35-71`）。
+///
+/// 成功 ⇒ **Gson JSON**（`new Gson().toJson(task.get())`，`:1798`）；
+/// 失败 ⇒ 分类错误经 [`PeopleError::render`] 加族前缀。
+fn get_single_people_info(params: &Value, sim: &Simulator) -> String {
+    match single_people_info_for(params, sim) {
+        Ok(value) => value.to_string(),
+        Err(e) => e.render(),
+    }
+}
+
+/// [`get_single_people_info`] 的内层形态：**五段，顺序不可换**。
+///
+/// ```text
+/// 1. peopleId：JSON 字符串？                        否 ⇒ 请求失败：peopleId不是字符串类型   (D3)
+/// 2. parse::<i32>() 成功 且 表内找到首个同 id？      否 ⇒ 获取行人信息失败：行人{原始串}不在路网中
+/// 3. attributes：是数组？（proto_util::string_list） 否 ⇒ 获取行人信息失败：attributes不是列表类型
+///    全部元素是字符串？（同一函数内的全量预检）      否 ⇒ 获取行人信息失败：attributes中包含非字符串类型
+/// 4. 逐属性 match 四白名单                         未知 ⇒ 获取行人信息失败：未知行人参数请求: {attr}
+/// 5. 装配 serde_json 对象（空 attributes ⇒ {}）
+/// ```
+///
+/// ## ⚠ 段 1 先于段 2 —— **与非机动车族正好相反**
+///
+/// `nmv_api` 的 `getSingleNonMotorInfo` 是「先 `nonMotorId` 缺失 → 再 `attributes` 形态」，
+/// 而本族源码把**存在性**放在最前（`PedestrianValueRetrieval.java:35-38` 的
+/// `findPedestrianById == null` 抛在 `:39` 的 `instanceof List` 之前）。
+/// ⇒ `{peopleId:"9", attributes:"x"}` 报的是 `行人9不在路网中`，**不是** `attributes不是列表类型`。
+/// 别照抄 nmv 的顺序。
+///
+/// ## 三个空格细节（逐字，全部有出处）
+///
+/// 1. 存在性串是 `行人{id}不在路网中` —— **id 两侧无空格**（`:37`），
+///    与写侧三条 `行人 {id} …`（**两侧各一个空格**）不同族，不要互相「修正」；
+/// 2. 回显的是 `peopleId` 的**原始字符串**（`"p1"` ⇒ `行人p1不在路网中`），
+///    比较键才是解析后的 `i32`（`findPedestrianById:118-130` 的 `Integer.parseInt`）；
+/// 3. 未知属性是 `未知行人参数请求: {attr}` —— **半角冒号 + 恰好一个空格**（`:69`）。
+///
+/// ## 四属性取值（`CONSENSUS.md` §1.1 表）
+///
+/// - `xCoordinate` / `yCoordinate` = [`round_double`]`(x, 4)` —— `Utils.roundDouble`，
+///   **f64 + long 饱和**，不是 `round_float`（判别点 `1e9`：正确 `1000000000.0`，
+///   误用给 `214748.36`）；
+/// - `zCoordinate` 恒 `0.0`（`:98` 直接 `return 0.0`）；
+/// - `angle` = 三态，见 [`person_angle`]。
+///
+/// ## 不实现的面（不可达，`CONSENSUS.md` §1.3）
+///
+/// 四个取值函数里的 `-Math.pow(2.0, 30.0)` 缺省坐标（`:78` / `:87` / `:96` / `:105`）
+/// **不可达**：它们只被本函数调用，而本函数段 2 已做存在性校验 ⇒ 不实现、不造投机面。
+fn single_people_info_for(params: &Value, sim: &Simulator) -> Result<Value, PeopleError> {
+    // 段 1：`peopleId` 只接受 JSON 字符串（用户裁决 Q3-A 的项目口径；原版
+    // `clientRequestParameter.get("peopleId").toString()` 对缺键是 NPE ⇒ 关连接，本仓 D3 改写）。
+    let Some(raw_id) = params.get("peopleId").and_then(Value::as_str) else {
+        return Err(PeopleError::Param("peopleId不是字符串类型".to_string()));
+    };
+    // 段 2：存在性 —— **先于** attributes 的任何形态校验。解析失败与查不到合并成同一个
+    // 分支（源码 `findPedestrianById` 对不可解析串返回 null ⇒ 报「不在路网中」）。
+    let person = match raw_id.parse::<i32>() {
+        Ok(id) => sim.people.get(id),
+        Err(_) => None,
+    };
+    let Some(person) = person else {
+        return Err(PeopleError::Info(format!("行人{raw_id}不在路网中")));
+    };
+    // 段 3：`attributes` 两段（形态 → 全量预检）都由 `string_list` 一处承担，
+    // 且预检先于下面的属性装配（源码 `:43-45` 的 `allMatch` 在 `:51` 的迭代之前）。
+    let attributes = string_list(params, "attributes").map_err(PeopleError::Info)?;
+    // 段 4 + 段 5：逐属性装配。**不去重、不排序**（源码按给定顺序遍历；
+    // 键序由 `serde_json::Map`（BTreeMap）决定 ⇒ 升序，属拒绝复刻 Gson 桶序的实现细节）。
+    let mut result = serde_json::Map::new();
+    for attribute in &attributes {
+        let key = attribute.as_str();
+        let value = match key {
+            "xCoordinate" => round_double(person.x, 4),
+            "yCoordinate" => round_double(person.y, 4),
+            "zCoordinate" => 0.0,
+            "angle" => person_angle(person),
+            // 源码 `:69`：`"未知行人参数请求: " + attribute` —— 冒号后**恰好一个空格**。
+            // 本族与原版其它族相反：未知属性**报错**，不得静默忽略。
+            other => {
+                return Err(PeopleError::Info(format!("未知行人参数请求: {other}")));
+            }
+        };
+        result.insert(key.to_string(), Value::from(value));
+    }
+    Ok(Value::Object(result))
+}
+
+/// `getPeopleAngle`（`PedestrianValueRetrieval.java:102-116`）的**三态**回算。
+///
+/// ```text
+/// velocity 非零（vx != 0 || vy != 0）        ⇒ atan2(vy, vx)
+/// 否则 desiredVelocity 非零（dvx/dvy 同式）  ⇒ atan2(dvy, dvx)
+/// 否则                                       ⇒ 0.0
+/// ```
+///
+/// ## 必须写 Java 原式
+///
+/// `Math.atan2(y, x)` ⇒ Rust 的 `y.atan2(x)`（**参数顺序同 Java**，不是 `(x, y)`）；
+/// `Math.toDegrees(r) = r * 180.0 / PI` ⇒ 手写该式，**不用** `f64::to_degrees()`
+/// （后者是 `r * (180/PI)`，运算次序不同会差 1 ulp；`CONSENSUS.md` §1.1 的 ⚠）。
+/// 最后 `Utils.roundDouble(·, 4)`。
+///
+/// ## 角度是**环绕**的（值域 `(-180, 180]`）
+///
+/// `moveSinglePeople{angle:270}` ⇒ velocity = `(cos270°·1.14, sin270°·1.14)` ⇒ 回读 `-90.0`，
+/// **不是** `270.0`。这条由 `angle_is_recovered_by_atan2_and_wraps` 端到端锁住。
+///
+/// ## `dvx`/`dvy` 分支在这里**首次被读取**
+///
+/// 外部行人的 `desiredVelocity` 恒 `(0,0)`（`T-601b1/b2` 不写它）⇒ 该分支当前不可观测，
+/// 但**结构必须写全**：它既是源码事实（`:108-113`），也是 `Person::dvx/dvy` 两个字段的
+/// 唯一读取点 —— 少了它，这两个字段就是 `dead_code`，回收模块级 allow 会立刻被
+/// `^warning:` 抓到来（票面「高不确定实现点」#5）。
+fn person_angle(person: &Person) -> f64 {
+    let (dx, dy) = if person.vx != 0.0 || person.vy != 0.0 {
+        (person.vx, person.vy)
+    } else if person.dvx != 0.0 || person.dvy != 0.0 {
+        (person.dvx, person.dvy)
+    } else {
+        // 两路 velocity 都为零 ⇒ 0.0（`add` 之后、`move` 之前就是这个状态）
+        return 0.0;
+    };
+    // `Math.toDegrees(Math.atan2(dy, dx))`，全程 `f64`（Java 的 `double`）
+    let angle_rad = dy.atan2(dx);
+    round_double(angle_rad * 180.0 / std::f64::consts::PI, 4)
 }
 
 #[cfg(test)]
@@ -841,10 +1025,13 @@ mod tests {
     }
 
     // ================================================================ AC8（认领边界）
-    /// 验收 8（AC8·1/3，T-601b2）：三条**写**命令全部认领；读侧两条与其它族一律 `None`。
+    /// 验收 8（AC8·1/3，T-601b2）：三条**写**命令全部认领；其它族一律 `None`。
     ///
     /// 可失败性：漏认领 `move`/`remove` ⇒ 走 `server::dispatch` 的 `请求失败：未实现 …` 兜底
-    /// ⇒ 第一段红；顺手把读侧也认领了（`T-601c` 才做）⇒ 第二段红。
+    /// ⇒ 第一段红。
+    ///
+    /// > `T-601c` 起读侧两条**也**被认领（见 `dispatch_claims_all_five_people_commands`）
+    /// > ⇒ 本测试的 `None` 清单里已删掉 `getPeopleIdList` / `getSinglePeopleInfo`。
     #[test]
     fn dispatch_claims_all_three_people_write_commands() {
         let mut sim = new_sim();
@@ -867,9 +1054,6 @@ mod tests {
         );
 
         for func in [
-            // 本族读侧 2 条（T-601c 才认领）
-            "getPeopleIdList",
-            "getSinglePeopleInfo",
             // 其它族
             "addObstacle",
             "getEdgeIdList",
@@ -880,7 +1064,427 @@ mod tests {
             "removePeopleX",
             "",
         ] {
-            assert_eq!(dispatch(func, &json!({}), &mut sim), None, "{func} 不归本票");
+            assert_eq!(dispatch(func, &json!({}), &mut sim), None, "{func} 不归本族");
+        }
+    }
+
+    // ================================================== T-601c 读侧：简写与 oracle
+
+    /// 发一条 `getPeopleIdList` 并返回**原始响应文本**（零参数：源码形参表为空）。
+    fn id_list(sim: &mut Simulator) -> String {
+        ask(sim, "getPeopleIdList", json!({}))
+    }
+
+    /// 发一条 `getSinglePeopleInfo` 并返回**原始响应文本**（JSON 或族内错串）。
+    fn info(sim: &mut Simulator, id: &str, attributes: Value) -> String {
+        ask(
+            sim,
+            "getSinglePeopleInfo",
+            json!({"peopleId": id, "attributes": attributes}),
+        )
+    }
+
+    /// 把一条读响应解析成 `serde_json::Value`（期望是对象）。
+    fn info_object(sim: &mut Simulator, id: &str, attributes: Value) -> Value {
+        let resp = info(sim, id, attributes);
+        serde_json::from_str(&resp).unwrap_or_else(|e| panic!("必须是 JSON（得到 {resp:?}）：{e}"))
+    }
+
+    // ================================================================ AC1
+
+    /// 验收 AC1（T-601c）：`getPeopleIdList` 返回 **Java `ArrayList.toString()` 文本**，
+    /// 且顺序 = **插入序**、重复 id 保留。
+    ///
+    /// 期望值取自协议契约（`AbstractCollection.toString()`），**不由实现重算**：
+    /// 空表 `[]`；`add(3)`+`add(1)` ⇒ `[3, 1]`（**不是**升序 `[1, 3]`）；同窗口双 `add(1)`
+    /// ⇒ `[1, 1]`（**不是** `[1]`）。元素无引号、分隔符是「逗号 + 恰好一个空格」。
+    ///
+    /// 可失败性：用 `serde_json` 序列化 ⇒ `["3","1"]`（带引号）⇒ 红；用 `BTreeMap` /
+    /// 排序 ⇒ `[1, 3]` ⇒ 红；空表写 `null` ⇒ 红；对重复 id 去重 ⇒ `[1]` ⇒ 红。
+    #[test]
+    fn get_people_id_list_returns_java_list_text() {
+        let mut sim = new_sim();
+        assert_eq!(id_list(&mut sim), "[]", "空表必须是 `[]`（不是 `null`、不是 `[] ` 带空格）");
+
+        // 插入序 ≠ 升序：先 add("3")、后 add("1")
+        let mut p3 = legal_params();
+        p3["peopleId"] = json!("3");
+        assert_eq!(add(&mut sim, p3), "添加行人成功", "前置：加 3");
+        assert_eq!(add(&mut sim, legal_params()), "添加行人成功", "前置：加 1");
+        sim.step();
+
+        let resp = id_list(&mut sim);
+        assert_eq!(resp, "[3, 1]", "必须是**插入序** [3, 1]（排序实现会给 [1, 3]）");
+        assert!(!resp.contains('"'), "元素不得带引号（带引号即 JSON 字符串数组）：{resp}");
+        // 机器判据：把它当 `Vec<String>` 反序列化必须失败（`["3","1"]` 会成功）
+        assert!(
+            serde_json::from_str::<Vec<String>>(&resp).is_err(),
+            "不得是 JSON 字符串数组：{resp}"
+        );
+        // 逗号后恰好一个空格：`[3, 1]` 的 `, ` 出现 1 次且不存在 `,` 后跟两个空格
+        assert_eq!(resp.matches(", ").count(), 1, "分隔符必须是「逗号 + 一个空格」：{resp}");
+        assert!(!resp.contains(",  "), "不得有两个空格：{resp}");
+
+        // 同窗口双 add("1") ⇒ 落地两条同 id ⇒ `[1, 1]`（读侧只读表、不去重）
+        let mut sim2 = new_sim();
+        assert_eq!(add(&mut sim2, legal_params()), "添加行人成功");
+        assert_eq!(add(&mut sim2, legal_params()), "添加行人成功", "同窗口第二次也成功（pending 不可见）");
+        sim2.step();
+        assert_eq!(id_list(&mut sim2), "[1, 1]", "重复 id 必须保留（[1, 1]，不是 [1]）");
+    }
+
+    // ================================================================ AC2
+
+    /// 验收 AC2（T-601c）：**pending 边界**在列表上端到端可观测。
+    ///
+    /// 时序：`add` ⇒ 列表仍空（命令时刻不落地）→ `step` ⇒ 可见 → `remove` ⇒ 仍可见
+    /// （remove 也没落地）→ `step` ⇒ 消失。
+    ///
+    /// > **口径说明**：票面写「socket 层」。`src/server.rs` 在本票文件范围内是**只读**，
+    /// > 其 `dispatch(req, &SharedSim)` 是私有函数、无法从本模块测试调用 ⇒ 本测试落在
+    /// > **`people_api::dispatch` 层**，即 `server::dispatch:246` 的那一行
+    /// > `.or_else(|| crate::people_api::dispatch(...))` 直接委托到的同一函数。
+    /// > 「路由通」由既有 `server::routes_people_command_to_people_api` 承担，
+    /// > 「真 TCP 端到端」由 `tools/proto_smoke.py`（独立第三方断言）承担。
+    ///
+    /// 可失败性：`add` 立即落地 ⇒ 第 2 条红；`remove` 在命令时刻就删 ⇒ 第 5 条红；
+    /// 读侧去看 pending ⇒ 第 2 条红。
+    #[test]
+    fn pending_boundary_add_then_list() {
+        let mut sim = new_sim();
+        assert_eq!(add(&mut sim, legal_params()), "添加行人成功", "前置：加人入队");
+        assert_eq!(id_list(&mut sim), "[]", "add 命令时刻未落地 ⇒ 列表必须仍空（读侧只读表）");
+
+        sim.step();
+        assert_eq!(id_list(&mut sim), "[1]", "step 落地后才可见");
+
+        assert_eq!(rm(&mut sim, "1"), "移除行人成功", "前置：移除入队");
+        assert_eq!(id_list(&mut sim), "[1]", "remove 命令时刻未落地 ⇒ 列表必须仍可见");
+        assert_eq!(sim.people.pending_counts(), (0, 1, 0), "前置：removals 队列 1 条");
+
+        sim.step();
+        assert_eq!(id_list(&mut sim), "[]", "step 后移除落地 ⇒ 列表空");
+    }
+
+    // ================================================================ AC3
+
+    /// 验收 AC3（T-601c，**Critical**）：四属性 + **双数值判别点**。
+    ///
+    /// 两个判别点都刻意落在「correct/wrong 两侧分歧带」上：
+    ///
+    /// | 属性 | 输入 | 正确（`round_double` + f32 窄化） | 错误实现给 |
+    /// |---|---|---|---|
+    /// | `xCoordinate` | `1000000.05` | **`1000000.0625`** | 漏 `as f32` 窄化 ⇒ `1000000.05` |
+    /// | `yCoordinate` | `1e9` | **`1000000000.0`** | 误用 `round_float` ⇒ `214748.36` |
+    ///
+    /// 期望值来自**独立 oracle**（Python `math.floor(x+0.5)` 复算 Java `Utils.roundDouble`，
+    /// `.scratch/m6-people-nmv/tmp/oracle_T-601c_round.py`，与 Rust 无共享代码）：
+    /// `1000000.05 ⇒ f32 1000000.0625 ⇒ round_double 1000000.0625`、
+    /// `1e9 ⇒ f32 1000000000.0 ⇒ round_double 1000000000.0 / round_float 214748.359375`。
+    ///
+    /// `zCoordinate` 恒 `0.0`；`add` 之后 velocity 与 desiredVelocity 都为零 ⇒ `angle == 0.0`。
+    ///
+    /// 可失败性：`y` 用 `round_float` ⇒ 第 2 断言红；`x` 漏窄化 ⇒ 第 1 断言红；
+    /// `z` 断言用**非零入参** `z=12345` ⇒ 若实现把入参 `z` 存进状态、`zCoordinate` 回读它，
+    /// 第 3 断言红（`add`/`move` 都是「解析 `z` 后丢弃」，见 `place_person` / `move_person`）；
+    /// 键集合多/少一个 ⇒ 键断言红。
+    #[test]
+    fn four_attributes_use_round_double_and_f32_narrowing() {
+        let mut sim = new_sim();
+        let mut p = legal_params();
+        p["x"] = json!(1_000_000.05);
+        p["y"] = json!(1e9);
+        // `z` 给一个**非零**值：`zCoordinate` 恒 0.0 才因此有判别力
+        // （入参保真则 0.0 与 12345.0 可分；见本测试的「可失败性」条）。
+        p["z"] = json!(12345);
+        assert_eq!(add(&mut sim, p), "添加行人成功", "前置：加人（大坐标不得被拒，`CONSENSUS.md` §1.3 第 3 行）");
+        sim.step();
+
+        let resp = info(
+            &mut sim,
+            "1",
+            json!(["xCoordinate", "yCoordinate", "zCoordinate", "angle"]),
+        );
+        let v: Value = serde_json::from_str(&resp).unwrap_or_else(|e| panic!("必须是 JSON：{e}，得到 {resp:?}"));
+        let obj = v.as_object().expect("必须是 JSON 对象");
+
+        // 键集合恰四属性（`serde_json::Map` 是 BTreeMap ⇒ 升序，但**键序非契约**，这里排序后比集合）
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["angle", "xCoordinate", "yCoordinate", "zCoordinate"],
+            "键集合必须恰为四属性，实得 {resp}"
+        );
+
+        assert_eq!(
+            obj["xCoordinate"].as_f64(),
+            Some(1_000_000.0625),
+            "xCoordinate 必须是 f32 窄化后的 1000000.0625（漏 `as f32` 会给 1000000.05）：{resp}"
+        );
+        assert_eq!(
+            obj["yCoordinate"].as_f64(),
+            Some(1_000_000_000.0),
+            "yCoordinate 必须是 round_double 的 1e9（误用 round_float 会给 214748.36）：{resp}"
+        );
+        assert_eq!(obj["zCoordinate"].as_f64(), Some(0.0), "zCoordinate 恒 0.0（源码 `:98` 直接 return 0.0）");
+        assert_eq!(
+            obj["angle"].as_f64(),
+            Some(0.0),
+            "add 之后两路 velocity 都为零 ⇒ angle 必须 0.0"
+        );
+        // 文本层复核：serde_json 与 Gson 在 |v| ∈ [1e-3, 1e7) 之外允许文本分叉，
+        // 但 `1e9` 这一档两者同形 ⇒ 直接钉 `1000000000.0`（不是 `1.0E9`、不是 214748.36）
+        assert!(
+            resp.contains("\"yCoordinate\":1000000000.0"),
+            "yCoordinate 文本必须是 1000000000.0，实得 {resp}"
+        );
+    }
+
+    // ================================================================ AC4
+
+    /// 验收 AC4（T-601c）：`angle` 由 **`atan2` 反算**且**环绕**到 `(-180, 180]`。
+    ///
+    /// 时序：`add("1")` → `step` → `move{angle:270, x:30.5, y:40.5}` → `step` ⇒
+    /// `xCoordinate == 30.5`、`yCoordinate == 40.5`、`angle == -90.0`（**不是** `270.0`）。
+    ///
+    /// 独立 oracle（同上 Python 脚本）：`270/180*PI` ⇒ `vx = -2.0941460265419738e-16`、
+    /// `vy = -1.14` ⇒ `atan2(vy,vx)*180/PI = -90.00000000000001` ⇒ `round_double → -90.0`
+    /// （文本 `-90.0`，不是 `-90`）。
+    ///
+    /// 可失败性：`atan2(vx,vy)` 参数写反 ⇒ 得 `180.0` 或 `-0.0` 量级 ⇒ 红；
+    /// 不做 `round_double`（直接吐 `-90.00000000000001`）⇒ 文本断言红。
+    ///
+    /// ⚠ 已知局限（诚实注记）：本测试**不**负责区分 `f64::to_degrees()` 与 Java 原式
+    /// `r * 180.0 / PI` —— 两者差 1 ulp，被 4 位舍入吸收（票面「高不确定实现点」#4 已预告）。
+    #[test]
+    fn angle_is_recovered_by_atan2_and_wraps() {
+        let mut sim = new_sim();
+        land(&mut sim, "1", 0.0, 0.0);
+
+        // `legal_move` 就是 `{x:30.5, y:40.5, z:0, angle:270}`
+        assert_eq!(mv(&mut sim, legal_move("1")), "移动行人成功", "前置：angle=270 的移动");
+        sim.step();
+
+        let resp = info(&mut sim, "1", json!(["xCoordinate", "yCoordinate", "angle"]));
+        let v: Value = serde_json::from_str(&resp).unwrap_or_else(|e| panic!("必须是 JSON：{e}"));
+        assert_eq!(v["xCoordinate"].as_f64(), Some(30.5), "x 必须回读命令值（30.5 是 f32 精确数）");
+        assert_eq!(v["yCoordinate"].as_f64(), Some(40.5), "y 必须回读命令值");
+        assert_eq!(
+            v["angle"].as_f64(),
+            Some(-90.0),
+            "atan2 值域 (-180,180] ⇒ 270° 必须环绕成 -90.0（不是 270.0）：{resp}"
+        );
+        assert!(resp.contains("\"angle\":-90.0"), "angle 文本必须是 -90.0，实得 {resp}");
+    }
+
+    // ================================================================ AC5
+
+    /// 验收 AC5（T-601c）：**段 1（存在性）先于段 2（`attributes` 形态）** —— 与非机动车族相反。
+    ///
+    /// 两组输入都刻意让「id 不存在」与「attributes 不是列表」**同时成立**：
+    /// 只有顺序正确才报得出 id 错。期望串是 `行人{id}不在路网中`（**id 两侧无空格**），
+    /// 且回显 `peopleId` 的**原始字符串**。
+    ///
+    /// 可失败性（变异 C）：把 `string_list` 提到存在性校验之前 ⇒ 两条都变
+    /// `获取行人信息失败：attributes不是列表类型` ⇒ 红。照抄 `nmv_api` 的顺序也会红。
+    #[test]
+    fn segment1_precedes_shape_checks() {
+        let mut sim = new_sim();
+        assert_eq!(
+            ask(
+                &mut sim,
+                "getSinglePeopleInfo",
+                json!({"peopleId": "9", "attributes": "x"})
+            ),
+            "获取行人信息失败：行人9不在路网中",
+            "段 1 必须先于段 2：两个错同时成立时报 id 错（且 id 两侧**无空格**）"
+        );
+        // 回显原始串：`"p1"` 解析不出整数 ⇒ 走同一个「不在路网中」分支（不早失败成 D3 串）
+        assert_eq!(
+            ask(
+                &mut sim,
+                "getSinglePeopleInfo",
+                json!({"peopleId": "p1", "attributes": "x"})
+            ),
+            "获取行人信息失败：行人p1不在路网中",
+            "必须回显 peopleId 的**原始字符串**"
+        );
+        // 反向对照：id 存在时，形态错才浮出水面（证明上两条不是「一律报 id 错」）
+        land(&mut sim, "1", 0.0, 0.0);
+        assert_eq!(
+            info(&mut sim, "1", json!("x")),
+            "获取行人信息失败：attributes不是列表类型",
+            "id 存在后才轮到段 2"
+        );
+    }
+
+    // ================================================================ AC6
+
+    /// 验收 AC6（T-601c）：`attributes` 形态两段 + 空列表 ⇒ `{}`。
+    ///
+    /// 四个形态：缺键 / 标量 / 含非字符串元素（**全量预检**，尾部也算）/ 空数组。
+    ///
+    /// 可失败性：缺键当空数组 ⇒ 第 1 条红（返回 `{}` 而非报错）；边遍历边校验 ⇒
+    /// 第 3 条可能先装配 `xCoordinate` 再报错 ⇒ 红。
+    ///
+    /// ## ⚠ `attributes: null` 与**非机动车族相反**（W3-fix1 已验证）
+    ///
+    /// 两个族都对 `attributes` 做形态校验，但**上游路径不同**：
+    ///
+    /// | 族 | `attributes: null` | 出处 |
+    /// |---|---|---|
+    /// | 非机动车 | `请求失败：缺少attributes参数` | `ClientRequest.listValue:1853-1855` 首行就判 `v == null` |
+    /// | **行人** | `获取行人信息失败：attributes不是列表类型` | `PedestrianValueRetrieval:39-41` 的 `instanceof List` **对 null 为假**，**无 null 特判** |
+    ///
+    /// ⇒ 行人族的**缺键与 `null` 给同一个串**（`attributes不是列表类型`），
+    /// **不存在** `缺少attributes参数` 这条串。别照抄 `nmv_api` 的 null 特判。
+    #[test]
+    fn attributes_shape_and_precheck() {
+        let mut sim = new_sim();
+        land(&mut sim, "1", 10.5, 20.25);
+
+        // ① 缺 `attributes` 键 ⇒ 不是列表类型（源码 `((List)null) instanceof` 为假）
+        assert_eq!(
+            ask(&mut sim, "getSinglePeopleInfo", json!({"peopleId": "1"})),
+            "获取行人信息失败：attributes不是列表类型",
+            "缺键必须报形态错（当成空数组会返回 {{}}）"
+        );
+        // ①' **显式 `attributes: null`** —— 与非机动车族相反：行人族**没有** null 特判，
+        // 走的是同一个 `instanceof List == false` 分支 ⇒ 与「缺键」**同一串**。
+        assert_eq!(
+            info(&mut sim, "1", Value::Null),
+            "获取行人信息失败：attributes不是列表类型",
+            "显式 null 也必须回族内串 `…attributes不是列表类型`；\
+             行人族不存在 `缺少attributes参数`（那是非机动车族 ClientRequest.listValue 的 null 特判）"
+        );
+        assert!(
+            !info(&mut sim, "1", Value::Null).contains("缺少attributes参数"),
+            "行人族不得出现非机动车族的 null 特判串"
+        );
+        // ② 标量
+        assert_eq!(
+            info(&mut sim, "1", json!(1)),
+            "获取行人信息失败：attributes不是列表类型",
+            "标量不是列表"
+        );
+        // ③ 非字符串元素 —— **全量预检**先于任何属性装配（尾部元素也必须被抓到）
+        assert_eq!(
+            info(&mut sim, "1", json!(["xCoordinate", 7])),
+            "获取行人信息失败：attributes中包含非字符串类型",
+            "尾部非字符串也必须被预检抓到（边遍历边校验会先装配 xCoordinate）"
+        );
+        assert_eq!(
+            info(&mut sim, "1", json!([7])),
+            "获取行人信息失败：attributes中包含非字符串类型",
+            "首元素即非字符串"
+        );
+        // ④ 空数组 ⇒ 空对象（不是 null、不是空串）
+        assert_eq!(info(&mut sim, "1", json!([])), "{}", "空 attributes ⇒ {{}}");
+        assert_eq!(
+            info_object(&mut sim, "1", json!([])),
+            Value::Object(serde_json::Map::new()),
+            "解析后必须是空对象"
+        );
+    }
+
+    // ================================================================ AC7
+
+    /// 验收 AC7（T-601c）：未知属性 ⇒ `未知行人参数请求: {attr}`（**半角冒号 + 恰好一个空格**）。
+    ///
+    /// 本族与原版其它族**相反**：未知属性**报错**，不得静默忽略。
+    ///
+    /// 可失败性：全角冒号 / 两个空格 / 无空格 / 静默忽略 ⇒ 各自红。
+    #[test]
+    fn unknown_attribute_reports_one_space_after_colon() {
+        let mut sim = new_sim();
+        land(&mut sim, "1", 10.5, 20.25);
+
+        let resp = info(&mut sim, "1", json!(["nope"]));
+        assert_eq!(
+            resp,
+            "获取行人信息失败：未知行人参数请求: nope",
+            "半角冒号 + 恰好一个空格（全角/两空格/无空格都是错）"
+        );
+        assert!(resp.contains("请求: nope"), "冒号后必须恰好一个空格：{resp}");
+        assert!(!resp.contains("请求："), "不得是**全角**冒号：{resp}");
+        assert!(!resp.contains("请求:  "), "不得是两个空格：{resp}");
+        assert!(!resp.starts_with('{'), "未知属性不得静默忽略（必须报错）：{resp}");
+
+        // 空串属性名也走未知分支（源码 switch 落空 ⇒ 抛）
+        assert_eq!(
+            info(&mut sim, "1", json!([""])),
+            "获取行人信息失败：未知行人参数请求: ",
+            "空属性名同样报未知（冒号后仍是一个空格）"
+        );
+        // 已知属性在未知属性**之前**也不得掩盖后者（按给定顺序遍历，遇到未知即抛）
+        assert_eq!(
+            info(&mut sim, "1", json!(["xCoordinate", "nope"])),
+            "获取行人信息失败：未知行人参数请求: nope",
+            "xCoordinate 正常装配后遇到 nope 仍必须报错"
+        );
+        // 三个已知属性 + 无未知 ⇒ 正常返回（对照组：证明上面不是「一律报未知」）
+        let ok = info_object(&mut sim, "1", json!(["xCoordinate"]));
+        assert_eq!(ok["xCoordinate"].as_f64(), Some(10.5), "对照组：已知属性必须正常");
+    }
+
+    // ================================================================ AC8
+
+    /// 验收 AC8（T-601c）：行人族**五条全部认领**（3 写 + 2 读），其它族 / 未知 / 空串一律 `None`。
+    ///
+    /// 可失败性：漏认领任一条读命令 ⇒ 走 `server::dispatch` 的 `请求失败：未实现 …` 兜底
+    /// ⇒ 对应 `Some(...)` 断言红；把其它族的命令也认领了 ⇒ `None` 段红。
+    #[test]
+    fn dispatch_claims_all_five_people_commands() {
+        let mut sim = new_sim();
+        // 读侧两条：零前置即可答（`getSinglePeopleInfo` 对不存在的人也回族内错串、不是 None）
+        assert_eq!(
+            dispatch("getPeopleIdList", &json!({}), &mut sim),
+            Some("[]".to_string()),
+            "getPeopleIdList 必须认领（空表 ⇒ `[]`）"
+        );
+        assert_eq!(
+            dispatch(
+                "getSinglePeopleInfo",
+                &json!({"peopleId": "9", "attributes": []}),
+                &mut sim
+            ),
+            Some("获取行人信息失败：行人9不在路网中".to_string()),
+            "getSinglePeopleInfo 必须认领（族内错串也是响应，不是 None）"
+        );
+        // 写侧三条
+        assert_eq!(
+            dispatch("addPeopleXY", &legal_params(), &mut sim),
+            Some("添加行人成功".to_string()),
+            "addPeopleXY 必须认领"
+        );
+        sim.step();
+        assert_eq!(
+            dispatch("moveSinglePeople", &legal_move("1"), &mut sim),
+            Some("移动行人成功".to_string()),
+            "moveSinglePeople 必须认领"
+        );
+        assert_eq!(
+            dispatch("removePeople", &json!({"peopleId": "1"}), &mut sim),
+            Some("移除行人成功".to_string()),
+            "removePeople 必须认领"
+        );
+
+        for func in [
+            // 其它族
+            "addObstacle",
+            "getAllObstaclesInfo",
+            "getEdgeIdList",
+            "getSimulationTime",
+            "getNonMotorIdList",
+            "getSingleNonMotorInfo",
+            "removeNonMotor",
+            // 未知 / 空
+            "getPeopleIdListX",
+            "getSinglePeopleInfoX",
+            "",
+        ] {
+            assert_eq!(dispatch(func, &json!({}), &mut sim), None, "{func} 不归行人族");
         }
     }
 }
