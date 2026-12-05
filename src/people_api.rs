@@ -137,6 +137,48 @@ fn add_people_xy(params: &Value, sim: &mut Simulator) -> String {
     }
 }
 
+/// `addPeopleXY` 的 `peopleTypeId` 参数：在 [`proto_util::int_param`] 的接受面上**再收窄一档**
+/// （M6 期末评审修复轮 1 / F1）。
+///
+/// ## 为什么不能直接用 `int_param`（行为分叉，已实测）
+///
+/// 原版是 `Integer.parseInt(clientRequestParameter.get("peopleTypeId").toString()
+/// .replaceAll("\\.0*$",""))`（`socket/ClientRequest.java:1685`）。JSON 数字经 Gson
+/// 反序列化成 **`Double`** ⇒ `Double.toString` 对 **`|v| >= 1e7`** 切**科学计数法**：
+///
+/// | 值 | `Double.toString` | `replaceAll("\\.0*$","")` | `Integer.parseInt` |
+/// |---|---|---|---|
+/// | `9999999` | `"9999999.0"` | `"9999999"` | 通过 |
+/// | `10000000` | `"1.0E7"` | `"1.0E7"`（不动：`.0` 后面还跟着 `E7`） | **抛 `NumberFormatException`** |
+/// | `-10000000` | `"-1.0E7"` | `"-1.0E7"` | **抛** |
+///
+/// 该语句在 `FutureTask` **之前**（`:1690`）、`addPeopleXY` 内无 try/catch，
+/// `handleClientRequest` 整个方法体（`:54-272`）也没有 try/catch ⇒ 异常逃出 ⇒
+/// `ClientHandler` 只捕 `IOException` ⇒ **关连接、零响应**。
+/// 按本批 D3 契约（原版关连接 ⇒ 本实现回 `请求失败：…`）⇒ 必须在此报 `peopleTypeId不是数字类型`。
+///
+/// ## ⚠ 这是 `Double.toString` 的**十进制表示边界**，不是 i32 溢出
+///
+/// `2_147_483_647` 本身完全在 i32 范围内（[`proto_util::int_param`] 会收），
+/// 但原版在 `parseInt` **之前**就已因科学计数法失败。判据写成 `> i32::MAX`（或
+/// `f.abs() > i32::MAX as f64`）**等于没修**；写成 `> 1e7`（漏等号）则边界侧的
+/// `10000000` 漏判。负数侧按**绝对值**判（`abs()`），不是按有符号比较。
+///
+/// ## 收窄范围
+///
+/// **只收窄本族这一个键**，不动 [`proto_util::int_param`] 的公共语义——
+/// 另五族（`detector_api` / `lane_api` / `road_api` / `signal_api` / `vehicle_api`）
+/// 的同类键仍有同一接受面，是否同样收窄需独立评估（`TECH_DEBT.md` TD-79）。
+fn people_type_id_param(params: &Value) -> Result<i32, String> {
+    let value = int_param(params, "peopleTypeId")?;
+    // `i64` 中转：`i32::MIN.abs()` 在 debug 构建会 panic；`unsigned_abs` 也可，但这里要
+    // 与「按绝对值比较」的语义写在一处，用 `i64` 更直白。
+    if i64::from(value).abs() >= 10_000_000 {
+        return Err("peopleTypeId不是数字类型".to_string());
+    }
+    Ok(value)
+}
+
 /// [`add_people_xy`] 的内层形态：先六个外层解析，再族内校验，最后入队。
 ///
 /// 返回**未加前缀**的分类错误（见 [`PeopleError`]）；前缀只由 [`PeopleError::render`] 加一次。
@@ -161,7 +203,7 @@ fn place_person(params: &Value, sim: &mut Simulator) -> Result<(), PeopleError> 
     };
     // 段 2：`peopleTypeId` —— 解析面同 `Integer.parseInt(replaceAll("\\.0*$",""))`（`:1685`），
     // 值**丢弃**（源码不使用）。放在坐标之前：源码实参求值自左向右。
-    let _people_type_id = int_param(params, "peopleTypeId").map_err(PeopleError::Param)?;
+    let _people_type_id = people_type_id_param(params).map_err(PeopleError::Param)?;
     // 段 3：四个坐标/角度参数，顺序 x → y → z → angle（源码 `:1686-1689`）。
     // `finite_f32_param` 复刻 `Float.parseFloat → float 形参 → 宽化 double` 的 **f32 窄化**，
     // 只对 `x`/`y` 保留结果，`z`/`angle` 解析后丢弃（见本函数文档）。
@@ -613,6 +655,72 @@ mod tests {
         assert_eq!(add(&mut sim, legal_params()), "添加行人成功", "坏输入之后合法请求必须照常生效");
         sim.step();
         assert_eq!(sim.people.ids(), vec![1], "只有合法那一条落地");
+    }
+
+    /// AC4 的**接受面窄修**（M6 期末评审修复轮 1 / F1）：`peopleTypeId` 的 `|v| >= 1e7` 分叉。
+    ///
+    /// ## 分叉机理（**不是** i32 溢出，是 `Double.toString` 的科学计数法边界）
+    ///
+    /// 原版解析是
+    /// `Integer.parseInt(clientRequestParameter.get("peopleTypeId").toString().replaceAll("\\.0*$",""))`
+    /// （`socket/ClientRequest.java:1685`）；JSON 数字经 Gson 反序列化成 **`Double`** ⇒
+    /// `Double.toString` 对 **`|v| >= 1e7`** 切科学计数法（`1.0E7`），`replaceAll("\\.0*$","")`
+    /// 对 `"1.0E7"` **不动**（`\.0*$` 要求 `.0` 之后就是串尾，而这里跟着 `E7`）⇒
+    /// `Integer.parseInt("1.0E7")` 抛 `NumberFormatException`。
+    ///
+    /// 该语句在 `FutureTask` **之前**（`:1690`），`addPeopleXY` 自身无 try/catch；
+    /// `handleClientRequest` 整个方法体（`:54-272`）也没有 try/catch ⇒ 异常逃出 ⇒
+    /// `ClientHandler` 只捕 `IOException` ⇒ **关连接、零响应**（不 return 成功串）。
+    /// 按 D3 契约「原版关连接 ⇒ 本实现回 `请求失败：…`」⇒ 必须报数字类型错且**不得**入队。
+    ///
+    /// ## 期望值来源（实测，非推演）
+    ///
+    /// 用**原版运行时** JDK 8 实跑 `Double.toString` + `replaceAll` + `parseInt`：
+    /// `9999999.0 → "9999999.0"`（通过）/ `10000000.0 → "1.0E7"`（抛）—— 切换点正是 `|v| = 1e7`，
+    /// 负数侧按绝对值（`-10000000.0 → "-1.0E7"` 同样抛）。
+    ///
+    /// ## 可失败性
+    ///
+    /// 判据写成 `> 1e7`（边界侧漏）⇒ ① 的 `10_000_000` 条红；
+    /// 只判正侧（负数侧漏）⇒ ① 的两条负数红；
+    /// 判成 `abs() > i32::MAX as f64` 或干脆不判（= 窄修缺失）⇒ ① 五条全红；
+    /// 误把界内 `9999999` 也拒（过窄）⇒ ② 两条红。
+    #[test]
+    fn people_type_id_rejects_double_to_string_scientific_notation() {
+        // ① 超界侧：|v| >= 1e7 ⇒ 原版 parseInt 抛 ⇒ D3 改写为 `请求失败：`，且不得入队/进表
+        for bad in [
+            json!(10_000_000_i64),
+            json!(12_345_678_i64),
+            json!(2_147_483_647_i64),
+            json!(-10_000_000_i64),
+            json!(-2_147_483_648_i64),
+        ] {
+            let mut sim = new_sim();
+            assert_eq!(
+                with(&mut sim, &legal_params(), "peopleTypeId", Some(bad.clone())),
+                "请求失败：peopleTypeId不是数字类型",
+                "peopleTypeId={bad}：原版 Double.toString 是科学计数法 ⇒ parseInt 抛 ⇒ 关连接（D3: 请求失败）"
+            );
+            assert_eq!(sim.people.pending_counts(), (0, 0, 0), "peopleTypeId={bad} 不得入待落地队列");
+            assert_eq!(sim.people.len(), 0, "peopleTypeId={bad} 不得进表");
+            assert_eq!(id_list(&mut sim), "[]", "peopleTypeId={bad} 之后 getPeopleIdList 必须仍为空");
+            sim.step();
+            assert_eq!(sim.people.len(), 0, "peopleTypeId={bad}：step 落地之后也必须仍为空");
+            assert_eq!(id_list(&mut sim), "[]", "peopleTypeId={bad}：落地之后列表仍必须为空");
+        }
+
+        // ② 界内侧：`9999999`（正负两侧）在原版是 `"9999999.0"`/`"-9999999.0"` ⇒ parseInt 通过
+        //    ⇒ 必须**仍然成功**（防这次窄修把接受面改得过窄）
+        for ok in [json!(9_999_999_i64), json!(-9_999_999_i64)] {
+            let mut sim = new_sim();
+            assert_eq!(
+                with(&mut sim, &legal_params(), "peopleTypeId", Some(ok.clone())),
+                "添加行人成功",
+                "peopleTypeId={ok}：原版 toString 是 \"9999999.0\" ⇒ parseInt 通过 ⇒ 必须仍成功"
+            );
+            sim.step();
+            assert_eq!(sim.people.len(), 1, "peopleTypeId={ok} 必须真的落地一人");
+        }
     }
 
     // ================================================================ AC5

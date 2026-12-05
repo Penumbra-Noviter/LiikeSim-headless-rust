@@ -94,6 +94,7 @@ if _HERE not in sys.path:
 from orig_cmd_probe import (  # noqa: E402
     DEFAULT_JAR,
     DEFAULT_JAVA,
+    DEFAULT_NET,
     DEFAULT_PORT,
     SceneUnavailable,
     launch_orig,
@@ -109,14 +110,13 @@ PROBE_STEP = 0.1
 #: 本批基线路网的**解码形态**（`AGENTS.md` §6 基准数据，勿删；人读 + 本实现对拍都用它）。
 NET_DECODED = os.path.join(_ROOT, "runs", "highM_decoded.xml")
 
-#: `start` 实际吃的路网文件。**jar 只认 base64 包装形态**（实测：传解码后的
-#: `runs/highM_decoded.xml` ⇒ `开启仿真失败：加载路网失败`，4 次重试全失败，
-#: 见 `.scratch/m6-people-nmv/evidence/jar-console-smoke.log` 与证据 md 的 D-1）。
-#: 本文件解码后与 [`NET_DECODED`] **逐字节相同**（SHA256 相等，`_net_identity()` 自证）
+#: `start` 实际吃的路网文件 —— 直接用 [`orig_cmd_probe.DEFAULT_NET`]（**唯一默认路径源**，
+#: 见 `orig_cmd_probe.py:89-90` 的 docstring：不得在别处复制第二份路径字面量；
+#: `m4_probe.py` / `m5_probe.py` 同样走 import）。
+#: **jar 只认 base64 包装形态**：传解码后的 `runs/highM_decoded.xml` ⇒ `开启仿真失败：加载路网失败`
+#: （4 次重试全失败，见 `.scratch/m6-people-nmv/evidence/jar-console-smoke.log` 与证据 md 的 D-1）。
+#: 该 base64 文件解码后与 [`NET_DECODED`] **逐字节相同**（SHA256 相等，`_net_identity()` 自证）
 #: ⇒ 路网仍是同一张基线路网，不是换了输入。
-DEFAULT_NET = (
-    r"D:\Desktop\ai-course\高速公路_RSU_学生版（本科）\训练程序\roadNet\ramp_merge_2_zadao_highM.xml"
-)
 
 #: 采集结果默认落点（**受版本控制**的 `tools/golden/`，不在 `.gitignore` 的 `/runs` 域内）。
 DEFAULT_OUT = os.path.join(_ROOT, "tools", "golden", "m6_people_nmv", "orig_responses.json")
