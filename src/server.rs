@@ -1699,6 +1699,187 @@ mod tests {
         }
     }
 
+    // ============ T-801-10：实现侧认领集合的双向一致性（复核 A-4）============
+    //
+    // 缺口原状（`evidence/CODE-REVIEW-W1W2.md` A-4 实测）：上面 9 份清单是**人手抄来的**
+    // 第二来源，与 `COMMAND_FAMILY_TABLE` 比对只回答「表与清单是否一致」这一个问题。
+    // 往某族 `dispatch` 里加一条臂、既不登记表也不进清单 ⇒ 表与清单两侧都没变 ⇒ 全绿，
+    // 而客户端收到 `请求失败：未实现 <新命令>`、实现在族里躺着（实测 611/611 全绿）。
+    // ⇒ 断言里必须引入**第三个来源：实现源码本身**（`match` 臂是「这条命令真的会被应答」
+    // 的唯一事实源）。三方两两比较后，「实现加了臂但表没登记」与「表登记了但实现没有」
+    // 两侧都会红。
+
+    /// 从某族模块的**源码**里抽出其 `dispatch` 的 `match` 臂命令名 —— 实现侧的「声称认领集合」。
+    ///
+    /// 为什么扫源码：本仓无可反射枚举 `match` 分支的机制，而 `match` 臂是唯一决定
+    /// 「该命令真的会被本族应答」的地方。源码即断言对象在本文件已有先例（T-413 的
+    /// `*_family_entry_appears_exactly_once*`、T-801-01 的 `dispatch_uses_the_command_family_table…`）。
+    ///
+    /// 扫描口径（三条，目的是**宁可漏报也不误报**）：
+    /// 1. 只扫 `pub fn dispatch(` 起、到该函数体那个**顶格** `}`（第 0 列）之间的行；
+    /// 2. 只认「去掉缩进后以 `"` 开头、且闭合引号后紧跟 `=>`」的行 —— 即标准 match 臂；
+    /// 3. 升序返回，**不去重**（重复臂由调用方单独断言，免得把「写了两次」静默折成一条）。
+    ///
+    /// 已知盲区（如实登记，不假装已覆盖）：`"a" | "b" => …`、带 guard 的臂、或把命令名
+    /// 放进常量/变量再匹配时抓不到。这 9 个族入口当前的写法一个都不属这类，但它是**结构上**
+    /// 抓不到，不是「已验证永不发生」—— 将来改写法前先看这里。
+    fn dispatch_arm_names(file_src: &'static str) -> Vec<&'static str> {
+        let head = "pub fn dispatch(";
+        let mut heads = file_src.match_indices(head);
+        let start = heads
+            .next()
+            .map(|(i, _)| i)
+            .expect("族模块里必须有一个 pub fn dispatch( 定义");
+        assert!(
+            heads.next().is_none(),
+            "族模块里的族入口必须恰好定义一次（多于一个 ⇒ 本扫描的口径失效）"
+        );
+        let rest = &file_src[start..];
+        let end = rest
+            .find("\n}")
+            .expect("族入口的函数体必须有一个顶格收尾括号");
+        let mut names: Vec<&'static str> = Vec::new();
+        for line in rest[..end].lines() {
+            let Some(tail) = line.trim_start().strip_prefix('"') else {
+                continue;
+            };
+            let Some(close) = tail.find('"') else {
+                continue;
+            };
+            if !tail[close + 1..].trim_start().starts_with("=>") {
+                continue;
+            }
+            names.push(&tail[..close]);
+        }
+        names.sort_unstable();
+        names
+    }
+
+    /// `a` 里不在 `b` 里的元素（两表都升序 ⇒ 差集也升序）。断言失败信息用它直接指出差集。
+    fn only_in<'a>(a: &[&'a str], b: &[&str]) -> Vec<&'a str> {
+        a.iter().copied().filter(|n| !b.contains(n)).collect()
+    }
+
+    /// 升序 **+ 去重**的清单副本（`:sorted_names` 的集合化版本）。
+    fn sorted_unique(names: &[&'static str]) -> Vec<&'static str> {
+        let mut v = sorted_names(names);
+        v.dedup();
+        v
+    }
+
+    /// 9 族的（族, 该族模块源码, 字面量认领清单）三元组 —— 三方比较的两个「非表」来源。
+    ///
+    /// 清单侧仍取上面 9 份字面量（**不**从 `COMMAND_FAMILY_TABLE` 反算，否则又是自洽）；
+    /// 源码侧用 `include_str!` 把族模块原文嵌进测试二进制（编译期取，与运行时文件系统无关）。
+    fn family_source_triples() -> [(Family, &'static str, &'static [&'static str]); 9] {
+        [
+            (Family::Vehicle, include_str!("vehicle_api.rs"), &VEHICLE_COMMANDS[..]),
+            (Family::Signal, include_str!("signal_api.rs"), &SIGNAL_COMMANDS[..]),
+            (Family::Road, include_str!("road_api.rs"), &ROAD_COMMANDS[..]),
+            (Family::Lane, include_str!("lane_api.rs"), &LANE_COMMANDS[..]),
+            (Family::Detector, include_str!("detector_api.rs"), &DETECTOR_COMMANDS[..]),
+            (Family::Obstacle, include_str!("obstacle_api.rs"), &OBSTACLE_COMMANDS[..]),
+            (Family::People, include_str!("people_api.rs"), &PEOPLE_COMMANDS[..]),
+            (Family::Nmv, include_str!("nmv_api.rs"), &NMV_COMMANDS[..]),
+            (Family::Result, include_str!("result_api.rs"), &RESULT_COMMANDS[..]),
+        ]
+    }
+
+    /// AC1/AC2/AC3（T-801-10）：**9 个族逐个**做两向集合相等比较 ——
+    /// ① `实现侧 match 臂 == 该族字面量认领清单`（第二来源，防扫描器自己漂）；
+    /// ② `实现侧 match 臂 == COMMAND_FAMILY_TABLE 里该族的条目`（这才是「加臂不登记」的判据）。
+    ///
+    /// 为什么必须是**集合相等**而不是子集：只查「清单里的都在实现里」漏掉第 ① 向（多一条臂），
+    /// 只查「实现里的都在表里」漏掉第 ② 向（表多登记、实现没有 ⇒ 客户端稳收「未实现」）。
+    ///
+    /// 可失败性（三条都实测过，原文见 `evidence/T-801-10.md` 突变①/②/③）：
+    /// - 在 `vehicle_api::dispatch` 里加一条**表外**臂（如 `"t801_probe_cmd"`）⇒ 该族实现侧多一条
+    ///   ⇒ 两条断言同时红，信息里带族名与差集（这正是 A-4 那 611/611 全绿场景，本票起会红）；
+    /// - 从规范表删掉某族一条命令（实现不动）⇒ 「表 vs 实现」红（`实现多出 [...]`）；
+    /// - 从族 `dispatch` 删掉一条臂（表与清单不动）⇒ 同样红（`表多出 [...]`）。
+    #[test]
+    fn every_family_dispatch_arms_equal_its_claim_list_and_table_entries() {
+        for (family, file_src, claim_list) in family_source_triples() {
+            let mut arms = dispatch_arm_names(file_src);
+            let raw_len = arms.len();
+            arms.dedup();
+            assert_eq!(
+                arms.len(),
+                raw_len,
+                "{family:?}：实现侧有重复的 match 臂（同一命令写了两遍 ⇒ 后一条是死代码）"
+            );
+
+            let claimed = sorted_unique(claim_list);
+            let tabled = table_names_of(family);
+
+            let impl_only = only_in(&arms, &claimed);
+            let list_only = only_in(&claimed, &arms);
+            assert!(
+                impl_only.is_empty() && list_only.is_empty(),
+                "{family:?}：实现 vs 认领清单不一致 —— 实现多出 {impl_only:?}（加了臂没进清单）/ \
+                 清单多出 {list_only:?}（清单写了但实现没有）；期望 {claimed:?} 实际 {arms:?}"
+            );
+
+            let impl_only_table = only_in(&arms, &tabled);
+            let table_only = only_in(&tabled, &arms);
+            assert!(
+                impl_only_table.is_empty() && table_only.is_empty(),
+                "{family:?}：实现 vs COMMAND_FAMILY_TABLE 不一致 —— 实现多出 {impl_only_table:?}\
+                 （未登记规范表 ⇒ 客户端只会收到「请求失败：未实现 …」，实现在族里躺成死代码）/ \
+                 表多出 {table_only:?}（表登记了但实现没有）；期望 {tabled:?} 实际 {arms:?}"
+            );
+        }
+    }
+
+    /// AC1（T-801-10）：车辆族（最大的族，23 条）的认领集合由**三条独立来源**共同锁定。
+    ///
+    /// 评审 A-4 说「vehicle 族是 7 个族里唯一没有认领集合测试的」—— 就 `src/vehicle_api.rs`
+    /// 这个文件而言成立（该文件的单测只有零散单条 `dispatch(..).expect("本模块认领该命令")`，
+    /// 没有整集合断言）；就**仓库**而言不成立：车辆族 23 条的字面量清单
+    /// [`VEHICLE_COMMANDS`] 与「逐条经族入口探测」都在 T-801-01 就落地了（下面三条断言
+    /// 各自指向它们）。本票补的是第三条腿（实现源码扫描），并把三条腿显式绑在一个用例里，
+    /// 让「车辆族认领集合」这件事不再需要跨三个测试拼图。
+    ///
+    /// 可失败性：清单少一条 ⇒ 第 1 条红；实现里摘掉一条臂 ⇒ 第 2 条红；表少登记一条 ⇒
+    /// 第 3 条红。
+    #[test]
+    fn vehicle_family_claim_set_is_pinned_by_three_independent_sources() {
+        // ① 字面量清单恰好 23 条，且与表内车辆族条目逐名相等（T-801-01 已立，此处显式复核）
+        assert_eq!(
+            VEHICLE_COMMANDS.len(),
+            23,
+            "车辆族认领集合必须恰好 23 条（M1 全量；改数必须同时改表与实现）"
+        );
+        assert_eq!(
+            table_names_of(Family::Vehicle),
+            sorted_unique(&VEHICLE_COMMANDS),
+            "车辆族：规范表条目 vs 字面量清单"
+        );
+
+        // ② 23 条逐条经**族入口**探测：认领者是车辆族，且不是兜底串（真实行为可答）
+        let (state, _tmp) = state_and_dir();
+        let no_params = serde_json::Value::Object(serde_json::Map::new());
+        for name in VEHICLE_COMMANDS {
+            assert!(
+                Family::Vehicle.entry(name, &no_params, &state).is_some(),
+                "车辆族必须认领 {name}（族入口回 None ⇒ 客户端收「未实现」）"
+            );
+            let resp = ask(&state, name, "{}");
+            assert_ne!(
+                resp,
+                format!("请求失败：未实现 {name}"),
+                "{name} 经顶层分派必须落到车辆族入口，实际得到兜底串 {resp:?}"
+            );
+        }
+
+        // ③ 实现侧（`vehicle_api::dispatch` 的 match 臂）与清单逐名相等
+        assert_eq!(
+            dispatch_arm_names(include_str!("vehicle_api.rs")),
+            sorted_unique(&VEHICLE_COMMANDS),
+            "车辆族：实现侧 match 臂 vs 字面量清单"
+        );
+    }
+
     // ============ T-801-03：第 9 族（结果族，1 条命令）============
 
     /// 一条最小轨迹采样（值取自原版实测首行，见
