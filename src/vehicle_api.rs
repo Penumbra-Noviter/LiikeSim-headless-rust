@@ -25,6 +25,7 @@ use crate::geom::{
     LaneBoundary,
 };
 use crate::network::Network;
+use crate::proto_util::java_double_text;
 use crate::sim::{Landing, RouteEdge, Simulator, Vehicle, VehicleParams};
 
 /// 22 个车辆属性的键名，**名称照抄**原版（共识 §1.4 / research §2.11 的 switch case 全集）。
@@ -867,14 +868,6 @@ fn set_multiple_vehicles_route(params: &Value, sim: &mut Simulator) -> String {
 // §Q2（XY 判据：横向距离 < 车道宽/2、分界点归低号车道、`z`/`angle` 不入状态）、
 // §Q3（冻结：`moved` 永不复位、`speed` 不清零、仍在活动表）。
 
-/// 坐标的 Java `double` 文本（`Double.toString` 口径：整数值带 `.0`，其余最短往返表示）。
-///
-/// 只用于错误串 `坐标[x,y,z]不在路网上`——实测原文的分隔符是**无空格**逗号
-/// （`spike-orig-online.md` §Q2(b)：`坐标[0.0,0.0,0.0]不在路网上`）。
-fn java_double(x: f64) -> String {
-    format!("{x:?}")
-}
-
 /// XY → 落位（原版 `Road.isPointOnLane` 全线未命中 → 试路口多边形）。
 ///
 /// 调用顺序与源码一致：先 [`project_to_lane`]（车道带），未命中再 [`project_to_connector`]
@@ -888,8 +881,17 @@ fn landing_at_xy(net: &Network, x: f64, y: f64) -> Option<Landing> {
 }
 
 /// 坐标错误串（`坐标[x,y,z]不在路网上`）：`z` 只参与文案，不参与判定。
+///
+/// 数值文本走 [`java_double_text`]（T-801-02 升格为公共入口，本文件的私有副本
+/// `java_double` 已删除）。实测原文的分隔符是**无空格**逗号
+/// （`spike-orig-online.md` §Q2(b)：`坐标[0.0,0.0,0.0]不在路网上`）。
 fn coord_error(x: f64, y: f64, z: f64) -> String {
-    format!("坐标[{},{},{}]不在路网上", java_double(x), java_double(y), java_double(z))
+    format!(
+        "坐标[{},{},{}]不在路网上",
+        java_double_text(x),
+        java_double_text(y),
+        java_double_text(z)
+    )
 }
 
 /// 取参数里的一个浮点数（**不校验有限性**：坐标是原样进错误串的，`NaN`/`±∞` 由
