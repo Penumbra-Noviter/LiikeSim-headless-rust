@@ -107,6 +107,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, TextIO
 
+from _spawn import no_window
+
 __all__ = [
     "CAT_CONSISTENT",
     "CAT_TOLERANCE",
@@ -1117,7 +1119,7 @@ def _port_report(port: int) -> list[str]:
     """`netstat -ano` 里「本端口仍在本地地址列被占用」的行（`TIME_WAIT` 不计占用）。"""
     try:
         out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True,
-                             timeout=60).stdout
+                             timeout=60, **no_window()).stdout
     except (OSError, subprocess.SubprocessError) as exc:
         return [f"netstat 执行失败: {exc}"]
     hits: list[str] = []
@@ -1147,14 +1149,16 @@ def _wait_port_free(port: int, timeout: float = 10.0) -> tuple[bool, list[str]]:
 
 def _kill_tree(pid: int) -> None:
     """按 PID 树强制结束服务进程（`taskkill /F /T /PID`）。"""
-    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, text=True)
+    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, text=True,
+                   **no_window())
 
 
 def _start_server(exe: Path, net: Path, port: int, dt: float,
                   sink: TextIO) -> subprocess.Popen[str]:
     """起 `liikesim-rs serve`，输出写到 `sink`（文件句柄），并剔除继承的 `LS_*`。"""
     cmd = [str(exe), "serve", "--net", str(net), "--dt", str(dt), "--port", str(port)]
-    return subprocess.Popen(cmd, stdout=sink, stderr=subprocess.STDOUT, env=_clean_env())
+    return subprocess.Popen(cmd, stdout=sink, stderr=subprocess.STDOUT, env=_clean_env(),
+                            **no_window())
 
 
 def _connect(port: int, timeout: float = 25.0) -> ProtoSocket:

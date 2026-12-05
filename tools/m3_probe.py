@@ -57,6 +57,7 @@ import sys
 import time
 from typing import Any, Callable, Sequence
 
+from _spawn import no_window
 from orig_socket_traj import SocketSim
 
 __all__ = [
@@ -1087,6 +1088,7 @@ def launch_orig(
         cwd=work_dir,
         stdout=fh,
         stderr=subprocess.STDOUT,
+        **no_window(),
     )
     deadline = time.time() + timeout
     while time.time() < deadline:
