@@ -81,21 +81,22 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/geom.rs` | 824 |
 | `src/lane_api.rs` | 1622 |
 | `src/lane_state.rs` | 348 |
-| `src/lib.rs` | 19 |
-| `src/main.rs` | 117 |
+| `src/lib.rs` | 20 |
+| `src/main.rs` | 121 |
 | `src/network.rs` | 1077 |
+| `src/nmv_api.rs` | 577 |
 | `src/obstacle.rs` | 489 |
 | `src/obstacle_api.rs` | 1179 |
 | `src/people.rs` | 428 |
 | `src/people_api.rs` | 886 |
 | `src/proto_util.rs` | 693 |
 | `src/road_api.rs` | 1919 |
-| `src/server.rs` | 989 |
+| `src/server.rs` | 1046 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1610 |
 | `src/sim.rs` | 10418 |
 | `src/vehicle_api.rs` | 3607 |
-| **合计** | **30241** |
+| **合计** | **30880** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -1138,6 +1139,19 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `malformed_capture_point_attributes_fall_back_without_panic` | `src/network.rs:986` |
 | `capture_point_id_list_is_ascending_and_independent_of_xml_order` | `src/network.rs:1015` |
 | `real_network_connector_signal_facts_match_sample` | `src/network.rs:1049` |
+| `nmv_commands_are_all_claimed` | `src/nmv_api.rs:235` |
+| `dispatch_does_not_claim_other_families_or_unknown_commands` | `src/nmv_api.rs:246` |
+| `nmv_commands_always_report_unbound` | `src/nmv_api.rs:265` |
+| `nmv_get_single_validation_order` | `src/nmv_api.rs:292` |
+| `nmv_add_validation_order` | `src/nmv_api.rs:326` |
+| `nmv_move_and_remove_validation_order` | `src/nmv_api.rs:380` |
+| `nmv_snake_case_aliases` | `src/nmv_api.rs:413` |
+| `nmv_id_list_zero_param_validation` | `src/nmv_api.rs:452` |
+| `nmv_never_returns_success_or_attribute_whitelist` | `src/nmv_api.rs:470` |
+| `first_present_falls_back_only_when_primary_null` | `src/nmv_api.rs:493` |
+| `int_value_truncates_and_saturates_like_java` | `src/nmv_api.rs:514` |
+| `helper_shape_strings_are_distinct` | `src/nmv_api.rs:540` |
+| `nmv_api_does_not_touch_simulator_state` | `src/nmv_api.rs:568` |
 | `vertex_count_is_in_6_to_13_and_varies` | `src/obstacle.rs:241` |
 | `vertex_angles_are_exactly_two_pi_over_n` | `src/obstacle.rs:265` |
 | `radius_within_0_7_to_1_3_of_size` | `src/obstacle.rs:289` |
@@ -1275,23 +1289,25 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `round4_f32_uses_f64_addition_in_precision_band` | `src/road_api.rs:1852` |
 | `bucket_key_format_is_stable_across_precision_fix` | `src/road_api.rs:1880` |
 | `f32_text_keeps_java_float_to_string_shape` | `src/road_api.rs:1906` |
-| `server_routes_signal_command_to_signal_api` | `src/server.rs:391` |
-| `server_routes_road_and_lane_commands_to_their_modules` | `src/server.rs:419` |
-| `response_newlines_do_not_break_framing` | `src/server.rs:454` |
-| `oversized_request_line_disconnects_and_service_keeps_accepting` | `src/server.rs:478` |
-| `idle_client_is_disconnected_by_read_timeout_without_failing_the_server` | `src/server.rs:532` |
-| `well_formed_request_still_gets_its_exact_bytes_over_the_socket` | `src/server.rs:564` |
-| `line_limit_boundary_accepts_exactly_at_limit_and_rejects_one_byte_more` | `src/server.rs:594` |
-| `frame_response_is_exactly_one_line` | `src/server.rs:645` |
-| `server_routes_detector_command_to_detector_api` | `src/server.rs:668` |
-| `detector_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:699` |
-| `server_routes_obstacle_command_to_obstacle_api` | `src/server.rs:720` |
-| `server_start_clears_obstacles` | `src/server.rs:757` |
-| `obstacle_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:801` |
-| `server_routes_people_command_to_people_api` | `src/server.rs:827` |
-| `people_family_entry_appears_exactly_once_this_file` | `src/server.rs:861` |
-| `server_start_clears_people` | `src/server.rs:882` |
-| `server_simulation_restart_clears_people` | `src/server.rs:929` |
+| `server_routes_signal_command_to_signal_api` | `src/server.rs:392` |
+| `server_routes_road_and_lane_commands_to_their_modules` | `src/server.rs:420` |
+| `response_newlines_do_not_break_framing` | `src/server.rs:455` |
+| `oversized_request_line_disconnects_and_service_keeps_accepting` | `src/server.rs:479` |
+| `idle_client_is_disconnected_by_read_timeout_without_failing_the_server` | `src/server.rs:533` |
+| `well_formed_request_still_gets_its_exact_bytes_over_the_socket` | `src/server.rs:565` |
+| `line_limit_boundary_accepts_exactly_at_limit_and_rejects_one_byte_more` | `src/server.rs:595` |
+| `frame_response_is_exactly_one_line` | `src/server.rs:646` |
+| `server_routes_detector_command_to_detector_api` | `src/server.rs:669` |
+| `detector_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:700` |
+| `server_routes_obstacle_command_to_obstacle_api` | `src/server.rs:721` |
+| `server_start_clears_obstacles` | `src/server.rs:758` |
+| `obstacle_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:802` |
+| `server_routes_people_command_to_people_api` | `src/server.rs:828` |
+| `people_family_entry_appears_exactly_once_this_file` | `src/server.rs:862` |
+| `server_start_clears_people` | `src/server.rs:883` |
+| `server_simulation_restart_clears_people` | `src/server.rs:930` |
+| `server_routes_nmv_command_to_nmv_api` | `src/server.rs:1002` |
+| `nmv_family_entry_appears_exactly_once_this_file` | `src/server.rs:1036` |
 | `build_intersection_from_real_network` | `src/signal.rs:894` |
 | `all_six_connectors_are_green_on_default_network` | `src/signal.rs:926` |
 | `state_chars_map_by_one_based_link_index` | `src/signal.rs:955` |
@@ -1590,7 +1606,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3555` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3575` |
 
-共 **559** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **574** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——

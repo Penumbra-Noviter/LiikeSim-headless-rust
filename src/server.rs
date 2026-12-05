@@ -244,6 +244,7 @@ fn dispatch(req: &str, sim: &SharedSim) -> String {
                     .or_else(|| crate::detector_api::dispatch(func, &params, &mut guard))
                     .or_else(|| crate::obstacle_api::dispatch(func, &params, &mut guard))
                     .or_else(|| crate::people_api::dispatch(func, &params, &mut guard))
+                    .or_else(|| crate::nmv_api::dispatch(func, &params, &mut guard))
             };
             handled.unwrap_or_else(|| format!("请求失败：未实现 {func}"))
         }
@@ -985,5 +986,61 @@ mod tests {
                 guard.people.ids()
             );
         }
+    }
+
+    // ============ T-602a：第 8 个钩子（非机动车族）============
+
+    /// 验收 AC1（T-602a）第 3 条：非机动车族命令经 `server::dispatch` **端到端可达**，
+    /// 且返回的是**未绑定**串（不是兜底 `未实现`）。
+    ///
+    /// 判别式两层（缺一不可，口径同前七个钩子）：
+    /// 1. **不含** `未实现` —— 证明被第 8 个 `.or_else` 认领（接线生效）；
+    /// 2. **逐字等于** `请求失败：非机动车运行管理器尚未绑定` —— 证明路由到的是**非机动车族**，
+    ///    而不是被别的族误认领后给了形态相似的响应。
+    ///
+    /// 内容正确性（5 条命令的校验顺序 / 别名 / 零状态）归 `nmv_api` 的单测；这条只锁**路由**。
+    #[test]
+    fn server_routes_nmv_command_to_nmv_api() {
+        let sim = empty_sim();
+        let resp = ask(&sim, "removeNonMotor", r#"{"nonMotorId":"1"}"#);
+        assert!(
+            !resp.contains("未实现"),
+            "非机动车族命令必须已被第 8 个钩子认领，实际得到 {resp:?}"
+        );
+        assert_eq!(
+            resp, "请求失败：非机动车运行管理器尚未绑定",
+            "必须路由到非机动车族并返回逐字未绑定串"
+        );
+        // 5 条命令全部经同一个钩子可达（任一漏接就会落兜底）
+        for (func, params) in [
+            ("getNonMotorIdList", "{}"),
+            ("getSingleNonMotorInfo", r#"{"nonMotorId":"1","attributes":[]}"#),
+            (
+                "addNonMotorXY",
+                r#"{"nonMotorId":"1","nonMotorTypeId":1,"x":1,"y":2,"z":0,"angle":0}"#,
+            ),
+            ("moveSingleNonMotor", r#"{"nonMotorId":"1","x":1,"y":2,"z":0,"angle":0}"#),
+        ] {
+            let r = ask(&sim, func, params);
+            assert!(!r.contains("未实现"), "{func} 必须经第 8 钩子认领，实际 {r:?}");
+            assert_eq!(r, "请求失败：非机动车运行管理器尚未绑定", "{func} 的终态应答");
+        }
+        // 且真未知命令的兜底串未被改动（同一匹配臂 —— 这条才是「兜底串确实存在」的判据）
+        assert_eq!(ask(&sim, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
+    }
+
+    /// 验收 AC1（T-602a）第 4 条：本文件对非机动车族入口的**字面命中数必须恰好为 1**。
+    ///
+    /// 同前七族口径；needle 用 `concat!` 在编译期拼出来 ⇒ 源码里**不出现**该完整字面量，
+    /// 否则本测试会把自己数成第 2 处（假命中）。
+    #[test]
+    fn nmv_family_entry_appears_exactly_once_this_file() {
+        let needle = concat!("nmv_api", "::dispatch");
+        let src = include_str!("server.rs");
+        assert_eq!(
+            src.matches(needle).count(),
+            1,
+            "本文件对非机动车族入口的字面命中数必须恰好为 1（与前七族同口径）"
+        );
     }
 }
