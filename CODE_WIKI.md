@@ -99,12 +99,12 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/people_api.rs` | 1598 |
 | `src/proto_util.rs` | 693 |
 | `src/road_api.rs` | 1919 |
-| `src/server.rs` | 1046 |
+| `src/server.rs` | 1574 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1610 |
 | `src/sim.rs` | 10418 |
 | `src/vehicle_api.rs` | 3607 |
-| **合计** | **31683** |
+| **合计** | **32211** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -1421,25 +1421,31 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `round4_f32_uses_f64_addition_in_precision_band` | `src/road_api.rs:1852` |
 | `bucket_key_format_is_stable_across_precision_fix` | `src/road_api.rs:1880` |
 | `f32_text_keeps_java_float_to_string_shape` | `src/road_api.rs:1906` |
-| `server_routes_signal_command_to_signal_api` | `src/server.rs:392` |
-| `server_routes_road_and_lane_commands_to_their_modules` | `src/server.rs:420` |
-| `response_newlines_do_not_break_framing` | `src/server.rs:455` |
-| `oversized_request_line_disconnects_and_service_keeps_accepting` | `src/server.rs:479` |
-| `idle_client_is_disconnected_by_read_timeout_without_failing_the_server` | `src/server.rs:533` |
-| `well_formed_request_still_gets_its_exact_bytes_over_the_socket` | `src/server.rs:565` |
-| `line_limit_boundary_accepts_exactly_at_limit_and_rejects_one_byte_more` | `src/server.rs:595` |
-| `frame_response_is_exactly_one_line` | `src/server.rs:646` |
-| `server_routes_detector_command_to_detector_api` | `src/server.rs:669` |
-| `detector_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:700` |
-| `server_routes_obstacle_command_to_obstacle_api` | `src/server.rs:721` |
-| `server_start_clears_obstacles` | `src/server.rs:758` |
-| `obstacle_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:802` |
-| `server_routes_people_command_to_people_api` | `src/server.rs:828` |
-| `people_family_entry_appears_exactly_once_this_file` | `src/server.rs:862` |
-| `server_start_clears_people` | `src/server.rs:883` |
-| `server_simulation_restart_clears_people` | `src/server.rs:930` |
-| `server_routes_nmv_command_to_nmv_api` | `src/server.rs:1002` |
-| `nmv_family_entry_appears_exactly_once_this_file` | `src/server.rs:1036` |
+| `server_routes_signal_command_to_signal_api` | `src/server.rs:527` |
+| `server_routes_road_and_lane_commands_to_their_modules` | `src/server.rs:555` |
+| `response_newlines_do_not_break_framing` | `src/server.rs:590` |
+| `oversized_request_line_disconnects_and_service_keeps_accepting` | `src/server.rs:614` |
+| `idle_client_is_disconnected_by_read_timeout_without_failing_the_server` | `src/server.rs:668` |
+| `well_formed_request_still_gets_its_exact_bytes_over_the_socket` | `src/server.rs:700` |
+| `line_limit_boundary_accepts_exactly_at_limit_and_rejects_one_byte_more` | `src/server.rs:730` |
+| `frame_response_is_exactly_one_line` | `src/server.rs:781` |
+| `server_routes_detector_command_to_detector_api` | `src/server.rs:805` |
+| `detector_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:836` |
+| `server_routes_obstacle_command_to_obstacle_api` | `src/server.rs:857` |
+| `server_start_clears_obstacles` | `src/server.rs:894` |
+| `obstacle_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:938` |
+| `server_routes_people_command_to_people_api` | `src/server.rs:964` |
+| `people_family_entry_appears_exactly_once_this_file` | `src/server.rs:998` |
+| `server_start_clears_people` | `src/server.rs:1019` |
+| `server_simulation_restart_clears_people` | `src/server.rs:1066` |
+| `server_routes_nmv_command_to_nmv_api` | `src/server.rs:1138` |
+| `nmv_family_entry_appears_exactly_once_this_file` | `src/server.rs:1172` |
+| `command_family_table_has_56_entries_grouped_23_7_10_4_2_5_5` | `src/server.rs:1366` |
+| `command_family_table_has_no_duplicate_command_names` | `src/server.rs:1417` |
+| `every_table_command_is_claimed_by_exactly_one_family` | `src/server.rs:1438` |
+| `every_table_command_is_dispatchable_and_unknown_commands_fall_back` | `src/server.rs:1475` |
+| `dispatch_uses_the_command_family_table_and_has_no_or_else_chain` | `src/server.rs:1525` |
+| `inline_commands_are_not_in_the_table_and_the_total_is_67` | `src/server.rs:1549` |
 | `build_intersection_from_real_network` | `src/signal.rs:894` |
 | `all_six_connectors_are_green_on_default_network` | `src/signal.rs:926` |
 | `state_chars_map_by_one_based_link_index` | `src/signal.rs:955` |
@@ -1738,7 +1744,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3555` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3575` |
 
-共 **584** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **590** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
