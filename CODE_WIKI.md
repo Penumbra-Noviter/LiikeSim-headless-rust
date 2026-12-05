@@ -82,13 +82,13 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/lane_api.rs` | 1622 |
 | `src/lane_state.rs` | 348 |
 | `src/lib.rs` | 20 |
-| `src/main.rs` | 121 |
+| `src/main.rs` | 122 |
 | `src/network.rs` | 1077 |
 | `src/nmv_api.rs` | 652 |
 | `src/obstacle.rs` | 489 |
 | `src/obstacle_api.rs` | 1179 |
-| `src/people.rs` | 428 |
-| `src/people_api.rs` | 886 |
+| `src/people.rs` | 443 |
+| `src/people_api.rs` | 1490 |
 | `src/proto_util.rs` | 693 |
 | `src/road_api.rs` | 1919 |
 | `src/server.rs` | 1046 |
@@ -96,7 +96,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/signal_api.rs` | 1610 |
 | `src/sim.rs` | 10418 |
 | `src/vehicle_api.rs` | 3607 |
-| **合计** | **30955** |
+| **合计** | **31575** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -1209,30 +1209,38 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `duplicate_attributes_are_idempotent` | `src/obstacle_api.rs:1132` |
 | `empty_attribute_name_is_reported_as_unknown` | `src/obstacle_api.rs:1147` |
 | `unknown_attribute_before_known_is_reported_first` | `src/obstacle_api.rs:1163` |
-| `push_add_pends_until_process_pending` | `src/people.rs:284` |
-| `has_id_ignores_pending_and_landing_keeps_duplicates` | `src/people.rs:301` |
-| `landing_preserves_insertion_order` | `src/people.rs:316` |
-| `clear_clears_table_and_pending_queues` | `src/people.rs:331` |
-| `push_move_pends_until_process_pending` | `src/people.rs:357` |
-| `removals_land_before_moves_so_moves_hit_the_survivor` | `src/people.rs:388` |
-| `adds_land_before_removals_in_same_window` | `src/people.rs:416` |
-| `add_people_xy_returns_success_and_pends` | `src/people_api.rs:323` |
-| `duplicate_after_landing_reports_exists` | `src/people_api.rs:344` |
-| `same_window_double_add_enqueues_both` | `src/people_api.rs:373` |
-| `outer_parse_errors_use_request_failed_prefix` | `src/people_api.rs:391` |
-| `parse_order_is_id_then_type_then_coords` | `src/people_api.rs:441` |
-| `non_integer_people_id_is_early_failure` | `src/people_api.rs:492` |
-| `move_returns_success_and_applies_after_step` | `src/people_api.rs:529` |
-| `move_missing_person_reports_spaces_and_raw_id` | `src/people_api.rs:556` |
-| `remove_returns_success_and_string_dedupes` | `src/people_api.rs:593` |
-| `remove_missing_person_reports_cannot_remove` | `src/people_api.rs:632` |
-| `move_then_remove_in_same_window_moves_are_skipped` | `src/people_api.rs:656` |
-| `remove_then_add_in_same_window_add_reports_exists` | `src/people_api.rs:679` |
-| `add_then_move_in_same_window_move_reports_missing` | `src/people_api.rs:699` |
-| `move_sets_velocity_with_java_trig` | `src/people_api.rs:724` |
-| `clear_clears_table_and_all_pending` | `src/people_api.rs:771` |
-| `move_and_remove_parse_order` | `src/people_api.rs:800` |
-| `dispatch_claims_all_three_people_write_commands` | `src/people_api.rs:848` |
+| `push_add_pends_until_process_pending` | `src/people.rs:299` |
+| `has_id_ignores_pending_and_landing_keeps_duplicates` | `src/people.rs:316` |
+| `landing_preserves_insertion_order` | `src/people.rs:331` |
+| `clear_clears_table_and_pending_queues` | `src/people.rs:346` |
+| `push_move_pends_until_process_pending` | `src/people.rs:372` |
+| `removals_land_before_moves_so_moves_hit_the_survivor` | `src/people.rs:403` |
+| `adds_land_before_removals_in_same_window` | `src/people.rs:431` |
+| `add_people_xy_returns_success_and_pends` | `src/people_api.rs:507` |
+| `duplicate_after_landing_reports_exists` | `src/people_api.rs:528` |
+| `same_window_double_add_enqueues_both` | `src/people_api.rs:557` |
+| `outer_parse_errors_use_request_failed_prefix` | `src/people_api.rs:575` |
+| `parse_order_is_id_then_type_then_coords` | `src/people_api.rs:625` |
+| `non_integer_people_id_is_early_failure` | `src/people_api.rs:676` |
+| `move_returns_success_and_applies_after_step` | `src/people_api.rs:713` |
+| `move_missing_person_reports_spaces_and_raw_id` | `src/people_api.rs:740` |
+| `remove_returns_success_and_string_dedupes` | `src/people_api.rs:777` |
+| `remove_missing_person_reports_cannot_remove` | `src/people_api.rs:816` |
+| `move_then_remove_in_same_window_moves_are_skipped` | `src/people_api.rs:840` |
+| `remove_then_add_in_same_window_add_reports_exists` | `src/people_api.rs:863` |
+| `add_then_move_in_same_window_move_reports_missing` | `src/people_api.rs:883` |
+| `move_sets_velocity_with_java_trig` | `src/people_api.rs:908` |
+| `clear_clears_table_and_all_pending` | `src/people_api.rs:955` |
+| `move_and_remove_parse_order` | `src/people_api.rs:984` |
+| `dispatch_claims_all_three_people_write_commands` | `src/people_api.rs:1035` |
+| `get_people_id_list_returns_java_list_text` | `src/people_api.rs:1104` |
+| `pending_boundary_add_then_list` | `src/people_api.rs:1152` |
+| `four_attributes_use_round_double_and_f32_narrowing` | `src/people_api.rs:1191` |
+| `angle_is_recovered_by_atan2_and_wraps` | `src/people_api.rs:1260` |
+| `segment1_precedes_shape_checks` | `src/people_api.rs:1291` |
+| `attributes_shape_and_precheck` | `src/people_api.rs:1342` |
+| `unknown_attribute_reports_one_space_after_colon` | `src/people_api.rs:1398` |
+| `dispatch_claims_all_five_people_commands` | `src/people_api.rs:1437` |
 | `java_list_matches_java_arraylist_to_string` | `src/proto_util.rs:300` |
 | `round_float_uses_f32_arithmetic_and_f32_text` | `src/proto_util.rs:343` |
 | `int_param_matches_java_parse_int_surface` | `src/proto_util.rs:382` |
@@ -1607,7 +1615,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3555` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3575` |
 
-共 **575** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **583** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
