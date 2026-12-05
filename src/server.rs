@@ -833,6 +833,22 @@ mod tests {
             "行人族命令必须已被第 7 个钩子认领，实际得到 {resp:?}"
         );
         assert_eq!(resp, "添加行人成功", "必须路由到行人族并返回逐字成功串");
+
+        // T-601b2：写侧另两条也经**同一个**第 7 钩子可达（钩子本身没变，只是族内多认领两条）。
+        // 判别式同上层：先证明「不落兜底」，再证明「回的是本族专属串」。
+        assert_eq!(ask(&sim, "simulationStep", "{}"), "仿真步进成功", "前置：让 id=1 落地");
+        let moved = ask(
+            &sim,
+            "moveSinglePeople",
+            r#"{"peopleId":"1","x":30.5,"y":40.5,"z":0,"angle":270}"#,
+        );
+        assert!(!moved.contains("未实现"), "moveSinglePeople 必须已被认领，实际得到 {moved:?}");
+        assert_eq!(moved, "移动行人成功", "必须路由到行人族并返回逐字成功串");
+
+        let removed = ask(&sim, "removePeople", r#"{"peopleId":"1"}"#);
+        assert!(!removed.contains("未实现"), "removePeople 必须已被认领，实际得到 {removed:?}");
+        assert_eq!(removed, "移除行人成功", "必须路由到行人族并返回逐字成功串");
+
         // 且真未知命令的兜底串未被改动（同一匹配臂 —— 这条才是「兜底串确实存在」的判据）
         assert_eq!(ask(&sim, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
     }
@@ -897,6 +913,75 @@ mod tests {
             assert!(
                 guard.people.ids().is_empty(),
                 "start 之后 pending 不得复活（只清表、不清 pending 的写法会在这里红），实得 {:?}",
+                guard.people.ids()
+            );
+        }
+    }
+
+    /// 验收 AC7（T-601b2）第 3 条 / 用户裁决 Q4-A：`simulationRestart` 臂**也**清空行人表与
+    /// **三个** pending 队列，且与 `"start"` 臂**分开断言**（不得合并成一条）。
+    ///
+    /// 为什么分开：两条复位命令在 `src/server.rs` 是**两个不同的匹配臂**，各自调 `reset()`。
+    /// 合并写成一个测试时，「只接了一条臂」的缺陷会被另一条臂的绿灯掩盖 —— 这正是
+    /// M5 修复轮 M2 抓到的伪测试形态。
+    ///
+    /// 可失败性：把 `"simulationRestart"` 臂的 `reset()` 换成空语句 ⇒ 三条断言全红。
+    #[test]
+    fn server_simulation_restart_clears_people() {
+        let sim = empty_sim();
+        assert_eq!(ask(&sim, "addPeopleXY", LEGAL_ADD_PEOPLE), "添加行人成功");
+        assert_eq!(ask(&sim, "simulationStep", "{}"), "仿真步进成功");
+        // 三条未消化的 pending 各一条：adds（新 id）/ moves / removals
+        assert_eq!(
+            ask(
+                &sim,
+                "addPeopleXY",
+                r#"{"peopleId":"2","peopleTypeId":1,"x":1,"y":2,"z":0,"angle":0}"#
+            ),
+            "添加行人成功",
+            "前置：pending_adds 有 1 条"
+        );
+        assert_eq!(
+            ask(
+                &sim,
+                "moveSinglePeople",
+                r#"{"peopleId":"1","x":5,"y":6,"z":0,"angle":90}"#
+            ),
+            "移动行人成功",
+            "前置：pending_moves 有 1 条"
+        );
+        assert_eq!(
+            ask(&sim, "removePeople", r#"{"peopleId":"1"}"#),
+            "移除行人成功",
+            "前置：pending_removals 有 1 条"
+        );
+        {
+            let guard = sim.lock().unwrap();
+            assert_eq!(guard.people.ids(), vec![1], "前置：id=1 已落地");
+            assert_eq!(guard.people.pending_counts(), (1, 1, 1), "前置：三队列各 1 条");
+        }
+
+        assert_eq!(
+            ask(&sim, "simulationRestart", "{}"),
+            "重启仿真成功",
+            "必须走 dispatch 的 \"simulationRestart\" 臂"
+        );
+        {
+            let guard = sim.lock().unwrap();
+            assert_eq!(guard.people.len(), 0, "simulationRestart 必须清空行人表");
+            assert_eq!(
+                guard.people.pending_counts(),
+                (0, 0, 0),
+                "simulationRestart 必须清空三个 pending 队列"
+            );
+        }
+
+        assert_eq!(ask(&sim, "simulationStep", "{}"), "仿真步进成功");
+        {
+            let guard = sim.lock().unwrap();
+            assert!(
+                guard.people.ids().is_empty(),
+                "simulationRestart 之后 pending 不得复活，实得 {:?}",
                 guard.people.ids()
             );
         }
