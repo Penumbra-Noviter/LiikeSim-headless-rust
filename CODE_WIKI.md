@@ -28,7 +28,8 @@
 src/
   network.rs     路网 XML 解析（base64、车道属性/实线区间/加速车道、连接器长度、车型、需求）
   geom.rs        纯几何（无仿真状态）：车道横向偏移、XY → (edge,lane,pos) 反解、连接器反解、
-                 车道边界垂距、前推路径点、Java 浮点文本 `java_float`
+                 车道边界垂距、前推路径点、车道几何折线长 `lane_polyline_len`、路段段方向角
+                 `segment_longitudinal_radian`、Java 浮点文本 `java_float`
   sim.rs         仿真内核（Krauss、逐秒泊松需求、LC2013、zipper 合流、VSL 共享开关、BSM）
                  + M2 起持 `signals: IntersectionTable`（`new()` 建 / `reset()` 重建 /
                  整秒分支推进相位 / 速度循环信号停线 / zipper 绿灯过滤）
@@ -42,7 +43,7 @@ src/
   lane_state.rs  M3 车道动态覆盖层 `LaneOverlay`（限速/开闭/限行）；**旁挂**而非就地改 `Network`，
                  `reset()` 清空即恢复 XML 默认；三个惰性访问器不复制默认值
   road_api.rs    M3 路段族 4 条命令装配（参数解析 → `Simulator` 读 → 响应串）；协议侧只经自己
-                 的 `dispatch`（与 `lane_api` **平级**的第二个钩子，不是内层转发）
+                 的 `dispatch`（表内 4 条，由 `server.rs` 的 `Family::Road` 分派）
   lane_api.rs    M3 车道族 6 条命令装配（3 读 + 3 写 → `LaneOverlay`）；协议侧只经自己的 `dispatch`
   detector.rs    M4 采集点表：路网采集点**定义** + 逐秒统计状态（`CapturePoint` 的
                  `vehicleNum` / `vehicleAverageSpeed` 两张逐秒表）；`rebuild()` 整表重建即丢弃写入
@@ -62,9 +63,15 @@ src/
   nmv_api.rs     非机动车族 5 条命令装配（**零状态**：只复刻参数校验顺序，全部通过后一律
                  `请求失败：非机动车运行管理器尚未绑定`）；**不实现** runtime / 属性白名单（原版不可达）
   proto_util.rs  TD-51 协议工具模块（`java_list` / `fail_with` / `int_param` / `finite_f32_param` /
-                 `string_list` / `int_list` / `round_float` / `round_double`）；当前消费者 =
-                 `detector_api` + `obstacle_api` + `people_api` + `nmv_api`
-  server.rs      socket 兼容层（13 条既有命令的分派、响应写帧、八个 `*_api::dispatch` 的 `or_else` 兜底链）
+                 `string_list` / `int_list` / `round_float` / `round_double` /
+                 `java_float_text` / `java_double_text`）；当前消费者 =
+                 `detector_api` + `obstacle_api` + `people_api` + `nmv_api` + `result`（两份结果文件的数值文本）
+  result.rs      T-801 结果记账容器（`ResultRecorder`：按车分组的轨迹采样表 + 队列表 + 两份 CSV 文本）；
+                 **只读观察**——不进 `sim.rs`，由服务端构造期持有
+  result_api.rs  T-801 结果族 1 条命令装配（表头/CRLF/文件名/落盘/容错）；协议侧只经 `dispatch`
+                 一个入口，落盘根 `C:\simfiles\` 由构造期注入、协议参数不参与
+  server.rs      socket 兼容层（13 条既有命令的分派、响应写帧、`COMMAND_FAMILY_TABLE` 表驱动族分派
+                 （表内 57 条 / 9 族）+ 11 条内联命令）
   main.rs        CLI（serve / diag）
   lib.rs         库入口，只做 `pub mod` 声明
   bin/
@@ -101,12 +108,12 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/result.rs` | 912 |
 | `src/result_api.rs` | 747 |
 | `src/road_api.rs` | 1897 |
-| `src/server.rs` | 2328 |
+| `src/server.rs` | 2334 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1610 |
 | `src/sim.rs` | 10418 |
 | `src/vehicle_api.rs` | 3609 |
-| **合计** | **35149** |
+| **合计** | **35155** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -119,39 +126,46 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `signal.rs` | 相位构型建表（`phases` / `phase_time` / `phase_light` / `now_light`）、相位环重走与时钟平移、整秒 `phase_change`、`light_of` 连接器灯色查询 | 不做 socket I/O、不推进车辆、不改 `Network` |
 | `signal_api.rs` | M2 信号族 7 条命令的参数解析与响应串、`dispatch` 唯一入口 | 不改仿真语义（只调 `IntersectionTable` 公有方法与 `Simulator` 公有方法） |
 | `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、22 属性装配、`dispatch` 唯一入口、协议文本格式化（`java_list` / `java_double`） | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数） |
-| `server.rs` | 既有 13 条命令的请求分派、响应序列化与写帧；八个 `*_api::dispatch`（`vehicle_api` / `signal_api` / `road_api` / `lane_api` / `detector_api` / `obstacle_api` / `people_api` / `nmv_api`）返回 `None` 时的兜底 | 不含 M1–M6 命令逻辑（新增能力一律在对应 `*_api` 加 arm） |
+| `server.rs` | 既有 13 条命令的请求分派、响应序列化与写帧；**命令族规范表 `COMMAND_FAMILY_TABLE`（表内 57 条 / 9 族）表驱动分派** + 11 条内联命令；表外命令落兜底串 | 不含 M1–M6 命令逻辑（新增能力一律在对应 `*_api` 加 arm，并在同表登记一行） |
 | `lane_state.rs` | M3 车道动态覆盖层的**唯一存储**（`LaneOverlay`）与三个惰性访问器：`speed_limit` / `is_open` / `is_banned`；`reset()` 清空 | 不做协议 I/O、不拼响应串、不改 `Network`（旁挂）、不复制 XML 默认值 |
-| `road_api.rs` | M3 路段族 4 条命令的参数解析与响应串、9 属性白名单、`dispatch`（**平级钩子**） | 不改仿真语义（只调 `Simulator` 公有读方法与 `round4_f32`）；**不转发到 `lane_api`** |
-| `lane_api.rs` | M3 车道族 6 条命令（3 读 + 3 写）的参数解析与响应串、7 属性白名单、3 条写入 → `LaneOverlay`、`dispatch`（**平级钩子**） | 不改仿真语义（只调 `Simulator` 公有方法与 `LaneOverlay` 写方法） |
+| `road_api.rs` | M3 路段族 4 条命令的参数解析与响应串、9 属性白名单、`dispatch`（族入口，表内 4 条） | 不改仿真语义（只调 `Simulator` 公有读方法与 `round4_f32`）；**不转发到 `lane_api`** |
+| `lane_api.rs` | M3 车道族 6 条命令（3 读 + 3 写）的参数解析与响应串、7 属性白名单、3 条写入 → `LaneOverlay`、`dispatch`（族入口，表内 6 条） | 不改仿真语义（只调 `Simulator` 公有方法与 `LaneOverlay` 写方法） |
 | `detector.rs` | 采集点表的**唯一存储**（`DetectorTable`：按 `(edge,lane)` 分桶 + 逐点按秒样本）与写入语义：`rebuild` / `sample`（半开区间、多命中）；读访问器 `id_list` / `point` / `is_empty` | 不做协议 I/O、不拼响应串、不做窗口聚合（窗口在协议层） |
-| `proto_util.rs` | 协议层共享的 Java 文本与参数解析 8 个入口：`java_list` / `fail_with` / `int_param` / `finite_f32_param` / `string_list` / `int_list` / `round_float` / `round_double` | 不含任何命令语义；**4 个既有协议 module 仍持各自副本**（TD-51 第二阶段未结束，清单见 `TECH_DEBT.md`）；⚠ `round_float` ≠ `round_double`（两个不同原版函数，见 §2.10） |
-| `detector_api.rs` | M4 检测器族 4 条命令的参数解析与响应串、4 属性白名单、`interval` 窗口聚合、`dispatch`（**第 5 个平级钩子**） | 不改仿真语义（只调 `DetectorTable` 读访问器与 `proto_util` 纯函数） |
+| `proto_util.rs` | 协议层共享的 Java 文本与参数解析 **10 个入口**：`java_list` / `fail_with` / `int_param` / `finite_f32_param` / `string_list` / `int_list` / `round_float` / `round_double` / **`java_float_text`** / **`java_double_text`**（后两个 = `Float.toString` / `Double.toString` 的文本语义，T-801-02 从 `road_api` / `vehicle_api` 的私有副本升格） | 不含任何命令语义；**4 个既有协议 module 仍持各自副本**（TD-51 第二阶段未结束，清单见 `TECH_DEBT.md`）；⚠ `round_float` ≠ `round_double` 且 `java_float_text` ≠ `java_double_text`（后者在 `|v| < 1e-4` / `>= 1e16` 出指数形态，见 §2.12 与已知差异 #47） |
+| `detector_api.rs` | M4 检测器族 4 条命令的参数解析与响应串、4 属性白名单、`interval` 窗口聚合、`dispatch`（族入口，表内 4 条） | 不改仿真语义（只调 `DetectorTable` 读访问器与 `proto_util` 纯函数） |
 | `obstacle.rs` | M5 障碍物状态的**唯一存储**（`ObstacleTable`：追加式列表 + 按 id 取值的视图）与落石形状生成（确定性 LCG，`1+n` 次抽样）；`push_rock` / `clear` / `len` / `view` / `iter` | 不做协议 I/O、不拼响应串、**不依赖内核任何类型**（`Simulator` 持它，反向不成立）；不在读侧重新生成形状 |
-| `obstacle_api.rs` | M5 障碍物族 2 条命令（1 写 + 1 读）的参数解析与响应串、3 属性白名单、`dispatch`（**第 6 个平级钩子**）；入口 `f32` 窄化、三属性回读 `round_double` | 不改仿真语义（只调 `Simulator::place_rock` 与 `ObstacleTable` 读访问器）；**不建模车辆受阻**（§2.10 末） |
+| `obstacle_api.rs` | M5 障碍物族 2 条命令（1 写 + 1 读）的参数解析与响应串、3 属性白名单、`dispatch`（族入口，表内 2 条）；入口 `f32` 窄化、三属性回读 `round_double` | 不改仿真语义（只调 `Simulator::place_rock` 与 `ObstacleTable` 读访问器）；**不建模车辆受阻**（§2.10 末） |
 | `people.rs` | 行人状态的**唯一存储**（`PeopleTable`：顺序 id 列表 + 三队列）与落地语义：写侧 `push_add` / `push_move` / `push_remove` / `process_pending` / `clear`，读侧 `has_id` / `len` / `ids` / `get` / `pending_counts` | 不做协议 I/O、不拼响应串、**不依赖内核任何类型**；**不推进行人**（外部行人只由命令改位置） |
-| `people_api.rs` | M6 行人族 5 条命令（3 写 + 2 读）的参数解析与响应串、四属性白名单、`dispatch`（**第 7 个平级钩子**）；`peopleId` 只收 JSON 字符串 + 早失败；入口 `f32` 窄化、四属性回读 `round_double` | 不改仿真语义（只调 `Simulator::people`（`PeopleTable`）的写/读方法与 `proto_util` 纯函数；内核**没有** `Simulator::place_person`，入队全在 `people_api` 私有 `place_person`）；**不做 vehicle 让行**（§2.11） |
-| `nmv_api.rs` | M6 非机动车族 5 条命令的**参数校验顺序**（零状态）+ `dispatch`（**第 8 个平级钩子**）：全部通过后一律 `请求失败：非机动车运行管理器尚未绑定` | 不实现 runtime / 状态机 / 几何 / 属性白名单；**不物化成功串**（原版不可达，无消费者的 `const` 会破 `^warning:` 门） |
+| `people_api.rs` | M6 行人族 5 条命令（3 写 + 2 读）的参数解析与响应串、四属性白名单、`dispatch`（族入口，表内 5 条）；`peopleId` 只收 JSON 字符串 + 早失败；入口 `f32` 窄化、四属性回读 `round_double` | 不改仿真语义（只调 `Simulator::people`（`PeopleTable`）的写/读方法与 `proto_util` 纯函数；内核**没有** `Simulator::place_person`，入队全在 `people_api` 私有 `place_person`）；**不做 vehicle 让行**（§2.11） |
+| `nmv_api.rs` | M6 非机动车族 5 条命令的**参数校验顺序**（零状态）+ `dispatch`（族入口，表内 5 条）：全部通过后一律 `请求失败：非机动车运行管理器尚未绑定` | 不实现 runtime / 状态机 / 几何 / 属性白名单；**不物化成功串**（原版不可达，无消费者的 `const` 会破 `^warning:` 门） |
+| `result.rs` | T-801 结果记账的**唯一存储**（`ResultRecorder`：`BTreeMap<车辆编号, 有序采样>` + 队列表）与两份 CSV 文本：`push_trajectory` / `push_queue_row` / `record_step` / `clear` / 两个 `*_csv_text`；口径细节见 §2.12 | 不做协议 I/O、**不写仿真器任何字段**（只借只读引用）、不参与任何排序键 / 随机源；不落盘（那是 `result_api`） |
+| `result_api.rs` | T-801 结果族 1 条命令（`showSimulationResult`）：表头 + 行文本 → 两份文件（命名让位 / 各自独立容错 / 写失败仍回成功串）；`dispatch` 是族入口 | 不聚合（只问 `ResultRecorder` 要文本）；**不读客户端参数**（落盘根是构造期注入的 `C:\simfiles\`） |
 | `main.rs` | CLI 参数解析、起服务或跑诊断 | 不含业务逻辑 |
 
-依赖方向单向：`main → server → {vehicle_api, signal_api, road_api, lane_api, detector_api, obstacle_api, people_api, nmv_api, sim} → {geom, signal, lane_state, detector, obstacle, people, proto_util} → network`。
+依赖方向单向：`main → server → {result_api, vehicle_api, signal_api, road_api, lane_api, detector_api, obstacle_api, people_api, nmv_api, sim} → {geom, signal, lane_state, detector, obstacle, people, proto_util} → network`；
+`result`（记账容器）**在 `server` 与 `sim` 之间**：它依赖 `sim`（只读 `&Simulator`）与 `geom` / `proto_util`，
+`result_api` 依赖 `result`，二者都不反过来被 `sim` 依赖（同「协议层调内核」方向）。
 `obstacle.rs` / `detector.rs` / `people.rs` 同层：**内核（`sim`）依赖它们、它们不依赖内核**（`rock_polygon` 只收 `&mut u64` 种子，
 LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_api` / `people_api` 才是反向依赖 `sim` 的那一层。
 `network.rs` 与 `geom.rs` **不依赖任何上层模块**（`geom` 只依赖 `network` 的类型）；
-`vehicle_api` / `road_api` / `lane_api` / `detector_api` / `obstacle_api` / `people_api` 不反被 `sim` 依赖（方向永远是"协议层调内核"）；
+`vehicle_api` / `road_api` / `lane_api` / `detector_api` / `obstacle_api` / `people_api` / `result` 不反被 `sim` 依赖（方向永远是"协议层调内核"）；
 `nmv_api` **不读仿真状态**（终态串与参数无关，只走 `proto_util::fail_with`），故不属"协议层调内核"那一条也不构成例外；
-`road_api` 与 `lane_api` **互不依赖**（两个平级钩子，见 `CONSENSUS.md` §10 的订正）；
-`proto_util` 被 `detector_api` / `obstacle_api` / `people_api` / `nmv_api` 消费（TD-51 第一 + 第二阶段），**目前不依赖任何模块**。
+`road_api` 与 `lane_api` **互不依赖**（同级的两个族入口，分别由 `Family::Road` / `Family::Lane` 分派，见 `CONSENSUS.md` §10 的订正）；
+`proto_util` 被 `detector_api` / `obstacle_api` / `people_api` / `nmv_api` / `result` 消费（TD-51 第一 + 第二阶段 + T-801-02 升格），**目前不依赖任何模块**。
 
 ---
 
 ## 2. 已实现的 socket 接口
 
-**共 67 条 = 13 条既有 + 23 条 M1 车辆实体族 + 7 条 M2 信号族 + 8 条 M3 路段/车道族 + 4 条 M4 检测器族 + 2 条 M5 障碍物族 + 10 条 M6 行人/非机动车族**
-（算式：`13 + 23 + 7 + 8 + 4 + 2 + 10 = 67`）
-（M1 于 2026-11-27 交付、M2 于 2026-11-30、M3 于 2026-12-02、M4 于 2026-12-03、M5 于 2026-12-04、M6 于 2026-12-05 交付，批次总结均见 `DEV_LOG.md`）。
-socket 功能边界 68 条中未实现的 **1** 条（`67 + 1 = 68`，仅剩 T-801 的 `showSimulationResult`）
-见 `TO-TICKETS.md`〈数量闭合〉（当前口径在批次 17 节末；该文件 L38-43 是
-**M4 收尾时点快照** 55/13，已就地标注，读数字时以批次 17 的 67/1 为准）。
+**共 68 条 = 13 条既有 + 23 条 M1 车辆实体族 + 7 条 M2 信号族 + 8 条 M3 路段/车道族 + 4 条 M4 检测器族 + 2 条 M5 障碍物族 + 10 条 M6 行人/非机动车族 + 1 条 T-801 结果族**
+（算式：`13 + 23 + 7 + 8 + 4 + 2 + 10 + 1 = 68`）
+（M1 于 2026-11-27 交付、M2 于 2026-11-30、M3 于 2026-12-02、M4 于 2026-12-03、M5 于 2026-12-04、M6 于 2026-12-05、
+**T-801 结果族于 2026-12-05 交付**，批次总结均见 `DEV_LOG.md`）⇒ socket 功能边界 **68/68 全实现，无未实现命令**。
+**命令族口径**（`src/server.rs` 的 `COMMAND_FAMILY_TABLE` + `Family` 枚举）：**表内 57 条 / 9 族**
+（车辆 23 / 信号 7 / 路段 4 / 车道 6 / 检测器 4 / 障碍物 2 / 行人 5 / 非机动车 5 / 结果 **1**）
++ `dispatch` 里的 **11 条内联命令** = **68**（`57 + 11 = 68`）；「表内 vs 内联」的归属由单测双向锁定
+（`every_family_dispatch_arms_equal_its_claim_list_and_table_entries`，T-801-10）。
+权威算术行在 `TO-TICKETS.md` 批次 18 的〈数量闭合〉；该文件 L38-43 是 **M4 收尾时点快照** 55/13，已就地标注。
 
 > **M3 的算术（`43 + 8 = 51`，不是 53）**：M3 从路线图的 31 条里取 **8** 条新增
 > （`getMultipleEdgesInfo` / `getAllEdgesInfo` / `getLaneIdList` / `getSingleLaneInfo` /
@@ -292,7 +306,7 @@ M2/M3/M4 各自追加自己的节后，**断言数与命令数只在 §7.6 的�
 不变**：`Planned(e)` ⇒ `e`、`Exhausted` ⇒ `-1`、`Unset` ⇒ 继续按上表回落到
 `routeMap[当前边]` / 自然终点边。
 
-### 2.8 M3 新增 10 条（`src/road_api.rs::dispatch` / `src/lane_api.rs::dispatch`，**两个平级钩子**）
+### 2.8 M3 新增 10 条（`src/road_api.rs::dispatch` / `src/lane_api.rs::dispatch`，**两个族入口：表内 4 + 6 条**）
 
 > **「10 条」≠「+10 条」**：其中 8 条是新增，`getEdgeIdList` / `getSingleEdgeInfo` 2 条是
 > **口径校正**（已属既有 13 条）；协议总数因此 43 → **51**（见 §2 顶部算术块）。
@@ -359,7 +373,7 @@ M2/M3/M4 各自追加自己的节后，**断言数与命令数只在 §7.6 的�
 > 逐字串、负例表与逐字段对拍记录的出处：`tools/golden/m3_roads.json`（T-301 原版在线实测）、
 > `.scratch/m3-roads/evidence/T-304.md` / `T-305.md`、`tools/m3_parity_diff.py`（§7.6）。
 
-### 2.9 M4 新增 4 条（`src/detector_api.rs::dispatch`，**第 5 个平级钩子**）
+### 2.9 M4 新增 4 条（`src/detector_api.rs::dispatch`，**族入口：表内 4 条**）
 
 > **2 条真实现 + 2 条忠实复刻的退化命令**。聚合语义在 `src/detector.rs`（采集点表 + 按秒样本），
 > 协议层只做「窗口 + 舍入」。**退化是契约不是 bug**（见下「两条退化命令」），
@@ -433,7 +447,7 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 
 ---
 
-### 2.10 M5 新增 2 条（`src/obstacle_api.rs::dispatch`，**第 6 个平级钩子**）
+### 2.10 M5 新增 2 条（`src/obstacle_api.rs::dispatch`，**族入口：表内 2 条**）
 
 | 命令 | 参数 | 成功返回 | 失败串 |
 |---|---|---|---|
@@ -480,7 +494,7 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 **车辆受阻不建模**：`isVehicleObstructed` 在原版**恒 `false`**（数据链双向断链，
 是契约不是缺陷）⇒ 落石**不改变**任何车辆动力学。详见 `PROJECT_REFERENCE.md` §4 #34。
 
-### 2.11 M6 新增 10 条（`src/people_api.rs::dispatch` / `src/nmv_api.rs::dispatch`，**第 7、第 8 个平级钩子**）
+### 2.11 M6 新增 10 条（`src/people_api.rs::dispatch` / `src/nmv_api.rs::dispatch`，**两个族入口：表内 5 + 5 条**）
 
 > 行人 5 条（**真实现，状态在内核**）+ 非机动车 5 条（**忠实复刻的退化族，零状态**）。
 > 返回形态按 §2.5 分类：`getPeopleIdList` 属「Java List 文本」、`getSinglePeopleInfo` 属「JSON」、
@@ -556,6 +570,103 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 **本族零新增开关**（仍 25 个 `LS_*`）：能力面由命令调用触发，不调用即零行为 ——
 默认路径（`traj_diag`）从不调行人/NMV 命令 ⇒ 三个 pending 队列恒空、`process_pending()` 是空表上的
 空操作 ⇒ **轨迹逐字节不变**（G1 背书）。机制级论证见 `CONSENSUS.md` §4。
+
+### 2.12 T-801 新增 1 条（`src/result_api.rs::dispatch`，**第 9 族「结果族」：表内 1 条**）
+
+> 结果族只含 **1** 条命令，是协议面**最后闭合**的一条（`68 = 11 内联 + 57 表内`）。与 M1–M6 的实体族不同，
+> 它**不读写任何实体状态**：把服务端构造期就一直在攒的**只读记账**序列化成两份文件。口径的规格源是
+> `spec.md` §4.1–§4.7，实测事实是 `CONSENSUS.md` F1–F6（原版在线探针）。
+
+| 命令 | 参数 | 成功返回 | 失败返回 |
+|---|---|---|---|
+| `showSimulationResult` | **无**（客户端参数对象整体忽略，任何键——含 `path`/`dir`——都不参与落盘位置） | 逐字 `显示仿真结果成功`，连接保持存活、后续命令照常 | `显示仿真结果失败` **不可达**（原版只在内层抛异常时产生且消息被吞两次；本实现落盘错误一律「仍回成功」，见下〈错误处理〉） |
+
+#### 落盘形态（每调用两份文件）
+
+| 项 | 契约 |
+|---|---|
+| 根目录 | **硬编码** `C:\simfiles\`（`result_api::DEFAULT_RESULT_DIR`）；**不做**环境变量覆盖（命令即触发面）、协议参数不参与（威胁模型 R3）；目录不存在则创建（原版同构） |
+| 文件名 | 当前 Unix **毫秒**时间戳（13 位）+ `-simQueue.csv` / `-simTrajectory.csv`；**每份文件各取一次**戳 ⇒ 同一对文件的两个戳可以不同 |
+| 覆盖语义 | 每次调用必然生成新名字 ⇒ **永不覆盖**。同一毫秒内连打会撞名（本实现写盘是微秒级，原版靠 HSSF 的百毫秒耗时天然错开）⇒ 撞名就 `+1 ms` 让位，**有界 1000 次**；让位耗尽后交 `File::create` 决定成败（不 panic、不死循环，该分支未单测） |
+| 行尾 / 编码 | `,` 分隔、**CRLF** 行尾、UTF-8、文件末尾无多余空行；表头行同样以 CRLF 结束 |
+| 空数据语义 | **队列恒写**（可以只有表头 = 47 B = 45 B UTF-8 + CRLF）；**轨迹没有任何采样时不建文件** ⇒ 空场景（`start` 后未步进就调用）只产 1 个文件 |
+| 两份文件的关系 | **各自独立容错**：一份建/写失败不影响另一份，也不用 `?` 串联（`?` 会把错误漏出命令边界 = R1 违例形态） |
+
+#### `-simQueue.csv`：表头逐字 `时间,路段编号,车道编号,排队长度`
+
+| 列 | 取值 | 文本形态 |
+|---|---|---|
+| `时间` | 步后时刻（`Simulator::current_time()` 收窄 `f32`） | `java_float_text` ⇒ 整数带 `.0`（`3.0` 不是 `3`） |
+| `路段编号` / `车道编号` | `i32` | **整数**文本（不是浮点文本） |
+| `排队长度` | `floor(max over 参与车 (车道几何折线长 − 车里程))` | `java_float_text`（`0.0` / `15.0`） |
+
+队列口径的**四条源码事实**（每条都有变异实验背书，见 `DEV_LOG.md`〈T-801 批次总结〉变异表 N1–N4）：
+
+1. **只覆盖 `lane.nodeId != 0` 的车道**（`VehicleStatistics.java:386-399`）。本路网 11 条车道里 9 条命中
+   （road1×2 / road2×3 / road3×3 / road5×1；road4 的两条 `nodeId="0"` 排除）⇒ 队列行数恒 `1 + 步数 × 9`。
+   节点号存于 `Network::lane_node_ids` **侧表**（`lane_node_id()` 访问器；缺属性/坏值 ⇒ `0`）——
+   **未**给 `LaneInfo` 加字段：那会让 `src/sim.rs` 的 11 处结构体字面量编译失败，与本批「`sim.rs` 零 diff」硬门互斥
+   （详见 `DEV_LOG.md` 的否证清单）。
+2. **长度用车道几何折线长**（`geom::lane_polyline_len`），**不是** XML `length` 属性 —— 见 §8.5。
+   本路网同一条路两者差 `0.0075 m`，跨整数边界时取整会差 1；原版读的是几何值（`VehicleDto.getTravelPosRe`
+   取 `Road.getLength()`，而原版 `Road` 是 sprite 层几何对象）。
+3. **只算 `speed < 0.1` 的车**：原版是 `(double) speed.floatValue() < 0.1`（先 f32 收窄再比 double 字面量）。
+4. **连接器相位不参与**（原版车进连接器即被移出车道表）：本实现的等价判据是「里程非负」。
+   起点 `0.0` 只增不减 ⇒ 车越过车道末端时结果是 `0` 而不是负数。
+
+每步**每车道一行**（无车的车道也写 `0.0`），行序按 `(时刻, 路段, 车道)` **升序** —— 原版来自
+`edgeDtoToLaneDto` / `laneVehicleNum` 两个 `HashMap` 的遍历序（无契约）；确定化才能 diff。
+
+#### `-simTrajectory.csv`：表头逐字 `simTime,vehicleId,x,y,z,radian,speed`
+
+| 列 | 取值 | 文本形态 |
+|---|---|---|
+| `simTime` | 步后时刻（同队列的 `时间` 口径） | `java_float_text`（`11.0` / `0.1`） |
+| `vehicleId` | 车辆编号**原样**（不消毒、不转义；含 `\n`/`,`/`"` 也照写 —— 原版同构，威胁模型 R4） | 原样 |
+| `x` / `y` | `Vehicle::x_y(&net)`（车道中心线上的点，含横向偏移）；`pos < 0` 时沿首段向后外推 | `java_double_text`（**全精度**，不是 4 位舍入） |
+| `z` | **恒 `0.0`**（原版 `new Point4D(x, y, 0.0, radian)`） | `java_double_text` |
+| `radian` | **所在路段「车当前所在段」的纵向方向角** `atan2(Δy, Δx)`（`geom::segment_longitudinal_radian`：按里程选段，段交界处阶跃） | `java_double_text` |
+| `speed` | `v.speed` 收窄 `f32` | `java_float_text` |
+
+- **分组 / 行序**：先按 `vehicleId` **字典序**分组成块（`BTreeMap` 键序，无区域设置依赖），组内按采样先后。
+  原版是 `Collections.sort(vehicleIds)`（`SimResultUtilsV3.java:167`），**不是时间序**
+  （原版实测末行是最后插入车辆的样本，不是最后时刻的样本）。⇒ **`println` 顺序不影响文件行序**（哈希迭代序在这里不可观测）。
+- **每步每车一行**：只要该步结束时车还在 `sim.vehicles` 里就产一行 ⇒ 行数 = `1 + Σ步 在网车数`。
+- **`radian` 的两处未实测**（按票面原样保留标记，不冒充已判别）：
+  ① U1「段方向角 vs 相邻采样点位移方向」在本路网**不可判别**（5 条路全是单段直线，两者实测差 1.2e-14，属发布文本舍入）；
+  ② U2「连接器内的角度」未实测 —— 本实现的兜底是「`pos < 0` 取该路**首段**方向角」，与 `x_y` 的向后外推所用段一致。
+  `radian` 的**数值**已与原版在线实测同路**逐位相同**（`-0.004922772450190918`），但那是「同值证据」不是「同源判别」。
+- **`Double.toString` 的指数形态不复刻**：`java_double_text` 在 `|v| < 1e-4` 或 `>= 1e16` 出 Rust 形态
+  （`1e-5` / `1e16`），Java 在 `|v| < 1e-3` 或 `>= 1e7` 就切 `1.0E-5` / `1.0E7`。本路网数据（坐标 `1e3`、
+  `radian` `1e-3`–`1e0`、`simTime` ≤ 3700）**不落该区间**；登记为 `PROJECT_REFERENCE.md` §4 #47。
+
+#### 记账挂点（默认轨迹零影响的结构原因）
+
+| 项 | 契约 |
+|---|---|
+| 形态 | `ResultRecorder` = **只读观察者**，两张表：`vehicleId → 有序采样序列`（`BTreeMap<String, Vec<TrajectorySample>>`）+ 队列表（`Vec<QueueRow>`） |
+| 挂点 | **服务端在构造期**持有（`ServerState::new(sim, result_dir)`），每步后调 `record_step(&sim)`；**不进 `Simulator`** —— 仿真器的构造函数与状态字段零改动 |
+| 时机 | 每步**步进完成之后无条件记账**（不是「命令调用后才开始记」）⇒ 第一份文件覆盖从 `start` 到调用时刻的全过程 |
+| 清零 | `start` 与 `simulationRestart` **都清空**两张表（本实现两条命令共用一个重置语义；原版 `clear()` 不清轨迹表的泄漏**不复刻** ⇒ 空场景不会写出上一局的旧数据） |
+| 诊断导出路径 | `traj_diag` **不构造** `ResultRecorder` ⇒ 结构性零影响：不分叉、不多占内存、G1 逐字节不变（不是「靠 `Option` 为 `None`」） |
+| 量级 | 默认 3700 s 约 1.6M 个每车每步采样 ⇒ 常驻约 50–80 MB（进程内，无上限、无清理，原版同构） |
+
+#### 错误处理（威胁模型 R1/R2）与可观测性边界
+
+建目录 / 创建 / 写入失败**一律不 panic、不向上传播**：命令仍回**成功串**、连接保持存活；句柄靠作用域释放
+（不手写 close）；生产段**无** `.unwrap()` / `.expect(`（有静态检索断言，且该断言只扫 `#[cfg(test)]` 之前的生产段）。
+`create` 失败分支由 `create_failure_still_returns_success_and_writes_no_queue_file` 覆盖（把 1001 个候选戳
+建成同名目录逼出 `Err`）；**`write_all` 那支不可注入 ⇒ 零覆盖**，已在代码旁如实登记，不声称已覆盖。
+
+**本路网实测（判据力的边界，如实登记）**：highM 默认场景 **900 s 内没有任何信控车道出现 `speed < 0.1` 的车**
+（900 s 轨迹 159,203 行里 `speed == 0.0` 的行数 = **0**）⇒ 排队长度**恒 `0.0`**。因此「非零排队长度」的**值**判据
+只能在**合成 fixture** 上做（T-801-05 的 AC3/AC4/AC5 样本本来也都是合成的）；真路网上跑通的是
+**行数、列形态、行序、9 条车道筛选**。`proto_smoke` 的 result 节同此口径：只断形态（`N.0` + 4 列 + 整数路段/车道），
+**不断言非零**。
+
+> 逐字串 / 源码坐标 / 实测出处汇总：`spec.md` §4.1–§4.7、`CONSENSUS.md` F1–F6、
+> `.scratch/t801-simresult/evidence/T-801-0{2,3,4,5,6,10}.md`；真 socket 交叉验证见 `tools/proto_smoke.py`
+> 的 result 节（§7.6，24 项）。已知差异见 `PROJECT_REFERENCE.md` §4 #40–#48。
 
 ## 3. 关键实现约束（踩过的坑）
 
@@ -876,6 +987,11 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 > 理由是「命令即触发面」比「默认关闭的开关」更强：不调用即零行为，且同一批命令序列永远
 > 对应同一批多边形（可逐位断言），不需要为它维护配置面。落石**零动力学影响**
 > （`isVehicleObstructed` 恒 false 是契约，见 `PROJECT_REFERENCE.md` §4 #34）⇒ G1 逐字节不变。
+>
+> **T-801（结果族）同样没有新增任何开关，计数仍是 25**：记账**没有开关**——它在服务端构造期开启、
+> 由**构造路径**决定（`serve` 持 `ResultRecorder`、`traj_diag` 不构造），因此「记账是否开启」不是配置项而是
+> 结构事实；落盘由命令调用触发，落盘根 `C:\simfiles\` **硬编码**（不做环境变量覆盖，D4 裁决）。
+> 诊断导出路径不构造观察者 ⇒ 零额外内存、G1 逐字节不变。
 
 <!-- doc_sync:begin env_switch_count -->
 源码中出现的 `LS_*` 开关名去重后共 **25** 个，本文件登记 **25** 个。
@@ -1122,7 +1238,7 @@ sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
 
 | 用途 | 用哪个长度 | 为什么 |
 |---|---|---|
-| 协议 `laneLength` | **几何折线长**（`lane_api::lane_polyline_len`） | 复刻原版返回值的真实口径 |
+| 协议 `laneLength` | **几何折线长**（`geom::lane_polyline_len`） | 复刻原版返回值的真实口径 |
 | 动力学（`pos` 上界、换道位置边界、zipper 的 `road_len - pos`） | **XML `length` 属性**（`Road.length`） | 已按属性值标定过；改动即改轨迹 `pos` 列 ⇒ **必破 G1** |
 
 > 原版两侧用的是**同一个**几何值；本实现的动力学侧因为已按属性值标定，
@@ -1469,45 +1585,45 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `round4_f32_matches_java_math_round_semantics` | `src/road_api.rs:1799` |
 | `round4_f32_uses_f64_addition_in_precision_band` | `src/road_api.rs:1844` |
 | `bucket_key_format_is_stable_across_precision_fix` | `src/road_api.rs:1872` |
-| `server_routes_signal_command_to_signal_api` | `src/server.rs:634` |
-| `server_routes_road_and_lane_commands_to_their_modules` | `src/server.rs:662` |
-| `response_newlines_do_not_break_framing` | `src/server.rs:697` |
-| `oversized_request_line_disconnects_and_service_keeps_accepting` | `src/server.rs:721` |
-| `idle_client_is_disconnected_by_read_timeout_without_failing_the_server` | `src/server.rs:775` |
-| `well_formed_request_still_gets_its_exact_bytes_over_the_socket` | `src/server.rs:807` |
-| `line_limit_boundary_accepts_exactly_at_limit_and_rejects_one_byte_more` | `src/server.rs:837` |
-| `frame_response_is_exactly_one_line` | `src/server.rs:888` |
-| `server_routes_detector_command_to_detector_api` | `src/server.rs:912` |
-| `detector_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:943` |
-| `server_routes_obstacle_command_to_obstacle_api` | `src/server.rs:964` |
-| `server_start_clears_obstacles` | `src/server.rs:1001` |
-| `obstacle_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:1045` |
-| `server_routes_people_command_to_people_api` | `src/server.rs:1071` |
-| `people_family_entry_appears_exactly_once_this_file` | `src/server.rs:1105` |
-| `server_start_clears_people` | `src/server.rs:1126` |
-| `server_simulation_restart_clears_people` | `src/server.rs:1173` |
-| `server_routes_nmv_command_to_nmv_api` | `src/server.rs:1245` |
-| `nmv_family_entry_appears_exactly_once_this_file` | `src/server.rs:1279` |
-| `command_family_table_has_57_entries_grouped_23_7_10_4_2_5_5_1` | `src/server.rs:1490` |
-| `command_family_table_has_no_duplicate_command_names` | `src/server.rs:1543` |
-| `every_table_command_is_claimed_by_exactly_one_family` | `src/server.rs:1567` |
-| `every_table_command_is_dispatchable_and_unknown_commands_fall_back` | `src/server.rs:1602` |
-| `dispatch_uses_the_command_family_table_and_has_no_or_else_chain` | `src/server.rs:1652` |
-| `inline_commands_are_not_in_the_table_and_the_total_is_68` | `src/server.rs:1676` |
-| `every_family_dispatch_arms_equal_its_claim_list_and_table_entries` | `src/server.rs:1800` |
-| `vehicle_family_claim_set_is_pinned_by_three_independent_sources` | `src/server.rs:1845` |
-| `server_routes_result_command_to_result_api` | `src/server.rs:1910` |
-| `result_family_entry_appears_exactly_once_this_file` | `src/server.rs:1942` |
-| `client_params_never_change_where_result_files_land` | `src/server.rs:1962` |
-| `server_start_clears_result_recorder` | `src/server.rs:1999` |
-| `server_simulation_restart_clears_result_recorder` | `src/server.rs:2032` |
-| `trajectory_file_has_one_row_per_vehicle_per_step` | `src/server.rs:2120` |
-| `trajectory_groups_are_lexicographic_by_vehicle_id` | `src/server.rs:2149` |
-| `every_step_is_recorded_without_any_command_call` | `src/server.rs:2177` |
-| `trajectory_columns_match_the_current_vehicle_state` | `src/server.rs:2209` |
-| `start_clears_trajectory_samples_between_rounds` | `src/server.rs:2243` |
-| `empty_scene_does_not_create_a_trajectory_file` | `src/server.rs:2274` |
-| `vehicle_id_with_newline_or_comma_does_not_break_the_command` | `src/server.rs:2310` |
+| `server_routes_signal_command_to_signal_api` | `src/server.rs:640` |
+| `server_routes_road_and_lane_commands_to_their_modules` | `src/server.rs:668` |
+| `response_newlines_do_not_break_framing` | `src/server.rs:703` |
+| `oversized_request_line_disconnects_and_service_keeps_accepting` | `src/server.rs:727` |
+| `idle_client_is_disconnected_by_read_timeout_without_failing_the_server` | `src/server.rs:781` |
+| `well_formed_request_still_gets_its_exact_bytes_over_the_socket` | `src/server.rs:813` |
+| `line_limit_boundary_accepts_exactly_at_limit_and_rejects_one_byte_more` | `src/server.rs:843` |
+| `frame_response_is_exactly_one_line` | `src/server.rs:894` |
+| `server_routes_detector_command_to_detector_api` | `src/server.rs:918` |
+| `detector_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:949` |
+| `server_routes_obstacle_command_to_obstacle_api` | `src/server.rs:970` |
+| `server_start_clears_obstacles` | `src/server.rs:1007` |
+| `obstacle_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:1051` |
+| `server_routes_people_command_to_people_api` | `src/server.rs:1077` |
+| `people_family_entry_appears_exactly_once_this_file` | `src/server.rs:1111` |
+| `server_start_clears_people` | `src/server.rs:1132` |
+| `server_simulation_restart_clears_people` | `src/server.rs:1179` |
+| `server_routes_nmv_command_to_nmv_api` | `src/server.rs:1251` |
+| `nmv_family_entry_appears_exactly_once_this_file` | `src/server.rs:1285` |
+| `command_family_table_has_57_entries_grouped_23_7_10_4_2_5_5_1` | `src/server.rs:1496` |
+| `command_family_table_has_no_duplicate_command_names` | `src/server.rs:1549` |
+| `every_table_command_is_claimed_by_exactly_one_family` | `src/server.rs:1573` |
+| `every_table_command_is_dispatchable_and_unknown_commands_fall_back` | `src/server.rs:1608` |
+| `dispatch_uses_the_command_family_table_and_has_no_or_else_chain` | `src/server.rs:1658` |
+| `inline_commands_are_not_in_the_table_and_the_total_is_68` | `src/server.rs:1682` |
+| `every_family_dispatch_arms_equal_its_claim_list_and_table_entries` | `src/server.rs:1806` |
+| `vehicle_family_claim_set_is_pinned_by_three_independent_sources` | `src/server.rs:1851` |
+| `server_routes_result_command_to_result_api` | `src/server.rs:1916` |
+| `result_family_entry_appears_exactly_once_this_file` | `src/server.rs:1948` |
+| `client_params_never_change_where_result_files_land` | `src/server.rs:1968` |
+| `server_start_clears_result_recorder` | `src/server.rs:2005` |
+| `server_simulation_restart_clears_result_recorder` | `src/server.rs:2038` |
+| `trajectory_file_has_one_row_per_vehicle_per_step` | `src/server.rs:2126` |
+| `trajectory_groups_are_lexicographic_by_vehicle_id` | `src/server.rs:2155` |
+| `every_step_is_recorded_without_any_command_call` | `src/server.rs:2183` |
+| `trajectory_columns_match_the_current_vehicle_state` | `src/server.rs:2215` |
+| `start_clears_trajectory_samples_between_rounds` | `src/server.rs:2249` |
+| `empty_scene_does_not_create_a_trajectory_file` | `src/server.rs:2280` |
+| `vehicle_id_with_newline_or_comma_does_not_break_the_command` | `src/server.rs:2316` |
 | `build_intersection_from_real_network` | `src/signal.rs:894` |
 | `all_six_connectors_are_green_on_default_network` | `src/signal.rs:926` |
 | `state_chars_map_by_one_based_link_index` | `src/signal.rs:955` |
