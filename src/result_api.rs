@@ -1,0 +1,593 @@
+//! 结果族（第 9 族）协议入口 + 两份结果文件的落盘器（T-801-03）。
+//!
+//! # 源码依据（反编译源 `F:\rs\decompiled\com\nj\simapp\`）
+//!
+//! | 事实 | 出处 |
+//! |---|---|
+//! | 命令名 `showSimulationResult`，**无参数** | `socket/ClientRequest.java:213`（`case` 直接调无参函数） |
+//! | 成功串 `显示仿真结果成功` | 同上 `:1513` |
+//! | 失败串 `显示仿真结果失败` 只由内层抛异常产生 | 同上 `:1506` / `:1516`；内层消息 `仿真结果展示失败` 见 `Interface/Simulation/Impl/SetSimulation.java:214` |
+//! | 落盘根目录 `C:\simfiles\`（硬编码静态字段） | `simulation/result/SimResultUtilsV3.java:870` |
+//! | 文件名 `<millis>-simQueue.csv` / `<millis>-simTrajectory.csv` | 同上 `:616` / `:165`（各取一次 `System.currentTimeMillis()`） |
+//! | 队列写盘失败只 `printStackTrace` 后继续 | 同上 `:218-221`（`catch (IOException e)`） |
+//! | 轨迹写盘失败同样只 `printStackTrace` | 同上 `:188-190` |
+//!
+//! # 安全需求（`threat-model.md` §4）
+//!
+//! - **R1** 写盘失败仍回成功串：本模块的落盘函数只记 stderr、不改变返回值。
+//! - **R2** 不 panic / 不泄漏句柄：落盘路径上**没有** `unwrap` / `expect`（有专门的检索断言），
+//!   文件句柄全靠作用域释放（含每一条错误返回分支）。
+//! - **R3** 写入路径恒定：落盘目录是**构造期值**（`server::ServerState` 持有并传入），
+//!   协议参数对象整体忽略 ⇒ 客户端无法影响写入位置。
+//!
+//! # 与原版的已知差异（B 档裁决，`CONSENSUS.md` D2 / `spec.md` §6）
+//!
+//! 1. 队列文件是**文本 CSV**，原版是 HSSF/BIFF8 二进制（零新增依赖硬门 ⇒ 不写 OLE2）。
+//! 2. 建目录统一用 `create_dir_all`；原版队列侧是 `mkdir()`（只建一级）、轨迹侧是 `mkdirs()`
+//!    —— 超集行为，只影响「父目录也不存在」这种原版会失败的场景。
+//! 3. 撞名去重（见 [`fresh_file_path`]）：原版靠 HSSF 写盘耗时天然避撞（实测两文件相差
+//!    412 ms），本实现写盘是微秒级 ⇒ 同毫秒内重复调用必须显式让位，否则违反
+//!    `spec.md` §4.6「每次调用必然生成新名字 ⇒ 永不覆盖」。
+
+use std::fs::File;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use serde_json::Value;
+
+use crate::result::ResultRecorder;
+
+/// 生产环境的落盘根目录（`SimResultUtilsV3.java:870` 的 `path` 静态字段，逐字）。
+///
+/// 它不是环境变量、也不是协议参数：`CONSENSUS.md` P1（命令即触发面、不设 `LS_*`）+
+/// 威胁模型 R3（写入路径只由服务端决定）。测试注入临时目录的唯一入口是
+/// `server::ServerState::new` 的构造期参数。
+pub const DEFAULT_RESULT_DIR: &str = r"C:\simfiles\";
+
+/// 命令成功串（`socket/ClientRequest.java:1513`，逐字）。
+///
+/// 失败串 `显示仿真结果失败` **不物化**：它只在内层 `SetSimulation.showSimulationResult`
+/// 抛异常时产生（`:1506`/`:1516`），而本实现的落盘错误一律吞掉（R1）⇒ 该分支不可达
+/// （`spec.md` §4.1）。
+pub const SUCCESS_TEXT: &str = "显示仿真结果成功";
+
+/// 撞名让位的上界（毫秒）。1000 次足够覆盖「同一毫秒里连打 1000 次」的极端情况；
+/// 有界是为了不在异常文件系统上死循环。
+const MAX_NAME_BUMP: u128 = 1000;
+
+/// 一份结果文件的种类：决定**文件名后缀**与**内容来源**。
+#[derive(Debug, Clone, Copy)]
+enum ResultFileKind {
+    /// `<millis>-simQueue.csv`（`SimResultUtilsV3.java:616`）
+    Queue,
+    /// `<millis>-simTrajectory.csv`（`SimResultUtilsV3.java:165`）
+    Trajectory,
+}
+
+impl ResultFileKind {
+    /// 文件名后缀（逐字照抄反编译源）。
+    fn suffix(self) -> &'static str {
+        match self {
+            ResultFileKind::Queue => "-simQueue.csv",
+            ResultFileKind::Trajectory => "-simTrajectory.csv",
+        }
+    }
+
+    /// 本文件要写的**全文**（本票只有表头，见 `crate::result` 的模块文档）。
+    fn text(self, recorder: &ResultRecorder) -> String {
+        match self {
+            ResultFileKind::Queue => recorder.queue_csv_text(),
+            ResultFileKind::Trajectory => recorder.trajectory_csv_text(),
+        }
+    }
+
+    /// stderr 提示用的名字。
+    fn label(self) -> &'static str {
+        match self {
+            ResultFileKind::Queue => "队列",
+            ResultFileKind::Trajectory => "轨迹",
+        }
+    }
+}
+
+/// 结果族协议入口（第 9 族，只含 1 条命令）。
+///
+/// 认领 `showSimulationResult` ⇒ `Some(成功串)`；其余命令一律 `None`
+/// （交回 `server::dispatch` 的既有兜底串）。
+///
+/// `_params` 是**协议参数对象，整体忽略**：原版的 `case "showSimulationResult"` 直接调
+/// 无参函数（`ClientRequest.java:213-214`），任何键（含 `path` / `dir`）都不参与落盘位置
+/// —— 这是威胁模型 R3 的结构保证，不是「读了但不用」。
+pub fn dispatch(
+    func: &str,
+    _params: &Value,
+    recorder: &mut ResultRecorder,
+    result_dir: &Path,
+) -> Option<String> {
+    match func {
+        "showSimulationResult" => Some(show_simulation_result(recorder, result_dir)),
+        _ => None,
+    }
+}
+
+/// 命令本体：把两张记账表各落一份文件，然后回成功串。
+///
+/// 两次落盘**各自独立容错**（`spec.md` §4.7）：一份失败不影响另一份，也不用 `?` 串联
+/// —— 任何 `?` 都会把错误漏出命令边界（那就是 R1 的违例形态）。
+///
+/// 返回值恒为 [`SUCCESS_TEXT`]：这是 R1 的直接实现（写盘失败仍回成功串），
+/// 也是「失败串不可达」的结构原因（本函数没有任何 early return 分支）。
+fn show_simulation_result(recorder: &ResultRecorder, result_dir: &Path) -> String {
+    let _ = write_result_file(ResultFileKind::Queue, recorder, result_dir);
+    let _ = write_result_file(ResultFileKind::Trajectory, recorder, result_dir);
+    SUCCESS_TEXT.to_string()
+}
+
+/// 把一份结果文件写到 `dir` 下。成功回 `Some(路径)`，**任何** IO 失败回 `None`。
+///
+/// 错误处理口径（R1/R2，`spec.md` §4.7）：
+/// - 建目录 / 创建 / 写入失败 ⇒ 只往 stderr 记一行（原版是 `e.printStackTrace()`），
+///   不 panic、不向上传播。
+/// - 句柄释放靠作用域：`file` 在 `return None` 与正常返回两条路径上都被 drop。
+fn write_result_file(
+    kind: ResultFileKind,
+    recorder: &ResultRecorder,
+    dir: &Path,
+) -> Option<PathBuf> {
+    if let Err(e) = std::fs::create_dir_all(dir) {
+        eprintln!("[liikesim-rs] 结果目录不可用（{}）：{e}", dir.display());
+        return None;
+    }
+    let path = fresh_file_path(dir, kind);
+    let mut file = match File::create(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("[liikesim-rs] 创建{}结果文件失败：{e}", kind.label());
+            return None;
+        }
+    };
+    if let Err(e) = file.write_all(kind.text(recorder).as_bytes()) {
+        eprintln!("[liikesim-rs] 写{}结果文件失败：{e}", kind.label());
+        return None;
+    }
+    Some(path)
+}
+
+/// 取一个**未被占用**的 `<millis><suffix>` 路径。
+///
+/// 为什么需要让位：原版每份文件各取一次 `System.currentTimeMillis()`，靠 HSSF 写盘的
+/// 百毫秒级耗时天然错开（实测同一对文件相差 412 ms，见
+/// `evidence/orig_show_result_probe.json`）；本实现写盘是微秒级，同一毫秒内连打两次会
+/// **撞名并覆盖**，与 `spec.md` §4.6「永不覆盖」冲突。故：撞名就把戳 +1 ms 再试。
+///
+/// 三条纪律：① 文件名形态不变（仍 13 位毫秒戳 ⇒ 客户端脚本的匹配规则不受影响）；
+/// ② 不引入随机源（同一毫秒的调用序列可复现）；③ 先试 [`MAX_NAME_BUMP`] 个连号候选，
+/// 全被占用时退回 `base + MAX_NAME_BUMP` 那个确定的名字，让 `File::create` 自己决定成败
+/// （等价于原版「慢到不会撞、但真撞了就覆盖」的行为）。
+fn fresh_file_path(dir: &Path, kind: ResultFileKind) -> PathBuf {
+    fresh_file_path_from(dir, kind, now_millis())
+}
+
+/// [`fresh_file_path`] 的可注入基准毫秒版本（`base_ms` 由调用方给 ⇒ 撞名分支可**确定**复现）。
+fn fresh_file_path_from(dir: &Path, kind: ResultFileKind, base_ms: u128) -> PathBuf {
+    for bump in 0..MAX_NAME_BUMP {
+        let candidate = dir.join(format!("{}{}", base_ms + bump, kind.suffix()));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(format!("{}{}", base_ms + MAX_NAME_BUMP, kind.suffix()))
+}
+
+/// 当前 Unix 毫秒时间戳（`System.currentTimeMillis()` 同义）。
+///
+/// **每份文件各取一次**（原版实测同一次调用两个文件名相差 412 ms ⇒ 两者允许不同，
+/// `spec.md` §4.6）。系统时钟早于 Unix 纪元时回 0（`unwrap_or(0)` 不会 panic，
+/// 也不产生 `?`/`unwrap` 这类违反 R2 的写法）。
+fn now_millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    //! 测试专用的临时落盘目录。
+    //!
+    //! 存在的唯一理由：本批所有落盘断言都必须在**注入目录**里证伪，
+    //! **绝不**往生产的 `C:\simfiles\` 写测试垃圾，也不新增 `tempfile` 依赖
+    //! （零新增依赖硬门）。
+
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// 进程内自增序号：多用例、多线程同时建目录也不会撞名。
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    /// 一次性临时目录：`new()` 建目录，`Drop` 递归删除。
+    ///
+    /// 放在 `%TEMP%` 下（`std::env::temp_dir()`），与本仓的 `runs/`、`C:\simfiles\` 都无关。
+    pub(crate) struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        /// 建一个带 `tag` 前缀的临时目录（残留同名目录先删掉，保证用例起点干净）。
+        pub(crate) fn new(tag: &str) -> Self {
+            let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+            let path = std::env::temp_dir().join(format!(
+                "liikesim-t801-03-{tag}-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("建临时目录失败（%TEMP% 不可写？）");
+            TempDir { path }
+        }
+
+        /// 目录路径（落盘目标）。
+        pub(crate) fn path(&self) -> &Path {
+            &self.path
+        }
+
+        /// 目录里**文件**的名字（升序）。目录本身不存在时回空表（写失败路径的观察口）。
+        pub(crate) fn file_names(&self) -> Vec<String> {
+            let mut names: Vec<String> = match std::fs::read_dir(&self.path) {
+                Ok(rd) => rd
+                    .filter_map(|e| e.ok())
+                    .filter(|e| e.path().is_file())
+                    .filter_map(|e| e.file_name().into_string().ok())
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    /// 文件名是否形如 `<13 位毫秒戳><suffix>`（AC3 的命名形态判据）。
+    ///
+    /// 不用正则库（零新增依赖）：13 位 ASCII 数字 + 精确后缀，逐字节判即可。
+    pub(crate) fn is_millis_name(name: &str, suffix: &str) -> bool {
+        match name.strip_suffix(suffix) {
+            Some(stem) => stem.len() == 13 && stem.bytes().all(|b| b.is_ascii_digit()),
+            None => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{is_millis_name, TempDir};
+    use super::*;
+    use crate::result::{ResultRecorder, CRLF, QUEUE_HEADER, TRAJECTORY_HEADER};
+    use serde_json::json;
+
+    /// 期望的成功串**字面量**（独立来源：`socket/ClientRequest.java:1513` 的 `\uXXXX` 串）。
+    ///
+    /// 刻意**不**在每个断言里引用 [`SUCCESS_TEXT`]：拿被测常量当期望值就是「改一个字两边
+    /// 一起变」的恒真写法。T-801-03 的突变实验①实测过这一点 —— 早期版本用
+    /// `assert_eq!(resp, SUCCESS_TEXT)`，把常量改成「成攻」后那条断言**照样绿**，
+    /// 只有拿字面量比较的断言才红。故此处留一份字面量副本作为独立期望源。
+    const WANT_SUCCESS: &str = "显示仿真结果成功";
+
+    /// 调一次本族入口并返回（响应串, 目录里当前的文件名）。
+    ///
+    /// 文件清单复用 [`TempDir::file_names`]（测试侧唯一实现点），不在这里再抄一份 `read_dir`。
+    fn call(rec: &mut ResultRecorder, dir: &TempDir, params: &Value) -> (String, Vec<String>) {
+        let resp = dispatch("showSimulationResult", params, rec, dir.path())
+            .expect("本族必须认领该命令");
+        (resp, dir.file_names())
+    }
+
+    /// AC3：一次调用在目标目录**恰好新增 2 个文件**，名字形如
+    /// `<13 位毫秒戳>-simQueue.csv` / `<13 位毫秒戳>-simTrajectory.csv`，且两文件非空。
+    ///
+    /// 期望值的独立来源：反编译源 `SimResultUtilsV3.java:616` / `:165` 的文件名拼法
+    /// （`path + currentTimeMillis() + "-simQueue.csv"`），以及原版实测产物
+    /// `1796470440285-simQueue.csv` / `1796470440697-simTrajectory.csv`。
+    ///
+    /// 可失败性：文件名不带时间戳（固定名）⇒ 命名形态断言红；只写一个文件 ⇒ 计数红；
+    /// 写空文件 ⇒ 非空断言红。
+    #[test]
+    fn one_call_creates_exactly_two_correctly_named_non_empty_files() {
+        let tmp = TempDir::new("ac3");
+        let mut rec = ResultRecorder::default();
+        let (resp, names) = call(&mut rec, &tmp, &json!({}));
+
+        assert_eq!(resp, WANT_SUCCESS, "成功串必须逐字");
+        assert_eq!(names.len(), 2, "一次调用必须新增恰好 2 个文件，实际 {names:?}");
+
+        let (queue, traj): (Vec<&String>, Vec<&String>) =
+            names.iter().partition(|n| n.ends_with("-simQueue.csv"));
+        assert_eq!(queue.len(), 1, "必须恰好 1 个队列文件：{names:?}");
+        assert_eq!(traj.len(), 1, "必须恰好 1 个轨迹文件：{names:?}");
+        assert!(
+            is_millis_name(queue[0], "-simQueue.csv"),
+            "队列文件名必须是 13 位毫秒戳 + -simQueue.csv，实际 {queue:?}"
+        );
+        assert!(
+            is_millis_name(traj[0], "-simTrajectory.csv"),
+            "轨迹文件名必须是 13 位毫秒戳 + -simTrajectory.csv，实际 {traj:?}"
+        );
+
+        for name in [queue[0], traj[0]] {
+            let len = std::fs::metadata(tmp.path().join(name)).expect("stat").len();
+            assert!(len > 0, "{name} 不得是空文件");
+        }
+    }
+
+    /// AC4（字节级）：两份文件的**真实字节**等于「表头 UTF-8 + `0x0D 0x0A`」。
+    ///
+    /// 与 `result.rs` 的同名断言分工：那条锁字符串层（容器产出），这条锁**写盘层**
+    /// （文件里到底落了什么字节）—— 中间任何一步（编码、换行转换、多写一行）都能被它抓到。
+    ///
+    /// 可失败性：写盘时用 `\n`（`writeln!` 在 Rust 里就是 `\n`）⇒ 字节断言红；
+    /// 表头改一个字 ⇒ 红；文件末尾多一个空行 ⇒ 红。
+    #[test]
+    fn on_disk_bytes_are_header_plus_crlf_for_both_files() {
+        let tmp = TempDir::new("ac4");
+        let mut rec = ResultRecorder::default();
+        let _ = call(&mut rec, &tmp, &json!({}));
+
+        let mut want_queue = QUEUE_HEADER.as_bytes().to_vec();
+        want_queue.extend_from_slice(&[0x0D, 0x0A]);
+        let mut want_traj = TRAJECTORY_HEADER.as_bytes().to_vec();
+        want_traj.extend_from_slice(&[0x0D, 0x0A]);
+
+        let queue_name = tmp
+            .file_names()
+            .into_iter()
+            .find(|n| n.ends_with("-simQueue.csv"))
+            .expect("必须写出队列文件");
+        let traj_name = tmp
+            .file_names()
+            .into_iter()
+            .find(|n| n.ends_with("-simTrajectory.csv"))
+            .expect("必须写出轨迹文件");
+
+        assert_eq!(
+            std::fs::read(tmp.path().join(&queue_name)).expect("读队列文件"),
+            want_queue,
+            "队列文件字节必须恰好 == `{QUEUE_HEADER}` + CRLF"
+        );
+        assert_eq!(
+            std::fs::read(tmp.path().join(&traj_name)).expect("读轨迹文件"),
+            want_traj,
+            "轨迹文件字节必须恰好 == `{TRAJECTORY_HEADER}` + CRLF"
+        );
+    }
+
+    /// AC5：连续两次调用 ⇒ 累计 **4** 个文件、**4** 个名字互不相同，
+    /// 且第一次的两个文件在第二次之后**字节不变**（不覆盖）。
+    ///
+    /// 可失败性：固定文件名（不取毫秒戳、也不让位）⇒ 累计仍 2 个 ⇒ 红；
+    /// 第二次写到同一路径（覆盖）⇒ 文件名集合去重后 2 个 / 首次内容变化 ⇒ 红。
+    #[test]
+    fn two_calls_produce_four_distinct_names_and_never_overwrite() {
+        let tmp = TempDir::new("ac5");
+        let mut rec = ResultRecorder::default();
+
+        let (r1, first) = call(&mut rec, &tmp, &json!({}));
+        assert_eq!(r1, WANT_SUCCESS);
+        assert_eq!(first.len(), 2);
+        let first_bytes: Vec<Vec<u8>> = first
+            .iter()
+            .map(|n| std::fs::read(tmp.path().join(n)).expect("读首份文件"))
+            .collect();
+
+        let (r2, second) = call(&mut rec, &tmp, &json!({}));
+        assert_eq!(r2, WANT_SUCCESS);
+
+        assert_eq!(second.len(), 4, "两次调用必须累计 4 个文件，实际 {second:?}");
+        let mut unique = second.clone();
+        unique.sort();
+        unique.dedup();
+        assert_eq!(unique.len(), 4, "4 个文件名必须互不相同，实际 {second:?}");
+        for name in &first {
+            assert!(second.contains(name), "首份文件不得消失：{name}");
+        }
+
+        // 前一份**字节不变**（含尺寸）：覆盖写会让队列/轨迹文件的内容与原内容重合（表头相同），
+        // 故这里同时锁「路径仍在」与「内容逐字节相同」——配合上面的 4 个不同名字，
+        // 「同毫秒撞名后覆盖」这种实现会被名字去重计数直接判红。
+        for (name, before) in first.iter().zip(first_bytes) {
+            let after = std::fs::read(tmp.path().join(name)).expect("复读首份文件");
+            assert_eq!(after, before, "第一次调用写下的 {name} 在第二次调用后字节必须不变");
+        }
+    }
+
+    /// AC6（威胁模型 R3）：协议参数里塞任何路径键，写入位置都**不变**。
+    ///
+    /// 五个变体 = `spec.md` §4.1 的「参数对象整体忽略」：含 `path` 键、含 `dir` 键、
+    /// `null`、数组、裸字符串。每次调用都必须在**构造期注入的目录**里新增 2 个文件，
+    /// 且响应串逐字相同。
+    ///
+    /// 可失败性：从参数里读路径（`params.get("path")`）⇒ 文件落到别处、注入目录计数不增 ⇒ 红；
+    /// 参数非法时报错/panic ⇒ 响应串断言红。
+    #[test]
+    fn client_params_never_change_where_files_land() {
+        let tmp = TempDir::new("ac6");
+        let mut rec = ResultRecorder::default();
+
+        let variants = [
+            json!({"path": "D:\\tmp"}),
+            json!({"dir": ".."}),
+            Value::Null,
+            json!([]),
+            json!("x"),
+        ];
+        for (i, params) in variants.iter().enumerate() {
+            let (resp, names) = call(&mut rec, &tmp, params);
+            assert_eq!(resp, WANT_SUCCESS, "参数 {params} 下的响应串必须与大成功串一致");
+            assert_eq!(
+                names.len(),
+                2 * (i + 1),
+                "第 {} 次调用后注入目录必须累计 {} 个文件（参数 {params} 不得改变落盘位置），实际 {names:?}",
+                i + 1,
+                2 * (i + 1)
+            );
+            for name in &names {
+                assert!(
+                    is_millis_name(name, "-simQueue.csv") || is_millis_name(name, "-simTrajectory.csv"),
+                    "落盘文件名形态必须恒定，实际 {name}"
+                );
+            }
+        }
+    }
+
+    /// AC7（威胁模型 R1/R2）：目标目录**不可用**时命令仍回成功串、不自增状态、
+    /// 下一次（目录可用后）照常工作。
+    ///
+    /// 构造：把注入目录设成「父路径是一个普通文件」的非法路径（`blocker.txt/sub`）
+    /// ⇒ `create_dir_all` 必然失败（Windows 上是 `NotADirectory`）。
+    ///
+    /// 断言四件事：
+    /// 1. 两次调用**都**回逐字成功串（写失败不改变返回值）；
+    /// 2. 没有 panic（能走到断言就说明没崩，进程也没退出）；
+    /// 3. 上一次失败**没有留下**不可恢复的句柄/锁 —— 换成合法目录后第三次调用能正常写出 2 个文件；
+    /// 4. 那个 blocker 文件本身不被破坏（没被当成目录用、也没被覆盖）。
+    ///
+    /// 可失败性：落盘错误用 `?`/`unwrap()` 往上传 ⇒ 本次测试 panic（红）；
+    /// 失败后残留打开的句柄致后续写入失败 ⇒ 第 3 条红。
+    #[test]
+    fn unwritable_target_still_returns_success_and_recovers_afterwards() {
+        let tmp = TempDir::new("ac7");
+        let blocker = tmp.path().join("blocker.txt");
+        std::fs::write(&blocker, b"not a directory").expect("写 blocker 文件");
+        let bad_dir = blocker.join("sub");
+        assert!(!bad_dir.exists(), "前提：非法目录此时不存在");
+
+        let mut rec = ResultRecorder::default();
+        let first = dispatch("showSimulationResult", &json!({}), &mut rec, &bad_dir)
+            .expect("本族必须认领该命令");
+        assert_eq!(first, WANT_SUCCESS, "写盘失败仍必须回成功串（R1）");
+        let second = dispatch("showSimulationResult", &json!({}), &mut rec, &bad_dir)
+            .expect("本族必须认领该命令");
+        assert_eq!(second, WANT_SUCCESS, "第二次调用仍必须回同一成功串（无残留句柄/锁）");
+
+        assert_eq!(
+            std::fs::read(&blocker).expect("blocker 必须仍在"),
+            b"not a directory",
+            "作为父路径的普通文件不得被覆盖或改写"
+        );
+        assert!(!bad_dir.exists(), "非法目录不得被凭空创建");
+
+        // 恢复：换成合法目录后照常写出（证明上面两次失败没有污染任何状态）
+        let good = tmp.path().join("good");
+        let third = dispatch("showSimulationResult", &json!({}), &mut rec, &good)
+            .expect("本族必须认领该命令");
+        assert_eq!(third, WANT_SUCCESS);
+        assert_eq!(
+            std::fs::read_dir(&good).expect("合法目录必须存在").count(),
+            2,
+            "失败之后换到合法目录必须仍能写出 2 个文件"
+        );
+    }
+
+    /// AC7（评审项的机器佐证 / R2）：落盘路径上**不得**出现会 panic 的错误处理写法。
+    ///
+    /// 口径（刻意收窄，避免恒真）：只查 `#[cfg(test)]` 之前的**生产段**，
+    /// 且 needle 取 `.unwrap()` / `.expect(` 这两个**会 panic** 的形态 ——
+    /// `unwrap_or(...)` 这类不可能 panic 的形态不在范围内（本文件的 `now_millis` 用它兜底）。
+    ///
+    /// 为什么这条能在 `?` 之外兜住：把落盘错误改成 `?` 上抛必须改函数签名（返回 `Result`），
+    /// 而 `show_simulation_result` 的返回值形态（恒成功串）本身已由上面两条行为断言锁住；
+    /// `unwrap`/`expect` 是同一意图（把 IO 错误变成 panic）在本签名下唯一可行的写法。
+    ///
+    /// 可失败性：在 `write_result_file` 里写一句 `.unwrap()` ⇒ 红。
+    #[test]
+    fn write_path_contains_no_panicking_error_handling() {
+        let src = include_str!("result_api.rs");
+        let prod = src
+            .split("#[cfg(test)]")
+            .next()
+            .expect("本文件必须有测试段（split 至少给出一段）");
+        assert!(
+            prod.contains("fn write_result_file"),
+            "切分口径失效：生产段里必须含落盘函数，否则本断言恒真"
+        );
+        for needle in [".unwrap()", ".expect("] {
+            assert!(
+                !prod.contains(needle),
+                "落盘路径不得出现 {needle}（威胁模型 R2：任何 IO 错误都不得 panic）"
+            );
+        }
+    }
+
+    /// 本族认领集合**恰好 1 条**命令，其余命令一律 `None`（交回顶层兜底串）。
+    ///
+    /// 可失败性：把 `_ => None` 改成 `_ => Some(...)`（认领全部命令）⇒ 红；
+    /// 把命令名写错一个字 ⇒ 第一条断言红。
+    #[test]
+    fn family_claims_exactly_show_simulation_result() {
+        let tmp = TempDir::new("claim");
+        let mut rec = ResultRecorder::default();
+        assert!(dispatch("showSimulationResult", &json!({}), &mut rec, tmp.path()).is_some());
+        for other in ["showSimulationResults", "ShowSimulationResult", "不存在的命令", ""] {
+            assert!(
+                dispatch(other, &json!({}), &mut rec, tmp.path()).is_none(),
+                "{other:?} 不归结果族认领"
+            );
+        }
+        // 认领集合测试本身**不得**触碰落盘：上面 4 个 None 调用没有写文件
+        assert_eq!(tmp.file_names().len(), 2, "只有一次真实命令调用写出了 2 个文件");
+    }
+
+    /// 撞名让位分支的**确定性**复现（`two_calls_...` 只在真撞上毫秒时才走到这条分支 ⇒ 概率性覆盖）。
+    ///
+    /// 做法：把基准毫秒 `base` 注入进来，先在 `base` 与 `base+1` 各放一个同名文件，再问一次
+    /// —— 必须跳过这两个、给出 `base+2`。第二次调用同一个函数再问 ⇒ `base+3`（说明它只看磁盘、
+    /// 不看内存里的调用次数）。
+    ///
+    /// 可失败性：去掉 `exists()` 判断（总回 `base`）⇒ 两条断言都红；把 `+1` 步进写成 `+0`
+    /// （原地重试）⇒ 红；把后缀按 kind 混用 ⇒ 文件名断言红。
+    #[test]
+    fn name_collision_bumps_the_millisecond_until_free() {
+        let tmp = TempDir::new("bump");
+        let base: u128 = 1_700_000_000_000; // 固定值 ⇒ 用例完全确定（不依赖当前时钟）
+        for bump in 0..2u128 {
+            std::fs::write(tmp.path().join(format!("{}{}", base + bump, "-simQueue.csv")), b"x")
+                .expect("预置占位文件");
+        }
+
+        let first = fresh_file_path_from(tmp.path(), ResultFileKind::Queue, base);
+        assert_eq!(
+            first.file_name().and_then(|n| n.to_str()),
+            Some(format!("{}-simQueue.csv", base + 2).as_str()),
+            "已占用的毫秒戳必须逐个让位（连续 2 个被占 ⇒ 取 base+2）"
+        );
+        std::fs::write(&first, b"x").expect("占住 base+2");
+
+        let second = fresh_file_path_from(tmp.path(), ResultFileKind::Queue, base);
+        assert_eq!(
+            second.file_name().and_then(|n| n.to_str()),
+            Some(format!("{}-simQueue.csv", base + 3).as_str()),
+            "让位只看磁盘占用，与调用次数无关"
+        );
+        // 轨迹后缀不受队列占位影响（两种 kind 的命名空间独立）
+        let traj = fresh_file_path_from(tmp.path(), ResultFileKind::Trajectory, base);
+        assert_eq!(
+            traj.file_name().and_then(|n| n.to_str()),
+            Some(format!("{}-simTrajectory.csv", base).as_str()),
+            "轨迹文件不受队列文件占用影响"
+        );
+    }
+
+    /// 生产路径常量逐字（`SimResultUtilsV3.java:870`）。
+    ///
+    /// 可失败性：改成 `C:/simfiles/` 或加尾随空格 ⇒ 红。
+    #[test]
+    fn default_result_dir_is_the_hardcoded_windows_path() {
+        assert_eq!(DEFAULT_RESULT_DIR, r"C:\simfiles\", "落盘根目录必须逐字照抄原版静态字段");
+        assert_eq!(SUCCESS_TEXT, "显示仿真结果成功", "成功串必须逐字");
+        assert!(!SUCCESS_TEXT.contains(CRLF), "响应串不得带换行（帧层契约）");
+    }
+}

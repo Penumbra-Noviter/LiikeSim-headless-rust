@@ -9,15 +9,51 @@ use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::network::load_network;
+use crate::result::ResultRecorder;
+use crate::result_api;
 use crate::vehicle_api;
 use crate::sim::Simulator;
 
-type SharedSim = Arc<Mutex<Simulator>>;
+/// 服务端共享状态（`Arc` 只为跨连接共享，语义上是**单实例**）。
+type SharedState = Arc<ServerState>;
+
+/// 服务端状态：**仿真内核 + 结果记账观察者 + 结果文件落盘目录**，三者全部由构造期决定。
+///
+/// 为什么记账不放进仿真器（`spec.md` §4.2 / §8.1）：`src/sim.rs` 全批零 diff 是本批 G1 的
+/// **结构性**护栏 —— 诊断导出路径（`traj_diag`）根本不构造 `ServerState`，记账字段连存在都
+/// 谈不上，比「靠一个 `Option::None` 关掉」更不容易随重构漂移；`Simulator::new` 的既有调用点
+/// 也一个都不动。
+///
+/// `result_dir` 是构造期值：生产是 [`result_api::DEFAULT_RESULT_DIR`]，测试注入临时目录。
+/// 它**不是**环境变量、**不是**协议参数 ⇒ 客户端参数里的任何路径键都不生效（威胁模型 R3：
+/// 写入路径只由服务端决定）。
+pub struct ServerState {
+    /// 仿真内核。单锁形态不变（既有命令全走这一把锁）。
+    sim: Mutex<Simulator>,
+    /// 结果记账的只读观察者（每步无条件入账；入账调用点在 T-801-04/05 接线）。
+    recorder: Mutex<ResultRecorder>,
+    /// 结果文件落盘目录（构造期决定，见类型文档）。
+    result_dir: PathBuf,
+}
+
+impl ServerState {
+    /// 构造服务端状态：`sim` 是仿真内核，`result_dir` 是结果文件落盘目录。
+    ///
+    /// 观察者随本结构体一起构造（`spec.md` §4.2「由服务端在构造期持有并开启」）；
+    /// `start` / `simulationRestart` 只清空它的内容、不重建它（见 `dispatch` 的两个复位臂）。
+    pub fn new(sim: Simulator, result_dir: impl Into<PathBuf>) -> Self {
+        ServerState {
+            sim: Mutex::new(sim),
+            recorder: Mutex::new(ResultRecorder::default()),
+            result_dir: result_dir.into(),
+        }
+    }
+}
 
 /// 单行请求长度上限（字节，**不含**帧尾换行）。
 ///
@@ -47,12 +83,18 @@ fn log_req(req: &str, resp: &str) {
 }
 
 /// 启动 socket 服务并阻塞（单客户端）。net_path 为路网 XML，dt 为仿真步长。
+///
+/// 结果文件的落盘目录在这里**一次性**定为 [`result_api::DEFAULT_RESULT_DIR`]
+/// （生产路径只有这一个来源；测试走 [`ServerState::new`] 的构造期参数）。
 pub fn serve(net_path: &Path, dt: f64, port: u16) -> Result<(), String> {
     let net = load_network(net_path)?;
-    let sim = Arc::new(Mutex::new(Simulator::new(net, dt)));
+    let state = Arc::new(ServerState::new(
+        Simulator::new(net, dt),
+        result_api::DEFAULT_RESULT_DIR,
+    ));
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind {port}: {e}"))?;
     println!("[liikesim-rs] listening on 127.0.0.1:{port}");
-    accept_loop(&listener, sim).map_err(|e| format!("accept loop: {e}"))?;
+    accept_loop(&listener, state).map_err(|e| format!("accept loop: {e}"))?;
     Ok(())
 }
 
@@ -60,12 +102,12 @@ pub fn serve(net_path: &Path, dt: f64, port: u16) -> Result<(), String> {
 ///
 /// 单连接失败（读错误 / 超长行 / 读超时）一律只记日志并**继续接受新连接**——
 /// 服务本身不退出。抽成函数是为了让测试能驱动真实接受循环，而不是复制一份它的逻辑。
-fn accept_loop(listener: &TcpListener, sim: SharedSim) -> std::io::Result<()> {
+fn accept_loop(listener: &TcpListener, state: SharedState) -> std::io::Result<()> {
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
                 println!("[liikesim-rs] client connected");
-                let _ = handle_client(s, sim.clone());
+                let _ = handle_client(s, state.clone());
                 println!("[liikesim-rs] client disconnected");
             }
             Err(e) => eprintln!("[liikesim-rs] accept error: {e}"),
@@ -75,12 +117,12 @@ fn accept_loop(listener: &TcpListener, sim: SharedSim) -> std::io::Result<()> {
 }
 
 /// 处理一个客户端连接，直到 EOF、读超时或请求超限。
-fn handle_client(stream: TcpStream, sim: SharedSim) -> std::io::Result<()> {
-    handle_client_with(stream, sim, READ_TIMEOUT)
+fn handle_client(stream: TcpStream, state: SharedState) -> std::io::Result<()> {
+    handle_client_with(stream, state, READ_TIMEOUT)
 }
 
 /// `handle_client` 的可注入超时版本（超时值作参数，测试才能不真等 300 s）。
-fn handle_client_with(mut stream: TcpStream, sim: SharedSim, read_timeout: Duration) -> std::io::Result<()> {
+fn handle_client_with(mut stream: TcpStream, state: SharedState, read_timeout: Duration) -> std::io::Result<()> {
     // 关键：关闭 Nagle 算法。否则内核会把小响应攒包合并发送，
     // 客户端 `recv()` 可能一次拿到多条响应，与「一请求一响应」假设冲突。
     // 原版 Java 侧每条 flush 即发（OutputStreamWriter + newLine + flush 的默认行为下，
@@ -135,7 +177,7 @@ fn handle_client_with(mut stream: TcpStream, sim: SharedSim, read_timeout: Durat
         if trimmed.is_empty() {
             continue;
         }
-        let resp = dispatch(trimmed, &sim);
+        let resp = dispatch(trimmed, &state);
         if resp.trim().is_empty() {
             eprintln!("[liikesim-rs] EMPTY RESPONSE for req: {trimmed}");
         }
@@ -181,8 +223,9 @@ fn frame_response(resp: &str) -> Vec<u8> {
 
 /// 一条 socket 命令所属的**命令族**。
 ///
-/// 8 个族各有一个自有协议入口（`*_api::dispatch`，签名
-/// `fn(&str, &Value, &mut Simulator) -> Option<String>`）；族内命令的实现全在
+/// 9 个族各有一个自有协议入口（8 个实体族的签名是
+/// `fn(&str, &Value, &mut Simulator) -> Option<String>`，结果族是
+/// `fn(&str, &Value, &mut ResultRecorder, &Path) -> Option<String>`）；族内命令的实现全在
 /// 各自模块里，本文件只保留「命令名 → 族」这一层路由，不再逐条命令写分支。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Family {
@@ -202,24 +245,58 @@ enum Family {
     People,
     /// 非机动车族（`nmv_api`，5 条）
     Nmv,
+    /// 结果族（`result_api`，1 条；T-801-03 新增的第 9 族）
+    Result,
 }
 
 impl Family {
     /// 调本族的协议入口：认领 `func` ⇒ `Some(响应文本)`；不认领 ⇒ `None`。
     ///
-    /// 每个族入口在**本文件**的字面命中数必须恰好为 1（既有 T-413 / T-501a / T-601b1 / T-602a
-    /// 四条 `*_family_entry_appears_exactly_once*` 测试的直接对象）——
-    /// 谁为了「确保生效」再补一个钩子，那四条测试就会红。
-    fn entry(self, func: &str, params: &serde_json::Value, sim: &mut Simulator) -> Option<String> {
+    /// 每个实体族入口在**本文件**的字面命中数必须恰好为 1（既有 T-413 / T-501a / T-601b1 /
+    /// T-602a 四条 `*_family_entry_appears_exactly_once*` 测试的直接对象，结果族同口径）——
+    /// 谁为了「确保生效」再补一个钩子，那五条测试就会红。
+    ///
+    /// 锁的边界也在这里：实体族锁 `sim`，结果族锁 `recorder`（它只读记账、不读仿真状态
+    /// ⇒ 两个文件写出期间**不占用**仿真锁，长写盘不会卡住 `simulationStep`）。
+    /// 顶层 `dispatch` 因此**不**预取任何锁，避免「同线程二次加锁」死锁。
+    fn entry(self, func: &str, params: &serde_json::Value, state: &ServerState) -> Option<String> {
         match self {
-            Family::Vehicle => crate::vehicle_api::dispatch(func, params, sim),
-            Family::Signal => crate::signal_api::dispatch(func, params, sim),
-            Family::Road => crate::road_api::dispatch(func, params, sim),
-            Family::Lane => crate::lane_api::dispatch(func, params, sim),
-            Family::Detector => crate::detector_api::dispatch(func, params, sim),
-            Family::Obstacle => crate::obstacle_api::dispatch(func, params, sim),
-            Family::People => crate::people_api::dispatch(func, params, sim),
-            Family::Nmv => crate::nmv_api::dispatch(func, params, sim),
+            Family::Vehicle => {
+                let mut sim = state.sim.lock().unwrap();
+                crate::vehicle_api::dispatch(func, params, &mut sim)
+            }
+            Family::Signal => {
+                let mut sim = state.sim.lock().unwrap();
+                crate::signal_api::dispatch(func, params, &mut sim)
+            }
+            Family::Road => {
+                let mut sim = state.sim.lock().unwrap();
+                crate::road_api::dispatch(func, params, &mut sim)
+            }
+            Family::Lane => {
+                let mut sim = state.sim.lock().unwrap();
+                crate::lane_api::dispatch(func, params, &mut sim)
+            }
+            Family::Detector => {
+                let mut sim = state.sim.lock().unwrap();
+                crate::detector_api::dispatch(func, params, &mut sim)
+            }
+            Family::Obstacle => {
+                let mut sim = state.sim.lock().unwrap();
+                crate::obstacle_api::dispatch(func, params, &mut sim)
+            }
+            Family::People => {
+                let mut sim = state.sim.lock().unwrap();
+                crate::people_api::dispatch(func, params, &mut sim)
+            }
+            Family::Nmv => {
+                let mut sim = state.sim.lock().unwrap();
+                crate::nmv_api::dispatch(func, params, &mut sim)
+            }
+            Family::Result => {
+                let mut recorder = state.recorder.lock().unwrap();
+                crate::result_api::dispatch(func, params, &mut recorder, &state.result_dir)
+            }
         }
     }
 }
@@ -243,7 +320,7 @@ impl Family {
 /// **抓不到**它（「两两不相交」「恰好一族认领」只覆盖表里已有的名字；`tools/proto_smoke.py`
 /// 也只在它恰好调用了这条新命令时才会红）。这是本设计的结构性上限，不是实现遗漏。
 ///
-/// 表内 56 条 + `dispatch` 里 11 条内联命令（`start` / `simulationStep` / … ）= 协议面 67 条。
+/// 表内 57 条 + `dispatch` 里 11 条内联命令（`start` / `simulationStep` / … ）= 协议面 68 条。
 /// 内联命令**不进本表**（它们直接操作 `Simulator` 的回合/时钟/RSU 状态，不属任何实体族）。
 const COMMAND_FAMILY_TABLE: &[(&str, Family)] = &[
     // ---- 车辆族 23 条 ----
@@ -310,9 +387,11 @@ const COMMAND_FAMILY_TABLE: &[(&str, Family)] = &[
     ("addNonMotorXY", Family::Nmv),
     ("moveSingleNonMotor", Family::Nmv),
     ("removeNonMotor", Family::Nmv),
+    // ---- 结果族 1 条（T-801-03 新增的第 9 族；`spec.md` §4.8 的「表内 57 条」）----
+    ("showSimulationResult", Family::Result),
 ];
 
-fn dispatch(req: &str, sim: &SharedSim) -> String {
+fn dispatch(req: &str, state: &ServerState) -> String {
     let parsed: serde_json::Value = match serde_json::from_str(req) {
         Ok(v) => v,
         Err(e) => return format!("请求失败：JSON 解析错误 {e}"),
@@ -322,21 +401,27 @@ fn dispatch(req: &str, sim: &SharedSim) -> String {
 
     match func {
         "start" => {
-            // 重置并回 "开启仿真成功"
-            sim.lock().unwrap().reset();
+            // 重置并回 "开启仿真成功"。同一臂必须**同时**清空结果记账（spec §4.2「清零」）：
+            // 上一局的轨迹不得出现在这一局的结果文件里（原版 clear() 不清 carTrajectoryMap 的
+            // 泄漏不复刻，CONSENSUS D7(a)）。
+            state.sim.lock().unwrap().reset();
+            state.recorder.lock().unwrap().clear();
             "开启仿真成功".to_string()
         }
         "simulationStep" => {
-            sim.lock().unwrap().step();
+            state.sim.lock().unwrap().step();
             "仿真步进成功".to_string()
         }
         "simulationRestart" => {
-            sim.lock().unwrap().reset();
+            // 与 `start` 是**两个不同的匹配臂**，各自清账（M5 修复轮 M2 的教训：
+            // 只接一条臂的缺陷会被另一条的绿灯掩盖 ⇒ 两条都要有自己的断言）。
+            state.sim.lock().unwrap().reset();
+            state.recorder.lock().unwrap().clear();
             "重启仿真成功".to_string()
         }
         "getSimulationTime" => {
             // 逆向事实（docs/02 §1.5）：返回 time + timeStep，保留 4 位小数
-            let t = sim.lock().unwrap().current_time();
+            let t = state.sim.lock().unwrap().current_time();
             format!("{t:.4}")
         }
         "getSimulationSpeed" => {
@@ -346,22 +431,22 @@ fn dispatch(req: &str, sim: &SharedSim) -> String {
         }
         "setRsuSpeedLimit" => {
             let kmh = params.get("speedLimitKmh").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            sim.lock().unwrap().set_rsu_speed_limit(kmh);
+            state.sim.lock().unwrap().set_rsu_speed_limit(kmh);
             "设置RSU目标限速成功".to_string()
         }
-        "getRsuReceivedBsms" => handle_get_bsms(&params, sim),
-        "getAllVehiclesInfo" => handle_get_all_vehicles(&params, sim),
+        "getRsuReceivedBsms" => handle_get_bsms(&params, state),
+        "getAllVehiclesInfo" => handle_get_all_vehicles(&params, state),
         "getVehicleCount" => {
-            let c = sim.lock().unwrap().vehicle_count();
+            let c = state.sim.lock().unwrap().vehicle_count();
             format!("{c}")
         }
         "getVehicleIdList" => {
-            let ids: Vec<String> = sim.lock().unwrap().vehicles.keys().cloned().collect();
+            let ids: Vec<String> = state.sim.lock().unwrap().vehicles.keys().cloned().collect();
             serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
         }
-        "getSingleVehicleInfo" => handle_get_single_vehicle(&params, sim),
+        "getSingleVehicleInfo" => handle_get_single_vehicle(&params, state),
         _ => {
-            // 8 个族共用**一个**入口（spec「协议口只开一个钩子」）：先查规范表定位族，
+            // 9 个族共用**一个**入口（spec「协议口只开一个钩子」）：先查规范表定位族，
             // 再调该族入口。表是「命令名 → 族」的唯一登记处（TD-84 / T-801-01）——
             // 后续票新增命令只需在 `COMMAND_FAMILY_TABLE` 的对应族段里加一行 + 在族模块内
             // 实现，不再逐条触碰本函数（取代原先 8 个平级 `.or_else` 钩子的串联：
@@ -375,12 +460,13 @@ fn dispatch(req: &str, sim: &SharedSim) -> String {
             else {
                 return format!("请求失败：未实现 {func}");
             };
-            let mut guard = sim.lock().unwrap();
+            // 锁由 `Family::entry` 各臂自行获取（实体族锁 `sim`、结果族锁 `recorder`）——
+            // 顶层**不**预取锁，否则结果族在写盘期间会白占仿真锁，且同线程二次加锁会死锁。
             // 表说这条命令归 `family`，入口却回 `None` ⇒ 表与族内认领集合已经不一致。
             // 这正是 T-801-01 的可失败性设计点：删掉族入口里的一条 match 臂而表不动时，
             // 该命令落在这个兜底串上，`every_table_command_is_dispatchable` 当场红。
             family
-                .entry(func, &params, &mut guard)
+                .entry(func, &params, state)
                 .unwrap_or_else(|| format!("请求失败：未实现 {func}"))
         }
     }
@@ -396,7 +482,7 @@ const MAX_BSM_PER_RESPONSE: usize = 2000;
 /// 需要的字段：rsuId, lastEventTimeSeconds, firstAvailableSequence, nextSequence,
 /// truncated, messages[list of {sequence,vehicleId,generationTimeSeconds,receiveTimeSeconds,x,y,speedMs}],
 /// hasTargetSpeedLimit, targetSpeedLimitKmh, hasBroadcast, lastBroadcastSpeedLimitKmh, lastBroadcastTimeSeconds
-fn handle_get_bsms(params: &serde_json::Value, sim: &SharedSim) -> String {
+fn handle_get_bsms(params: &serde_json::Value, state: &ServerState) -> String {
     let rsu_id = params.get("rsuId").and_then(|v| v.as_str()).unwrap_or("RSU_1").to_string();
     let after = params.get("afterSequence").and_then(|v| v.as_u64()).unwrap_or(0);
     let attributes: Vec<String> = params.get("attributes")
@@ -405,7 +491,7 @@ fn handle_get_bsms(params: &serde_json::Value, sim: &SharedSim) -> String {
         .unwrap_or_default();
     let wants = |field: &str| attributes.is_empty() || attributes.iter().any(|a| a == field);
 
-    let sim = sim.lock().unwrap();
+    let sim = state.sim.lock().unwrap();
     let mut msgs: Vec<serde_json::Value> = Vec::new();
     let mut last_seq = after;
     for b in sim.bsms_after(after) {
@@ -452,13 +538,13 @@ fn handle_get_bsms(params: &serde_json::Value, sim: &SharedSim) -> String {
 ///
 /// 属性装配走 `vehicle_api::vehicle_attrs`（22 属性唯一实现）；`attributes` 为空 = 全量、
 /// 未知键静默忽略（既有命令口径，属 Q-A 的 B 半，本批不改）。
-fn handle_get_all_vehicles(params: &serde_json::Value, sim: &SharedSim) -> String {
+fn handle_get_all_vehicles(params: &serde_json::Value, state: &ServerState) -> String {
     let attributes: Vec<String> = params.get("attributes")
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
 
-    let sim = sim.lock().unwrap();
+    let sim = state.sim.lock().unwrap();
     let mut out = serde_json::Map::new();
     for (id, v) in &sim.vehicles {
         let m = vehicle_api::vehicle_attrs(&sim, v, &attributes, vehicle_api::AttrMode::Legacy)
@@ -473,14 +559,14 @@ fn handle_get_all_vehicles(params: &serde_json::Value, sim: &SharedSim) -> Strin
 /// 属性装配走 `vehicle_api::vehicle_attrs`（22 属性唯一实现，与
 /// `getAllVehiclesInfo` / `getMultipleVehiclesInfo` 同一份）；未知键静默忽略、
 /// `attributes` 为空 = 全量（既有命令口径）。「车不存在」的旧串保持原样（B 半不改）。
-fn handle_get_single_vehicle(params: &serde_json::Value, sim: &SharedSim) -> String {
+fn handle_get_single_vehicle(params: &serde_json::Value, state: &ServerState) -> String {
     let vid = params.get("vehicleId").and_then(|v| v.as_str()).unwrap_or("").to_string();
     let attributes: Vec<String> = params.get("attributes")
         .and_then(|v| v.as_array())
         .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
 
-    let sim = sim.lock().unwrap();
+    let sim = state.sim.lock().unwrap();
     let Some(v) = sim.vehicles.get(&vid) else {
         return "请求失败：车辆不存在".to_string();
     };
@@ -506,15 +592,28 @@ pub fn parse_port(args: &[String]) -> u16 {
 mod tests {
     use super::*;
     use crate::network::Network;
+    use crate::result_api::test_support::TempDir;
 
-    fn empty_sim() -> SharedSim {
-        Arc::new(Mutex::new(Simulator::new(Network::default(), 0.1)))
+    /// 测试用服务端状态：仿真内核是**空路网**，结果落盘目录是**新建的临时目录**。
+    ///
+    /// 返回 `(状态, 目录守卫)`：守卫析构即递归删除目录，故临时目录不跨用例残留。
+    /// 绑定务必用 `_tmp`（带下划线前缀但**不是** `_` —— 后者会当场析构，目录在用例中途消失）。
+    /// 本批所有落盘断言都跑在这个注入目录上，**绝不**往生产的 `C:\simfiles\` 写测试垃圾。
+    fn state_and_dir() -> (SharedState, TempDir) {
+        state_and_dir_with(Network::default())
     }
 
-    fn ask(sim: &SharedSim, func: &str, params: &str) -> String {
+    /// `state_and_dir` 的可指定路网版本（检测器/障碍物等用例要自带路网）。
+    fn state_and_dir_with(net: Network) -> (SharedState, TempDir) {
+        let tmp = TempDir::new("server");
+        let state = Arc::new(ServerState::new(Simulator::new(net, 0.1), tmp.path()));
+        (state, tmp)
+    }
+
+    fn ask(state: &SharedState, func: &str, params: &str) -> String {
         dispatch(
             &format!(r#"{{"clientRequestFunction":"{func}","clientRequestParameter":{params}}}"#),
-            sim,
+            state,
         )
     }
 
@@ -526,8 +625,8 @@ mod tests {
     /// 这样将来 id 列表算法变化不会碎掉这条路由测试。
     #[test]
     fn server_routes_signal_command_to_signal_api() {
-        let sim = empty_sim();
-        let resp = ask(&sim, "getTrafficLightIdList", "{}");
+        let (state, _tmp) = state_and_dir();
+        let resp = ask(&state, "getTrafficLightIdList", "{}");
         assert!(
             !resp.contains("未实现"),
             "信号族命令必须已被认领，实际得到 {resp:?}"
@@ -536,9 +635,9 @@ mod tests {
                 "Java List 文本形态：{resp:?}");
 
         // 既有命令不受影响：内核命令 + 车辆族命令 + 未知命令三条各锁一条
-        assert_eq!(ask(&sim, "getSimulationTime", "{}"), "0.0000");
-        assert_eq!(ask(&sim, "getVehicleCount", "{}"), "0");
-        let unknown = ask(&sim, "不存在的命令", "{}");
+        assert_eq!(ask(&state, "getSimulationTime", "{}"), "0.0000");
+        assert_eq!(ask(&state, "getVehicleCount", "{}"), "0");
+        let unknown = ask(&state, "不存在的命令", "{}");
         assert_eq!(unknown, "请求失败：未实现 不存在的命令",
                    "未知命令仍落到既有兜底：{unknown:?}");
     }
@@ -554,7 +653,7 @@ mod tests {
     /// 于是实体实现变化不会碎掉这条路由测试。
     #[test]
     fn server_routes_road_and_lane_commands_to_their_modules() {
-        let sim = empty_sim();
+        let (state, _tmp) = state_and_dir();
         let commands = [
             // 路段族 4 条
             "getEdgeIdList",
@@ -571,7 +670,7 @@ mod tests {
         ];
         assert_eq!(commands.len(), 10, "本批恰好 10 条命令");
         for func in commands {
-            let resp = ask(&sim, func, "{}");
+            let resp = ask(&state, func, "{}");
             assert_ne!(
                 resp,
                 format!("请求失败：未实现 {func}"),
@@ -579,7 +678,7 @@ mod tests {
             );
         }
         // 反向断言：兜底分支仍对**真未知**命令生效（证明上面对比的是同一个兜底串）
-        assert_eq!(ask(&sim, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
+        assert_eq!(ask(&state, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
     }
 
     /// 期末四轴 Critical 回归：**响应体里的裸换行不得把帧拆开**。
@@ -589,11 +688,11 @@ mod tests {
     /// 这里把三条响应按真实顺序封帧再按换行切分，等价于客户端逐条 `read_line`。
     #[test]
     fn response_newlines_do_not_break_framing() {
-        let sim = empty_sim();
-        let first = ask(&sim, "removeVehicle", r#"{"vehicleId":"a\nb"}"#);
+        let (state, _tmp) = state_and_dir();
+        let first = ask(&state, "removeVehicle", r#"{"vehicleId":"a\nb"}"#);
         assert!(first.contains('\n'), "前提：失败串原样回显了含换行的 id：{first:?}");
-        let second = ask(&sim, "getVehicleCount", "{}");
-        let third = ask(&sim, "getSimulationTime", "{}");
+        let second = ask(&state, "getVehicleCount", "{}");
+        let third = ask(&state, "getSimulationTime", "{}");
 
         let stream: Vec<u8> = [frame_response(&first), frame_response(&second), frame_response(&third)]
             .concat();
@@ -615,10 +714,10 @@ mod tests {
     fn oversized_request_line_disconnects_and_service_keeps_accepting() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
         let addr = listener.local_addr().expect("local_addr");
-        let sim = empty_sim();
+        let (state, _tmp) = state_and_dir();
         {
-            let sim = sim.clone();
-            std::thread::spawn(move || accept_loop(&listener, sim));
+            let state = state.clone();
+            std::thread::spawn(move || accept_loop(&listener, state));
         }
 
         // ① 100 KiB 不含换行：服务端应在越过 64 KiB 上限时断开
@@ -669,10 +768,10 @@ mod tests {
     fn idle_client_is_disconnected_by_read_timeout_without_failing_the_server() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
         let addr = listener.local_addr().expect("local_addr");
-        let sim = empty_sim();
+        let (state, _tmp) = state_and_dir();
         let handler = std::thread::spawn(move || {
             let (stream, _peer) = listener.accept().expect("accept");
-            handle_client_with(stream, sim, Duration::from_millis(200))
+            handle_client_with(stream, state, Duration::from_millis(200))
         });
 
         let mut client = TcpStream::connect(addr).expect("connect");
@@ -701,10 +800,10 @@ mod tests {
     fn well_formed_request_still_gets_its_exact_bytes_over_the_socket() {
         let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
         let addr = listener.local_addr().expect("local_addr");
-        let sim = empty_sim();
+        let (state, _tmp) = state_and_dir();
         std::thread::spawn(move || {
             let (stream, _peer) = listener.accept().expect("accept");
-            let _ = handle_client_with(stream, sim, Duration::from_secs(5));
+            let _ = handle_client_with(stream, state, Duration::from_secs(5));
         });
 
         let mut client = TcpStream::connect(addr).expect("connect");
@@ -742,10 +841,10 @@ mod tests {
         let run = |body: &str| -> Vec<u8> {
             let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind");
             let addr = listener.local_addr().expect("local_addr");
-            let sim = empty_sim();
+            let (state, _tmp) = state_and_dir();
             std::thread::spawn(move || {
                 let (stream, _peer) = listener.accept().expect("accept");
-                let _ = handle_client_with(stream, sim, Duration::from_secs(5));
+                let _ = handle_client_with(stream, state, Duration::from_secs(5));
             });
             let mut client = TcpStream::connect(addr).expect("connect");
             client.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
@@ -816,9 +915,9 @@ mod tests {
                 lane_no,
             })
             .collect();
-        let sim: SharedSim = Arc::new(Mutex::new(Simulator::new(net, 0.1)));
+        let (state, _tmp) = state_and_dir_with(net);
 
-        let resp = ask(&sim, "getDataCaptureIdList", "null");
+        let resp = ask(&state, "getDataCaptureIdList", "null");
         assert!(
             !resp.contains("未实现"),
             "检测器族命令必须已被第 5 个钩子认领，实际得到 {resp:?}"
@@ -856,10 +955,10 @@ mod tests {
     /// 内容正确性（形状/表/前缀分类）归 `obstacle_api` 的单测；这条只锁**路由**。
     #[test]
     fn server_routes_obstacle_command_to_obstacle_api() {
-        let sim: SharedSim = Arc::new(Mutex::new(Simulator::new(Network::default(), 0.1)));
+        let (state, _tmp) = state_and_dir();
 
         let resp = ask(
-            &sim,
+            &state,
             "addObstacle",
             r#"{"type":"落石","size":5,"x":100,"y":200}"#,
         );
@@ -871,12 +970,12 @@ mod tests {
         // 读侧同样经**同一个**第 6 钩子可达（T-501b 起认领；T-501a 时点此断言是
         // 「仍回兜底」，本票把时点推进到「双命令」—— 钩子本身没变，只是族内多认领一条）。
         assert!(
-            !ask(&sim, "getAllObstaclesInfo", r#"{"attributes":["obstacleType"]}"#)
+            !ask(&state, "getAllObstaclesInfo", r#"{"attributes":["obstacleType"]}"#)
                 .contains("未实现"),
             "读侧也必须经第 6 钩子认领（T-501b）"
         );
         // 且真未知命令的兜底串未被改动（同一匹配臂 —— 这条才是「兜底串确实存在」的判据）
-        assert_eq!(ask(&sim, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
+        assert_eq!(ask(&state, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
     }
 
     /// M5 期末评审 M2（变异存活修复）：`start` 分支的**清空契约**必须由**服务层分派**
@@ -885,7 +984,7 @@ mod tests {
     /// `obstacle_api::start_path_clears_obstacles` 仍绿 ⇒ 529 全绿，契约零覆盖）。
     ///
     /// 本测试经 `dispatch` 的 `"start"` 臂真正走一遍，故**唯一**依赖
-    /// `src/server.rs` 的 `"start" => { …; sim.lock().unwrap().reset(); … }` 那一行。
+    /// `src/server.rs` 的 `"start" => { …; state.sim.lock().unwrap().reset(); … }` 那一行。
     /// 变异验证：把该行换成空语句 ⇒ 本测试必红（证据 `T-501-fix1.md` §M2）。
     ///
     /// 断言分两层：
@@ -893,31 +992,31 @@ mod tests {
     /// 2. 障碍物表与读侧视图**都**回空（证明 `reset()` 真被执行，且清的是同一份状态）。
     #[test]
     fn server_start_clears_obstacles() {
-        let sim = empty_sim();
+        let (state, _tmp) = state_and_dir();
         assert_eq!(
-            ask(&sim, "addObstacle", r#"{"type":"落石","size":5,"x":100,"y":200}"#),
+            ask(&state, "addObstacle", r#"{"type":"落石","size":5,"x":100,"y":200}"#),
             "添加障碍物成功",
             "前置：放一块落石"
         );
         // 前置非空断言：否则「清零后为空」恒真，本测试没有区分力
         {
-            let guard = sim.lock().unwrap();
+            let guard = state.sim.lock().unwrap();
             assert_eq!(guard.obstacles.len(), 1, "前置：加 1 块后表里必须 1 项");
         }
         assert_ne!(
-            ask(&sim, "getAllObstaclesInfo", r#"{"attributes":["obstacleType"]}"#),
+            ask(&state, "getAllObstaclesInfo", r#"{"attributes":["obstacleType"]}"#),
             "{}",
             "前置：start 之前读侧必须非空（否则本测试没有区分力）"
         );
 
         assert_eq!(
-            ask(&sim, "start", "{}"),
+            ask(&state, "start", "{}"),
             "开启仿真成功",
             "必须走 dispatch 的 \"start\" 臂"
         );
 
         {
-            let guard = sim.lock().unwrap();
+            let guard = state.sim.lock().unwrap();
             assert_eq!(
                 guard.obstacles.len(),
                 0,
@@ -925,7 +1024,7 @@ mod tests {
             );
         }
         assert_eq!(
-            ask(&sim, "getAllObstaclesInfo", r#"{"attributes":["obstacleType"]}"#),
+            ask(&state, "getAllObstaclesInfo", r#"{"attributes":["obstacleType"]}"#),
             "{}",
             "start 之后读侧必须回空对象（同一份状态被清）"
         );
@@ -963,8 +1062,8 @@ mod tests {
     /// 内容正确性（解析顺序 / pending 边界 / 族内错串）归 `people_api` 的单测；这条只锁**路由**。
     #[test]
     fn server_routes_people_command_to_people_api() {
-        let sim = empty_sim();
-        let resp = ask(&sim, "addPeopleXY", LEGAL_ADD_PEOPLE);
+        let (state, _tmp) = state_and_dir();
+        let resp = ask(&state, "addPeopleXY", LEGAL_ADD_PEOPLE);
         assert!(
             !resp.contains("未实现"),
             "行人族命令必须已被第 7 个钩子认领，实际得到 {resp:?}"
@@ -973,21 +1072,21 @@ mod tests {
 
         // T-601b2：写侧另两条也经**同一个**第 7 钩子可达（钩子本身没变，只是族内多认领两条）。
         // 判别式同上层：先证明「不落兜底」，再证明「回的是本族专属串」。
-        assert_eq!(ask(&sim, "simulationStep", "{}"), "仿真步进成功", "前置：让 id=1 落地");
+        assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功", "前置：让 id=1 落地");
         let moved = ask(
-            &sim,
+            &state,
             "moveSinglePeople",
             r#"{"peopleId":"1","x":30.5,"y":40.5,"z":0,"angle":270}"#,
         );
         assert!(!moved.contains("未实现"), "moveSinglePeople 必须已被认领，实际得到 {moved:?}");
         assert_eq!(moved, "移动行人成功", "必须路由到行人族并返回逐字成功串");
 
-        let removed = ask(&sim, "removePeople", r#"{"peopleId":"1"}"#);
+        let removed = ask(&state, "removePeople", r#"{"peopleId":"1"}"#);
         assert!(!removed.contains("未实现"), "removePeople 必须已被认领，实际得到 {removed:?}");
         assert_eq!(removed, "移除行人成功", "必须路由到行人族并返回逐字成功串");
 
         // 且真未知命令的兜底串未被改动（同一匹配臂 —— 这条才是「兜底串确实存在」的判据）
-        assert_eq!(ask(&sim, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
+        assert_eq!(ask(&state, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
     }
 
     /// T-601b1 验收 8（AC8）第 2 条：本文件对行人族入口的**字面命中数必须恰好为 1**。
@@ -1018,14 +1117,14 @@ mod tests {
     /// ⇒ 对应断言红（与 M5 的 `server_start_clears_obstacles` 同型）。
     #[test]
     fn server_start_clears_people() {
-        let sim = empty_sim();
+        let (state, _tmp) = state_and_dir();
         // 前置 1：一条**已落地**的行人（add → step）
-        assert_eq!(ask(&sim, "addPeopleXY", LEGAL_ADD_PEOPLE), "添加行人成功");
-        assert_eq!(ask(&sim, "simulationStep", "{}"), "仿真步进成功");
+        assert_eq!(ask(&state, "addPeopleXY", LEGAL_ADD_PEOPLE), "添加行人成功");
+        assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
         // 前置 2：一条**只入队未落地**的 pending
         assert_eq!(
             ask(
-                &sim,
+                &state,
                 "addPeopleXY",
                 r#"{"peopleId":"2","peopleTypeId":1,"x":1,"y":2,"z":0,"angle":0}"#
             ),
@@ -1033,20 +1132,20 @@ mod tests {
         );
         // 前置非空断言：否则「清零后为空」恒真，本测试没有区分力
         {
-            let guard = sim.lock().unwrap();
+            let guard = state.sim.lock().unwrap();
             assert_eq!(guard.people.ids(), vec![1], "前置：id=1 已落地");
         }
 
-        assert_eq!(ask(&sim, "start", "{}"), "开启仿真成功", "必须走 dispatch 的 \"start\" 臂");
+        assert_eq!(ask(&state, "start", "{}"), "开启仿真成功", "必须走 dispatch 的 \"start\" 臂");
         {
-            let guard = sim.lock().unwrap();
+            let guard = state.sim.lock().unwrap();
             assert_eq!(guard.people.len(), 0, "start 分支必须清空行人表（漏接 reset 时此处红）");
         }
 
         // 关键一步：再走一步 —— pending 若没被清，id=2 会在新一局里复活
-        assert_eq!(ask(&sim, "simulationStep", "{}"), "仿真步进成功");
+        assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
         {
-            let guard = sim.lock().unwrap();
+            let guard = state.sim.lock().unwrap();
             assert!(
                 guard.people.ids().is_empty(),
                 "start 之后 pending 不得复活（只清表、不清 pending 的写法会在这里红），实得 {:?}",
@@ -1065,13 +1164,13 @@ mod tests {
     /// 可失败性：把 `"simulationRestart"` 臂的 `reset()` 换成空语句 ⇒ 三条断言全红。
     #[test]
     fn server_simulation_restart_clears_people() {
-        let sim = empty_sim();
-        assert_eq!(ask(&sim, "addPeopleXY", LEGAL_ADD_PEOPLE), "添加行人成功");
-        assert_eq!(ask(&sim, "simulationStep", "{}"), "仿真步进成功");
+        let (state, _tmp) = state_and_dir();
+        assert_eq!(ask(&state, "addPeopleXY", LEGAL_ADD_PEOPLE), "添加行人成功");
+        assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
         // 三条未消化的 pending 各一条：adds（新 id）/ moves / removals
         assert_eq!(
             ask(
-                &sim,
+                &state,
                 "addPeopleXY",
                 r#"{"peopleId":"2","peopleTypeId":1,"x":1,"y":2,"z":0,"angle":0}"#
             ),
@@ -1080,7 +1179,7 @@ mod tests {
         );
         assert_eq!(
             ask(
-                &sim,
+                &state,
                 "moveSinglePeople",
                 r#"{"peopleId":"1","x":5,"y":6,"z":0,"angle":90}"#
             ),
@@ -1088,23 +1187,23 @@ mod tests {
             "前置：pending_moves 有 1 条"
         );
         assert_eq!(
-            ask(&sim, "removePeople", r#"{"peopleId":"1"}"#),
+            ask(&state, "removePeople", r#"{"peopleId":"1"}"#),
             "移除行人成功",
             "前置：pending_removals 有 1 条"
         );
         {
-            let guard = sim.lock().unwrap();
+            let guard = state.sim.lock().unwrap();
             assert_eq!(guard.people.ids(), vec![1], "前置：id=1 已落地");
             assert_eq!(guard.people.pending_counts(), (1, 1, 1), "前置：三队列各 1 条");
         }
 
         assert_eq!(
-            ask(&sim, "simulationRestart", "{}"),
+            ask(&state, "simulationRestart", "{}"),
             "重启仿真成功",
             "必须走 dispatch 的 \"simulationRestart\" 臂"
         );
         {
-            let guard = sim.lock().unwrap();
+            let guard = state.sim.lock().unwrap();
             assert_eq!(guard.people.len(), 0, "simulationRestart 必须清空行人表");
             assert_eq!(
                 guard.people.pending_counts(),
@@ -1113,9 +1212,9 @@ mod tests {
             );
         }
 
-        assert_eq!(ask(&sim, "simulationStep", "{}"), "仿真步进成功");
+        assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
         {
-            let guard = sim.lock().unwrap();
+            let guard = state.sim.lock().unwrap();
             assert!(
                 guard.people.ids().is_empty(),
                 "simulationRestart 之后 pending 不得复活，实得 {:?}",
@@ -1137,8 +1236,8 @@ mod tests {
     /// 内容正确性（5 条命令的校验顺序 / 别名 / 零状态）归 `nmv_api` 的单测；这条只锁**路由**。
     #[test]
     fn server_routes_nmv_command_to_nmv_api() {
-        let sim = empty_sim();
-        let resp = ask(&sim, "removeNonMotor", r#"{"nonMotorId":"1"}"#);
+        let (state, _tmp) = state_and_dir();
+        let resp = ask(&state, "removeNonMotor", r#"{"nonMotorId":"1"}"#);
         assert!(
             !resp.contains("未实现"),
             "非机动车族命令必须已被第 8 个钩子认领，实际得到 {resp:?}"
@@ -1157,12 +1256,12 @@ mod tests {
             ),
             ("moveSingleNonMotor", r#"{"nonMotorId":"1","x":1,"y":2,"z":0,"angle":0}"#),
         ] {
-            let r = ask(&sim, func, params);
+            let r = ask(&state, func, params);
             assert!(!r.contains("未实现"), "{func} 必须经第 8 钩子认领，实际 {r:?}");
             assert_eq!(r, "请求失败：非机动车运行管理器尚未绑定", "{func} 的终态应答");
         }
         // 且真未知命令的兜底串未被改动（同一匹配臂 —— 这条才是「兜底串确实存在」的判据）
-        assert_eq!(ask(&sim, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
+        assert_eq!(ask(&state, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
     }
 
     /// 验收 AC1（T-602a）第 4 条：本文件对非机动车族入口的**字面命中数必须恰好为 1**。
@@ -1190,11 +1289,15 @@ mod tests {
     // 56 条命令（第三方断言，`AGENTS.md` §4 第 6 条）。若只改表不改清单（或反之），
     // AC1 的名字级比较与 AC3/AC4 必红；若表与清单一起改错，`proto_smoke` 会红。
 
-    /// 全部 8 个族（AC3 要「逐个探测族入口」，故需要一份枚举值清单）。
+    /// 全部 9 个族（AC3 要「逐个探测族入口」，故需要一份枚举值清单）。
     ///
     /// 不放进生产代码（`impl Family` 里）是有意的：那个常量只在测试里用，留在生产侧
     /// 会多一行 `dead_code` warning，而 `^warning:` ≤ 18 是本仓硬门。
-    const ALL_FAMILIES: [Family; 8] = [
+    ///
+    /// T-801-03 把第 9 族（结果族）加进来：新增一族**必须**同步本清单，否则
+    /// `every_table_command_is_claimed_by_exactly_one_family` 的「恰好一族认领」仍只覆盖 8 族
+    /// —— 一条被结果族偷偷认领的重复命令会漏检。
+    const ALL_FAMILIES: [Family; 9] = [
         Family::Vehicle,
         Family::Signal,
         Family::Road,
@@ -1203,6 +1306,7 @@ mod tests {
         Family::Obstacle,
         Family::People,
         Family::Nmv,
+        Family::Result,
     ];
 
     /// 车辆族 23 条（`vehicle_api` 的 dispatch 认领集合，M1 全量）。
@@ -1290,10 +1394,16 @@ mod tests {
         "removeNonMotor",
     ];
 
+    /// 结果族 1 条（`result_api` 的 dispatch 认领集合；T-801-03 新增的第 9 族）。
+    ///
+    /// 独立来源：`socket/ClientRequest.java:213` 的 `case "showSimulationResult"` ——
+    /// 这是 68 条协议面里本批之前唯一未实现的那一条。
+    const RESULT_COMMANDS: [&str; 1] = ["showSimulationResult"];
+
     /// `dispatch` 里**内联**处理的 11 条命令（回合/时钟/RSU/整车快照）。
     ///
     /// 它们直接操作 `Simulator` 的回合与时钟状态，不属任何实体族 ⇒ 不得进规范表；
-    /// 它们是「67 = 56 + 11」的另一半（`AC6`）。
+    /// 它们是「68 = 57 + 11」的另一半（`AC6`）。
     const INLINE_COMMANDS: [&str; 11] = [
         "start",
         "simulationStep",
@@ -1308,9 +1418,11 @@ mod tests {
         "getSingleVehicleInfo",
     ];
 
-    /// 56 条「命令 → 族」期望对，**全部**由上面 7 份独立清单拼出。
+    /// 57 条「命令 → 族」期望对，**全部**由上面 9 份独立清单拼出。
     ///
     /// 关键：不迭代 `COMMAND_FAMILY_TABLE` 自己（那是「用实现重算期望值」的恒真写法）。
+    /// 证伪记录（T-801-03）：T-801-01 时代这里写「7 份」，实际当时已是 8 份 —— 属文档笔误，
+    /// 本票随第 9 族一并订正为「9 份」。
     fn expected_command_families() -> Vec<(&'static str, Family)> {
         let mut out: Vec<(&'static str, Family)> = Vec::new();
         for name in VEHICLE_COMMANDS {
@@ -1337,6 +1449,9 @@ mod tests {
         for name in NMV_COMMANDS {
             out.push((name, Family::Nmv));
         }
+        for name in RESULT_COMMANDS {
+            out.push((name, Family::Result));
+        }
         out
     }
 
@@ -1358,13 +1473,14 @@ mod tests {
         v
     }
 
-    /// AC1：表存在、总条数 56，且**按族**的条数与名字集合都等于独立清单。
+    /// AC1：表存在、总条数 **57**，且**按族**的条数与名字集合都等于独立清单。
     ///
     /// 可失败性：① 把车辆族的某条命令改登记成别的族 ⇒ 车辆 22 / 该族 +1，条数断言红；
-    /// ② 删掉表里一条命令 ⇒ 总条数 55，且该族名字集合少一个 ⇒ 红；
-    /// ③ 把某条命令**改名**（表里写错一个字）⇒ 名字集合比较红（条数仍对，这条更严）。
+    /// ② 删掉表里一条命令 ⇒ 总条数 56，且该族名字集合少一个 ⇒ 红；
+    /// ③ 把某条命令**改名**（表里写错一个字）⇒ 名字集合比较红（条数仍对，这条更严）；
+    /// ④ 漏登记 `showSimulationResult` ⇒ 结果族条数 0 ≠ 1 ⇒ 红（T-801-03 的 AC2）。
     #[test]
-    fn command_family_table_has_56_entries_grouped_23_7_10_4_2_5_5() {
+    fn command_family_table_has_57_entries_grouped_23_7_10_4_2_5_5_1() {
         let count = |family: Family| {
             COMMAND_FAMILY_TABLE
                 .iter()
@@ -1373,8 +1489,8 @@ mod tests {
         };
         assert_eq!(
             COMMAND_FAMILY_TABLE.len(),
-            56,
-            "规范表必须恰好 56 条（协议面 67 = 表内 56 + 内联 11；漏一条即「命令落兜底串」）"
+            57,
+            "规范表必须恰好 57 条（协议面 68 = 表内 57 + 内联 11；漏一条即「命令落兜底串」）"
         );
         assert_eq!(count(Family::Vehicle), 23, "车辆族条数");
         assert_eq!(count(Family::Signal), 7, "信号族条数");
@@ -1389,6 +1505,7 @@ mod tests {
         assert_eq!(count(Family::Obstacle), 2, "障碍物族条数");
         assert_eq!(count(Family::People), 5, "行人族条数");
         assert_eq!(count(Family::Nmv), 5, "非机动车族条数");
+        assert_eq!(count(Family::Result), 1, "结果族条数（第 9 族，只含 showSimulationResult）");
 
         // 名字级（比条数更严）：每族的表内名字集合 == 独立清单的名字集合
         assert_eq!(table_names_of(Family::Vehicle), sorted_names(&VEHICLE_COMMANDS), "车辆族名字集合");
@@ -1407,11 +1524,12 @@ mod tests {
         );
         assert_eq!(table_names_of(Family::People), sorted_names(&PEOPLE_COMMANDS), "行人族名字集合");
         assert_eq!(table_names_of(Family::Nmv), sorted_names(&NMV_COMMANDS), "非机动车族名字集合");
+        assert_eq!(table_names_of(Family::Result), sorted_names(&RESULT_COMMANDS), "结果族名字集合");
     }
 
     /// AC2：表内命令名**两两不重**（去重后大小 == 表长）。
     ///
-    /// 可失败性：把 `getEdgeIdList` 再登记一行到车辆族 ⇒ 去重后 55 ≠ 56 ⇒ 红。
+    /// 可失败性：把 `getEdgeIdList` 再登记一行到车辆族 ⇒ 去重后 55 ≠ 57 ⇒ 红。
     /// 为什么需要它（AC3 抓不到的一面）：同一条命令在**同一个**族里登记两次时，
     /// 「恰好一族认领」仍只数出 1 个族 ⇒ 只有本断言能红。
     #[test]
@@ -1427,23 +1545,25 @@ mod tests {
         );
     }
 
-    /// AC3：表内每条命令**恰好被 1 个族入口认领**，其余 7 个族必须回 `None`。
+    /// AC3：表内每条命令**恰好被 1 个族入口认领**，其余 8 个族必须回 `None`。
     ///
     /// 探测方式：直接调 `Family::entry`（族入口的真实认领语义），参数用空对象 `{}`
     /// ——认领判定只看命令名，与参数内容无关；所有族入口在缺参数时只回错误串、不改状态。
+    /// 结果族是个例外：真被认领时会**落盘**（两次写盘到本用例的临时目录），故本用例
+    /// 也顺带证明「认领判定本身不 panic」——但它不把「写了几个文件」当断言（那是
+    /// `result_api` 单测的职责）。
     ///
     /// 可失败性：① 让车辆族入口也认领 `getLaneIdList`（在 `vehicle_api::dispatch` 里加一条臂）
     /// ⇒ 该命令被 2 个族认领 ⇒ 红；② 把表里某条命令改登记成别的族 ⇒ 那个族回 `None`、
     /// 真族回 `Some` ⇒ 认领集合变成「另一个族」或空 ⇒ 红。
     #[test]
     fn every_table_command_is_claimed_by_exactly_one_family() {
-        let sim = empty_sim();
+        let (state, _tmp) = state_and_dir();
         let no_params = serde_json::Value::Object(serde_json::Map::new());
         for (name, owner) in expected_command_families() {
             let mut claiming: Vec<Family> = Vec::new();
             for family in ALL_FAMILIES {
-                let mut guard = sim.lock().unwrap();
-                if family.entry(name, &no_params, &mut guard).is_some() {
+                if family.entry(name, &no_params, &state).is_some() {
                     claiming.push(family);
                 }
             }
@@ -1458,9 +1578,8 @@ mod tests {
         // 会被某个族偷偷处理，`dispatch` 的兜底就永远不可达（AC4 的反向断言）。
         for stranger in ["不存在的命令", "getUnknownCommand"] {
             for family in ALL_FAMILIES {
-                let mut guard = sim.lock().unwrap();
                 assert!(
-                    family.entry(stranger, &no_params, &mut guard).is_none(),
+                    family.entry(stranger, &no_params, &state).is_none(),
                     "{stranger} 不在表内，{family:?} 不得认领它"
                 );
             }
@@ -1474,9 +1593,9 @@ mod tests {
     /// （表不动）⇒ 表内说有族管、入口却回 `None` ⇒ 落兜底串 ⇒ 红。
     #[test]
     fn every_table_command_is_dispatchable_and_unknown_commands_fall_back() {
-        let sim = empty_sim();
+        let (state, _tmp) = state_and_dir();
         for (name, _) in expected_command_families() {
-            let resp = ask(&sim, name, "{}");
+            let resp = ask(&state, name, "{}");
             assert_ne!(
                 resp,
                 format!("请求失败：未实现 {name}"),
@@ -1485,7 +1604,7 @@ mod tests {
         }
         for stranger in ["不存在的命令", "getUnknownCommand"] {
             assert_eq!(
-                ask(&sim, stranger, "{}"),
+                ask(&state, stranger, "{}"),
                 format!("请求失败：未实现 {stranger}"),
                 "表外命令必须落既有兜底串（证明上面对比的是同一个兜底串）"
             );
@@ -1497,13 +1616,13 @@ mod tests {
         // 尾随空格的变体同理，且 `handle_client` 的 `trim` 本就不在 `dispatch` 责任内。
         for near_miss in ["GetLaneIdList", "getLaneIdList "] {
             assert_eq!(
-                ask(&sim, near_miss, "{}"),
+                ask(&state, near_miss, "{}"),
                 format!("请求失败：未实现 {near_miss}"),
                 "形近命令不得被任何族认领，实得兜底串才算对：{near_miss:?}"
             );
         }
         // 坏 JSON 仍在解析层被拦下（表驱动改造不碰这条路径）
-        let broken = dispatch("{\"clientRequestFunction\":", &sim);
+        let broken = dispatch("{\"clientRequestFunction\":", &state);
         assert!(
             broken.starts_with("请求失败：JSON 解析错误"),
             "坏 JSON 必须仍在解析层被拦下，实得 {broken:?}"
@@ -1542,12 +1661,12 @@ mod tests {
         );
     }
 
-    /// AC6：11 条内联命令**不在**表内，且 `56 + 11 == 67`（协议面算术）。
+    /// AC6：11 条内联命令**不在**表内，且 `57 + 11 == 68`（协议面算术）。
     ///
-    /// 可失败性：把 `start` 塞进规范表 ⇒ 表长 57 且 `start` 命中「内联命令不得进表」⇒ 红
+    /// 可失败性：把 `start` 塞进规范表 ⇒ 表长 58 且 `start` 命中「内联命令不得进表」⇒ 红
     /// （同时 AC1 的总条数也红 —— 两处独立报红，不是同一条断言）。
     #[test]
-    fn inline_commands_are_not_in_the_table_and_the_total_is_67() {
+    fn inline_commands_are_not_in_the_table_and_the_total_is_68() {
         for name in INLINE_COMMANDS {
             assert!(
                 !COMMAND_FAMILY_TABLE.iter().any(|(n, _)| *n == name),
@@ -1556,19 +1675,191 @@ mod tests {
         }
         assert_eq!(
             COMMAND_FAMILY_TABLE.len() + INLINE_COMMANDS.len(),
-            67,
-            "协议面 = 规范表 56 + 内联 11"
+            68,
+            "协议面 = 规范表 57 + 内联 11"
         );
 
         // 行为侧：11 条内联命令都必须由内联臂应答（不得落兜底串）
-        let sim = empty_sim();
+        let (state, _tmp) = state_and_dir();
         for name in INLINE_COMMANDS {
-            let resp = ask(&sim, name, "{}");
+            let resp = ask(&state, name, "{}");
             assert_ne!(
                 resp,
                 format!("请求失败：未实现 {name}"),
                 "{name} 必须由 dispatch 的内联臂应答"
             );
         }
+    }
+
+    // ============ T-801-03：第 9 族（结果族，1 条命令）============
+
+    /// 一条最小轨迹采样（值取自原版实测首行，见
+    /// `evidence/orig_show_result_probe.json` 的 `files[...].head_text[1]`）。
+    fn sample_trajectory() -> crate::result::TrajectorySample {
+        crate::result::TrajectorySample {
+            sim_time: 11.0,
+            x: 2615.0041627524874,
+            y: 1980.045829831799,
+            z: 0.0,
+            radian: -0.004922772450190918,
+            speed: 28.828125,
+        }
+    }
+
+    /// AC1（响应串 + 存活）：顶层分派连续两条请求 —— 本命令 + 既有读命令 ——
+    /// 第一条逐字 `显示仿真结果成功`，第二条返回其正常结果。
+    ///
+    /// 判别式三层（缺一不可）：
+    /// 1. **逐字**等于成功串 —— 证明命令被第 9 族认领并走到了命令本体（不是兜底串）；
+    /// 2. 紧随其后的 `getSimulationTime` / `getVehicleCount` 回到**它们自己的**正常值 ——
+    ///    证明命令没有把分派状态/锁弄坏（R1 的「连接仍可用」在 `dispatch` 层的等价形态；
+    ///    真 socket 层的存活由 T-801-06 的协议冒烟断言）；
+    /// 3. 副作用落在这个用例的构造期目录里、恰好 2 个文件。
+    ///
+    /// 可失败性：返回失败串 / 返回兜底串 ⇒ 第 1 条红；命令内部提前 return 或 panic ⇒
+    /// 第 2 条红（panic 会直接打死测试进程）；落盘目录取错 ⇒ 第 3 条红。
+    #[test]
+    fn server_routes_result_command_to_result_api() {
+        let (state, tmp) = state_and_dir();
+
+        assert_eq!(
+            ask(&state, "showSimulationResult", "{}"),
+            "显示仿真结果成功",
+            "结果族命令必须逐字回成功串（落兜底串 = 未登记进规范表）"
+        );
+        // 连接仍可用（同一 state 上的后续请求照常应答）
+        assert_eq!(ask(&state, "getSimulationTime", "{}"), "0.0000", "后续读命令必须照常应答");
+        assert_eq!(ask(&state, "getVehicleCount", "{}"), "0", "后续读命令必须照常应答");
+        // 兜底串本身未被改动（同一匹配臂 —— 这条才是「兜底确实还在」的判据）
+        assert_eq!(ask(&state, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
+        // 副作用：两份结果文件落在**构造期**目录
+        assert_eq!(
+            tmp.file_names().len(),
+            2,
+            "一次调用必须在构造期目录里新增 2 个文件，实际 {:?}",
+            tmp.file_names()
+        );
+    }
+
+    /// AC2 第 2 条：本文件对结果族入口的**字面命中数必须恰好为 1**。
+    ///
+    /// 口径同前 8 个族（M2 T-204 起）：防有人为了「确保生效」再补一个钩子/分支。
+    /// needle 用 `concat!` 在编译期拼出来 ⇒ 源码里**不出现**该完整字面量，
+    /// 否则本测试会把自己数成第 2 处（假命中）。
+    #[test]
+    fn result_family_entry_appears_exactly_once_this_file() {
+        let needle = concat!("result_api", "::dispatch");
+        let src = include_str!("server.rs");
+        assert_eq!(
+            src.matches(needle).count(),
+            1,
+            "本文件对结果族入口的字面命中数必须恰好为 1（与前 8 族同口径）"
+        );
+    }
+
+    /// AC6（威胁模型 R3）：客户端参数里的路径键**不生效** —— 五次不同参数的调用
+    /// 全部落在构造期目录，响应串一致。
+    ///
+    /// 五个变体覆盖「参数对象整体忽略」的三类形态：含路径键的对象（`path` / `dir`）、
+    /// 非对象（`null` / 数组 / 裸字符串）。走的是**顶层分派**（真协议入口），
+    /// 因此证明的是「从 JSON 到落盘位置」整条链与参数无关。
+    ///
+    /// 可失败性：`dispatch` 或命令本体从参数里读路径 ⇒ 文件落别处、构造期目录计数不增 ⇒ 红；
+    /// 参数形态非法时报错 ⇒ 响应串断言红。
+    #[test]
+    fn client_params_never_change_where_result_files_land() {
+        let (state, tmp) = state_and_dir();
+        let variants = [
+            r#"{"path":"D:\\tmp"}"#,
+            r#"{"dir":".."}"#,
+            "null",
+            "[]",
+            "\"x\"",
+        ];
+        for (i, params) in variants.iter().enumerate() {
+            assert_eq!(
+                ask(&state, "showSimulationResult", params),
+                "显示仿真结果成功",
+                "参数 {params} 下的响应串必须与空参数一致"
+            );
+            assert_eq!(
+                tmp.file_names().len(),
+                2 * (i + 1),
+                "第 {} 次调用后构造期目录必须累计 {} 个文件（参数 {params} 不得改变落盘位置），实际 {:?}",
+                i + 1,
+                2 * (i + 1),
+                tmp.file_names()
+            );
+        }
+    }
+
+    /// `start` 臂必须**同时**清空结果记账（spec §4.2「清零」；原版泄漏不复刻）。
+    ///
+    /// 与 M5 的 `server_start_clears_obstacles` 同型：经 `dispatch` 的 `"start"` 臂真跑一遍，
+    /// 故**唯一**依赖 `"start" => { …; state.recorder.lock().unwrap().clear(); … }` 那一行。
+    ///
+    /// 可失败性：把该行的 `clear()` 换成空语句 ⇒ 第二条断言红；
+    /// 前置非空断言保证「清零后为空」不是恒真。
+    #[test]
+    fn server_start_clears_result_recorder() {
+        let (state, _tmp) = state_and_dir();
+        {
+            let mut rec = state.recorder.lock().unwrap();
+            rec.push_trajectory("1_1_1", sample_trajectory());
+            rec.push_queue_row(crate::result::QueueRow {
+                sim_time: 0.1,
+                edge_id: 1,
+                lane_id: 1,
+                queue_length: 0.0,
+            });
+            assert_eq!(
+                (rec.trajectory_row_count(), rec.queue_row_count()),
+                (1, 1),
+                "前置：两张表各 1 条（否则清零断言没有区分力）"
+            );
+        }
+
+        assert_eq!(ask(&state, "start", "{}"), "开启仿真成功", "必须走 dispatch 的 \"start\" 臂");
+
+        let rec = state.recorder.lock().unwrap();
+        assert!(rec.is_empty(), "start 必须清空结果记账（漏接 clear() 时此处红）");
+        assert_eq!((rec.trajectory_row_count(), rec.queue_row_count()), (0, 0));
+    }
+
+    /// `simulationRestart` 臂**也**清空结果记账，且与 `"start"` **分开断言**。
+    ///
+    /// 为什么分开：两条复位命令在 `dispatch` 是**两个不同的匹配臂**，各自清账。
+    /// 合并成一条时，「只接了一条臂」的缺陷会被另一条臂的绿灯掩盖 —— 这正是 M5 修复轮 M2
+    /// 抓到的伪测试形态。
+    ///
+    /// 可失败性：把 `"simulationRestart"` 臂的 `clear()` 换成空语句 ⇒ 红。
+    #[test]
+    fn server_simulation_restart_clears_result_recorder() {
+        let (state, _tmp) = state_and_dir();
+        {
+            let mut rec = state.recorder.lock().unwrap();
+            rec.push_trajectory("1_1_1", sample_trajectory());
+            rec.push_queue_row(crate::result::QueueRow {
+                sim_time: 0.1,
+                edge_id: 1,
+                lane_id: 1,
+                queue_length: 0.0,
+            });
+            assert_eq!(
+                (rec.trajectory_row_count(), rec.queue_row_count()),
+                (1, 1),
+                "前置：两张表各 1 条"
+            );
+        }
+
+        assert_eq!(
+            ask(&state, "simulationRestart", "{}"),
+            "重启仿真成功",
+            "必须走 dispatch 的 \"simulationRestart\" 臂"
+        );
+
+        let rec = state.recorder.lock().unwrap();
+        assert!(rec.is_empty(), "simulationRestart 必须清空结果记账");
+        assert_eq!((rec.trajectory_row_count(), rec.queue_row_count()), (0, 0));
     }
 }
