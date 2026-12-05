@@ -106,14 +106,14 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/people_api.rs` | 1598 |
 | `src/proto_util.rs` | 996 |
 | `src/result.rs` | 912 |
-| `src/result_api.rs` | 912 |
+| `src/result_api.rs` | 909 |
 | `src/road_api.rs` | 1897 |
 | `src/server.rs` | 2334 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1610 |
 | `src/sim.rs` | 10418 |
 | `src/vehicle_api.rs` | 3609 |
-| **合计** | **35425** |
+| **合计** | **35422** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -1528,18 +1528,18 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `queue_columns_use_float_text_for_time_and_length` | `src/result.rs:836` |
 | `queue_aggregation_survives_degenerate_lanes_and_threshold_edges` | `src/result.rs:864` |
 | `real_network_queue_rows_cover_exactly_nine_lanes` | `src/result.rs:893` |
-| `one_call_creates_exactly_two_correctly_named_non_empty_files` | `src/result_api.rs:333` |
-| `on_disk_bytes_are_header_plus_crlf_for_both_files` | `src/result_api.rs:371` |
-| `two_calls_produce_four_distinct_names_and_never_overwrite` | `src/result_api.rs:418` |
-| `client_params_never_change_where_files_land` | `src/result_api.rs:461` |
-| `unwritable_target_still_returns_success_and_recovers_afterwards` | `src/result_api.rs:507` |
-| `create_failure_still_returns_success_and_writes_no_queue_file` | `src/result_api.rs:565` |
-| `write_failure_still_returns_success_and_leaves_an_empty_file` | `src/result_api.rs:657` |
-| `write_path_contains_no_panicking_error_handling` | `src/result_api.rs:793` |
-| `family_claims_exactly_show_simulation_result` | `src/result_api.rs:816` |
-| `no_samples_means_no_trajectory_file_but_queue_is_always_written` | `src/result_api.rs:839` |
-| `name_collision_bumps_the_millisecond_until_free` | `src/result_api.rs:871` |
-| `default_result_dir_is_the_hardcoded_windows_path` | `src/result_api.rs:906` |
+| `one_call_creates_exactly_two_correctly_named_non_empty_files` | `src/result_api.rs:330` |
+| `on_disk_bytes_are_header_plus_crlf_for_both_files` | `src/result_api.rs:368` |
+| `two_calls_produce_four_distinct_names_and_never_overwrite` | `src/result_api.rs:415` |
+| `client_params_never_change_where_files_land` | `src/result_api.rs:458` |
+| `unwritable_target_still_returns_success_and_recovers_afterwards` | `src/result_api.rs:504` |
+| `create_failure_still_returns_success_and_writes_no_queue_file` | `src/result_api.rs:562` |
+| `write_failure_still_returns_success_and_leaves_an_empty_file` | `src/result_api.rs:654` |
+| `write_path_contains_no_panicking_error_handling` | `src/result_api.rs:790` |
+| `family_claims_exactly_show_simulation_result` | `src/result_api.rs:813` |
+| `no_samples_means_no_trajectory_file_but_queue_is_always_written` | `src/result_api.rs:836` |
+| `name_collision_bumps_the_millisecond_until_free` | `src/result_api.rs:868` |
+| `default_result_dir_is_the_hardcoded_windows_path` | `src/result_api.rs:903` |
 | `edge_id_list_is_java_list_text_verbatim` | `src/road_api.rs:630` |
 | `edge_id_list_empty_network_is_exactly_empty_brackets` | `src/road_api.rs:641` |
 | `edge_id_list_is_sorted_ascending_regardless_of_insertion_order` | `src/road_api.rs:650` |
