@@ -117,7 +117,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `signal.rs` | 相位构型建表（`phases` / `phase_time` / `phase_light` / `now_light`）、相位环重走与时钟平移、整秒 `phase_change`、`light_of` 连接器灯色查询 | 不做 socket I/O、不推进车辆、不改 `Network` |
 | `signal_api.rs` | M2 信号族 7 条命令的参数解析与响应串、`dispatch` 唯一入口 | 不改仿真语义（只调 `IntersectionTable` 公有方法与 `Simulator` 公有方法） |
 | `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、22 属性装配、`dispatch` 唯一入口、协议文本格式化（`java_list` / `java_double`） | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数） |
-| `server.rs` | 既有 13 条命令的请求分派、响应序列化与写帧；五个 `*_api::dispatch`（`vehicle_api` / `signal_api` / `road_api` / `lane_api` / `detector_api`）返回 `None` 时的兜底 | 不含 M1–M4 命令逻辑（新增能力一律在对应 `*_api` 加 arm） |
+| `server.rs` | 既有 13 条命令的请求分派、响应序列化与写帧；八个 `*_api::dispatch`（`vehicle_api` / `signal_api` / `road_api` / `lane_api` / `detector_api` / `obstacle_api` / `people_api` / `nmv_api`）返回 `None` 时的兜底 | 不含 M1–M6 命令逻辑（新增能力一律在对应 `*_api` 加 arm） |
 | `lane_state.rs` | M3 车道动态覆盖层的**唯一存储**（`LaneOverlay`）与三个惰性访问器：`speed_limit` / `is_open` / `is_banned`；`reset()` 清空 | 不做协议 I/O、不拼响应串、不改 `Network`（旁挂）、不复制 XML 默认值 |
 | `road_api.rs` | M3 路段族 4 条命令的参数解析与响应串、9 属性白名单、`dispatch`（**平级钩子**） | 不改仿真语义（只调 `Simulator` 公有读方法与 `round4_f32`）；**不转发到 `lane_api`** |
 | `lane_api.rs` | M3 车道族 6 条命令（3 读 + 3 写）的参数解析与响应串、7 属性白名单、3 条写入 → `LaneOverlay`、`dispatch`（**平级钩子**） | 不改仿真语义（只调 `Simulator` 公有方法与 `LaneOverlay` 写方法） |
