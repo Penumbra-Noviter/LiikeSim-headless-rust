@@ -24,6 +24,10 @@ mod lane_api;
 #[allow(dead_code)]
 mod lane_state;
 mod network;
+// 非机动车族协议层：**零状态**、5 条命令全认领（用户裁决 Q1-A 的忠实退化复刻）。
+// 全部条目在本 target 内都有消费者（`server.rs` 的第 8 钩子 + 族内四个参数助手），
+// 故**不加** `#[allow(dead_code)]`（与 `people` 的时点性 allow 不同）。
+mod nmv_api;
 // 障碍物状态表：bin target 经 `sim.rs` 用到 `clear()` / `push_rock()`，读访问器
 // `iter()` 由 `obstacle_api::get_all_obstacles_info` 消费 ⇒ 已有消费者。
 //
