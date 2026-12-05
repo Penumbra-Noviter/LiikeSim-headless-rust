@@ -106,14 +106,14 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/people_api.rs` | 1598 |
 | `src/proto_util.rs` | 996 |
 | `src/result.rs` | 912 |
-| `src/result_api.rs` | 909 |
+| `src/result_api.rs` | 912 |
 | `src/road_api.rs` | 1897 |
 | `src/server.rs` | 2334 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1610 |
 | `src/sim.rs` | 10418 |
 | `src/vehicle_api.rs` | 3609 |
-| **合计** | **35422** |
+| **合计** | **35425** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -656,7 +656,8 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 建目录 / 创建 / 写入失败**一律不 panic、不向上传播**：命令仍回**成功串**、连接保持存活；句柄靠作用域释放
 （不手写 close）；生产段**无** `.unwrap()` / `.expect(`（有静态检索断言，且该断言只扫 `#[cfg(test)]` 之前的生产段）。
 `create` 失败分支由 `create_failure_still_returns_success_and_writes_no_queue_file` 覆盖（把 1001 个候选戳
-建成同名目录逼出 `Err`）；**`write_all` 那支不可注入 ⇒ 零覆盖**，已在代码旁如实登记，不声称已覆盖。
+建成同名目录逼出 `Err`）；**`write_all` 那支可用「占满让位窗口 + 文件锁」确定性注入**（T-801-11 实测 `os error 33`，
+已有先红后绿的用例），**不再有「不可注入」的登记**。
 
 **本路网实测（判据力的边界，如实登记）**：highM 默认场景 **900 s 内没有任何信控车道出现 `speed < 0.1` 的车**
 （900 s 轨迹 159,203 行里 `speed == 0.0` 的行数 = **0**）⇒ 排队长度**恒 `0.0`**。因此「非零排队长度」的**值**判据
@@ -1528,18 +1529,18 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `queue_columns_use_float_text_for_time_and_length` | `src/result.rs:836` |
 | `queue_aggregation_survives_degenerate_lanes_and_threshold_edges` | `src/result.rs:864` |
 | `real_network_queue_rows_cover_exactly_nine_lanes` | `src/result.rs:893` |
-| `one_call_creates_exactly_two_correctly_named_non_empty_files` | `src/result_api.rs:330` |
-| `on_disk_bytes_are_header_plus_crlf_for_both_files` | `src/result_api.rs:368` |
-| `two_calls_produce_four_distinct_names_and_never_overwrite` | `src/result_api.rs:415` |
-| `client_params_never_change_where_files_land` | `src/result_api.rs:458` |
-| `unwritable_target_still_returns_success_and_recovers_afterwards` | `src/result_api.rs:504` |
-| `create_failure_still_returns_success_and_writes_no_queue_file` | `src/result_api.rs:562` |
-| `write_failure_still_returns_success_and_leaves_an_empty_file` | `src/result_api.rs:654` |
-| `write_path_contains_no_panicking_error_handling` | `src/result_api.rs:790` |
-| `family_claims_exactly_show_simulation_result` | `src/result_api.rs:813` |
-| `no_samples_means_no_trajectory_file_but_queue_is_always_written` | `src/result_api.rs:836` |
-| `name_collision_bumps_the_millisecond_until_free` | `src/result_api.rs:868` |
-| `default_result_dir_is_the_hardcoded_windows_path` | `src/result_api.rs:903` |
+| `one_call_creates_exactly_two_correctly_named_non_empty_files` | `src/result_api.rs:333` |
+| `on_disk_bytes_are_header_plus_crlf_for_both_files` | `src/result_api.rs:371` |
+| `two_calls_produce_four_distinct_names_and_never_overwrite` | `src/result_api.rs:418` |
+| `client_params_never_change_where_files_land` | `src/result_api.rs:461` |
+| `unwritable_target_still_returns_success_and_recovers_afterwards` | `src/result_api.rs:507` |
+| `create_failure_still_returns_success_and_writes_no_queue_file` | `src/result_api.rs:565` |
+| `write_failure_still_returns_success_and_leaves_an_empty_file` | `src/result_api.rs:657` |
+| `write_path_contains_no_panicking_error_handling` | `src/result_api.rs:793` |
+| `family_claims_exactly_show_simulation_result` | `src/result_api.rs:816` |
+| `no_samples_means_no_trajectory_file_but_queue_is_always_written` | `src/result_api.rs:839` |
+| `name_collision_bumps_the_millisecond_until_free` | `src/result_api.rs:871` |
+| `default_result_dir_is_the_hardcoded_windows_path` | `src/result_api.rs:906` |
 | `edge_id_list_is_java_list_text_verbatim` | `src/road_api.rs:630` |
 | `edge_id_list_empty_network_is_exactly_empty_brackets` | `src/road_api.rs:641` |
 | `edge_id_list_is_sorted_ascending_regardless_of_insertion_order` | `src/road_api.rs:650` |

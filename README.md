@@ -87,7 +87,7 @@ src/          network.rs 路网解析 / geom.rs 纯几何（反解·边界垂距
               server.rs socket 层 / main.rs CLI
 src/bin/      parse_diag 解析诊断 / sim_diag 车辆数曲线 / traj_diag 轨迹导出
 tools/        诊断与两侧对照工具（全表见 CODE_WIKI.md §7）
-scripts/      doc_sync.py 文档机械校验
+scripts/      doc_sync.py 文档机械校验 / start_sim.vbs·stop_sim.vbs 无窗启动停止（双击即用）
 runs/         实测产物（勿提交；orig_*、r5/ 是基准，勿删）
 ```
 
