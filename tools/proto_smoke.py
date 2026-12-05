@@ -62,6 +62,27 @@ people 节与 nmv 节（T-601d2，顺带消费 TD-76）
 串对不对无法由原版背书，但「命令被认领、会话没断、后续命令可答」是可失败的事实
 （`CONSENSUS.md` §11.2 R7）。
 
+result 节（T-801-06）
+--------------------
+`showSimulationResult` 的判据是「响应串 + 落盘副作用」，**没有**可对拍的原版语料端
+（用户裁决 D5：不建第 6 份黄金语料）⇒ 本节把「第 68 条命令可用」钉在**独立于被测代码**的
+第三方断言上：真起进程、真连 socket、真读磁盘。它挂在**第二实例末尾**（同一连接，最后一个
+动作是 `start` ⇒ 之后没有任何断言依赖仿真状态）：
+
+| 断言块 | 判据 |
+|---|---|
+| 响应串 + 存活 | `显示仿真结果成功` 逐字；紧随的 `getSimulationTime` 回 `K*dt` 的四小数文本 |
+| 文件集合差分 | 调用前后对 `C:\\simfiles\\` 做「文件名 → 字节数」差分：**恰 2 个**新名字、形态 `^\\d{13}-sim(Queue\\|Trajectory)\\.csv$`、既有文件一个不动 |
+| 队列内容 | 表头逐字；行数 == `1 + K × 信控车道数`（车道数**从路网 XML 解析**，不写死 9）；每步的 `(路段, 车道)` 序列 == 路网信控车道升序；时刻列 == `0.1 … K*dt`；排队长度是 `N.0` 形态 |
+| 轨迹内容 | 表头逐字；每行 7 列；`z` 恒 `0.0`；**两辆**自造车各恰 `K` 行且时刻逐行递增；分组连续、首现序 == 字节序升序（不是时间序）、组数 ≥ 2 |
+| 重复调用 | 第二次又是 2 个**新**名字（4 个互不相同），第一次的两份字节数不变（永不覆盖） |
+| 空场景 | 末尾 `start` 后不步进直接调用 ⇒ 只新增 **1** 个队列文件（字节 == 表头 + CRLF），**没有** `-simTrajectory.csv`（「不复刻 `clear()` 泄漏」的可断言项） |
+
+**环境前置不静默**（票面 AC6）：`C:\\simfiles\\` 不可创建/不可写 ⇒ 退出码 **2** 并写明原因
+（[`_probe_result_dir`] 同时用在 `main()` 的预检与本节开工处，两条路径都不许「少掉断言还绿」）。
+本节会往真实目录写文件，收尾**只删本节自己记下的名字**（[`Smoke.result_files`]）——
+目录里还有用户的原版探针产物，删整目录是破坏性行为。
+
 报告尾行（TD-76）
 -----------------
 旧版汇总行的各节项数是**手抄**的，与总数对不上（分项之和 ≠ 总数）。现在改为
@@ -80,7 +101,8 @@ people 节与 nmv 节（T-601d2，顺带消费 TD-76）
 0  全部断言通过（结尾打印 `ALL GREEN`）
 1  存在断言失败（结尾打印 `FAILED k`，逐条打印「命令 / 期望 / 实际」）
 2  环境/启动失败（exe 不在、端口被占、服务未就绪、连接断开、前置命令不符、
-   `--net-dcp` 缺文件 —— 后者**不得**静默跳过 detector 节）
+   `--net-dcp` 缺文件 —— 后者**不得**静默跳过 detector 节；`C:\\simfiles\\` 不可创建/不可写
+   —— **不得**静默跳过 result 节）
 
 日志：`runs/m1_smoke.log`（`runs/` 在 `.gitignore`，不入库），可用 `--log` 改路径；
 服务端子进程的输出写到同目录 `m1_smoke_server.log`（第一实例）与 `m1_smoke_server_dcp.log`
@@ -99,6 +121,8 @@ people 节与 nmv 节（T-601d2，顺带消费 TD-76）
 from __future__ import annotations
 
 import argparse
+import base64
+import binascii
 import json
 import os
 import re
@@ -205,6 +229,39 @@ PEOPLE_BIG_Y: float = 1e9
 #: 非机动车族的**退化终态串**（`src/nmv_api.rs::UNBOUND`；内层文案出自
 #: `ClientRequest.java:32` 的 `IllegalStateException`，`请求失败：` 前缀是本实现的 D3 改写）。
 NMV_UNBOUND: str = "请求失败：非机动车运行管理器尚未绑定"
+
+# ---------------------------------------------------------------- T-801-06：result 节
+#: 结果文件的落盘根目录（**硬编码**，`spec.md` §4.6：不做环境变量覆盖 —— 命令即触发面；
+#: 与 `src/result_api.rs::DEFAULT_RESULT_DIR` 同一路径，但这里是**独立写一遍字面量**：
+#: 断言要能抓到「实现把路径改到别处」，所以不能 import 被测常量）。
+RESULT_DIR: Path = Path(r"C:\simfiles")
+
+#: 两份结果文件的表头（逐字来源：原版 jar 在线实测 `evidence/orig_show_result_probe.json`
+#: 的 `head_text[0]`，以及本实现 `src/result.rs` 的 `QUEUE_HEADER` / `TRAJECTORY_HEADER`）。
+RESULT_QUEUE_HEADER: str = "时间,路段编号,车道编号,排队长度"
+RESULT_TRAJECTORY_HEADER: str = "simTime,vehicleId,x,y,z,radian,speed"
+
+#: 行尾：`BufferedWriter.newLine()` 在 Windows 上恒 CRLF（原版实测 `head_hex` 以 `0d0a` 收尾）。
+RESULT_CRLF: str = "\r\n"
+
+#: 文件名形态：13 位毫秒戳 + `-simQueue.csv` / `-simTrajectory.csv`
+#: （原版实测 `1796470440285-simQueue.csv` / `1796470440697-simTrajectory.csv`）。
+RESULT_NAME_RE = re.compile(r"^(\d{13})-sim(Queue|Trajectory)\.csv$")
+
+#: result 节的自造车（用 `addVehicle` 定点投放 ⇒ 轨迹行数可**精确**确定，
+#: 不依赖路网的自然发车时序）。
+RESULT_VEHICLE: str = "R1"
+
+#: **第二辆**自造车。存在理由（突变实验逼出来的）：轨迹只有一组时，「按字典序分组」与
+#: 「逆序分组」在观测上**完全一样** ⇒ 分组断言退化成恒真（本节第一版就被
+#: `trajectories.iter().rev()` 突变活下来）。两个编号（`A1` < `R1`，且 `A1` 后投放）
+#: 才能同时抓「非字典序」与「按时间全局重排（两组交错）」两类变异。
+RESULT_VEHICLE_PEER: str = "A1"
+
+#: 本节推的步数（0.1 s/步 ⇒ 2 s 仿真时间）。取值理由：① 自造车在每一步都会被采样 ⇒
+#: 轨迹恰 `K` 行；② 2 s 内自然发车**尚未**进入路网（原版探针实测首个自然车 ≥ 3 s），
+#: 于是「R1 恰 K 行」不依赖发车时序；③ 队列 `1 + K × 9 = 181` 行，人工可核对。
+RESULT_STEPS: int = 20
 
 EXIT_OK, EXIT_FAILED, EXIT_ENV = 0, 1, 2
 
@@ -579,6 +636,139 @@ def _people_move(people_id: str, x: float, y: float, angle: float) -> dict[str, 
     return {"peopleId": people_id, "x": x, "y": y, "z": 0.0, "angle": angle}
 
 
+# ---------------------------------------------------------------- T-801-06：result 节的小工具
+def _decode_net_text(net_path: Path) -> str:
+    """读路网文件并解出 XML 正文。
+
+    路网 XML 是 **base64 包装**的（`AGENTS.md` §6），直接读会得到乱码。这里**只**做
+    「剥空白 → base64 → UTF-8」三步，解不出来就退回原文 —— 有些语料是裸 XML
+    （`tools/golden/` 下的路网两种形态都出现过），两种都要能读。
+
+    返回的正文只用于**数车道**（[`_net_signalized_lanes`]），所以容错取向是「尽力解出正文」，
+    不做 schema 校验：解不出 `<` 就当原文处理，最终由「车道集合为空 ⇒ 前置失败」兜住。
+    """
+    raw = net_path.read_bytes()
+    text = raw.decode("utf-8", "ignore")
+    # 只有「整份文件都是 base64 字母表」才尝试解码：`b64decode(validate=False)` 会**静默丢弃**
+    # 非法字符，裸 XML 交给它只会得到乱码（这正是不加前置判据时的坑）。
+    packed = re.sub(r"\s+", "", text)
+    if packed and re.fullmatch(r"[A-Za-z0-9+/=]+", packed):
+        try:
+            decoded = base64.b64decode(packed).decode("utf-8", "ignore")
+        except (binascii.Error, ValueError):
+            decoded = ""
+        if "<" in decoded:
+            return decoded
+    return text
+
+
+def _net_signalized_lanes(net_path: Path) -> list[tuple[int, int]]:
+    """从路网 XML 解析**信控车道**（`<lane nodeId != 0>`）的 `(路段号, 车道号)` 升序表。
+
+    这是 result 节「队列行数」与「行序」两个期望值的**独立来源**：被测代码按
+    `lane.nodeId != 0` 筛选车道（`spec.md` §4.3 / 原版 `VehicleStatistics.java:386-399`），
+    而这里直接从**输入数据**（路网 XML）数出来，既不 import 被测常量，也不把 9 写死
+    —— 换 `--net` 时断言自动跟着变，不会因为「9 是 handM 的事实」而假红。
+
+    `nodeId` 缺失/坏值按 0 处理（与本实现的兜底口径一致：T-801-05 AC8）。
+    """
+    text = _decode_net_text(net_path)
+    lanes: list[tuple[int, int]] = []
+    for match in re.finditer(r"<lane\b([^>]*)>", text):
+        attrs = dict(re.findall(r'(\w+)="([^"]*)"', match.group(1)))
+        try:
+            road_no = int(attrs.get("roadsegId", ""))
+            lane_no = int(attrs.get("laneNo", ""))
+            node_id = int(attrs.get("nodeId", "0"))
+        except ValueError:
+            continue
+        if node_id != 0:
+            lanes.append((road_no, lane_no))
+    return sorted(lanes)
+
+
+def _probe_result_dir(path: Path) -> str | None:
+    """结果目录的**环境前置**判据：可创建且可写。`None` = 可用，否则回一句原因。
+
+    「不可创建」与「不可写」分开报（票面 AC6 要写明原因）：
+    - 路径被同名**普通文件**占住 ⇒ `mkdir(exist_ok=True)` 抛 `FileExistsError`；
+    - 目录存在但无写权限 ⇒ 探针文件 `write_text` 抛 `PermissionError`。
+
+    探针文件名带 PID（并发跑两份冒烟也不会互相看到对方的探针），写完立即删掉 ——
+    它**不**出现在调用前后的集合差分里（本函数在快照之前调用）。
+    """
+    try:
+        path.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return f"结果目录不可创建：{path}（{exc}）"
+    probe = path / f"_proto_smoke_probe_{os.getpid()}.tmp"
+    try:
+        probe.write_text("probe", encoding="utf-8")
+    except OSError as exc:
+        return f"结果目录不可写：{path}（{exc}）"
+    finally:
+        try:
+            probe.unlink()
+        except OSError:
+            pass
+    return None
+
+
+def _simfiles_snapshot() -> dict[str, int]:
+    """结果目录的「文件名 → 字节数」快照（只数普通文件，目录/链接不计）。
+
+    目录不存在或读不了时回空字典：**不是**静默通过 —— 判据在 [`_probe_result_dir`]，
+    这里只负责「差分」这一件事。
+    """
+    try:
+        return {p.name: p.stat().st_size for p in RESULT_DIR.iterdir() if p.is_file()}
+    except OSError:
+        return {}
+
+
+def _split_crlf(raw: bytes) -> tuple[list[str], str]:
+    """把结果文件字节切成行（含表头），并检查「UTF-8 + 末尾 CRLF + 无裸 LF/CR」。
+
+    返回 `(行列表, 失败原因)`；原因为空串表示形态合格。失败时行列表仍尽量给出
+    （已按 CRLF 切开的部分），供报告里显示实际内容。
+    """
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        return [], f"不是 UTF-8：{exc}"
+    if not text:
+        return [], "文件为空"
+    if not text.endswith(RESULT_CRLF):
+        return text.split(RESULT_CRLF), "末尾不是 CRLF（行尾不是 CRLF 或文件被截断）"
+    lines = text[: -len(RESULT_CRLF)].split(RESULT_CRLF)
+    if any("\n" in line or "\r" in line for line in lines):
+        return lines, "存在裸 LF/CR（行尾必须逐行 CRLF）"
+    return lines, ""
+
+
+def _expected_time_text(step: int, dt: float) -> str:
+    """第 `step` 步之后 `simTime` 的文本形态（`step ≥ 1`）。
+
+    两条**独立**事实合成，不复制实现的格式化函数：
+    1. 仿真时刻 = `step × dt`，落盘前按 4 位小数收敛（`spec.md` §4.5 / 原版
+       `UpdateVehicleLocation` 的时刻口径，实测 `0.1 … 900.0000`）；
+    2. Java `Float.toString` 的最短表示，整数值必须带 `.0`（`11.0`，不是 `11`）。
+    """
+    value = round(step * dt, 4)
+    text = f"{value:.4f}".rstrip("0")
+    return f"{text}0" if text.endswith(".") else text
+
+
+def _result_name_kind(name: str) -> str:
+    """结果文件名 → `"Queue"` / `"Trajectory"`；形态不符（含空名）→ 空串。
+
+    形态判据只此一处：`_result_name_kind(x) == "Queue"` 同时覆盖「后缀对」与
+    「13 位毫秒戳前缀」（正则的 `(\\d{13})` 组必须在）。
+    """
+    match = RESULT_NAME_RE.match(name)
+    return match.group(2) if match else ""
+
+
 class Smoke:
     """23 条命令 + 5 条负例的执行器：发请求、断契约、记账。"""
 
@@ -594,6 +784,8 @@ class Smoke:
         #: 第一组固定是「（未分组）」：若有断言在第一次 [`Smoke.begin_section`] 之前登记，
         #: 它会落在这里**显形**，而不是被静默算进某一节（那正是 TD-76 的失真形态）。
         self._sections: list[tuple[str, int]] = [("（未分组）", 0)]
+        #: result 节自产的结果文件（收尾**只删这些**：结果目录里还有用户的原版探针产物）。
+        self.result_files: list[Path] = []
 
     # ---------------------------------------------------------------- 记账
     def note(self, line: str) -> None:
@@ -2192,6 +2384,378 @@ class Smoke:
                      expected if resp == "[]" else f"{expected}；实际={_clip(resp)}",
                      resp, resp == "[]")
 
+    # ============================================================ result 节（T-801-06）
+    def run_result(self, net_path: Path, dt: float) -> None:
+        """result 节 · `showSimulationResult` + 两份结果文件的落盘副作用（第二实例末尾）。
+
+        ## 为什么这一节算「独立于被测代码的第三方断言」
+
+        本节**不 import 实现常量、不读实现源码**，期望值全部来自三处**外部事实**：
+
+        1. 原版 jar 在线实测（`evidence/orig_show_result_probe.json`）：响应串逐字、
+           两个表头逐字、行尾 CRLF、文件名形态 13 位毫秒戳；
+        2. 输入数据（路网 XML 的 `<lane nodeId>`）：队列行数与行序
+           —— 由 [`_net_signalized_lanes`] 现数，不写死 9；
+        3. 协议面事实（`step × dt`）：时刻列。
+
+        这才是「第 68 条命令可用」的交叉验证：实现与自己的单测按同一个错误理解写成一对时，
+        本节会在别处红（M4 T-419 的教训）。
+
+        ## 为什么挂在第二实例末尾
+
+        `start` 清空结果记账表（`spec.md` §4.6 / `CONSENSUS.md` D7a）⇒ 本节**自带完整场景**：
+        `start` → 定点投放自造车 → 推 `RESULT_STEPS` 步 → 调用。排在最后 ⇒ 本节的三次 `start`
+        不影响任何后续断言（票面 AC8）；也**不新增第三实例**（启停与端口复核不翻倍）。
+
+        自造车 `A1` / `R1` 的作用有两层：① 轨迹行数从「看自然发车时序」变成**确定值**
+        （每步各一行 ⇒ 各恰 `RESULT_STEPS` 行）；② **两组**才让「字典序分组」可观测 ——
+        只有一组时「按字典序」与「逆序」完全一样（第一版被 `iter().rev()` 突变活下来的
+        原因，见 [`Smoke._trajectory_groups`]）。
+
+        ## 每条断言「换掉哪个实现细节它会红」（判别力自证）
+
+        | 断言 | 换掉什么会红 |
+        |---|---|
+        | `RS1` 响应串 | 成功串改一个字 |
+        | `RS2` 存活 + 时刻 | 调用把连接弄断（`_send` 抛 `ConnectionError` ⇒ exit 2）/ 时刻被命令改动或步数不符 |
+        | `RS3` 恰 2 个新文件 | 少写一个（轨迹不写）/ 多写一个（例如复刻 `-simdelay.csv`） |
+        | `RS4` 名字形态 | 固定名 / 换后缀 / 非 13 位毫秒戳 |
+        | `RS5` 既有文件不变 | 与用户既有产物撞名并覆盖 |
+        | `RS6` 非空 | 只建空文件 |
+        | `RS7`/`RS13` 表头 | 表头改一个字、多/少一列 |
+        | `RS8` 队列行数 | 车道筛选错（把 `nodeId == 0` 的 2 条也算进来 ⇒ 每步 11 行）/ 漏步 / 每步写多次 |
+        | `RS9` 队列行序 | 按哈希序而非 `(路段, 车道)` 升序；车道集合不对 |
+        | `RS10` 时刻列 | 步索引从 0 起 / 用墙钟 / 每行时刻相同 |
+        | `RS11` 数值文本 | 路段/车道写成 `1.0`；排队长度写成整数 `0` |
+        | `RS12`/`RS14` CRLF | 用裸 `\n` 换行 / 末尾多一个空行 |
+        | `RS15` 轨迹列形态 | 少一列 / `z` 写成车位里程（`pos`）而不是常量 `0.0` |
+        | `RS16`/`RS17` 每步一行 | 命令时刻快照（只写一行）/ 时刻序列错位 |
+        | `RS18` 分组 | 按时间全局重排（分组交错）/ 字典序反了 |
+        | `RS19`–`RS21` 重复调用 | 固定名覆盖（累计仍 2 个）/ 覆盖写导致首份字节数变 |
+        | `RS22`–`RS24` 空场景 | 无条件写轨迹（复刻 `clear()` 泄漏）/ 队列文件多写数据行 |
+        """
+        self.note("--- result 节：showSimulationResult + 落盘副作用"
+                  "（第二实例，真进程 / 真 socket / 真磁盘）---")
+        problem = _probe_result_dir(RESULT_DIR)
+        if problem:
+            # AC6：环境前置不静默。这里抛 RuntimeError ⇒ `main` 的 except ⇒ 退出码 2，
+            # 绝不「少掉整节还 exit 0」。
+            raise RuntimeError(f"result 节环境前置不满足：{problem}")
+        lanes = _net_signalized_lanes(net_path)
+        if not lanes:
+            raise RuntimeError(f"路网 {net_path} 解析不出信控车道（<lane nodeId != 0>）"
+                               "⇒ 队列行数的期望值无从确定（本节不可跳过）")
+        edge, lane = lanes[0]
+        expect_queue_rows = 1 + RESULT_STEPS * len(lanes)
+        expected_times = [_expected_time_text(step, dt) for step in range(1, RESULT_STEPS + 1)]
+        self.note(f"[fixture] 路网信控车道 {len(lanes)} 条：{lanes}"
+                  f"（队列期望 {expect_queue_rows} 行 = 表头 1 + {RESULT_STEPS} 步 × {len(lanes)}）")
+
+        before = _simfiles_snapshot()
+        self.note(f"[fixture] {RESULT_DIR} 调用前有 {len(before)} 个文件（差分基线）")
+
+        # ---- 场景：start（清空记账表）→ 定点投放**两辆**自造车 → 推 K 步（每步入账）
+        # 两辆的理由见 `RESULT_VEHICLE_PEER` 的说明：分组/连续性断言需要 ≥2 组才可观测。
+        self.fixture("F18", "start", {}, "开启仿真成功")
+        self.fixture("F19", "addVehicle",
+                     {"vehicleId": RESULT_VEHICLE, "vehicleTypeId": 3,
+                      "edgeId": edge, "laneId": lane, "position": 20.0}, "添加车辆成功")
+        peer_edge, peer_lane = lanes[-1]
+        self.fixture("F20", "addVehicle",
+                     {"vehicleId": RESULT_VEHICLE_PEER, "vehicleTypeId": 3,
+                      "edgeId": peer_edge, "laneId": peer_lane, "position": 20.0}, "添加车辆成功")
+        for _ in range(RESULT_STEPS):
+            self._send("simulationStep")
+
+        # ---- RS1/RS2：响应串逐字 + 连接存活（AC1）
+        self._exact("RS1", "showSimulationResult", {}, "显示仿真结果成功")
+        alive = self._send("getSimulationTime")
+        expect_time = f"{RESULT_STEPS * dt:.4f}"
+        self._assert("RS2", "getSimulationTime(续活)",
+                     f"`{expect_time}`：调用后连接仍活，且命令不动仿真时刻",
+                     alive, alive == expect_time)
+
+        after_first = _simfiles_snapshot()
+        first_new = sorted(set(after_first) - set(before))
+        self.result_files.extend(RESULT_DIR / name for name in first_new)
+
+        # ---- RS3–RS6：文件集合差分（AC2）
+        self._assert("RS3", "showSimulationResult(文件差分)",
+                     "恰 2 个新文件（1 个队列 + 1 个轨迹）",
+                     f"new={first_new}", len(first_new) == 2)
+        queue_name = next((n for n in first_new if _result_name_kind(n) == "Queue"), "")
+        traj_name = next((n for n in first_new if _result_name_kind(n) == "Trajectory"), "")
+        self._assert("RS4", "showSimulationResult(文件名)",
+                     "恰一个 `^\\d{13}-simQueue\\.csv$` + 一个 `^\\d{13}-simTrajectory\\.csv$`",
+                     f"{queue_name!r} / {traj_name!r}",
+                     _result_name_kind(queue_name) == "Queue"
+                     and _result_name_kind(traj_name) == "Trajectory")
+        changed = sorted(n for n, size in before.items() if after_first.get(n) != size)
+        self._assert("RS5", "showSimulationResult(既有文件)",
+                     "调用前已存在的文件：名字与字节数全部不变（不覆盖任何用户产物）",
+                     f"changed={changed}", not changed)
+        q_size = after_first.get(queue_name, 0)
+        t_size = after_first.get(traj_name, 0)
+        q_floor = len(RESULT_QUEUE_HEADER.encode("utf-8")) + len(RESULT_CRLF)
+        t_floor = len(RESULT_TRAJECTORY_HEADER.encode("utf-8")) + len(RESULT_CRLF)
+        self._assert("RS6", "showSimulationResult(非空)",
+                     f"队列 > {q_floor} B、轨迹 > {t_floor} B（表头之外还有数据行）",
+                     f"queue={q_size} B / trajectory={t_size} B",
+                     q_size > q_floor and t_size > t_floor)
+
+        # ---- RS7–RS12：队列文件内容（AC3 前半）
+        queue_raw = self._read_result_file(queue_name)
+        queue_lines, queue_why = (([], f"队列文件读不到：{queue_name!r}") if queue_raw is None
+                                  else _split_crlf(queue_raw))
+        queue_cells = [line.split(",") for line in queue_lines[1:]] if not queue_why else []
+        self.note(f"[result] 队列文件 {queue_name or '（缺失）'}："
+                  f"{len(queue_lines)} 行 / {q_size} B")
+        self._assert("RS7", "simQueue.csv(表头)",
+                     f"首行逐字 `{RESULT_QUEUE_HEADER}`",
+                     queue_why or (queue_lines[0] if queue_lines else ""),
+                     not queue_why and bool(queue_lines) and queue_lines[0] == RESULT_QUEUE_HEADER)
+        self._assert("RS8", "simQueue.csv(行数)",
+                     f"{expect_queue_rows} 行（含表头）= 1 + {RESULT_STEPS} 步 × {len(lanes)} 车道",
+                     f"{len(queue_lines)} 行" if not queue_why else queue_why,
+                     not queue_why and len(queue_lines) == expect_queue_rows)
+        self._queue_lane_sequence(queue_cells, lanes)
+        self._queue_time_column(queue_cells, expected_times)
+        self._queue_cell_forms(queue_cells)
+        self._crlf_check("RS12", queue_name, "simQueue.csv(行尾)", queue_raw, len(queue_lines))
+
+        # ---- RS13–RS18：轨迹文件内容（AC3 后半）
+        traj_raw = self._read_result_file(traj_name)
+        traj_lines, traj_why = (([], f"轨迹文件读不到：{traj_name!r}") if traj_raw is None
+                                else _split_crlf(traj_raw))
+        traj_cells = [line.split(",") for line in traj_lines[1:]] if not traj_why else []
+        self.note(f"[result] 轨迹文件 {traj_name or '（缺失）'}："
+                  f"{len(traj_lines)} 行 / {t_size} B")
+        self._assert("RS13", "simTrajectory.csv(表头)",
+                     f"首行逐字 `{RESULT_TRAJECTORY_HEADER}`",
+                     traj_why or (traj_lines[0] if traj_lines else ""),
+                     not traj_why and bool(traj_lines)
+                     and traj_lines[0] == RESULT_TRAJECTORY_HEADER)
+        self._crlf_check("RS14", traj_name, "simTrajectory.csv(行尾)", traj_raw, len(traj_lines))
+        self._trajectory_cell_forms(traj_cells, traj_why)
+        two_vehicles = (RESULT_VEHICLE, RESULT_VEHICLE_PEER)
+        counts = {vid: sum(1 for c in traj_cells if len(c) > 1 and c[1] == vid)
+                  for vid in two_vehicles}
+        self._assert("RS16", "simTrajectory.csv(每步一行)",
+                     f"两辆自造车各恰 {RESULT_STEPS} 行（每步一行）：{counts}",
+                     f"{counts}" if not traj_why else traj_why,
+                     not traj_why and all(n == RESULT_STEPS for n in counts.values()))
+        r1_times = [c[0] for c in traj_cells if len(c) > 1 and c[1] == RESULT_VEHICLE]
+        self._assert("RS17", f"simTrajectory.csv({RESULT_VEHICLE} 时刻)",
+                     f"时刻序列 == {expected_times[0]} … {expected_times[-1]}（采样先后，不重排）",
+                     f"{r1_times[:3]} … {r1_times[-3:]}" if r1_times else traj_why,
+                     r1_times == expected_times)
+        self._trajectory_groups(traj_cells, traj_why, len(two_vehicles))
+
+        # ---- RS19–RS21：重复调用（AC4）
+        self._exact("RS19", "showSimulationResult", {}, "显示仿真结果成功")
+        after_second = _simfiles_snapshot()
+        second_new = sorted(set(after_second) - set(after_first))
+        self.result_files.extend(RESULT_DIR / name for name in second_new)
+        self._assert("RS20", "showSimulationResult(第二次)",
+                     "又是 2 个新名字，且两次共 4 个名字互不相同（永不覆盖）",
+                     f"second_new={second_new} distinct={len(set(first_new + second_new))}",
+                     len(second_new) == 2 and len(set(first_new + second_new)) == 4)
+        touched = sorted(n for n, size in after_first.items() if after_second.get(n) != size)
+        self._assert("RS21", "首次两份文件(第二次之后)",
+                     "第一次调用后的全部文件字节数不变（第二次没有覆盖任何名字）",
+                     f"changed={touched}", not touched)
+
+        # ---- RS22–RS24：空场景（AC5，`start` 后不步进 ⇒ 只有队列表头）
+        self.fixture("F21", "start", {}, "开启仿真成功")
+        self._exact("RS22", "showSimulationResult", {}, "显示仿真结果成功")
+        after_empty = _simfiles_snapshot()
+        empty_new = sorted(set(after_empty) - set(after_second))
+        self.result_files.extend(RESULT_DIR / name for name in empty_new)
+        empty_queue = next((n for n in empty_new if _result_name_kind(n) == "Queue"), "")
+        self._assert("RS23", "showSimulationResult(空场景文件)",
+                     "只新增 1 个文件，且是队列文件（**没有** -simTrajectory.csv：不复刻 clear() 泄漏）",
+                     f"new={empty_new}", len(empty_new) == 1 and bool(empty_queue))
+        want_empty = (RESULT_QUEUE_HEADER + RESULT_CRLF).encode("utf-8")
+        got_empty = self._read_result_file(empty_queue) or b""
+        self._assert("RS24", "simQueue.csv(空场景字节)",
+                     f"字节 == 表头 + CRLF（{len(want_empty)} B，仅表头、无数据行）",
+                     f"{len(got_empty)} B {got_empty[:32]!r}", got_empty == want_empty)
+
+        self.note(f"[result] 本节自产 {len(self.result_files)} 个文件"
+                  f"（收尾按名精确删除）：{[p.name for p in self.result_files]}")
+
+    def _read_result_file(self, name: str) -> bytes | None:
+        """读一份结果文件的字节；`name` 为空或文件不在 ⇒ `None`（调用方据此判红并写明原因）。"""
+        if not name:
+            return None
+        try:
+            return (RESULT_DIR / name).read_bytes()
+        except OSError:
+            return None
+
+    def _crlf_check(self, seq: str, name: str, func: str, raw: bytes | None,
+                    line_count: int) -> None:
+        """行尾判据：CRLF 计数 == 行数，且 `\\n` 计数与 CRLF 计数相等（= 没有裸 LF）。
+
+        两个数分开断的理由：只看「行列数」看不出换行符（`split("\\n")` 也能切对），
+        只看「有 CRLF」看不出「是否还混着裸 LF」。
+        """
+        crlf = raw.count(b"\r\n") if raw is not None else 0
+        lf = raw.count(b"\n") if raw is not None else 0
+        self._assert(seq, func,
+                     f"CRLF 计数 == 行数 {line_count}，且 \\n 计数 == CRLF 计数（无裸 LF）",
+                     f"{name or '（缺失）'}：crlf={crlf} lf={lf} 行数={line_count}",
+                     raw is not None and crlf == line_count and lf == crlf)
+
+    def _queue_lane_sequence(self, cells: list[list[str]],
+                             lanes: list[tuple[int, int]]) -> None:
+        """RS9：**每一步**的 `(路段, 车道)` 序列必须等于路网信控车道的升序表。
+
+        这一条同时抓三件事：车道筛选（多/少车道）、行序（升序不是哈希序）、每步整块连续
+        （9 行一组，不跨步交错）。期望值来自路网 XML，不是实现里的排序闭包。
+        """
+        seq, actual = False, ""
+        width = len(lanes)
+        if not cells:
+            actual = "没有数据行"
+        elif len(cells) % width:
+            actual = f"数据行 {len(cells)} 不是 {width} 的整数倍（每步应整块 {width} 行）"
+        else:
+            groups = [cells[i: i + width] for i in range(0, len(cells), width)]
+            try:
+                pairs = [[(int(c[1]), int(c[2])) for c in group] for group in groups]
+            except (IndexError, ValueError) as exc:
+                actual = f"路段/车道列解析失败：{exc}"
+            else:
+                bad = next((i for i, got in enumerate(pairs) if got != lanes), None)
+                seq = bad is None
+                actual = (f"每步 {pairs[0]}（{len(pairs)} 步）" if seq
+                          else f"第 {bad + 1} 步：{pairs[bad]} != {lanes}")
+        self._assert("RS9", "simQueue.csv(每步车道序列)",
+                     f"每一步都是 {lanes}（升序、整块 {width} 行、来自路网 XML 的 nodeId != 0）",
+                     actual, seq)
+
+    def _queue_time_column(self, cells: list[list[str]], expected: list[str]) -> None:
+        """RS10：时刻列 —— 相邻不同值按出现顺序必须逐字等于 `0.1 … K*dt`。
+
+        「相邻不同值」的算法等于同时要求「同一步的 9 行时刻相同」与「步与步升序」：
+        若实现按时间全局重排，行序会与车道序列断言冲突（RS9）；若时刻口径错（步索引 0 起
+        或墙钟），这里逐字不等。
+        """
+        times = [c[0] for c in cells if c]
+        distinct = [t for i, t in enumerate(times) if i == 0 or times[i - 1] != t]
+        self._assert("RS10", "simQueue.csv(时刻列)",
+                     f"{len(expected)} 个时刻逐字 == {expected[0]} … {expected[-1]}",
+                     f"{len(distinct)} 个：{distinct[:3]} … {distinct[-3:]}" if distinct else "无数据行",
+                     distinct == expected)
+
+    def _queue_cell_forms(self, cells: list[list[str]]) -> None:
+        """RS11：队列每行的列形态 —— 4 列、路段/车道是**整数文本**、排队长度是 `N.0`。
+
+        三条都是外部契约：整数列来自 `getEdgeId()` / `getLaneId()` 的 `int` 类型；
+        `N.0` 来自「排队长度是 `floor(...)` 的 float」+ Java `Float.toString` 必带 `.0`
+        （`spec.md` §4.5）。**不断「非 0」**：本路网 900 s 内排队长度恒 `0.0`
+        （T-801-05 实测：没有 `speed < 0.1` 的车），断非 0 会变成断路网事实。
+        """
+        why = ""
+        for index, row in enumerate(cells):
+            if len(row) != 4:
+                why = f"第 {index + 1} 行有 {len(row)} 列（应为 4）：{row}"
+            elif not (re.fullmatch(r"\d+", row[1]) and re.fullmatch(r"\d+", row[2])):
+                why = f"第 {index + 1} 行路段/车道不是整数文本：{row[1:3]}"
+            elif not re.fullmatch(r"\d+\.0", row[3]):
+                why = f"第 {index + 1} 行排队长度不是 `N.0` 形态：{row[3]!r}"
+            if why:
+                break
+        self._assert("RS11", "simQueue.csv(列形态)",
+                     "每行 4 列；路段/车道是整数文本；排队长度是 `N.0`（不非 0 断言）",
+                     why or f"{len(cells)} 行全部合格（排队长度取值集 "
+                            f"{sorted({r[3] for r in cells if len(r) > 3})[:3]}）",
+                     not why and bool(cells))
+
+    def _trajectory_cell_forms(self, cells: list[list[str]], why: str) -> None:
+        """RS15：轨迹每行 7 列；`z` 恒 `0.0`；`simTime` 是带小数点的 float 文本。
+
+        `z` 是最容易漂的一列：本实现取常量 0.0（原版 `new Point4D(x, y, 0.0, radian)`），
+        写成车位里程（`v.pos`）时本断言当场红。
+        """
+        bad = why
+        if not bad:
+            for index, row in enumerate(cells):
+                if len(row) != 7:
+                    bad = f"第 {index + 1} 行有 {len(row)} 列（应为 7）：{row}"
+                elif row[4] != "0.0":
+                    bad = f"第 {index + 1} 行 z = {row[4]!r}（恒应为 `0.0`）"
+                elif not re.fullmatch(r"\d+\.\d", row[0]):
+                    bad = f"第 {index + 1} 行 simTime = {row[0]!r}（应为带小数点的 float 文本）"
+                elif not row[1] or "," in row[1]:
+                    bad = f"第 {index + 1} 行 vehicleId 异常：{row[1]!r}"
+                if bad:
+                    break
+        self._assert("RS15", "simTrajectory.csv(列形态)",
+                     "每行 7 列；z 恒 `0.0`；simTime 是带小数点的 float 文本",
+                     bad or f"{len(cells)} 行全部合格", not bad and bool(cells))
+
+    def _trajectory_groups(self, cells: list[list[str]], why: str, min_groups: int) -> None:
+        """RS18：同一 `vehicleId` 的行**连续**，且首次出现顺序 == 字节序升序（字典序分组）。
+
+        两半各抓一类变异：按 `simTime` 全局排序会让同一辆车的行与别人的行交错（连续性红）；
+        用 `HashMap` 遍历序（原版的实际形态）会让首现序不是字典序（顺序红）。
+
+        **`min_groups` 是判别力的前提**：只有一组时「字典序」与「逆序」观测上不可区分
+        （本节第一版正是这样被 `iter().rev()` 突变活下来），所以组数必须 ≥ 2 才允许判绿。
+        """
+        ids = [c[1] for c in cells if len(c) > 1]
+        order: list[str] = []
+        seen: set[str] = set()
+        contiguous = True
+        for index, vid in enumerate(ids):
+            if index and ids[index - 1] == vid:
+                continue
+            if vid in seen:
+                contiguous = False
+                break
+            seen.add(vid)
+            order.append(vid)
+        ordered = order == sorted(order, key=lambda s: s.encode("utf-8"))
+        actual = why or (f"continuity={'ok' if contiguous else '交错'} "
+                         f"order={order[:6]}{'…' if len(order) > 6 else ''} "
+                         f"lexicographic={'ok' if ordered else '不符'}")
+        self._assert("RS18", "simTrajectory.csv(分组)",
+                     f"同一 vehicleId 的行连续、首现序 == 字节序升序（字典序分组，不是时间序），"
+                     f"且组数 ≥ {min_groups}（单组时该判据无判别力）",
+                     actual,
+                     not why and contiguous and ordered and len(order) >= min_groups)
+
+    def cleanup_result_files(self) -> None:
+        """删掉 result 节**自己**产生的文件（按节内记下的名字精确删除）。
+
+        为什么不删整个目录：`C:\\simfiles\\` 里还有 6 个原版探针产物（用户证据）。
+        为什么在这里而不是节内：节内异常（环境前置失败）时也要清理，所以由 `main` 的
+        `finally` 无条件调用一次。
+        """
+        removed: list[str] = []
+        failed: list[str] = []
+        for path in self.result_files:
+            try:
+                path.unlink()
+                removed.append(path.name)
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                failed.append(f"{path.name}: {exc}")
+        line = (f"[cleanup] result 节：按名删除自产文件 {len(removed)} 个"
+                f"{'（' + '、'.join(removed) + '）' if removed else ''}；失败 {len(failed)} 个")
+        print(line)
+        self.lines.append(line)
+        for item in failed:
+            print(f"          {item}")
+        left = len(_simfiles_snapshot())
+        line2 = (f"[cleanup] result 节：{RESULT_DIR} 现存 {left} 个文件"
+                 f"（原版探针产物不在本节删除范围内）")
+        print(line2)
+        self.lines.append(line2)
+
     # ---------------------------------------------------------------- 报告
     def report(self) -> int:
         """打印逐条表与结论、落日志，返回退出码（0 全绿 / 1 有失败）。
@@ -2239,7 +2803,8 @@ class Smoke:
             return f"计数：旧（未分段统计）+ 新增 {counted} = 总 {counted}（total 入参 {total}）"
         added = counted - self.legacy_count
         line = (f"计数：旧 {self.legacy_count}（车辆 + signal + road 三节，运行期计数）"
-                f" + 新增 {added}（detector T-417 + obstacle T-501d + people/nmv T-601d2）"
+                f" + 新增 {added}（detector T-417 + obstacle T-501d + people/nmv T-601d2"
+                f" + result T-801-06）"
                 f" = 总 {counted}")
         if total != counted:
             line += f"（⚠ total 入参 {total} ≠ len(checks) {counted}）"
@@ -2344,8 +2909,8 @@ def _stop_instance(proc: subprocess.Popen[str], client: ProtoSocket | None, port
 
 def main(argv: list[str] | None = None) -> int:
     """入口：预检 → 起第一实例跑既有三节 + detector 空表侧 → 串行重启起第二实例跑
-    detector 带采集点侧 → obstacle / people / nmv 三节（同一第二实例、同一连接）
-    → 收尾（两个实例各杀一次 + 两个端口各复核一次）→ 退出码。
+    detector 带采集点侧 → obstacle / people / nmv / result 四节（同一第二实例、同一连接）
+    → 收尾（两个实例各杀一次 + 两个端口各复核一次 + 删掉 result 节自产文件）→ 退出码。
     """
     args = _parse_args(argv)
     root = _repo_root()
@@ -2375,6 +2940,14 @@ def main(argv: list[str] | None = None) -> int:
         # 两个实例串行起停，但第二实例**必须**有自己的端口：否则第一实例的拆链残留会卡住重连。
         print(f"[env] --port 与 --port-dcp 必须是两个不同端口（当前都是 {args.port}）", file=sys.stderr)
         return EXIT_ENV
+    problem = _probe_result_dir(RESULT_DIR)
+    if problem:
+        # AC6：result 节的环境前置**不静默**。放在最前面判，是为了不白跑一遍两个服务实例；
+        # 判据本身与节内开工处共用同一个 `_probe_result_dir`（一处实现，两条路径都拦）。
+        print(f"[env] result 节的环境前置不满足：{problem}\n"
+              f"      （{RESULT_DIR} 是 spec §4.6 硬编码的落盘根，命令即触发面；"
+              f"修好后重跑 —— 不得带着少掉的断言通过）", file=sys.stderr)
+        return EXIT_ENV
     for port, flag in ((args.port, "--port"), (args.port_dcp, "--port-dcp")):
         busy = _port_in_use(port)
         if busy:
@@ -2395,6 +2968,8 @@ def main(argv: list[str] | None = None) -> int:
     print("          + T-501d obstacle 节：2 条障碍物命令（接在 detector 带采集点侧之后，同一实例）")
     print("          + T-601d2 people 节：行人族 5 条（pending 四步 / 四属性数值 / 段序 / D3 续活）")
     print("          + T-601d2 nmv 节：非机动车族 5 条退化应答 + 6 种参数错 + 逐条 D3 续活")
+    print("          + T-801-06 result 节：showSimulationResult 响应串 + 连接存活"
+          " + C:\\simfiles 文件副作用（真进程 / 真磁盘）")
     print(f"exe={exe}")
     print(f"net={net}")
     print(f"port={args.port}  dt={args.dt}  log={log_path}")
@@ -2464,6 +3039,10 @@ def main(argv: list[str] | None = None) -> int:
         smoke.run_people()
         smoke.begin_section("nmv 节 T-601d2（退化命令 + 参数错 + 逐条 D3 续活）")
         smoke.run_nmv()
+        # ---- T-801-06 result 节：**最后**一个动作是 `start`（空场景），故它必须排在末尾
+        #      —— 之前各节的断言都已跑完，本节的复位不会污染任何人（票面 AC8）。
+        smoke.begin_section("result 节 T-801-06（showSimulationResult + 文件副作用）")
+        smoke.run_result(net_dcp, args.dt)
         exit_code = smoke.report()
     except (RuntimeError, ConnectionError, OSError) as exc:
         print(f"[env] 冒烟中止：{exc}", file=sys.stderr)
@@ -2472,6 +3051,10 @@ def main(argv: list[str] | None = None) -> int:
             smoke.write_log()
         exit_code = EXIT_ENV
     finally:
+        if smoke is not None:
+            # 清理纪律：只删 result 节自己记下的名字（目录里还有用户的原版探针产物）。
+            # 放在 finally 里，是因为「环境前置失败 / 断言中止」两条路径也必须清场。
+            smoke.cleanup_result_files()
         if args.keep_port:
             for c in (client, client_dcp):
                 if c is not None:
