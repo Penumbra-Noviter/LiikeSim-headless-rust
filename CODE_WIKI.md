@@ -807,6 +807,7 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 | `tools/orig_traj.py` | 从原版（HTTP 8010）抓逐车位置轨迹（**教育版 jar，无 OBU，只适合看位置**） |
 | `tools/orig_probe.py` | 用**官方 socket 协议**采集扩展属性（`lastSpeed/acceleration/nextEdgeId/routeEdgeId`）；并证明该协议里没有 `gap2pred` |
 | `tools/m5_probe.py` | **M5 障碍物族 2 条命令的原版在线探针**（T-501c）：起 `simapp-socket.jar` → `start` 重试 → 采 20 个 case（读侧四形态 / 加落石 / 三属性回读 / 第二块顶替 / 塌方 / 未知类型 / 五条缺键坏值 / 负坐标原样），落 `tools/golden/m5_obstacles/orig_responses.json`（**受版本控制**，是语料的唯一来源）。**case 顺序是契约**：会让原版关连接的 `P8*` 必须排在全部读侧 case 之后（否则后续用例拿到假空响应），脚本内 `assert_case_order()` 把这条钉成断言。环境不可用 ⇒ 退出码 `3` + `UNAVAILABLE.log`，**不伪造数据** |
+| `tools/m6_probe.py` | **M6 行人族 + 非机动车族 10 条命令的原版在线探针**（T-601a，派生自 `m5_probe.py`）：起 `simapp-socket.jar` → `start` 重试 → **一个会话**跑 Phase 0–I 覆盖 P1–P37（读侧四形态 / 加人 / 大坐标 f32 判别 / 角度环绕 / 缺 id 三串 / `attributes` 三段 / 关连接 14 条 / 让行可达性 / 永久毒化），落 `tools/golden/m6_people_nmv/orig_responses.json`（**受版本控制**，是 M6 语料的唯一来源）。`--phases` 可按 phase 独立重跑；`assert_case_order()` 把「关连接段位置」与「毒化段必为末例」钉成断言；脚本内零响应字面量；环境不可用 ⇒ 退出码 `3` + `UNAVAILABLE.log`，**不伪造数据** |
 | `tools/make_port_variants.py` | 生成不同 socket 端口的 `simapp-socket-<port>.jar` 副本（并行跑原版对照用，逐条目校验） |
 | `tools/shadow/` | **原版插桩工具链**（类遮蔽，不改 jar 本体）：在 `KraussModelImpl.followSpeed` 入口打印运行时 `gap2pred/predVehicle`。重建步骤见其 `README.md` |
 
@@ -914,7 +915,7 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 > 别在别处另抄一份。`m2_parity_diff.py` **不启动 jar**（只读入库的黄金语料）。
 
 <!-- doc_sync:begin tools_count -->
-`tools/` 下脚本共 **37** 个，本文件 §7 登记 **37** 个。
+`tools/` 下脚本共 **38** 个，本文件 §7 登记 **38** 个。
 
 登记完整。
 <!-- doc_sync:end -->

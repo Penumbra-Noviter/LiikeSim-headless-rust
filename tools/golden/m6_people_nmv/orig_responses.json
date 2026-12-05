@@ -1,0 +1,4570 @@
+{
+  "schema": 1,
+  "side": "orig",
+  "probe": "tools/m6_probe.py",
+  "net": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+  "port": 7000,
+  "step": 0.1,
+  "env": {
+    "java": "D:\\Desktop\\ai-course\\jre\\bin\\java.exe",
+    "jar": "D:\\Desktop\\ai-course\\simapp-socket.jar",
+    "cwd_during_run": "D:\\Desktop\\ai-course\\liikesim-rs\\runs",
+    "started_at": 1796449262.72,
+    "finished_at": 1796449269.431,
+    "phases": [
+      "0",
+      "A",
+      "B",
+      "C",
+      "D",
+      "E",
+      "F",
+      "G",
+      "H",
+      "I"
+    ],
+    "net_identity": {
+      "jar_readable": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+      "jar_readable_is_base64_wrapped": true,
+      "baseline_decoded": "D:\\Desktop\\ai-course\\liikesim-rs\\runs\\highM_decoded.xml",
+      "jar_readable_sha256": "a71a9ab5114aa5a19154411ce92ea9366afc242ae0903e581541e9e864fb24bd",
+      "jar_readable_decoded_sha256": "54387869123e180b8e9edb0b622b70991836505f0e701724f48cc778536a74d2",
+      "baseline_sha256": "54387869123e180b8e9edb0b622b70991836505f0e701724f48cc778536a74d2",
+      "same_network_as_baseline": true
+    }
+  },
+  "stop_condition": {
+    "hit": false,
+    "reason": "延迟落地成立（P5 为空、P7 含新 id）",
+    "added_id": 1,
+    "p5_ids": [],
+    "p7_ids": [
+      1
+    ],
+    "p4_raw": "添加行人成功",
+    "p6_raw": "仿真步进成功",
+    "p7_raw": "[1]"
+  },
+  "cases": [
+    {
+      "id": "0_boot_start_1",
+      "phase": "0",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真失败：null",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 1,
+      "ts": 1796449264.017
+    },
+    {
+      "id": "0_boot_sentinel_1",
+      "phase": "0",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 2,
+      "ts": 1796449265.098
+    },
+    {
+      "id": "0_boot_start_2",
+      "phase": "0",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 3,
+      "ts": 1796449266.069
+    },
+    {
+      "id": "0_boot_sentinel_2",
+      "phase": "0",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 4,
+      "ts": 1796449266.18
+    },
+    {
+      "id": "P1_edge_id_list",
+      "phase": "0",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 5,
+      "ts": 1796449266.181
+    },
+    {
+      "id": "A_guard",
+      "phase": "A",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 6,
+      "ts": 1796449266.181
+    },
+    {
+      "id": "P2_people_list_empty",
+      "phase": "A",
+      "function": "getPeopleIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getPeopleIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 7,
+      "ts": 1796449266.198
+    },
+    {
+      "id": "P3_single_info_unknown_id",
+      "phase": "A",
+      "function": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "9",
+        "attributes": [
+          "xCoordinate"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSinglePeopleInfo\", \"clientRequestParameter\": {\"peopleId\": \"9\", \"attributes\": [\"xCoordinate\"]}}",
+      "raw": "获取行人信息失败：行人9不在路网中",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 8,
+      "ts": 1796449266.249
+    },
+    {
+      "id": "B_guard",
+      "phase": "B",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 9,
+      "ts": 1796449266.25
+    },
+    {
+      "id": "P4_add_people_1",
+      "phase": "B",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": 1,
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"peopleTypeId\": 1, \"x\": 10.5, \"y\": 20.25, \"z\": 0, \"angle\": 0}}",
+      "raw": "添加行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 10,
+      "ts": 1796449266.255
+    },
+    {
+      "id": "P5_list_before_step",
+      "phase": "B",
+      "function": "getPeopleIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getPeopleIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 11,
+      "ts": 1796449266.256
+    },
+    {
+      "id": "P6_simulation_step",
+      "phase": "B",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 12,
+      "ts": 1796449266.305
+    },
+    {
+      "id": "P6b_sentinel",
+      "phase": "B",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 13,
+      "ts": 1796449266.306
+    },
+    {
+      "id": "P7_list_after_step",
+      "phase": "B",
+      "function": "getPeopleIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getPeopleIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1]",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 14,
+      "ts": 1796449266.306
+    },
+    {
+      "id": "B_CLN_remove_1",
+      "phase": "B",
+      "function": "removePeople",
+      "params": {
+        "peopleId": "1"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removePeople\", \"clientRequestParameter\": {\"peopleId\": \"1\"}}",
+      "raw": "移除行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 15,
+      "ts": 1796449266.307
+    },
+    {
+      "id": "B_CLN_step",
+      "phase": "B",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 16,
+      "ts": 1796449266.309,
+      "repeat": 1,
+      "distinct_raws": [
+        "仿真步进成功"
+      ]
+    },
+    {
+      "id": "B_CLN_list",
+      "phase": "B",
+      "function": "getPeopleIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getPeopleIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 17,
+      "ts": 1796449266.31
+    },
+    {
+      "id": "C_guard",
+      "phase": "C",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 18,
+      "ts": 1796449266.31
+    },
+    {
+      "id": "P8_add_people_2_big_coords",
+      "phase": "C",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "2",
+        "peopleTypeId": 1,
+        "x": 1000000.05,
+        "y": 1000000000.0,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"2\", \"peopleTypeId\": 1, \"x\": 1000000.05, \"y\": 1000000000.0, \"z\": 0, \"angle\": 0}}",
+      "raw": "添加行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 19,
+      "ts": 1796449266.312
+    },
+    {
+      "id": "P8b_simulation_step",
+      "phase": "C",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 20,
+      "ts": 1796449266.315
+    },
+    {
+      "id": "P8c_sentinel",
+      "phase": "C",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 21,
+      "ts": 1796449266.326
+    },
+    {
+      "id": "P8d_read_big_coords",
+      "phase": "C",
+      "function": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "2",
+        "attributes": [
+          "xCoordinate",
+          "yCoordinate",
+          "zCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSinglePeopleInfo\", \"clientRequestParameter\": {\"peopleId\": \"2\", \"attributes\": [\"xCoordinate\", \"yCoordinate\", \"zCoordinate\", \"angle\"]}}",
+      "raw": "{\"xCoordinate\":1000000.0625,\"yCoordinate\":1.0E9,\"zCoordinate\":0.0,\"angle\":0.0}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 22,
+      "ts": 1796449266.333
+    },
+    {
+      "id": "P9_remove_people_2",
+      "phase": "C",
+      "function": "removePeople",
+      "params": {
+        "peopleId": "2"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removePeople\", \"clientRequestParameter\": {\"peopleId\": \"2\"}}",
+      "raw": "移除行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 23,
+      "ts": 1796449266.334
+    },
+    {
+      "id": "P9b_simulation_step",
+      "phase": "C",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 24,
+      "ts": 1796449266.336
+    },
+    {
+      "id": "P9c_sentinel",
+      "phase": "C",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 25,
+      "ts": 1796449266.337
+    },
+    {
+      "id": "C_CLN_remove_2",
+      "phase": "C",
+      "function": "removePeople",
+      "params": {
+        "peopleId": "2"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removePeople\", \"clientRequestParameter\": {\"peopleId\": \"2\"}}",
+      "raw": "移除行人失败：行人 2 不在路网中，无法移除",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 26,
+      "ts": 1796449266.337
+    },
+    {
+      "id": "C_CLN_step",
+      "phase": "C",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 27,
+      "ts": 1796449266.338,
+      "repeat": 1,
+      "distinct_raws": [
+        "仿真步进成功"
+      ]
+    },
+    {
+      "id": "C_CLN_list",
+      "phase": "C",
+      "function": "getPeopleIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getPeopleIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 28,
+      "ts": 1796449266.339
+    },
+    {
+      "id": "D_guard",
+      "phase": "D",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 29,
+      "ts": 1796449266.339
+    },
+    {
+      "id": "D_SETUP_add_people_1",
+      "phase": "D",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": 1,
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"peopleTypeId\": 1, \"x\": 10.5, \"y\": 20.25, \"z\": 0, \"angle\": 0}}",
+      "raw": "添加行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 30,
+      "ts": 1796449266.34
+    },
+    {
+      "id": "D_SETUP_step",
+      "phase": "D",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 31,
+      "ts": 1796449266.342
+    },
+    {
+      "id": "D_SETUP_sentinel",
+      "phase": "D",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 32,
+      "ts": 1796449266.343
+    },
+    {
+      "id": "P10_move_people_1_angle270",
+      "phase": "D",
+      "function": "moveSinglePeople",
+      "params": {
+        "peopleId": "1",
+        "x": 30.5,
+        "y": 40.5,
+        "z": 0,
+        "angle": 270
+      },
+      "request_json": "{\"clientRequestFunction\": \"moveSinglePeople\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"x\": 30.5, \"y\": 40.5, \"z\": 0, \"angle\": 270}}",
+      "raw": "移动行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 33,
+      "ts": 1796449266.369
+    },
+    {
+      "id": "P10b_simulation_step",
+      "phase": "D",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 34,
+      "ts": 1796449266.37
+    },
+    {
+      "id": "P10c_sentinel",
+      "phase": "D",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 35,
+      "ts": 1796449266.371
+    },
+    {
+      "id": "P11_read_four_attrs",
+      "phase": "D",
+      "function": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "1",
+        "attributes": [
+          "xCoordinate",
+          "yCoordinate",
+          "zCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSinglePeopleInfo\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"attributes\": [\"xCoordinate\", \"yCoordinate\", \"zCoordinate\", \"angle\"]}}",
+      "raw": "{\"xCoordinate\":30.5,\"yCoordinate\":40.5,\"zCoordinate\":0.0,\"angle\":-90.0}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 36,
+      "ts": 1796449266.372
+    },
+    {
+      "id": "D_CLN_remove_1",
+      "phase": "D",
+      "function": "removePeople",
+      "params": {
+        "peopleId": "1"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removePeople\", \"clientRequestParameter\": {\"peopleId\": \"1\"}}",
+      "raw": "移除行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 37,
+      "ts": 1796449266.373
+    },
+    {
+      "id": "D_CLN_step",
+      "phase": "D",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 38,
+      "ts": 1796449266.374,
+      "repeat": 1,
+      "distinct_raws": [
+        "仿真步进成功"
+      ]
+    },
+    {
+      "id": "D_CLN_list",
+      "phase": "D",
+      "function": "getPeopleIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getPeopleIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 39,
+      "ts": 1796449266.375
+    },
+    {
+      "id": "E_guard",
+      "phase": "E",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 40,
+      "ts": 1796449266.375
+    },
+    {
+      "id": "E_SETUP_add_people_1",
+      "phase": "E",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": 1,
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"peopleTypeId\": 1, \"x\": 10.5, \"y\": 20.25, \"z\": 0, \"angle\": 0}}",
+      "raw": "添加行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 41,
+      "ts": 1796449266.376
+    },
+    {
+      "id": "E_SETUP_step",
+      "phase": "E",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 42,
+      "ts": 1796449266.379
+    },
+    {
+      "id": "E_SETUP_sentinel",
+      "phase": "E",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 43,
+      "ts": 1796449266.382
+    },
+    {
+      "id": "P12_add_duplicate_id",
+      "phase": "E",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": 1,
+        "x": 50.0,
+        "y": 50.0,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"peopleTypeId\": 1, \"x\": 50.0, \"y\": 50.0, \"z\": 0, \"angle\": 0}}",
+      "raw": "添加行人失败：行人 1 已存在，无法重复生成",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 44,
+      "ts": 1796449266.385
+    },
+    {
+      "id": "P13_move_unknown_id",
+      "phase": "E",
+      "function": "moveSinglePeople",
+      "params": {
+        "peopleId": "9",
+        "x": 1.0,
+        "y": 2.0,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"moveSinglePeople\", \"clientRequestParameter\": {\"peopleId\": \"9\", \"x\": 1.0, \"y\": 2.0, \"z\": 0, \"angle\": 0}}",
+      "raw": "移动行人失败：行人 9 不在路网中",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 45,
+      "ts": 1796449266.385
+    },
+    {
+      "id": "P14_remove_unknown_id",
+      "phase": "E",
+      "function": "removePeople",
+      "params": {
+        "peopleId": "9"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removePeople\", \"clientRequestParameter\": {\"peopleId\": \"9\"}}",
+      "raw": "移除行人失败：行人 9 不在路网中，无法移除",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 46,
+      "ts": 1796449266.386
+    },
+    {
+      "id": "P15_attrs_is_string",
+      "phase": "E",
+      "function": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "1",
+        "attributes": "x"
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSinglePeopleInfo\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"attributes\": \"x\"}}",
+      "raw": "获取行人信息失败：attributes不是列表类型",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 47,
+      "ts": 1796449266.387
+    },
+    {
+      "id": "P16_attrs_has_nonstring",
+      "phase": "E",
+      "function": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "1",
+        "attributes": [
+          "xCoordinate",
+          7
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSinglePeopleInfo\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"attributes\": [\"xCoordinate\", 7]}}",
+      "raw": "获取行人信息失败：attributes中包含非字符串类型",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 48,
+      "ts": 1796449266.388
+    },
+    {
+      "id": "P17_attrs_unknown_name",
+      "phase": "E",
+      "function": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "1",
+        "attributes": [
+          "nope"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSinglePeopleInfo\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"attributes\": [\"nope\"]}}",
+      "raw": "获取行人信息失败：未知行人参数请求: nope",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 49,
+      "ts": 1796449266.388
+    },
+    {
+      "id": "P18_unknown_id_and_bad_attrs",
+      "phase": "E",
+      "function": "getSinglePeopleInfo",
+      "params": {
+        "peopleId": "9",
+        "attributes": "x"
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSinglePeopleInfo\", \"clientRequestParameter\": {\"peopleId\": \"9\", \"attributes\": \"x\"}}",
+      "raw": "获取行人信息失败：行人9不在路网中",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 50,
+      "ts": 1796449266.389
+    },
+    {
+      "id": "E_CLN_remove_1",
+      "phase": "E",
+      "function": "removePeople",
+      "params": {
+        "peopleId": "1"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removePeople\", \"clientRequestParameter\": {\"peopleId\": \"1\"}}",
+      "raw": "移除行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 51,
+      "ts": 1796449266.39
+    },
+    {
+      "id": "E_CLN_step",
+      "phase": "E",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 52,
+      "ts": 1796449266.391,
+      "repeat": 1,
+      "distinct_raws": [
+        "仿真步进成功"
+      ]
+    },
+    {
+      "id": "E_CLN_list",
+      "phase": "E",
+      "function": "getPeopleIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getPeopleIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 53,
+      "ts": 1796449266.392
+    },
+    {
+      "id": "F_guard",
+      "phase": "F",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 54,
+      "ts": 1796449266.392
+    },
+    {
+      "id": "P19_add_missing_peopleId",
+      "phase": "F",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleTypeId": 1,
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleTypeId\": 1, \"x\": 10.5, \"y\": 20.25, \"z\": 0, \"angle\": 0}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 55,
+      "ts": 1796449266.394,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P19_add_missing_peopleId_start_1",
+      "phase": "F",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 56,
+      "ts": 1796449266.559
+    },
+    {
+      "id": "RC_after_P19_add_missing_peopleId_sentinel_1",
+      "phase": "F",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 57,
+      "ts": 1796449266.627
+    },
+    {
+      "id": "P20_add_missing_peopleTypeId",
+      "phase": "F",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"x\": 10.5, \"y\": 20.25, \"z\": 0, \"angle\": 0}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 58,
+      "ts": 1796449266.628,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P20_add_missing_peopleTypeId_start_1",
+      "phase": "F",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 59,
+      "ts": 1796449266.768
+    },
+    {
+      "id": "RC_after_P20_add_missing_peopleTypeId_sentinel_1",
+      "phase": "F",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 60,
+      "ts": 1796449266.816
+    },
+    {
+      "id": "P21_add_missing_x",
+      "phase": "F",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": 1,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"peopleTypeId\": 1, \"y\": 20.25, \"z\": 0, \"angle\": 0}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 61,
+      "ts": 1796449266.816,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P21_add_missing_x_start_1",
+      "phase": "F",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 62,
+      "ts": 1796449266.945
+    },
+    {
+      "id": "RC_after_P21_add_missing_x_sentinel_1",
+      "phase": "F",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 63,
+      "ts": 1796449266.979
+    },
+    {
+      "id": "P22_add_missing_angle",
+      "phase": "F",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": 1,
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"peopleTypeId\": 1, \"x\": 10.5, \"y\": 20.25, \"z\": 0}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 64,
+      "ts": 1796449266.98,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P22_add_missing_angle_start_1",
+      "phase": "F",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 65,
+      "ts": 1796449267.109
+    },
+    {
+      "id": "RC_after_P22_add_missing_angle_sentinel_1",
+      "phase": "F",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 66,
+      "ts": 1796449267.147
+    },
+    {
+      "id": "P23_add_x_not_number",
+      "phase": "F",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": 1,
+        "x": "abc",
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"peopleTypeId\": 1, \"x\": \"abc\", \"y\": 20.25, \"z\": 0, \"angle\": 0}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 67,
+      "ts": 1796449267.148,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P23_add_x_not_number_start_1",
+      "phase": "F",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 68,
+      "ts": 1796449267.232
+    },
+    {
+      "id": "RC_after_P23_add_x_not_number_sentinel_1",
+      "phase": "F",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 69,
+      "ts": 1796449267.262
+    },
+    {
+      "id": "P24_add_peopleTypeId_not_number",
+      "phase": "F",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "1",
+        "peopleTypeId": "abc",
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"1\", \"peopleTypeId\": \"abc\", \"x\": 10.5, \"y\": 20.25, \"z\": 0, \"angle\": 0}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 70,
+      "ts": 1796449267.263,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P24_add_peopleTypeId_not_number_start_1",
+      "phase": "F",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 71,
+      "ts": 1796449267.34
+    },
+    {
+      "id": "RC_after_P24_add_peopleTypeId_not_number_sentinel_1",
+      "phase": "F",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 72,
+      "ts": 1796449267.369
+    },
+    {
+      "id": "P25_people_list_after_reconnect",
+      "phase": "F",
+      "function": "getPeopleIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getPeopleIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 73,
+      "ts": 1796449267.369
+    },
+    {
+      "id": "G_guard",
+      "phase": "G",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 74,
+      "ts": 1796449267.37
+    },
+    {
+      "id": "P26_get_nonmotor_id_list",
+      "phase": "G",
+      "function": "getNonMotorIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getNonMotorIdList\", \"clientRequestParameter\": {}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 75,
+      "ts": 1796449267.371,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P26_get_nonmotor_id_list_start_1",
+      "phase": "G",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 76,
+      "ts": 1796449267.455
+    },
+    {
+      "id": "RC_after_P26_get_nonmotor_id_list_sentinel_1",
+      "phase": "G",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 77,
+      "ts": 1796449267.508
+    },
+    {
+      "id": "P27_get_single_nonmotor_info",
+      "phase": "G",
+      "function": "getSingleNonMotorInfo",
+      "params": {
+        "nonMotorId": "1",
+        "attributes": [
+          "xCoordinate"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleNonMotorInfo\", \"clientRequestParameter\": {\"nonMotorId\": \"1\", \"attributes\": [\"xCoordinate\"]}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 78,
+      "ts": 1796449267.509,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P27_get_single_nonmotor_info_start_1",
+      "phase": "G",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 79,
+      "ts": 1796449267.585
+    },
+    {
+      "id": "RC_after_P27_get_single_nonmotor_info_sentinel_1",
+      "phase": "G",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 80,
+      "ts": 1796449267.608
+    },
+    {
+      "id": "P28_add_nonmotor_xy",
+      "phase": "G",
+      "function": "addNonMotorXY",
+      "params": {
+        "nonMotorId": "1",
+        "nonMotorTypeId": 1,
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addNonMotorXY\", \"clientRequestParameter\": {\"nonMotorId\": \"1\", \"nonMotorTypeId\": 1, \"x\": 10.5, \"y\": 20.25, \"z\": 0, \"angle\": 0}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 81,
+      "ts": 1796449267.608,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P28_add_nonmotor_xy_start_1",
+      "phase": "G",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 82,
+      "ts": 1796449267.689
+    },
+    {
+      "id": "RC_after_P28_add_nonmotor_xy_sentinel_1",
+      "phase": "G",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 83,
+      "ts": 1796449267.711
+    },
+    {
+      "id": "P29_move_single_nonmotor",
+      "phase": "G",
+      "function": "moveSingleNonMotor",
+      "params": {
+        "nonMotorId": "1",
+        "x": 30.5,
+        "y": 40.5,
+        "z": 0,
+        "angle": 270
+      },
+      "request_json": "{\"clientRequestFunction\": \"moveSingleNonMotor\", \"clientRequestParameter\": {\"nonMotorId\": \"1\", \"x\": 30.5, \"y\": 40.5, \"z\": 0, \"angle\": 270}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 84,
+      "ts": 1796449267.711,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P29_move_single_nonmotor_start_1",
+      "phase": "G",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 85,
+      "ts": 1796449267.784
+    },
+    {
+      "id": "RC_after_P29_move_single_nonmotor_sentinel_1",
+      "phase": "G",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 86,
+      "ts": 1796449267.806
+    },
+    {
+      "id": "P30_remove_nonmotor",
+      "phase": "G",
+      "function": "removeNonMotor",
+      "params": {
+        "nonMotorId": "1"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removeNonMotor\", \"clientRequestParameter\": {\"nonMotorId\": \"1\"}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 87,
+      "ts": 1796449267.807,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P30_remove_nonmotor_start_1",
+      "phase": "G",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 88,
+      "ts": 1796449267.884
+    },
+    {
+      "id": "RC_after_P30_remove_nonmotor_sentinel_1",
+      "phase": "G",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 89,
+      "ts": 1796449267.903
+    },
+    {
+      "id": "P31_nonmotor_missing_id",
+      "phase": "G",
+      "function": "getSingleNonMotorInfo",
+      "params": {
+        "attributes": [
+          "xCoordinate"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleNonMotorInfo\", \"clientRequestParameter\": {\"attributes\": [\"xCoordinate\"]}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 90,
+      "ts": 1796449267.904,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P31_nonmotor_missing_id_start_1",
+      "phase": "G",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 91,
+      "ts": 1796449267.99
+    },
+    {
+      "id": "RC_after_P31_nonmotor_missing_id_sentinel_1",
+      "phase": "G",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 92,
+      "ts": 1796449268.009
+    },
+    {
+      "id": "P32_nonmotor_missing_x",
+      "phase": "G",
+      "function": "addNonMotorXY",
+      "params": {
+        "nonMotorId": "1",
+        "nonMotorTypeId": 1,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addNonMotorXY\", \"clientRequestParameter\": {\"nonMotorId\": \"1\", \"nonMotorTypeId\": 1, \"y\": 20.25, \"z\": 0, \"angle\": 0}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 93,
+      "ts": 1796449268.01,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P32_nonmotor_missing_x_start_1",
+      "phase": "G",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 94,
+      "ts": 1796449268.095
+    },
+    {
+      "id": "RC_after_P32_nonmotor_missing_x_sentinel_1",
+      "phase": "G",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 95,
+      "ts": 1796449268.119
+    },
+    {
+      "id": "P33_nonmotor_attrs_is_string",
+      "phase": "G",
+      "function": "getSingleNonMotorInfo",
+      "params": {
+        "nonMotorId": "1",
+        "attributes": "x"
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleNonMotorInfo\", \"clientRequestParameter\": {\"nonMotorId\": \"1\", \"attributes\": \"x\"}}",
+      "raw": null,
+      "conn": "CLOSED",
+      "closes": true,
+      "aux": false,
+      "seq": 96,
+      "ts": 1796449268.12,
+      "eof": true,
+      "error": "ConnectionError: socket 关闭"
+    },
+    {
+      "id": "RC_after_P33_nonmotor_attrs_is_string_start_1",
+      "phase": "G",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 97,
+      "ts": 1796449268.211
+    },
+    {
+      "id": "RC_after_P33_nonmotor_attrs_is_string_sentinel_1",
+      "phase": "G",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 98,
+      "ts": 1796449268.231
+    },
+    {
+      "id": "H_guard",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 99,
+      "ts": 1796449268.232
+    },
+    {
+      "id": "H0_restart_start_1",
+      "phase": "H",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 100,
+      "ts": 1796449268.302
+    },
+    {
+      "id": "H0_restart_sentinel_1",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 101,
+      "ts": 1796449268.323
+    },
+    {
+      "id": "H0_warmup",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 102,
+      "ts": 1796449268.438,
+      "repeat": 40,
+      "distinct_raws": [
+        "仿真步进成功"
+      ]
+    },
+    {
+      "id": "H0_add_vehicle",
+      "phase": "H",
+      "function": "addVehicle",
+      "params": {
+        "vehicleId": "P_TD16_H0",
+        "vehicleTypeId": 3,
+        "edgeId": 1,
+        "laneId": 1,
+        "position": 80.0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addVehicle\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\", \"vehicleTypeId\": 3, \"edgeId\": 1, \"laneId\": 1, \"position\": 80.0}}",
+      "raw": "添加车辆成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 103,
+      "ts": 1796449268.442
+    },
+    {
+      "id": "H0_veh_before",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_H0",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":166.7,\"xCoordinate\":2692.1204,\"lastSpeed\":0.0,\"yCoordinate\":1979.6662,\"angle\":-0.2821,\"position\":80.0,\"speed\":16.67}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 104,
+      "ts": 1796449268.444
+    },
+    {
+      "id": "H0_step_0",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 105,
+      "ts": 1796449268.449
+    },
+    {
+      "id": "H0_sentinel_0",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 106,
+      "ts": 1796449268.451
+    },
+    {
+      "id": "H0_speed_0",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_H0",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2693.7874,\"lastSpeed\":16.67,\"yCoordinate\":1979.658,\"angle\":-0.2821,\"position\":81.667,\"speed\":16.67}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 107,
+      "ts": 1796449268.451,
+      "trace": {
+        "k": 0,
+        "speed": 16.67,
+        "position": 81.667
+      }
+    },
+    {
+      "id": "H0_step_1",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 108,
+      "ts": 1796449268.454
+    },
+    {
+      "id": "H0_sentinel_1",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 109,
+      "ts": 1796449268.455
+    },
+    {
+      "id": "H0_speed_1",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_H0",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2695.4544,\"lastSpeed\":16.67,\"yCoordinate\":1979.6498,\"angle\":-0.2821,\"position\":83.334,\"speed\":16.67}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 110,
+      "ts": 1796449268.455,
+      "trace": {
+        "k": 1,
+        "speed": 16.67,
+        "position": 83.334
+      }
+    },
+    {
+      "id": "H0_step_2",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 111,
+      "ts": 1796449268.457
+    },
+    {
+      "id": "H0_sentinel_2",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 112,
+      "ts": 1796449268.461
+    },
+    {
+      "id": "H0_speed_2",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_H0",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2697.1214,\"lastSpeed\":16.67,\"yCoordinate\":1979.6416,\"angle\":-0.2821,\"position\":85.001,\"speed\":16.67}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 113,
+      "ts": 1796449268.461,
+      "trace": {
+        "k": 2,
+        "speed": 16.67,
+        "position": 85.001
+      }
+    },
+    {
+      "id": "H0_step_3",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 114,
+      "ts": 1796449268.464
+    },
+    {
+      "id": "H0_sentinel_3",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 115,
+      "ts": 1796449268.465
+    },
+    {
+      "id": "H0_speed_3",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_H0",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2698.7883,\"lastSpeed\":16.67,\"yCoordinate\":1979.6334,\"angle\":-0.2821,\"position\":86.668,\"speed\":16.67}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 116,
+      "ts": 1796449268.466,
+      "trace": {
+        "k": 3,
+        "speed": 16.67,
+        "position": 86.668
+      }
+    },
+    {
+      "id": "H0_step_4",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 117,
+      "ts": 1796449268.469
+    },
+    {
+      "id": "H0_sentinel_4",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 118,
+      "ts": 1796449268.471
+    },
+    {
+      "id": "H0_speed_4",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_H0",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":7.0,\"xCoordinate\":2700.5253,\"lastSpeed\":16.67,\"yCoordinate\":1979.6248,\"angle\":-0.2821,\"position\":88.405,\"speed\":17.37}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 119,
+      "ts": 1796449268.471,
+      "trace": {
+        "k": 4,
+        "speed": 17.37,
+        "position": 88.405
+      }
+    },
+    {
+      "id": "H0_step_5",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 120,
+      "ts": 1796449268.473
+    },
+    {
+      "id": "H0_sentinel_5",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 121,
+      "ts": 1796449268.474
+    },
+    {
+      "id": "H0_speed_5",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_H0",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":7.0,\"xCoordinate\":2702.3323,\"lastSpeed\":17.37,\"yCoordinate\":1979.6159,\"angle\":-0.2821,\"position\":90.212,\"speed\":18.07}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 122,
+      "ts": 1796449268.475,
+      "trace": {
+        "k": 5,
+        "speed": 18.07,
+        "position": 90.212
+      }
+    },
+    {
+      "id": "H0_step_6",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 123,
+      "ts": 1796449268.476
+    },
+    {
+      "id": "H0_sentinel_6",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 124,
+      "ts": 1796449268.477
+    },
+    {
+      "id": "H0_speed_6",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_H0",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":7.0,\"xCoordinate\":2704.2093,\"lastSpeed\":18.07,\"yCoordinate\":1979.6067,\"angle\":-0.2821,\"position\":92.089,\"speed\":18.77}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 125,
+      "ts": 1796449268.477,
+      "trace": {
+        "k": 6,
+        "speed": 18.77,
+        "position": 92.089
+      }
+    },
+    {
+      "id": "H0_step_7",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 126,
+      "ts": 1796449268.479
+    },
+    {
+      "id": "H0_sentinel_7",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 127,
+      "ts": 1796449268.48
+    },
+    {
+      "id": "H0_speed_7",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_H0",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":7.0,\"xCoordinate\":2706.1562,\"lastSpeed\":18.77,\"yCoordinate\":1979.5971,\"angle\":-0.2821,\"position\":94.036,\"speed\":19.47}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 128,
+      "ts": 1796449268.48,
+      "trace": {
+        "k": 7,
+        "speed": 19.47,
+        "position": 94.036
+      }
+    },
+    {
+      "id": "H0_step_8",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 129,
+      "ts": 1796449268.492
+    },
+    {
+      "id": "H0_sentinel_8",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 130,
+      "ts": 1796449268.493
+    },
+    {
+      "id": "H0_speed_8",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_H0",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":7.0,\"xCoordinate\":2708.1732,\"lastSpeed\":19.47,\"yCoordinate\":1979.5872,\"angle\":-0.2821,\"position\":96.053,\"speed\":20.17}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 131,
+      "ts": 1796449268.493,
+      "trace": {
+        "k": 8,
+        "speed": 20.17,
+        "position": 96.053
+      }
+    },
+    {
+      "id": "H0_step_9",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 132,
+      "ts": 1796449268.501
+    },
+    {
+      "id": "H0_sentinel_9",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 133,
+      "ts": 1796449268.503
+    },
+    {
+      "id": "H0_speed_9",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_H0",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":7.0,\"xCoordinate\":2710.2602,\"lastSpeed\":20.17,\"yCoordinate\":1979.5769,\"angle\":-0.2821,\"position\":98.14,\"speed\":20.87}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 134,
+      "ts": 1796449268.504,
+      "trace": {
+        "k": 9,
+        "speed": 20.87,
+        "position": 98.14
+      }
+    },
+    {
+      "id": "H0_step_10",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 135,
+      "ts": 1796449268.509
+    },
+    {
+      "id": "H0_sentinel_10",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 136,
+      "ts": 1796449268.51
+    },
+    {
+      "id": "H0_speed_10",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_H0",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":7.0,\"xCoordinate\":2712.4172,\"lastSpeed\":20.87,\"yCoordinate\":1979.5663,\"angle\":-0.2821,\"position\":100.297,\"speed\":21.57}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 137,
+      "ts": 1796449268.512,
+      "trace": {
+        "k": 10,
+        "speed": 21.57,
+        "position": 100.297
+      }
+    },
+    {
+      "id": "H0_remove_vehicle",
+      "phase": "H",
+      "function": "removeVehicle",
+      "params": {
+        "vehicleId": "P_TD16_H0"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removeVehicle\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_H0\"}}",
+      "raw": "移除车辆成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 138,
+      "ts": 1796449268.521
+    },
+    {
+      "id": "H_guard",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 139,
+      "ts": 1796449268.521
+    },
+    {
+      "id": "P34_restart_start_1",
+      "phase": "H",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 140,
+      "ts": 1796449268.597
+    },
+    {
+      "id": "P34_restart_sentinel_1",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 141,
+      "ts": 1796449268.615
+    },
+    {
+      "id": "P34_warmup",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 142,
+      "ts": 1796449268.7,
+      "repeat": 40,
+      "distinct_raws": [
+        "仿真步进成功"
+      ]
+    },
+    {
+      "id": "P34_add_vehicle",
+      "phase": "H",
+      "function": "addVehicle",
+      "params": {
+        "vehicleId": "P_TD16_P34",
+        "vehicleTypeId": 3,
+        "edgeId": 1,
+        "laneId": 1,
+        "position": 80.0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addVehicle\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\", \"vehicleTypeId\": 3, \"edgeId\": 1, \"laneId\": 1, \"position\": 80.0}}",
+      "raw": "添加车辆成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 143,
+      "ts": 1796449268.702
+    },
+    {
+      "id": "P34_veh_before",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P34",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":166.7,\"xCoordinate\":2692.1204,\"lastSpeed\":0.0,\"yCoordinate\":1979.6662,\"angle\":-0.2821,\"position\":80.0,\"speed\":16.67}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 144,
+      "ts": 1796449268.703
+    },
+    {
+      "id": "P34_add_people",
+      "phase": "H",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "3",
+        "peopleTypeId": 1,
+        "x": 2695.1203636377045,
+        "y": 1979.651429338218,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"3\", \"peopleTypeId\": 1, \"x\": 2695.1203636377045, \"y\": 1979.651429338218, \"z\": 0, \"angle\": 0}}",
+      "raw": "添加行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 145,
+      "ts": 1796449268.703,
+      "placed_at": {
+        "x": 2695.1203636377045,
+        "y": 1979.651429338218,
+        "dist_m": 3.0,
+        "vehicle_pose": {
+          "acceleration": 166.7,
+          "xCoordinate": 2692.1204,
+          "lastSpeed": 0.0,
+          "yCoordinate": 1979.6662,
+          "angle": -0.2821,
+          "position": 80.0,
+          "speed": 16.67
+        }
+      }
+    },
+    {
+      "id": "P34_step_0",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 146,
+      "ts": 1796449268.708
+    },
+    {
+      "id": "P34_sentinel_0",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 147,
+      "ts": 1796449268.71
+    },
+    {
+      "id": "P34_speed_0",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P34",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2693.7874,\"lastSpeed\":16.67,\"yCoordinate\":1979.658,\"angle\":-0.2821,\"position\":81.667,\"speed\":16.67}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 148,
+      "ts": 1796449268.711,
+      "trace": {
+        "k": 0,
+        "speed": 16.67,
+        "position": 81.667
+      }
+    },
+    {
+      "id": "P34_step_1",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 149,
+      "ts": 1796449268.717
+    },
+    {
+      "id": "P34_sentinel_1",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 150,
+      "ts": 1796449268.721
+    },
+    {
+      "id": "P34_speed_1",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P34",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":1.0856,\"xCoordinate\":2695.4652,\"lastSpeed\":16.67,\"yCoordinate\":1979.6497,\"angle\":-0.2821,\"position\":83.3449,\"speed\":16.7786}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 151,
+      "ts": 1796449268.721,
+      "trace": {
+        "k": 1,
+        "speed": 16.7786,
+        "position": 83.3449
+      }
+    },
+    {
+      "id": "P34_step_2",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 152,
+      "ts": 1796449268.724
+    },
+    {
+      "id": "P34_sentinel_2",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 153,
+      "ts": 1796449268.724
+    },
+    {
+      "id": "P34_speed_2",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P34",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2697.1431,\"lastSpeed\":16.7786,\"yCoordinate\":1979.6415,\"angle\":-0.2821,\"position\":85.0227,\"speed\":16.7786}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 154,
+      "ts": 1796449268.725,
+      "trace": {
+        "k": 2,
+        "speed": 16.7786,
+        "position": 85.0227
+      }
+    },
+    {
+      "id": "P34_step_3",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 155,
+      "ts": 1796449268.727
+    },
+    {
+      "id": "P34_sentinel_3",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 156,
+      "ts": 1796449268.727
+    },
+    {
+      "id": "P34_speed_3",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P34",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2698.8209,\"lastSpeed\":16.7786,\"yCoordinate\":1979.6332,\"angle\":-0.2821,\"position\":86.7006,\"speed\":16.7786}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 157,
+      "ts": 1796449268.727,
+      "trace": {
+        "k": 3,
+        "speed": 16.7786,
+        "position": 86.7006
+      }
+    },
+    {
+      "id": "P34_step_4",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 158,
+      "ts": 1796449268.73
+    },
+    {
+      "id": "P34_sentinel_4",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 159,
+      "ts": 1796449268.732
+    },
+    {
+      "id": "P34_speed_4",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P34",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2700.4987,\"lastSpeed\":16.7786,\"yCoordinate\":1979.625,\"angle\":-0.2821,\"position\":88.3784,\"speed\":16.7786}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 160,
+      "ts": 1796449268.733,
+      "trace": {
+        "k": 4,
+        "speed": 16.7786,
+        "position": 88.3784
+      }
+    },
+    {
+      "id": "P34_step_5",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 161,
+      "ts": 1796449268.736
+    },
+    {
+      "id": "P34_sentinel_5",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 162,
+      "ts": 1796449268.736
+    },
+    {
+      "id": "P34_speed_5",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P34",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2702.1766,\"lastSpeed\":16.7786,\"yCoordinate\":1979.6167,\"angle\":-0.2821,\"position\":90.0563,\"speed\":16.7786}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 163,
+      "ts": 1796449268.737,
+      "trace": {
+        "k": 5,
+        "speed": 16.7786,
+        "position": 90.0563
+      }
+    },
+    {
+      "id": "P34_step_6",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 164,
+      "ts": 1796449268.739
+    },
+    {
+      "id": "P34_sentinel_6",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 165,
+      "ts": 1796449268.74
+    },
+    {
+      "id": "P34_speed_6",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P34",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":7.0,\"xCoordinate\":2703.9244,\"lastSpeed\":16.7786,\"yCoordinate\":1979.6081,\"angle\":-0.2821,\"position\":91.8041,\"speed\":17.4786}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 166,
+      "ts": 1796449268.743,
+      "trace": {
+        "k": 6,
+        "speed": 17.4786,
+        "position": 91.8041
+      }
+    },
+    {
+      "id": "P34_step_7",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 167,
+      "ts": 1796449268.745
+    },
+    {
+      "id": "P34_sentinel_7",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 168,
+      "ts": 1796449268.751
+    },
+    {
+      "id": "P34_speed_7",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P34",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":7.0,\"xCoordinate\":2705.7422,\"lastSpeed\":17.4786,\"yCoordinate\":1979.5991,\"angle\":-0.2821,\"position\":93.622,\"speed\":18.1786}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 169,
+      "ts": 1796449268.752,
+      "trace": {
+        "k": 7,
+        "speed": 18.1786,
+        "position": 93.622
+      }
+    },
+    {
+      "id": "P34_step_8",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 170,
+      "ts": 1796449268.755
+    },
+    {
+      "id": "P34_sentinel_8",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 171,
+      "ts": 1796449268.756
+    },
+    {
+      "id": "P34_speed_8",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P34",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":7.0,\"xCoordinate\":2707.6301,\"lastSpeed\":18.1786,\"yCoordinate\":1979.5898,\"angle\":-0.2821,\"position\":95.5098,\"speed\":18.8786}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 172,
+      "ts": 1796449268.756,
+      "trace": {
+        "k": 8,
+        "speed": 18.8786,
+        "position": 95.5098
+      }
+    },
+    {
+      "id": "P34_step_9",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 173,
+      "ts": 1796449268.762
+    },
+    {
+      "id": "P34_sentinel_9",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 174,
+      "ts": 1796449268.764
+    },
+    {
+      "id": "P34_speed_9",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P34",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":7.0,\"xCoordinate\":2709.5879,\"lastSpeed\":18.8786,\"yCoordinate\":1979.5802,\"angle\":-0.2821,\"position\":97.4677,\"speed\":19.5786}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 175,
+      "ts": 1796449268.765,
+      "trace": {
+        "k": 9,
+        "speed": 19.5786,
+        "position": 97.4677
+      }
+    },
+    {
+      "id": "P34_step_10",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 176,
+      "ts": 1796449268.767
+    },
+    {
+      "id": "P34_sentinel_10",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 177,
+      "ts": 1796449268.769
+    },
+    {
+      "id": "P34_speed_10",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P34",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":7.0,\"xCoordinate\":2711.6157,\"lastSpeed\":19.5786,\"yCoordinate\":1979.5702,\"angle\":-0.2821,\"position\":99.4956,\"speed\":20.2786}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 178,
+      "ts": 1796449268.77,
+      "trace": {
+        "k": 10,
+        "speed": 20.2786,
+        "position": 99.4956
+      }
+    },
+    {
+      "id": "P34_CLN_remove_3",
+      "phase": "H",
+      "function": "removePeople",
+      "params": {
+        "peopleId": "3"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removePeople\", \"clientRequestParameter\": {\"peopleId\": \"3\"}}",
+      "raw": "移除行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 179,
+      "ts": 1796449268.772
+    },
+    {
+      "id": "P34_CLN_step",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 180,
+      "ts": 1796449268.774,
+      "repeat": 1,
+      "distinct_raws": [
+        "仿真步进成功"
+      ]
+    },
+    {
+      "id": "P34_CLN_list",
+      "phase": "H",
+      "function": "getPeopleIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getPeopleIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 181,
+      "ts": 1796449268.775
+    },
+    {
+      "id": "P34_remove_vehicle",
+      "phase": "H",
+      "function": "removeVehicle",
+      "params": {
+        "vehicleId": "P_TD16_P34"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removeVehicle\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P34\"}}",
+      "raw": "移除车辆成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 182,
+      "ts": 1796449268.775
+    },
+    {
+      "id": "H_guard",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 183,
+      "ts": 1796449268.782
+    },
+    {
+      "id": "P35_restart_start_1",
+      "phase": "H",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 184,
+      "ts": 1796449268.842
+    },
+    {
+      "id": "P35_restart_sentinel_1",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 185,
+      "ts": 1796449268.858
+    },
+    {
+      "id": "P35_warmup",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 186,
+      "ts": 1796449268.949,
+      "repeat": 40,
+      "distinct_raws": [
+        "仿真步进成功"
+      ]
+    },
+    {
+      "id": "P35_add_vehicle",
+      "phase": "H",
+      "function": "addVehicle",
+      "params": {
+        "vehicleId": "P_TD16_P35",
+        "vehicleTypeId": 3,
+        "edgeId": 1,
+        "laneId": 1,
+        "position": 80.0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addVehicle\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P35\", \"vehicleTypeId\": 3, \"edgeId\": 1, \"laneId\": 1, \"position\": 80.0}}",
+      "raw": "添加车辆成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 187,
+      "ts": 1796449268.953
+    },
+    {
+      "id": "P35_veh_before",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P35",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P35\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":166.7,\"xCoordinate\":2692.1204,\"lastSpeed\":0.0,\"yCoordinate\":1979.6662,\"angle\":-0.2821,\"position\":80.0,\"speed\":16.67}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 188,
+      "ts": 1796449268.953
+    },
+    {
+      "id": "P35_add_people",
+      "phase": "H",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "6",
+        "peopleTypeId": 1,
+        "x": 2698.120327275409,
+        "y": 1979.6366586764357,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"6\", \"peopleTypeId\": 1, \"x\": 2698.120327275409, \"y\": 1979.6366586764357, \"z\": 0, \"angle\": 0}}",
+      "raw": "添加行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 189,
+      "ts": 1796449268.954,
+      "placed_at": {
+        "x": 2698.120327275409,
+        "y": 1979.6366586764357,
+        "dist_m": 6.0,
+        "vehicle_pose": {
+          "acceleration": 166.7,
+          "xCoordinate": 2692.1204,
+          "lastSpeed": 0.0,
+          "yCoordinate": 1979.6662,
+          "angle": -0.2821,
+          "position": 80.0,
+          "speed": 16.67
+        }
+      }
+    },
+    {
+      "id": "P35_step_0",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 190,
+      "ts": 1796449268.957
+    },
+    {
+      "id": "P35_sentinel_0",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 191,
+      "ts": 1796449268.958
+    },
+    {
+      "id": "P35_speed_0",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P35",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P35\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2693.7874,\"lastSpeed\":16.67,\"yCoordinate\":1979.658,\"angle\":-0.2821,\"position\":81.667,\"speed\":16.67}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 192,
+      "ts": 1796449268.96,
+      "trace": {
+        "k": 0,
+        "speed": 16.67,
+        "position": 81.667
+      }
+    },
+    {
+      "id": "P35_step_1",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 193,
+      "ts": 1796449268.964
+    },
+    {
+      "id": "P35_sentinel_1",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 194,
+      "ts": 1796449268.97
+    },
+    {
+      "id": "P35_speed_1",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P35",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P35\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":1.0856,\"xCoordinate\":2695.4652,\"lastSpeed\":16.67,\"yCoordinate\":1979.6497,\"angle\":-0.2821,\"position\":83.3449,\"speed\":16.7786}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 195,
+      "ts": 1796449268.971,
+      "trace": {
+        "k": 1,
+        "speed": 16.7786,
+        "position": 83.3449
+      }
+    },
+    {
+      "id": "P35_step_2",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 196,
+      "ts": 1796449268.974
+    },
+    {
+      "id": "P35_sentinel_2",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 197,
+      "ts": 1796449268.974
+    },
+    {
+      "id": "P35_speed_2",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P35",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P35\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":1.2997,\"xCoordinate\":2697.1561,\"lastSpeed\":16.7786,\"yCoordinate\":1979.6414,\"angle\":-0.2821,\"position\":85.0357,\"speed\":16.9085}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 198,
+      "ts": 1796449268.975,
+      "trace": {
+        "k": 2,
+        "speed": 16.9085,
+        "position": 85.0357
+      }
+    },
+    {
+      "id": "P35_step_3",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 199,
+      "ts": 1796449268.977
+    },
+    {
+      "id": "P35_sentinel_3",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 200,
+      "ts": 1796449268.977
+    },
+    {
+      "id": "P35_speed_3",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P35",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P35\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":1.3388,\"xCoordinate\":2698.8603,\"lastSpeed\":16.9085,\"yCoordinate\":1979.633,\"angle\":-0.2821,\"position\":86.7399,\"speed\":17.0424}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 201,
+      "ts": 1796449268.978,
+      "trace": {
+        "k": 3,
+        "speed": 17.0424,
+        "position": 86.7399
+      }
+    },
+    {
+      "id": "P35_step_4",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 202,
+      "ts": 1796449269.02
+    },
+    {
+      "id": "P35_sentinel_4",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 203,
+      "ts": 1796449269.024
+    },
+    {
+      "id": "P35_speed_4",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P35",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P35\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "获取车辆信息失败：车辆P_TD16_P35不在路网中",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 204,
+      "ts": 1796449269.026,
+      "trace": {
+        "k": 4,
+        "speed": null,
+        "position": null
+      },
+      "invalid": "scene-reset"
+    },
+    {
+      "id": "P35_CLN_remove_6",
+      "phase": "H",
+      "function": "removePeople",
+      "params": {
+        "peopleId": "6"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removePeople\", \"clientRequestParameter\": {\"peopleId\": \"6\"}}",
+      "raw": "移除行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 205,
+      "ts": 1796449269.027
+    },
+    {
+      "id": "P35_CLN_step",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 206,
+      "ts": 1796449269.028,
+      "repeat": 1,
+      "distinct_raws": [
+        "仿真步进成功"
+      ]
+    },
+    {
+      "id": "P35_CLN_list",
+      "phase": "H",
+      "function": "getPeopleIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getPeopleIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 207,
+      "ts": 1796449269.041
+    },
+    {
+      "id": "P35_remove_vehicle",
+      "phase": "H",
+      "function": "removeVehicle",
+      "params": {
+        "vehicleId": "P_TD16_P35"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removeVehicle\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P35\"}}",
+      "raw": "移除车辆失败：车辆P_TD16_P35不在路网中",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 208,
+      "ts": 1796449269.041
+    },
+    {
+      "id": "H_guard",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 209,
+      "ts": 1796449269.042
+    },
+    {
+      "id": "H_boot_start_1",
+      "phase": "H",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 210,
+      "ts": 1796449269.112
+    },
+    {
+      "id": "H_boot_sentinel_1",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 211,
+      "ts": 1796449269.134
+    },
+    {
+      "id": "P36_restart_start_1",
+      "phase": "H",
+      "function": "start",
+      "params": {
+        "roadNetworkXmlFilePath": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+        "signalTimingXmlFilePath": "",
+        "timeStep": 0.1
+      },
+      "request_json": "{\"clientRequestFunction\": \"start\", \"clientRequestParameter\": {\"roadNetworkXmlFilePath\": \"D:\\\\Desktop\\\\ai-course\\\\\\u9ad8\\u901f\\u516c\\u8def_RSU_\\u5b66\\u751f\\u7248\\uff08\\u672c\\u79d1\\uff09\\\\\\u8bad\\u7ec3\\u7a0b\\u5e8f\\\\roadNet\\\\ramp_merge_2_zadao_highM.xml\", \"signalTimingXmlFilePath\": \"\", \"timeStep\": 0.1}}",
+      "raw": "开启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 212,
+      "ts": 1796449269.199
+    },
+    {
+      "id": "P36_restart_sentinel_1",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 213,
+      "ts": 1796449269.219
+    },
+    {
+      "id": "P36_warmup",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 214,
+      "ts": 1796449269.267,
+      "repeat": 40,
+      "distinct_raws": [
+        "仿真步进成功"
+      ]
+    },
+    {
+      "id": "P36_add_vehicle",
+      "phase": "H",
+      "function": "addVehicle",
+      "params": {
+        "vehicleId": "P_TD16_P36",
+        "vehicleTypeId": 3,
+        "edgeId": 1,
+        "laneId": 1,
+        "position": 80.0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addVehicle\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\", \"vehicleTypeId\": 3, \"edgeId\": 1, \"laneId\": 1, \"position\": 80.0}}",
+      "raw": "添加车辆成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 215,
+      "ts": 1796449269.268
+    },
+    {
+      "id": "P36_veh_before",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P36",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":166.7,\"xCoordinate\":2692.1204,\"lastSpeed\":0.0,\"yCoordinate\":1979.6662,\"angle\":-0.2821,\"position\":80.0,\"speed\":16.67}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 216,
+      "ts": 1796449269.269
+    },
+    {
+      "id": "P36_add_people",
+      "phase": "H",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "10",
+        "peopleTypeId": 1,
+        "x": 2702.120278792349,
+        "y": 1979.6169644607262,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"10\", \"peopleTypeId\": 1, \"x\": 2702.120278792349, \"y\": 1979.6169644607262, \"z\": 0, \"angle\": 0}}",
+      "raw": "添加行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 217,
+      "ts": 1796449269.27,
+      "placed_at": {
+        "x": 2702.120278792349,
+        "y": 1979.6169644607262,
+        "dist_m": 10.0,
+        "vehicle_pose": {
+          "acceleration": 166.7,
+          "xCoordinate": 2692.1204,
+          "lastSpeed": 0.0,
+          "yCoordinate": 1979.6662,
+          "angle": -0.2821,
+          "position": 80.0,
+          "speed": 16.67
+        }
+      }
+    },
+    {
+      "id": "P36_step_0",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 218,
+      "ts": 1796449269.272
+    },
+    {
+      "id": "P36_sentinel_0",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 219,
+      "ts": 1796449269.273
+    },
+    {
+      "id": "P36_speed_0",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P36",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2693.7874,\"lastSpeed\":16.67,\"yCoordinate\":1979.658,\"angle\":-0.2821,\"position\":81.667,\"speed\":16.67}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 220,
+      "ts": 1796449269.274,
+      "trace": {
+        "k": 0,
+        "speed": 16.67,
+        "position": 81.667
+      }
+    },
+    {
+      "id": "P36_step_1",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 221,
+      "ts": 1796449269.277
+    },
+    {
+      "id": "P36_sentinel_1",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 222,
+      "ts": 1796449269.277
+    },
+    {
+      "id": "P36_speed_1",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P36",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":1.0856,\"xCoordinate\":2695.4652,\"lastSpeed\":16.67,\"yCoordinate\":1979.6497,\"angle\":-0.2821,\"position\":83.3449,\"speed\":16.7786}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 223,
+      "ts": 1796449269.278,
+      "trace": {
+        "k": 1,
+        "speed": 16.7786,
+        "position": 83.3449
+      }
+    },
+    {
+      "id": "P36_step_2",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 224,
+      "ts": 1796449269.295
+    },
+    {
+      "id": "P36_sentinel_2",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 225,
+      "ts": 1796449269.3
+    },
+    {
+      "id": "P36_speed_2",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P36",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":1.2997,\"xCoordinate\":2697.1561,\"lastSpeed\":16.7786,\"yCoordinate\":1979.6414,\"angle\":-0.2821,\"position\":85.0357,\"speed\":16.9085}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 226,
+      "ts": 1796449269.301,
+      "trace": {
+        "k": 2,
+        "speed": 16.9085,
+        "position": 85.0357
+      }
+    },
+    {
+      "id": "P36_step_3",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 227,
+      "ts": 1796449269.302
+    },
+    {
+      "id": "P36_sentinel_3",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 228,
+      "ts": 1796449269.306
+    },
+    {
+      "id": "P36_speed_3",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P36",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":1.3388,\"xCoordinate\":2698.8603,\"lastSpeed\":16.9085,\"yCoordinate\":1979.633,\"angle\":-0.2821,\"position\":86.7399,\"speed\":17.0424}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 229,
+      "ts": 1796449269.308,
+      "trace": {
+        "k": 3,
+        "speed": 17.0424,
+        "position": 86.7399
+      }
+    },
+    {
+      "id": "P36_step_4",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 230,
+      "ts": 1796449269.31
+    },
+    {
+      "id": "P36_sentinel_4",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 231,
+      "ts": 1796449269.315
+    },
+    {
+      "id": "P36_speed_4",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P36",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":1.3428,\"xCoordinate\":2700.5779,\"lastSpeed\":17.0424,\"yCoordinate\":1979.6246,\"angle\":-0.2821,\"position\":88.4576,\"speed\":17.1767}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 232,
+      "ts": 1796449269.315,
+      "trace": {
+        "k": 4,
+        "speed": 17.1767,
+        "position": 88.4576
+      }
+    },
+    {
+      "id": "P36_step_5",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 233,
+      "ts": 1796449269.317
+    },
+    {
+      "id": "P36_sentinel_5",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 234,
+      "ts": 1796449269.317
+    },
+    {
+      "id": "P36_speed_5",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P36",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":1.3396,\"xCoordinate\":2702.309,\"lastSpeed\":17.1767,\"yCoordinate\":1979.616,\"angle\":-0.2821,\"position\":90.1887,\"speed\":17.3107}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 235,
+      "ts": 1796449269.318,
+      "trace": {
+        "k": 5,
+        "speed": 17.3107,
+        "position": 90.1887
+      }
+    },
+    {
+      "id": "P36_step_6",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 236,
+      "ts": 1796449269.319
+    },
+    {
+      "id": "P36_sentinel_6",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 237,
+      "ts": 1796449269.321
+    },
+    {
+      "id": "P36_speed_6",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P36",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2704.04,\"lastSpeed\":17.3107,\"yCoordinate\":1979.6075,\"angle\":-0.2821,\"position\":91.9197,\"speed\":17.3107}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 238,
+      "ts": 1796449269.321,
+      "trace": {
+        "k": 6,
+        "speed": 17.3107,
+        "position": 91.9197
+      }
+    },
+    {
+      "id": "P36_step_7",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 239,
+      "ts": 1796449269.323
+    },
+    {
+      "id": "P36_sentinel_7",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 240,
+      "ts": 1796449269.323
+    },
+    {
+      "id": "P36_speed_7",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P36",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2705.7711,\"lastSpeed\":17.3107,\"yCoordinate\":1979.599,\"angle\":-0.2821,\"position\":93.6508,\"speed\":17.3107}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 241,
+      "ts": 1796449269.325,
+      "trace": {
+        "k": 7,
+        "speed": 17.3107,
+        "position": 93.6508
+      }
+    },
+    {
+      "id": "P36_step_8",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 242,
+      "ts": 1796449269.357
+    },
+    {
+      "id": "P36_sentinel_8",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 243,
+      "ts": 1796449269.359
+    },
+    {
+      "id": "P36_speed_8",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P36",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2707.5021,\"lastSpeed\":17.3107,\"yCoordinate\":1979.5905,\"angle\":-0.2821,\"position\":95.3819,\"speed\":17.3107}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 244,
+      "ts": 1796449269.36,
+      "trace": {
+        "k": 8,
+        "speed": 17.3107,
+        "position": 95.3819
+      }
+    },
+    {
+      "id": "P36_step_9",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 245,
+      "ts": 1796449269.362
+    },
+    {
+      "id": "P36_sentinel_9",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 246,
+      "ts": 1796449269.362
+    },
+    {
+      "id": "P36_speed_9",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P36",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":0.0,\"xCoordinate\":2709.2331,\"lastSpeed\":17.3107,\"yCoordinate\":1979.582,\"angle\":-0.2821,\"position\":97.1129,\"speed\":17.3107}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 247,
+      "ts": 1796449269.363,
+      "trace": {
+        "k": 9,
+        "speed": 17.3107,
+        "position": 97.1129
+      }
+    },
+    {
+      "id": "P36_step_10",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 248,
+      "ts": 1796449269.366
+    },
+    {
+      "id": "P36_sentinel_10",
+      "phase": "H",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 249,
+      "ts": 1796449269.368
+    },
+    {
+      "id": "P36_speed_10",
+      "phase": "H",
+      "function": "getSingleVehicleInfo",
+      "params": {
+        "vehicleId": "P_TD16_P36",
+        "attributes": [
+          "speed",
+          "lastSpeed",
+          "acceleration",
+          "position",
+          "xCoordinate",
+          "yCoordinate",
+          "angle"
+        ]
+      },
+      "request_json": "{\"clientRequestFunction\": \"getSingleVehicleInfo\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\", \"attributes\": [\"speed\", \"lastSpeed\", \"acceleration\", \"position\", \"xCoordinate\", \"yCoordinate\", \"angle\"]}}",
+      "raw": "{\"acceleration\":7.0,\"xCoordinate\":2711.0342,\"lastSpeed\":17.3107,\"yCoordinate\":1979.5731,\"angle\":-0.2821,\"position\":98.914,\"speed\":18.0107}",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 250,
+      "ts": 1796449269.368,
+      "trace": {
+        "k": 10,
+        "speed": 18.0107,
+        "position": 98.914
+      }
+    },
+    {
+      "id": "P36_CLN_remove_10",
+      "phase": "H",
+      "function": "removePeople",
+      "params": {
+        "peopleId": "10"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removePeople\", \"clientRequestParameter\": {\"peopleId\": \"10\"}}",
+      "raw": "移除行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 251,
+      "ts": 1796449269.369
+    },
+    {
+      "id": "P36_CLN_step",
+      "phase": "H",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 252,
+      "ts": 1796449269.371,
+      "repeat": 1,
+      "distinct_raws": [
+        "仿真步进成功"
+      ]
+    },
+    {
+      "id": "P36_CLN_list",
+      "phase": "H",
+      "function": "getPeopleIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getPeopleIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 253,
+      "ts": 1796449269.375
+    },
+    {
+      "id": "P36_remove_vehicle",
+      "phase": "H",
+      "function": "removeVehicle",
+      "params": {
+        "vehicleId": "P_TD16_P36"
+      },
+      "request_json": "{\"clientRequestFunction\": \"removeVehicle\", \"clientRequestParameter\": {\"vehicleId\": \"P_TD16_P36\"}}",
+      "raw": "移除车辆成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 254,
+      "ts": 1796449269.375
+    },
+    {
+      "id": "I_guard",
+      "phase": "I",
+      "function": "getEdgeIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getEdgeIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[1, 2, 3, 4, 5]",
+      "conn": "alive",
+      "closes": false,
+      "aux": true,
+      "seq": 255,
+      "ts": 1796449269.376
+    },
+    {
+      "id": "P37_add_people_nonnumeric_id",
+      "phase": "I",
+      "function": "addPeopleXY",
+      "params": {
+        "peopleId": "abc",
+        "peopleTypeId": 1,
+        "x": 10.5,
+        "y": 20.25,
+        "z": 0,
+        "angle": 0
+      },
+      "request_json": "{\"clientRequestFunction\": \"addPeopleXY\", \"clientRequestParameter\": {\"peopleId\": \"abc\", \"peopleTypeId\": 1, \"x\": 10.5, \"y\": 20.25, \"z\": 0, \"angle\": 0}}",
+      "raw": "添加行人成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 256,
+      "ts": 1796449269.376
+    },
+    {
+      "id": "P37b_step_1",
+      "phase": "I",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进失败：For input string: \"abc\"",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 257,
+      "ts": 1796449269.379
+    },
+    {
+      "id": "P37c_step_2",
+      "phase": "I",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进失败：For input string: \"abc\"",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 258,
+      "ts": 1796449269.382
+    },
+    {
+      "id": "P37d_list_after_poison",
+      "phase": "I",
+      "function": "getPeopleIdList",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"getPeopleIdList\", \"clientRequestParameter\": {}}",
+      "raw": "[]",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 259,
+      "ts": 1796449269.383
+    },
+    {
+      "id": "P37e_restart",
+      "phase": "I",
+      "function": "simulationRestart",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationRestart\", \"clientRequestParameter\": {}}",
+      "raw": "重启仿真成功",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 260,
+      "ts": 1796449269.427
+    },
+    {
+      "id": "P37f_step_after_restart",
+      "phase": "I",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进失败：For input string: \"abc\"",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 261,
+      "ts": 1796449269.43
+    },
+    {
+      "id": "P37g_step2_after_restart",
+      "phase": "I",
+      "function": "simulationStep",
+      "params": {},
+      "request_json": "{\"clientRequestFunction\": \"simulationStep\", \"clientRequestParameter\": {}}",
+      "raw": "仿真步进失败：For input string: \"abc\"",
+      "conn": "alive",
+      "closes": false,
+      "aux": false,
+      "seq": 262,
+      "ts": 1796449269.431
+    }
+  ],
+  "notes": [
+    "Phase 0 起场景：就绪（第 2 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P19_add_missing_peopleId 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P20_add_missing_peopleTypeId 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P21_add_missing_x 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P22_add_missing_angle 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P23_add_x_not_number 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P24_add_peopleTypeId_not_number 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P26_get_nonmotor_id_list 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P27_get_single_nonmotor_info 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P28_add_nonmotor_xy 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P29_move_single_nonmotor 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P30_remove_nonmotor 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P31_nonmotor_missing_id 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P32_nonmotor_missing_x 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P33_nonmotor_attrs_is_string 关连接 ⇒ 重连 + 重 start：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "H0_restart 重开一局：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P34_restart 重开一局：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P35_restart 重开一局：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P35_pedestrian_6m 第 4 步哨兵 [] ⇒ 整场景重置，本例标 invalid: scene-reset",
+    "Phase H 起场景：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）",
+    "P36_restart 重开一局：就绪（第 1 次 start 后哨兵非空；该次 raw='开启仿真成功'）"
+  ],
+  "final": {
+    "jar_killed": true,
+    "port": 7000,
+    "port_released_after_kill": true,
+    "checked_at": 1796449270.506
+  }
+}
