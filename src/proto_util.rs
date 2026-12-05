@@ -339,7 +339,18 @@ fn java_special_text(x: f64) -> Option<&'static str> {
 ///
 /// `NaN` / `Infinity` / `-Infinity`（与 [`crate::geom::java_float`] 的非有限值形态一致），
 /// 且**不带** `.0` 尾巴 —— 不得输出 `NaN.0`，也不得输出 Rust 专有的 `inf`。
-/// 当前调用点不可达（float 值面经 `round4_f32` 饱和成有限值），该分支只为防畸形输出。
+///
+/// **可达性按调用点分别登记**（T-801-11 订正：旧版一句「当前调用点不可达（float 值面经
+/// `round4_f32` 饱和成有限值）」只对协议面成立，对结果文件面**是错的**）：
+/// 1. **协议面** —— `road_api::float_attr` 与 `road_api::bucket_key` 都先过
+///    `round4_f32`，它把 `NaN ⇒ 0`、`±∞ ⇒ ±214748.359375` 饱和成有限值
+///    （`road_api.rs` 的 `round4_f32_matches_java_math_round_semantics` 逐条锁着）
+///    ⇒ 该路径不可达。
+/// 2. **结果文件面** —— `crate::result::trajectory_csv_text` 送进来的 `sim_time` / `speed`
+///    与 `queue_csv_text` 送进来的 `sim_time` / `queue_length` 来自 `Simulator` 的 f32 状态，
+///    **不经过** `round4_f32` ⇒ 本入口在结果文件面上是**真实出口**，不是「防畸形输出」的
+///    死分支。非有限值到底会不会出现取决于仿真的数值域 —— 本注释**不**声称它不会发生
+///    （要这么声称得先有实测，T-801-11 没做这个实验）。
 ///
 /// ## 为什么 `geom::java_float` 不并入本入口
 ///
@@ -403,9 +414,19 @@ pub fn java_float_text(x: f32) -> String {
 /// ## 非有限值
 ///
 /// `NaN` / `Infinity` / `-Infinity`（与 [`crate::geom::java_float`] 的非有限值形态一致），
-/// 不带 `.0` 尾巴。当前调用点不可达：本入口的 double 值全部来自 JSON 参数，而
-/// `serde_json::Number` 无法表示非有限值（`1e400` 在反序列化层即被拒），
-/// 故这里只为防畸形输出（历史实现会给 Rust 专有的 `inf`）。
+/// 不带 `.0` 尾巴。
+///
+/// **可达性按调用点分别登记**（T-801-11 订正：旧版写「本入口的 double 值全部来自 JSON
+/// 参数」—— 事实错误，本入口的**两条**消费路径只有一条走 JSON）：
+/// 1. **协议面** —— `vehicle_api::coord_error`（`坐标[x,y,z]不在路网上`）的 x/y/z 由
+///    `coord_param` 从 JSON 数字读出，而 `serde_json::Number` 无法表示非有限值
+///    （`1e400` 在反序列化层即被拒）⇒ 该路径不可达。
+/// 2. **结果文件面** —— `crate::result::trajectory_csv_text` 的 `x` / `y` / `z` / `radian`
+///    来自 `Vehicle::x_y()`（路网几何插值 / 后退外推）与
+///    `geom::segment_longitudinal_radian`，既**不是** JSON 参数、也**不**经过
+///    `round4_f32` ⇒ 本入口在这条路径上是**真实出口**，不再是「防畸形输出」的死分支。
+///    非有限值到底会不会出现取决于路网几何与仿真的数值域 —— 本注释**不**声称它不会发生
+///    （要这么声称得先有实测，T-801-11 没做这个实验）。
 pub fn java_double_text(x: f64) -> String {
     if let Some(special) = java_special_text(x) {
         return special.to_string();
@@ -920,12 +941,14 @@ mod tests {
     ///
     /// 形态与 `geom::java_float` 的非有限值分支一致（本仓已确立的先例）。
     ///
-    /// **可达性（诚实注记）**：两入口在当前调用点**都不可达非有限值** ——
-    /// float 侧的值面经 `round4_f32` 饱和（`NaN ⇒ 0`、`±∞ ⇒ ±214748.359375`），
-    /// double 侧的值面来自 JSON 参数，而 `serde_json::Number` 无法表示非有限值
+    /// **可达性（诚实注记，T-801-11 订正）**：不可达的结论**只对协议面成立** ——
+    /// float 侧协议路径的值面经 `round4_f32` 饱和（`NaN ⇒ 0`、`±∞ ⇒ 214748.359375`），
+    /// double 侧协议路径的值来自 JSON 参数，而 `serde_json::Number` 无法表示非有限值
     /// （`1e400` 在反序列化层即报 `number out of range`，见
-    /// `finite_f32_param_narrows_at_1e6` 的同类注记）。给出可读串是**防畸形输出**，
-    /// 不是新行为。
+    /// `finite_f32_param_narrows_at_1e6` 的同类注记）。**结果文件面不成立**：
+    /// `crate::result` 的 `x`/`y`/`z`/`radian` 来自几何计算、`sim_time`/`speed`/`queue_length`
+    /// 来自 f32 状态，都不经 `round4_f32`，也都不是 JSON 参数 ⇒ 那两个入口在结果文件侧是
+    /// 真实出口。给出可读串是**行为**（原版 `Double.toString` 同形），不是死分支。
     ///
     /// 可失败性：删掉任一入口的非有限分支 ⇒ `format!` 给 `inf` ⇒ 第 2 组断言红。
     #[test]
