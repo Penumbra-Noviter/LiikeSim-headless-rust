@@ -84,7 +84,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/lib.rs` | 20 |
 | `src/main.rs` | 121 |
 | `src/network.rs` | 1077 |
-| `src/nmv_api.rs` | 577 |
+| `src/nmv_api.rs` | 652 |
 | `src/obstacle.rs` | 489 |
 | `src/obstacle_api.rs` | 1179 |
 | `src/people.rs` | 428 |
@@ -96,7 +96,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/signal_api.rs` | 1610 |
 | `src/sim.rs` | 10418 |
 | `src/vehicle_api.rs` | 3607 |
-| **合计** | **30880** |
+| **合计** | **30955** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -1139,19 +1139,20 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `malformed_capture_point_attributes_fall_back_without_panic` | `src/network.rs:986` |
 | `capture_point_id_list_is_ascending_and_independent_of_xml_order` | `src/network.rs:1015` |
 | `real_network_connector_signal_facts_match_sample` | `src/network.rs:1049` |
-| `nmv_commands_are_all_claimed` | `src/nmv_api.rs:235` |
-| `dispatch_does_not_claim_other_families_or_unknown_commands` | `src/nmv_api.rs:246` |
-| `nmv_commands_always_report_unbound` | `src/nmv_api.rs:265` |
-| `nmv_get_single_validation_order` | `src/nmv_api.rs:292` |
-| `nmv_add_validation_order` | `src/nmv_api.rs:326` |
-| `nmv_move_and_remove_validation_order` | `src/nmv_api.rs:380` |
-| `nmv_snake_case_aliases` | `src/nmv_api.rs:413` |
-| `nmv_id_list_zero_param_validation` | `src/nmv_api.rs:452` |
-| `nmv_never_returns_success_or_attribute_whitelist` | `src/nmv_api.rs:470` |
-| `first_present_falls_back_only_when_primary_null` | `src/nmv_api.rs:493` |
-| `int_value_truncates_and_saturates_like_java` | `src/nmv_api.rs:514` |
-| `helper_shape_strings_are_distinct` | `src/nmv_api.rs:540` |
-| `nmv_api_does_not_touch_simulator_state` | `src/nmv_api.rs:568` |
+| `nmv_commands_are_all_claimed` | `src/nmv_api.rs:261` |
+| `dispatch_does_not_claim_other_families_or_unknown_commands` | `src/nmv_api.rs:272` |
+| `nmv_commands_always_report_unbound` | `src/nmv_api.rs:291` |
+| `nmv_get_single_validation_order` | `src/nmv_api.rs:318` |
+| `nmv_add_validation_order` | `src/nmv_api.rs:352` |
+| `nmv_move_and_remove_validation_order` | `src/nmv_api.rs:406` |
+| `nmv_snake_case_aliases` | `src/nmv_api.rs:439` |
+| `nmv_id_list_zero_param_validation` | `src/nmv_api.rs:478` |
+| `nmv_never_returns_success_or_attribute_whitelist` | `src/nmv_api.rs:496` |
+| `first_present_falls_back_only_when_primary_null` | `src/nmv_api.rs:519` |
+| `int_value_truncates_and_saturates_like_java` | `src/nmv_api.rs:540` |
+| `helper_shape_strings_are_distinct` | `src/nmv_api.rs:566` |
+| `nmv_attributes_explicit_null_is_missing_at_socket_layer` | `src/nmv_api.rs:610` |
+| `nmv_api_does_not_touch_simulator_state` | `src/nmv_api.rs:643` |
 | `vertex_count_is_in_6_to_13_and_varies` | `src/obstacle.rs:241` |
 | `vertex_angles_are_exactly_two_pi_over_n` | `src/obstacle.rs:265` |
 | `radius_within_0_7_to_1_3_of_size` | `src/obstacle.rs:289` |
@@ -1606,7 +1607,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3555` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3575` |
 
-共 **574** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **575** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
