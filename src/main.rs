@@ -46,17 +46,28 @@ mod obstacle_api;
 // —— 这两个访问器只有单测在读（`len()` 的消费者是 `server.rs` / `people_api.rs` 的断言，
 // `pending_counts()` 的唯一存在理由是 `clear()` 的可观测性），净警告增量 0。
 // 处置同型先例：`T-501b` 回收 `obstacle` 模块级 allow 后给 `len` / `view` 挂方法级 allow。
-// **本仓的模块级 `#[allow(dead_code)]` 现有两处**：`detector`（本文件上方）、`lane_state`（同）。
-// 别再写成「唯一」—— `T-601f` 的 F-01 已证伪过这个断言。
+// **本仓的模块级 `#[allow(dead_code)]` 现有三处**：`detector`（本文件 `:15`）、
+// `lane_state`（`:24`）、`result`（下方 `mod result` 的**上一行**；不写行号以免随注释漂移）。
+// 数它用 `git grep -c '^#\[allow(dead_code)\]' -- src/main.rs`（行首锚点区分模块级与方法级）。
+// 别再写成「唯一」或「两处」：前者被 `T-601f` 的 F-01 证伪过，后者是 `T-801-03`
+// 新增 `result` 后没同步的旧数（`T-801-11` 订正）。
 mod people;
 mod people_api;
 mod proto_util;
-// 结果记账容器：本票（T-801-03）只落地**表头**，容器 API（`push_*` / `is_empty` / 计数）
-// 与两个采样结构的字段在 bin target 内还没有生产消费者 —— 它们的调用点是 T-801-04
-// （轨迹采样）与 T-801-05 （队列聚合），且清零/写盘断言由单测承载。
-// 按 `detector` / `lane_state` 的既有做法先给模块级 allow（`^warning:` ≤ 18 是硬门，
-// 本批零余量）。**回收条件**：04/05 接线后删除本行 allow，改为方法级
-// `#[cfg_attr(not(test), allow(dead_code))]`（同 `obstacle.rs` / `people.rs` 的处置）。
+// 结果记账容器：容器 API 与两个采样结构的字段**已有生产消费者** —— T-801-04 轨迹采样 /
+// T-801-05 队列聚合接线后，`ResultRecorder::record_step` 由 `server.rs:425` 每步调用，
+// 落盘在 `result_api::show_simulation_result`。T-801-03 的「本票只落地表头 ⇒ 还没有
+// 生产消费者」已过期（T-801-11 订正）。
+//
+// **allow 为什么还不能直接删（实测，非推测）**：`ResultRecorder::is_empty`
+// （`src/result.rs:221`）与 `queue_row_count`（`:231`）在 bin target 内仍只有单测消费者
+// ⇒ 删掉本行 allow，`^warning:` **18 → 19**（rustc 1.97.1 实测；多出的唯一一条是
+// 「methods `is_empty` and `queue_row_count` are never used」—— 同一 impl 的两个未用
+// 方法由 rustc 并进**一条** warning）。评审报告与 T-801-11 票面写的「18 → 20」不成立，
+// 按实测的 19 记（见 `.scratch/t801-simresult/evidence/T-801-11.md`）。
+// **回收前置**：给这两个访问器找到 bin target 的生产消费者；或按 `obstacle.rs` /
+// `people.rs` 的先例改成方法级 `#[cfg_attr(not(test), allow(dead_code))]`
+// （后者要动 `src/result.rs`，不在本注释票范围）。
 #[allow(dead_code)]
 mod result;
 // 结果族协议入口 + 落盘器：`dispatch` 由 `server.rs` 的第 9 族调用，
