@@ -51,6 +51,17 @@ mod obstacle_api;
 mod people;
 mod people_api;
 mod proto_util;
+// 结果记账容器：本票（T-801-03）只落地**表头**，容器 API（`push_*` / `is_empty` / 计数）
+// 与两个采样结构的字段在 bin target 内还没有生产消费者 —— 它们的调用点是 T-801-04
+// （轨迹采样）与 T-801-05 （队列聚合），且清零/写盘断言由单测承载。
+// 按 `detector` / `lane_state` 的既有做法先给模块级 allow（`^warning:` ≤ 18 是硬门，
+// 本批零余量）。**回收条件**：04/05 接线后删除本行 allow，改为方法级
+// `#[cfg_attr(not(test), allow(dead_code))]`（同 `obstacle.rs` / `people.rs` 的处置）。
+#[allow(dead_code)]
+mod result;
+// 结果族协议入口 + 落盘器：`dispatch` 由 `server.rs` 的第 9 族调用，
+// `DEFAULT_RESULT_DIR` 由 `serve()` 使用 ⇒ 全部有生产消费者，**不加** allow。
+mod result_api;
 mod road_api;
 mod server;
 mod signal;

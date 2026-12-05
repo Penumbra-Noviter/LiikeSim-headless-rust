@@ -12,6 +12,8 @@ pub mod obstacle_api;
 pub mod people;
 pub mod people_api;
 pub mod proto_util;
+pub mod result;
+pub mod result_api;
 pub mod road_api;
 pub mod server;
 pub mod signal;
