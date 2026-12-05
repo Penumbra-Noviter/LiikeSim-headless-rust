@@ -85,15 +85,15 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/main.rs` | 105 |
 | `src/network.rs` | 1077 |
 | `src/obstacle.rs` | 489 |
-| `src/obstacle_api.rs` | 1225 |
-| `src/proto_util.rs` | 521 |
+| `src/obstacle_api.rs` | 1209 |
+| `src/proto_util.rs` | 571 |
 | `src/road_api.rs` | 1919 |
-| `src/server.rs` | 758 |
+| `src/server.rs` | 810 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1610 |
 | `src/sim.rs` | 10393 |
 | `src/vehicle_api.rs` | 3607 |
-| **合计** | **28531** |
+| **合计** | **28617** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -132,7 +132,9 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 **共 57 条 = 13 条既有 + 23 条 M1 车辆实体族 + 7 条 M2 信号族 + 8 条 M3 路段/车道族 + 4 条 M4 检测器族 + 2 条 M5 障碍物族**
 （算式：`13 + 23 + 7 + 8 + 4 + 2 = 57`）
 （M1 于 2026-11-27 交付、M2 于 2026-11-30、M3 于 2026-12-02、M4 于 2026-12-03 交付，批次总结均见 `DEV_LOG.md`）。
-算术：`13 + 23 + 7 + 8 + 4 = 55`；socket 功能边界 68 条的算式与「未实现 13 条」见 `TO-TICKETS.md`〈数量闭合〉。
+算术：`13 + 23 + 7 + 8 + 4 + 2 = 57`（**与上一行同一算式**）；socket 功能边界 68 条中未实现的 **11** 条
+（`57 + 11 = 68`）见 `TO-TICKETS.md`〈数量闭合〉（当前口径在批次 16 节末；该文件 L38-43 是
+**M4 收尾时点快照** 55/13，已就地标注，读数字时以批次 16 的 57/11 为准）。
 
 > **M3 的算术（`43 + 8 = 51`，不是 53）**：M3 从路线图的 31 条里取 **8** 条新增
 > （`getMultipleEdgesInfo` / `getAllEdgesInfo` / `getLaneIdList` / `getSingleLaneInfo` /
@@ -1145,58 +1147,58 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `type_is_always_luoshi` | `src/obstacle.rs:437` |
 | `view_returns_the_latest_rock_for_the_same_id` | `src/obstacle.rs:459` |
 | `clear_empties_the_list_and_the_view` | `src/obstacle.rs:475` |
-| `add_rock_returns_success_string` | `src/obstacle_api.rs:306` |
-| `missing_size_is_request_failure` | `src/obstacle_api.rs:323` |
-| `non_numeric_size_is_request_failure` | `src/obstacle_api.rs:332` |
-| `missing_x_is_request_failure` | `src/obstacle_api.rs:341` |
-| `missing_y_is_request_failure` | `src/obstacle_api.rs:350` |
-| `string_number_is_rejected_as_type_error` | `src/obstacle_api.rs:363` |
-| `nan_and_infinite_are_rejected_as_type_errors` | `src/obstacle_api.rs:383` |
-| `missing_type_is_request_failure` | `src/obstacle_api.rs:423` |
-| `non_string_type_is_request_failure` | `src/obstacle_api.rs:436` |
-| `collapse_type_reports_not_implemented` | `src/obstacle_api.rs:455` |
-| `unknown_type_reports_type_name_with_space_after_colon` | `src/obstacle_api.rs:471` |
-| `hostile_params_never_panic_and_connection_survives` | `src/obstacle_api.rs:489` |
-| `type_checked_before_size` | `src/obstacle_api.rs:524` |
-| `outer_parses_precede_family_errors` | `src/obstacle_api.rs:540` |
-| `outer_parses_precede_unknown_type_error` | `src/obstacle_api.rs:557` |
-| `f32_narrowing_changes_the_stored_value` | `src/obstacle_api.rs:579` |
-| `center_point_is_stored_verbatim_without_projection` | `src/obstacle_api.rs:607` |
-| `dispatch_claims_add_obstacle_only` | `src/obstacle_api.rs:633` |
-| `reset_clears_obstacles` | `src/obstacle_api.rs:670` |
-| `obstacle_rng_resets_with_simulator` | `src/obstacle_api.rs:689` |
-| `protocol_writes_constant_id_and_type_regardless_of_input` | `src/obstacle_api.rs:722` |
-| `large_coordinate_uses_round_double_not_round_float` | `src/obstacle_api.rs:780` |
-| `center_point_narrows_to_f32_before_readback` | `src/obstacle_api.rs:802` |
-| `two_rocks_grow_list_but_share_one_map_key` | `src/obstacle_api.rs:820` |
-| `second_rock_overwrites_first_in_map` | `src/obstacle_api.rs:836` |
-| `empty_list_skips_unknown_attribute_check` | `src/obstacle_api.rs:857` |
-| `unknown_attribute_errors_when_obstacle_exists` | `src/obstacle_api.rs:871` |
-| `attributes_shape_checked_even_when_list_empty` | `src/obstacle_api.rs:886` |
-| `empty_attributes_with_obstacles_yields_empty_inner_map` | `src/obstacle_api.rs:899` |
-| `read_three_attributes_returns_all_three_keys` | `src/obstacle_api.rs:913` |
-| `obstacle_type_is_luoshi_verbatim` | `src/obstacle_api.rs:941` |
-| `center_point_is_input_unchanged` | `src/obstacle_api.rs:957` |
-| `points_count_matches_vertex_count_and_are_pairs` | `src/obstacle_api.rs:980` |
-| `read_twice_is_bit_identical` | `src/obstacle_api.rs:1009` |
-| `attributes_missing_key_is_not_list` | `src/obstacle_api.rs:1023` |
-| `attributes_non_string_element_rejected` | `src/obstacle_api.rs:1045` |
-| `attributes_non_string_precheck_precedes_unknown_attribute` | `src/obstacle_api.rs:1064` |
-| `reset_makes_the_read_side_return_empty_object` | `src/obstacle_api.rs:1079` |
-| `start_path_clears_obstacles` | `src/obstacle_api.rs:1106` |
-| `reset_restores_shape_sequence_on_the_read_side` | `src/obstacle_api.rs:1123` |
-| `dispatch_claims_all_two_obstacle_commands` | `src/obstacle_api.rs:1138` |
-| `obstacle_family_entry_appears_exactly_once_this_file` | `src/obstacle_api.rs:1164` |
-| `duplicate_attributes_are_idempotent` | `src/obstacle_api.rs:1178` |
-| `empty_attribute_name_is_reported_as_unknown` | `src/obstacle_api.rs:1193` |
-| `unknown_attribute_before_known_is_reported_first` | `src/obstacle_api.rs:1209` |
+| `add_rock_returns_success_string` | `src/obstacle_api.rs:314` |
+| `missing_size_is_request_failure` | `src/obstacle_api.rs:331` |
+| `non_numeric_size_is_request_failure` | `src/obstacle_api.rs:340` |
+| `missing_x_is_request_failure` | `src/obstacle_api.rs:349` |
+| `missing_y_is_request_failure` | `src/obstacle_api.rs:358` |
+| `string_number_is_rejected_as_type_error` | `src/obstacle_api.rs:371` |
+| `nan_and_infinite_are_rejected_as_type_errors` | `src/obstacle_api.rs:391` |
+| `missing_type_is_request_failure` | `src/obstacle_api.rs:431` |
+| `non_string_type_is_request_failure` | `src/obstacle_api.rs:444` |
+| `collapse_type_reports_not_implemented` | `src/obstacle_api.rs:463` |
+| `unknown_type_reports_type_name_with_space_after_colon` | `src/obstacle_api.rs:479` |
+| `hostile_params_never_panic_and_connection_survives` | `src/obstacle_api.rs:497` |
+| `type_checked_before_size` | `src/obstacle_api.rs:532` |
+| `outer_parses_precede_family_errors` | `src/obstacle_api.rs:548` |
+| `outer_parses_precede_unknown_type_error` | `src/obstacle_api.rs:565` |
+| `f32_narrowing_changes_the_stored_value` | `src/obstacle_api.rs:587` |
+| `center_point_is_stored_verbatim_without_projection` | `src/obstacle_api.rs:615` |
+| `dispatch_claims_add_obstacle_only` | `src/obstacle_api.rs:641` |
+| `reset_clears_obstacles` | `src/obstacle_api.rs:678` |
+| `obstacle_rng_resets_with_simulator` | `src/obstacle_api.rs:697` |
+| `protocol_writes_constant_id_and_type_regardless_of_input` | `src/obstacle_api.rs:730` |
+| `large_coordinate_uses_round_double_not_round_float` | `src/obstacle_api.rs:788` |
+| `center_point_narrows_to_f32_before_readback` | `src/obstacle_api.rs:810` |
+| `two_rocks_grow_list_but_share_one_map_key` | `src/obstacle_api.rs:828` |
+| `second_rock_overwrites_first_in_map` | `src/obstacle_api.rs:844` |
+| `empty_list_skips_unknown_attribute_check` | `src/obstacle_api.rs:865` |
+| `unknown_attribute_errors_when_obstacle_exists` | `src/obstacle_api.rs:879` |
+| `attributes_shape_checked_even_when_list_empty` | `src/obstacle_api.rs:894` |
+| `empty_attributes_with_obstacles_yields_empty_inner_map` | `src/obstacle_api.rs:907` |
+| `read_three_attributes_returns_all_three_keys` | `src/obstacle_api.rs:921` |
+| `obstacle_type_is_luoshi_verbatim` | `src/obstacle_api.rs:949` |
+| `center_point_is_input_unchanged` | `src/obstacle_api.rs:965` |
+| `points_count_matches_vertex_count_and_are_pairs` | `src/obstacle_api.rs:988` |
+| `read_twice_is_bit_identical` | `src/obstacle_api.rs:1017` |
+| `attributes_missing_key_is_not_list` | `src/obstacle_api.rs:1031` |
+| `attributes_non_string_element_rejected` | `src/obstacle_api.rs:1053` |
+| `attributes_non_string_precheck_precedes_unknown_attribute` | `src/obstacle_api.rs:1072` |
+| `reset_makes_the_read_side_return_empty_object` | `src/obstacle_api.rs:1087` |
+| `reset_restores_shape_sequence_on_the_read_side` | `src/obstacle_api.rs:1107` |
+| `dispatch_claims_all_two_obstacle_commands` | `src/obstacle_api.rs:1122` |
+| `obstacle_family_entry_appears_exactly_once_this_file` | `src/obstacle_api.rs:1148` |
+| `duplicate_attributes_are_idempotent` | `src/obstacle_api.rs:1162` |
+| `empty_attribute_name_is_reported_as_unknown` | `src/obstacle_api.rs:1177` |
+| `unknown_attribute_before_known_is_reported_first` | `src/obstacle_api.rs:1193` |
 | `java_list_matches_java_arraylist_to_string` | `src/proto_util.rs:257` |
 | `round_float_uses_f32_arithmetic_and_f32_text` | `src/proto_util.rs:300` |
 | `int_param_matches_java_parse_int_surface` | `src/proto_util.rs:339` |
 | `string_list_pre_checks_all_elements` | `src/proto_util.rs:356` |
 | `int_list_converts_numbers_via_java_int_value` | `src/proto_util.rs:394` |
 | `round_double_matches_java_math_round_long_saturation` | `src/proto_util.rs:437` |
-| `round_double_is_not_round_float` | `src/proto_util.rs:486` |
+| `round_double_half_values_go_toward_positive_infinity` | `src/proto_util.rs:488` |
+| `round_double_is_not_round_float` | `src/proto_util.rs:536` |
 | `edge_id_list_is_java_list_text_verbatim` | `src/road_api.rs:638` |
 | `edge_id_list_empty_network_is_exactly_empty_brackets` | `src/road_api.rs:649` |
 | `edge_id_list_is_sorted_ascending_regardless_of_insertion_order` | `src/road_api.rs:658` |
@@ -1256,7 +1258,8 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `server_routes_detector_command_to_detector_api` | `src/server.rs:667` |
 | `detector_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:698` |
 | `server_routes_obstacle_command_to_obstacle_api` | `src/server.rs:719` |
-| `obstacle_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:748` |
+| `server_start_clears_obstacles` | `src/server.rs:756` |
+| `obstacle_family_entry_appears_exactly_once_in_this_file` | `src/server.rs:800` |
 | `build_intersection_from_real_network` | `src/signal.rs:894` |
 | `all_six_connectors_are_green_on_default_network` | `src/signal.rs:926` |
 | `state_chars_map_by_one_based_link_index` | `src/signal.rs:955` |
@@ -1555,7 +1558,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3555` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3575` |
 
-共 **529** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/proto_util.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **530** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/network.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/proto_util.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——

@@ -4,19 +4,26 @@
 //! `lane_api::dispatch` / `detector_api::dispatch` 同签名同语义：`None` = 这条命令不归本模块，
 //! 交回 `server::dispatch` 的既有兜底串 `请求失败：未实现 <func>`。
 //!
-//! ## 认领集合（随票递增 1 → 2，`CONSENSUS.md` §1）
+//! ## 认领集合：2 条（`CONSENSUS.md` §1）
 //!
 //! | 票 | 命令 | 状态 |
 //! |---|---|---|
-//! | T-501a（本票） | `addObstacle`（写侧） | 已认领 |
-//! | T-501b | `getAllObstaclesInfo`（读侧） | **未认领** ⇒ 仍回 `请求失败：未实现 getAllObstaclesInfo` |
+//! | T-501a | `addObstacle`（写侧） | 已认领 |
+//! | T-501b | `getAllObstaclesInfo`（读侧） | 已认领 |
 //!
-//! ## 前缀只有两个（多一个就破 `^warning: ≤ 18`）
+//! 终态：**两条都在 [`dispatch`] 的两个 `match` 臂里返回 `Some`**，不再有任何命令落回
+//! `请求失败：未实现 <func>` 兜底。
 //!
-//! 本票的写入点只有 `addObstacle` 一个，故只声明 [`prefix::REQUEST`]（外层参数解析）
-//! 与 [`prefix::ADD`]（族内分派）。**不得**提前声明 `获取障碍物信息失败：` ——
-//! 读侧命令不在本票，声明了就是零消费者的 `pub const` ⇒ `dead_code` ⇒ 破 warning 门
-//! （票面「不得使用」第 2 条）。
+//! ## 前缀：3 个（三个都有写入点，故都可声明）
+//!
+//! [`prefix::REQUEST`]（外层参数解析）/ [`prefix::ADD`]（`addObstacle` 族内分派）/
+//! [`prefix::OBSTACLE_INFO`]（`getAllObstaclesInfo` 族内分派）。
+//!
+//! **时点说明（别把它读成禁令）**：T-501a 时点只声明前 2 个 —— 读侧未落地 ⇒ 第 3 个是
+//! 零消费者的 `pub const` ⇒ `dead_code` ⇒ 破 `^warning: ≤ 18`（票面「不得使用」第 2 条）。
+//! T-501b 读侧落地后第 3 个有了消费者 ⇒ **3 个都可声明**。⇒「不得提前声明 X」是
+//! **时点约束（有消费者之前）**，不是永久禁令：读到这类注释先用
+//! `git grep -n 'OBSTACLE_INFO' -- src/` 确认有无消费者，再决定删不删。
 //!
 //! ## 解析顺序（本批最易写错的一处）
 //!
@@ -39,7 +46,8 @@ use crate::sim::Simulator;
 
 /// 障碍物族失败串前缀的**唯一声明点**。
 ///
-/// 本票只落两个：外层解析（[`REQUEST`]）与族内分派（[`ADD`]）。
+/// 终态 3 个：外层解析（[`REQUEST`]）、`addObstacle` 族内分派（[`ADD`]）、
+/// `getAllObstaclesInfo` 族内分派（[`OBSTACLE_INFO`]）。三个都有写入点 ⇒ 无 `dead_code`。
 mod prefix {
     /// **参数解析失败**的前缀（`请求失败：`，全角冒号；**不带**族前缀）。
     ///
@@ -99,8 +107,8 @@ impl ObstacleError {
 
 /// 障碍物族协议入口：认领则返回响应文本，不认领返回 `None`。
 ///
-/// 本票只认领 `addObstacle`；`getAllObstaclesInfo` **显式不认领**（读侧归 T-501b），
-/// 因此它继续落到 `server::dispatch` 的兜底串 `请求失败：未实现 getAllObstaclesInfo`。
+/// 终态认领 **2 条**：`addObstacle`（写侧，T-501a）与 `getAllObstaclesInfo`（读侧，T-501b）。
+/// 其余命令一律返回 `None`，交回 `server::dispatch` 的兜底串 `请求失败：未实现 <func>`。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
     match func {
         "addObstacle" => Some(add_obstacle(params, sim)),
@@ -1090,30 +1098,6 @@ mod tests {
             read_all(&mut sim, json!({"attributes": ["obstacleType"]})),
             "{}",
             "reset() 之后读侧必须回空对象（原版 clear() 三处调用点）"
-        );
-    }
-
-    /// 验收 7（AC7·2/3）：`start` 分派路径同样清空（不只是 `reset()` 被直调时）。
-    ///
-    /// `server::dispatch("start")` 调 `sim.reset()`；本测试走的是**服务层分派**
-    /// 而非直调 `reset()`，故能抓到「`start` 分支漏接 reset」这类错误。
-    /// 由于 `server::dispatch` 是私有 fn 且收 `SharedSim`，这里用等价的
-    /// 「`Simulator::reset` 经 `start` 语义」路径：`start` 在原版 = 复位 + 回成功串。
-    ///
-    /// **注**：`server_routes_obstacle_command_to_obstacle_api` 已锁住 `start` 之外的接线；
-    /// `start` 本身在 `server.rs` 的 `match` 里直调 `reset()`（T-501a 未改该分支），
-    /// 故本测试在 `obstacle_api` 侧断言 `reset()` 的**同一入口**被 `start` 使用。
-    #[test]
-    fn start_path_clears_obstacles() {
-        let mut sim = new_sim();
-        assert_eq!(add(&mut sim, 5.0, 100.0, 200.0), "添加障碍物成功");
-        // `start` 的可观测效果 = 复位（`server.rs` 的 `"start" => sim.lock().reset()`）
-        sim.reset();
-        assert_eq!(sim.obstacles.len(), 0, "start 路径必须清空障碍物表");
-        assert_eq!(
-            read_all(&mut sim, json!({"attributes": ["obstacleType"]})),
-            "{}",
-            "start 之后读侧必须回空对象"
         );
     }
 

@@ -741,6 +741,58 @@ mod tests {
         assert_eq!(ask(&sim, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
     }
 
+    /// M5 期末评审 M2（变异存活修复）：`start` 分支的**清空契约**必须由**服务层分派**
+    /// 直接锁住，而不是由 `obstacle_api` 侧直调 `Simulator::reset()` 冒充
+    /// （评审实测：把本文件 `"start"` 臂的 `reset()` 换成空语句后，旧的
+    /// `obstacle_api::start_path_clears_obstacles` 仍绿 ⇒ 529 全绿，契约零覆盖）。
+    ///
+    /// 本测试经 `dispatch` 的 `"start"` 臂真正走一遍，故**唯一**依赖
+    /// `src/server.rs` 的 `"start" => { …; sim.lock().unwrap().reset(); … }` 那一行。
+    /// 变异验证：把该行换成空语句 ⇒ 本测试必红（证据 `T-501-fix1.md` §M2）。
+    ///
+    /// 断言分两层：
+    /// 1. 响应串逐字等于 `开启仿真成功`（证明确实走了 `start` 臂，不是别的臂/兜底）；
+    /// 2. 障碍物表与读侧视图**都**回空（证明 `reset()` 真被执行，且清的是同一份状态）。
+    #[test]
+    fn server_start_clears_obstacles() {
+        let sim = empty_sim();
+        assert_eq!(
+            ask(&sim, "addObstacle", r#"{"type":"落石","size":5,"x":100,"y":200}"#),
+            "添加障碍物成功",
+            "前置：放一块落石"
+        );
+        // 前置非空断言：否则「清零后为空」恒真，本测试没有区分力
+        {
+            let guard = sim.lock().unwrap();
+            assert_eq!(guard.obstacles.len(), 1, "前置：加 1 块后表里必须 1 项");
+        }
+        assert_ne!(
+            ask(&sim, "getAllObstaclesInfo", r#"{"attributes":["obstacleType"]}"#),
+            "{}",
+            "前置：start 之前读侧必须非空（否则本测试没有区分力）"
+        );
+
+        assert_eq!(
+            ask(&sim, "start", "{}"),
+            "开启仿真成功",
+            "必须走 dispatch 的 \"start\" 臂"
+        );
+
+        {
+            let guard = sim.lock().unwrap();
+            assert_eq!(
+                guard.obstacles.len(),
+                0,
+                "start 分支必须清空障碍物表（server.rs 的 \"start\" 臂漏接 reset 时此处红）"
+            );
+        }
+        assert_eq!(
+            ask(&sim, "getAllObstaclesInfo", r#"{"attributes":["obstacleType"]}"#),
+            "{}",
+            "start 之后读侧必须回空对象（同一份状态被清）"
+        );
+    }
+
     /// T-501a 验收 1（AC1）第 2 条：本文件对障碍物族入口的**字面命中数必须恰好为 1**。
     ///
     /// 同 `detector_family_entry_appears_exactly_once_in_this_file` 口径；
