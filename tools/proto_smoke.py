@@ -4,8 +4,8 @@
 用途
 ----
 把「车辆 / 信号 / 路段车道 / 检测器四族命令在真实 socket 上可用、且返回形态符合客户端契约」
-变成一条可 CI 化的命令（**112 条既有断言** = 车辆类 35 + signal 节 32 + road 节 45，
-**T-417 新增 17 条** = detector 节：空表侧 4 + 带采集点侧 5 + 负例 7 + D3 续活 1；
+变成一条可 CI 化的命令（**112 条既有断言** = 车辆 / signal / road 三节；
+**T-417 新增 17 条** = detector 节（空表侧 4 + 带采集点侧 5 + 负例 7 + D3 续活 1）；
 运行结束时工具会打印「旧 + 新增 = 总」三个实数，故此处不把总数写死）：
 
 1. 自起 `target/release/liikesim-rs.exe serve --net <路网> --port <端口>`（独立端口，不碰 7000/7021）；
@@ -45,6 +45,28 @@ detector 节（T-417）与「两个服务实例」
 `--keep-port` 只保留**最后**那个实例（中途停第一实例是协议的一部分，不可跳过）。
 detector 节**刻意不用**「缺 `interval`」做负例：原版那条输入直接关 socket、无串可抄
 （M4 交接 §2.7，与本文件既有的 D3 口径一致）。
+
+people 节与 nmv 节（T-601d2，顺带消费 TD-76）
+--------------------------------------------
+两个新节都接在 obstacle 节之后、**同一连接**（第二实例），不新增启停：
+
+| 节 | 覆盖 | 关键判据 |
+|---|---|---|
+| `people` | 行人族 5 条（`addPeopleXY` / `moveSinglePeople` / `removePeople` / `getPeopleIdList` / `getSinglePeopleInfo`） | **pending 四步**（add 后 `[]` → step → `[1]` → remove 后仍 `[1]` → step → `[]`）、四属性数值（`x=1000000.05 ⇒ 1000000.0625`、`y=1e9 ⇒ 1000000000.0`）、角度环绕（`move{angle:270}` ⇒ `-90.0`）、**段序**（id 错先于 attributes 形态错）、两条族前缀的空格不对称、D3 续活 |
+| `nmv` | 非机动车族 5 条（**退化族**） | 5 条全认领但一律 `请求失败：非机动车运行管理器尚未绑定`；6 种参数错的**顺序**（id → typeId → x/y/z/angle；attributes 形态先于元素类型）；**每条坏参数之后紧跟一条 `getPeopleIdList == []`** 证明连接没断 |
+
+⚠ **nmv 节的第三方性天然弱，必须显式登记**：原版对这 10 条命令的每一种失败都**关连接**
+（`ClientHandler` 只捕 `IOException`）⇒ 原版协议面不可区分「是哪个参数错」，也没有实测串可抄。
+该节的断言串由源码 `socket/ClientRequest.java:1826/1833/1844/1855/1858/32` 锁定，
+**非实测值**（详见 [`Smoke.run_nmv`] 的说明）。缓解办法就是那 6 条续活断言：
+串对不对无法由原版背书，但「命令被认领、会话没断、后续命令可答」是可失败的事实
+（`CONSENSUS.md` §11.2 R7）。
+
+报告尾行（TD-76）
+-----------------
+旧版汇总行的各节项数是**手抄**的，与总数对不上（分项之和 ≠ 总数）。现在改为
+`Smoke.begin_section()` 在运行期用 `len(self.checks)` 的增量算出每节项数，
+并显式打印「分节之和 == 总」的自校验行 ⇒ 加删断言时总数与分节自动同步，不再有第二个真相源。
 
 用法
 ----
@@ -163,6 +185,24 @@ OBSTACLE_ROCK2: dict[str, Any] = {"type": "落石", "size": 3.0, "x": 500.0, "y"
 
 #: `obstaclePoints` 顶点数区间（源码 `RockfallEvent.java:45` 的 `(int)(rand*8.0)+6`）。
 OBSTACLE_MIN_VERTICES, OBSTACLE_MAX_VERTICES = 6, 13
+
+# ---------------------------------------------------------------- T-601d2：people / nmv 节入参
+#: 行人族的四属性白名单（`CONSENSUS.md` §1.1；请求顺序即本节入参顺序，
+#: 响应键序由 serde 的 `BTreeMap` 决定 ⇒ 属实现细节，不进断言）。
+PEOPLE_ALL_ATTRS: list[str] = ["xCoordinate", "yCoordinate", "zCoordinate", "angle"]
+
+#: 四属性的数值判别点（`CONSENSUS.md` §10 否证 12 手算过判据力，不是随手取的数）。
+#: 两个判别点**必须同时断**，各自抓一类变异：
+#: - `x = 1000000.05`：f32 在 1e6 处的间距是 0.125 ⇒ `Float.parseFloat → float → double`
+#:   窄化后是 `1000000.0625`；漏掉 `as f32` 会得到 `1000000.05`（变异 F）。
+#: - `y = 1e9`：`Utils.roundDouble`（f64 + `Math.round(double)` 的 **long** 饱和）给
+#:   `1000000000.0`；误用 `Utils.roundFloat`（f32 + **int** 饱和）会得到 `214748.36`（变异 E）。
+PEOPLE_BIG_X: float = 1000000.05
+PEOPLE_BIG_Y: float = 1e9
+
+#: 非机动车族的**退化终态串**（`src/nmv_api.rs::UNBOUND`；内层文案出自
+#: `ClientRequest.java:32` 的 `IllegalStateException`，`请求失败：` 前缀是本实现的 D3 改写）。
+NMV_UNBOUND: str = "请求失败：非机动车运行管理器尚未绑定"
 
 EXIT_OK, EXIT_FAILED, EXIT_ENV = 0, 1, 2
 
@@ -516,6 +556,25 @@ def _connect(port: int, timeout: float = 25.0) -> ProtoSocket:
     raise RuntimeError(f"连不上 127.0.0.1:{port}（{last}）")
 
 
+def _people_add(people_id: str, x: float, y: float) -> dict[str, Any]:
+    """`addPeopleXY` 的**全参**（六项全必填；`z` / `angle` 是源码解析后**丢弃**的两个参数）。
+
+    `CONSENSUS.md` §1.1：`processPendingAdds` 只用 `data[2]/data[3]`（= `x`/`y`），
+    故 `z`/`angle` 传任何合法数字都不影响落地坐标 —— 但它们仍**必须存在**，
+    缺一个原版就 NPE 关连接（本实现回 `请求失败：<键名>不是数字类型`）。
+    """
+    return {"peopleId": people_id, "peopleTypeId": 1, "x": x, "y": y, "z": 0.0, "angle": 0.0}
+
+
+def _people_move(people_id: str, x: float, y: float, angle: float) -> dict[str, Any]:
+    """`moveSinglePeople` 的全参：**没有** `peopleTypeId`（源码 `:1713-1717` 的形参表就没有）。
+
+    `angle` 在落地时合成 velocity（`(cos a, sin a) × 1.14`），查询侧再用 `atan2` 回算
+    ⇒ 值域 `(-180, 180]`，所以 `270` 会读回 `-90.0`（不是 `270.0`）。
+    """
+    return {"peopleId": people_id, "x": x, "y": y, "z": 0.0, "angle": angle}
+
+
 class Smoke:
     """23 条命令 + 5 条负例的执行器：发请求、断契约、记账。"""
 
@@ -527,6 +586,10 @@ class Smoke:
         #: 既有三节（车辆 / signal / road）的断言条数，由 [`Smoke.mark_legacy_boundary`] 记下；
         #: 报告里据此打印「旧 + 新增 = 总」（AC6），而不是把 112 写死在代码里。
         self.legacy_count: int | None = None
+        #: 分节统计（TD-76）：每组是 `(节名, 起点下标)`，项数由相邻起点之差在报告时算出。
+        #: 第一组固定是「（未分组）」：若有断言在第一次 [`Smoke.begin_section`] 之前登记，
+        #: 它会落在这里**显形**，而不是被静默算进某一节（那正是 TD-76 的失真形态）。
+        self._sections: list[tuple[str, int]] = [("（未分组）", 0)]
 
     # ---------------------------------------------------------------- 记账
     def note(self, line: str) -> None:
@@ -1577,6 +1640,28 @@ class Smoke:
         """
         self.legacy_count = len(self.checks)
 
+    def begin_section(self, name: str) -> None:
+        """开启一个统计分组（TD-76 的修法）：只记**起点下标**，不记项数。
+
+        项数在 [`Smoke.report`] 里由「下一组起点 − 本组起点」算出 ⇒ 与 `len(self.checks)`
+        是同一份事实，不可能像旧版那样「分项之和 ≠ 总数」。调用点全在 `main()` 的编排段
+        （不是各节内部），故既有的 143 条断言逻辑一行未被改动。
+        """
+        self._sections.append((name, len(self.checks)))
+
+    def _section_rows(self) -> list[tuple[str, int]]:
+        """把每组起点差换算成 `(节名, 项数)`；**最后一组**一直算到 `len(self.checks)`。
+
+        返回值之和恒等于总数（构造保证）——[`Smoke.report`] 会把这个等式**打印出来**，
+        于是「分节之和 == 总」不再是口头约定，而是每次运行都可见的自校验。
+        """
+        rows: list[tuple[str, int]] = []
+        for index, (name, start) in enumerate(self._sections):
+            end = (self._sections[index + 1][1]
+                   if index + 1 < len(self._sections) else len(self.checks))
+            rows.append((name, end - start))
+        return rows
+
     def run_detector_empty(self) -> None:
         """detector 节 · **空采集点表侧**（沿用第一个实例：默认路网无 `<dataCapturePoints>`）。
 
@@ -1862,9 +1947,256 @@ class Smoke:
         self._assert("O14", "getSimulationTime",
                      expected if ok else f"{expected}；原因={why}", resp, ok)
 
+    # ============================================================ people 节（T-601d2）
+    def run_people(self) -> None:
+        """people 节 · 行人族 **5 条命令**（第二实例，接在 obstacle 节之后、同一连接）。
+
+        ## 为什么不需要第三个服务实例
+
+        行人表与路网 XML 内容无关（本路网 `<pedInputs/>` 等三者全空 ⇒ 内部行人恒不存在，
+        `CONSENSUS.md` §2.1），且本实现的 `start` 等价 `reset()` ⇒ 表与三个 pending 队列
+        一起清空（用户裁决 Q4-A）。obstacle 节的**第一个动作**就是 `start`，
+        故本节必然从空表开始 —— 与 T-501d 同一处判断，不新增实例（启停与端口复核不翻倍）。
+
+        ## 期望值来源（不是「按实现重算」）
+
+        | 断言块 | 依据（源码事实） |
+        |---|---|
+        | 空表 `[]` / 三条成功串 | `PedestrianValueRetrieval.java:24-31`（`ArrayList.toString()`）、`ClientRequest.java:1695/1723/1747` |
+        | pending 四步 | `Simulation.java:165-168` —— 落地在 `step()` 末尾，**命令时刻不可见** |
+        | 四属性数值 | `Float.parseFloat → float 形参 → double` 的 **f32 窄化** + `Utils.roundDouble`（f64 / **long** 饱和） |
+        | `angle == -90.0` | `atan2` 值域 `(-180, 180]`：`move{angle:270}` 回读 `-90`，**不是** `270` |
+        | id 错先于形态错 | `PedestrianValueRetrieval.java:35-38`（存在性）在 `:39`（attributes 形态）之前 |
+        | `行人 {id} …` vs `行人{id}不在路网中` | `ChangePedestrianState.java:36/45/53`（id 两侧**各一空格**）vs `PedestrianValueRetrieval.java:37`（**无空格**） |
+
+        ## ⚠ 第三方性的边界（诚实登记）
+
+        本节三条族内失败串 + `请求失败：peopleId不是字符串类型` **没有原版实测语料可抄**
+        （原版对这些输入关连接 ⇒ 协议面无串，D3 改写面）—— 它们属**本实现契约**，
+        与 nmv 节同属「弱第三方性」。区别是：本节的行为面（pending 时序、f32 窄化、
+        `round_double` 的 long 饱和、角度环绕）是**可数值判别**的源码事实，故不只是字面量比对。
+
+        ## 顺序为什么不能换
+
+        id 1 跑 pending 四步（末尾 `remove + step` 把表收回空态），id 2 跑数值判别与读侧五段；
+        末尾 D3 续活那两条要求表已空（期望 `[]`），所以先把 id 2 清掉再发坏参数。
+        混用 id 会让「同窗口 add+move ⇒ 不在路网中」这类交叉语义污染失败定位。
+        """
+        self.note("--- people 节：行人族 5 条命令（T-601d2，真 socket）---")
+
+        # ---- 空表形态：`[]`（不是 null / {}；Java ArrayList.toString）
+        self._exact("PE_empty", "getPeopleIdList", {}, "[]")
+
+        # ---- pending 四步（本批最核心的机制）
+        self.note("--- people pending：add → [] → step → [1] → remove → [1] → step → [] ---")
+        self._exact("PE_add", "addPeopleXY", _people_add("1", 10.5, 20.25), "添加行人成功")
+        # 第 1 步：命令时刻表**不含**新 id（变异 B「add 立即落地」⇒ 本条红）
+        self._exact("PE_pending_after_add", "getPeopleIdList", {}, "[]")
+        # 第 2 步：一次 step ⇒ 落地（变异 H「删 step 接线」⇒ 下一条 `[1]` 红）
+        self._exact("PE_step", "simulationStep", {}, "仿真步进成功")
+        # 第 3 步：一步之后可见，顺序 = 入队序（`ArrayList` + 零内部行人 ⇒ 顺序是契约）
+        self._exact("PE_pending_after_step", "getPeopleIdList", {}, "[1]")
+        # 族内重复：id 1 已落地 ⇒ 报「已存在」（id 两侧**各一个空格**，`:36`）
+        self._exact("PE_dup_add", "addPeopleXY", _people_add("1", 10.5, 20.25),
+                    "添加行人失败：行人 1 已存在，无法重复生成")
+        # remove：成功串 + 表**此刻仍含** id（removals 也只在 step 末尾落地 ⇒
+        # 「remove 命令时刻即删」这个变异会让下一条红）
+        self._exact("PE_remove", "removePeople", {"peopleId": "1"}, "移除行人成功")
+        # 第 4 步：remove 后仍 `[1]`
+        self._exact("PE_pending_after_remove", "getPeopleIdList", {}, "[1]")
+        self.fixture("F13", "simulationStep", {}, "仿真步进成功")
+        # 第 5 步：一步之后消失 ⇒ 回到空表
+        self._exact("PE_pending_after_remove_step", "getPeopleIdList", {}, "[]")
+
+        # ---- 四属性数值判别：两个判别点合在一例（`CONSENSUS.md` §10 否证 12）
+        self.note("--- people 四属性：x=1000000.05 ⇒ 1000000.0625；y=1e9 ⇒ 1000000000.0 ---")
+        self._exact("PE_add_big", "addPeopleXY", _people_add("2", PEOPLE_BIG_X, PEOPLE_BIG_Y),
+                    "添加行人成功")
+        self.fixture("F14", "simulationStep", {}, "仿真步进成功")
+        self._json_exact("PE_four_attrs", "getSinglePeopleInfo",
+                         {"peopleId": "2", "attributes": list(PEOPLE_ALL_ATTRS)},
+                         {"xCoordinate": 1000000.0625, "yCoordinate": 1000000000.0,
+                          "zCoordinate": 0.0, "angle": 0.0},
+                         '{"angle":0.0,"xCoordinate":1000000.0625,'
+                         '"yCoordinate":1000000000.0,"zCoordinate":0.0}'
+                         "（f32 窄化 + round_double；键序不作判据）")
+
+        # ---- 角度环绕：move{angle:270} ⇒ 回读 -90.0（不是 270.0）
+        self._exact("PE_move", "moveSinglePeople", _people_move("2", 30.5, 40.5, 270.0),
+                    "移动行人成功")
+        self.fixture("F15", "simulationStep", {}, "仿真步进成功")
+        self._exact("PE_angle_wrap", "getSinglePeopleInfo",
+                    {"peopleId": "2", "attributes": ["angle"]}, '{"angle":-90.0}')
+
+        # ---- 段序判别 + 读侧五段 + 族内三条
+        self.note("--- people 段序 / 读侧五段 / 族内失败（空格不对称逐字）---")
+        # 段 1 先于段 2：id 不存在时**先**报 id 错（`行人9不在路网中`，无空格），
+        # 不是 `attributes不是列表类型` —— 这一步把「两族校验顺序相反」在协议面钉住
+        #（NMV 族恰好先查 attributes，见 [`Smoke.run_nmv`]）。
+        self._exact("PE_seg1_id_before_attrs", "getSinglePeopleInfo",
+                    {"peopleId": "9", "attributes": "x"},
+                    "获取行人信息失败：行人9不在路网中")
+        self._exact("err_people_move_missing", "moveSinglePeople",
+                    _people_move("9", 1.0, 1.0, 0.0), "移动行人失败：行人 9 不在路网中")
+        self._exact("err_people_remove_missing", "removePeople", {"peopleId": "9"},
+                    "移除行人失败：行人 9 不在路网中，无法移除")
+        # 以下四条打在**在线**的 id 2 上，才能走到段 2/3/4/5
+        self._exact("err_people_attrs_missing", "getSinglePeopleInfo", {"peopleId": "2"},
+                    "获取行人信息失败：attributes不是列表类型")
+        self._exact("err_people_attrs_non_string", "getSinglePeopleInfo",
+                    {"peopleId": "2", "attributes": [1]},
+                    "获取行人信息失败：attributes中包含非字符串类型")
+        self._exact("err_people_attrs_unknown", "getSinglePeopleInfo",
+                    {"peopleId": "2", "attributes": ["nope"]},
+                    "获取行人信息失败：未知行人参数请求: nope")
+        # 空 attributes ⇒ 空对象（不是 `[]` / `null`）
+        self._exact("err_people_attrs_empty", "getSinglePeopleInfo",
+                    {"peopleId": "2", "attributes": []}, "{}")
+
+        # ---- D3 续活：坏参数回错误串、**连接仍在**（前置：先清 id 2，期望才是 `[]`）
+        self.note("--- people D3：坏参数回串、连接不断 ---")
+        self.fixture("F16", "removePeople", {"peopleId": "2"}, "移除行人成功")
+        self.fixture("F17", "simulationStep", {}, "仿真步进成功")
+        self._exact("err_people_missing_id", "addPeopleXY",
+                    {"peopleTypeId": 1, "x": 1.0, "y": 2.0, "z": 0.0, "angle": 0.0},
+                    "请求失败：peopleId不是字符串类型")
+        self._exact("err_people_conn_alive", "getPeopleIdList", {}, "[]")
+
+    # ============================================================ nmv 节（T-601d2）
+    def run_nmv(self) -> None:
+        """nmv 节 · 非机动车族 **5 条命令（退化族）**（同一连接，紧接 people 节之后）。
+
+        ## 本节断言串由源码锁定，**非实测值**
+
+        ⚠ 原版对这 10 条命令的**每一种失败都关连接**：`ClientRequest` 的 NMV 分支内联在
+        `handleClientRequest`、**无 try/catch**，`ClientHandler.run` 只捕 `IOException`
+        ⇒ 任何 `IllegalStateException` / `IllegalArgumentException` 都终结线程并关 socket，
+        客户端读到 EOF（`CONSENSUS.md` §1.0 / §1.4）。后果有两条，都必须如实登记：
+
+        1. **没有串可抄**：下面的 5 条终态串与 6 条参数错串，全部由源码
+           `socket/ClientRequest.java:1826/1833/1844/1855/1858/32` 锁定，**非实测值**
+           （`:32` 是 `requireRuntime()` 的 ISE 文案，其余是五个参数助手的内层消息）；
+        2. **协议面不可区分**：原版对「缺 `nonMotorId`」与「缺 `x`」都只回 EOF
+           ⇒ 参数校验**顺序**这一契约在原版侧无法被观测，只能由本节的入参组合 + 本实现单测承载。
+
+        因此本节**额外**给每条坏参数命令配一条 `getPeopleIdList == []` 的续活断言：
+        串对不对拿不到原版背书，但「命令被认领、会话没断、后续命令可答」是可失败的事实
+        —— 这正是 `CONSENSUS.md` §11.2 R7 要求的可失败性判据。若某条命令 panic / 关连接，
+        紧跟的那条续活断言（或 `_send` 抛 `ConnectionError` 归 exit 2）当场红。
+
+        ## 5 条终态串为什么**不**是「未实现」兜底
+
+        用户裁决 Q1-A：5 条命令**全部认领**并复刻退化面。原版在无 GUI 输入表时
+        `allNMVInputs` 恒空 ⇒ runtime 恒未绑定 ⇒ 5 条命令的可观测面**完全一致**（零响应）；
+        本实现按 D3 把它改写成同一条 `请求失败：` 串。**不得**为了「让它们能用」而伪造
+        `getNonMotorIdList ⇒ []`（那是发明原版到不了的行为，票面「禁止」第 2 条）。
+
+        ## 参数错顺序（实参求值自左向右，`CONSENSUS.md` §1.4）
+
+        `addNonMotorXY`：`nonMotorId` → `nonMotorTypeId` → `x` → `y` → `z` → `angle`；
+        `moveSingleNonMotor`：`nonMotorId` → `x` → `y` → `z` → `angle`（**无** typeId）；
+        `getSingleNonMotorInfo`：`nonMotorId` → attributes 缺失 → attributes 非列表 →
+        attributes 元素非字符串（**先于** ISE）；`removeNonMotor`：只有 `nonMotorId`。
+        """
+        self.note("--- nmv 节：非机动车族 5 条退化命令（T-601d2，串由源码锁定，非实测值）---")
+
+        # ---- 5 条终态串：一律未绑定（全参合法也走这里 —— 无 GUI 输入表 ⇒ 恒未绑定）
+        self.note("--- nmv 5 条：全参合法 ⇒ 一律「未绑定」（退化族）---")
+        self._exact("NM_ISE_id_list", "getNonMotorIdList", {}, NMV_UNBOUND)
+        self._exact("NM_ISE_single_info", "getSingleNonMotorInfo",
+                    {"nonMotorId": "1", "attributes": ["xCoordinate"]}, NMV_UNBOUND)
+        self._exact("NM_ISE_add", "addNonMotorXY",
+                    {"nonMotorId": "1", "nonMotorTypeId": 1,
+                     "x": 1.0, "y": 2.0, "z": 0.0, "angle": 0.0}, NMV_UNBOUND)
+        self._exact("NM_ISE_move", "moveSingleNonMotor",
+                    {"nonMotorId": "1", "x": 1.0, "y": 2.0, "z": 0.0, "angle": 0.0}, NMV_UNBOUND)
+        self._exact("NM_ISE_remove", "removeNonMotor", {"nonMotorId": "1"}, NMV_UNBOUND)
+        # 退化声明的**结构断言**：5 条都必须带 `请求失败：` 前缀、都**不含** `成功`、
+        # 也都**不含** `未实现`（认领 ≠ 兜底串）。逐条再发一次 —— 顺带证明前 5 条没弄断会话。
+        self._check_nmv_degenerate()
+
+        # ---- 6 种参数错 + 每条之后一条续活断言 ----
+        self.note("--- nmv 参数错 6 条（每条之后紧跟一条续活断言）---")
+        self._exact("NM_err_no_id", "getSingleNonMotorInfo", {"attributes": ["xCoordinate"]},
+                    "请求失败：缺少字符串参数")
+        self._nmv_d3_keepalive("NM_d3_after_no_id", "缺 nonMotorId")
+        self._exact("NM_err_no_attrs", "getSingleNonMotorInfo", {"nonMotorId": "1"},
+                    "请求失败：缺少attributes参数")
+        self._nmv_d3_keepalive("NM_d3_after_no_attrs", "缺 attributes")
+        self._exact("NM_err_attrs_str", "getSingleNonMotorInfo",
+                    {"nonMotorId": "1", "attributes": "x"}, "请求失败：attributes必须是列表")
+        self._nmv_d3_keepalive("NM_d3_after_attrs_str", "attributes 非列表")
+        self._exact("NM_err_attrs_non_string", "getSingleNonMotorInfo",
+                    {"nonMotorId": "1", "attributes": [1]},
+                    "请求失败：attributes中包含非字符串类型")
+        self._nmv_d3_keepalive("NM_d3_after_attrs_non_string", "attributes 元素非字符串")
+        # 缺整数 / 数值：顺序判据 —— 缺 `nonMotorTypeId` 必须**先于** `x` 报，缺 `x` 必须
+        # 先于 `y`（源码实参自左向右）。两条期望串不同，故顺序写反会被直接抓到。
+        self._exact("NM_err_no_type", "addNonMotorXY",
+                    {"nonMotorId": "1", "x": 1.0, "y": 2.0, "z": 0.0, "angle": 0.0},
+                    "请求失败：缺少整数参数")
+        self._nmv_d3_keepalive("NM_d3_after_no_type", "addNonMotorXY 缺 nonMotorTypeId")
+        self._exact("NM_err_no_x", "addNonMotorXY",
+                    {"nonMotorId": "1", "nonMotorTypeId": 1, "z": 0.0},
+                    "请求失败：缺少数值参数")
+        self._nmv_d3_keepalive("NM_d3_after_no_x", "addNonMotorXY 缺 x")
+
+    def _check_nmv_degenerate(self) -> None:
+        """退化声明的结构断言：5 条resp 都以 `请求失败：` 起、都不含 `成功` / `未实现`。
+
+        为什么不只靠上面 5 条 `_exact`：`_exact` 断的是「等于某个串」，而这条断的是
+        「**不存在任何成功形态**」——两条一起才覆盖「退化」这个概念的两面
+        （票面 AC4：返回值无 `成功`）。同时也是一次隐式续活：5 条重发若断了连接，这里先红。
+        """
+        probes = [
+            ("getNonMotorIdList", {}),
+            ("getSingleNonMotorInfo", {"nonMotorId": "1", "attributes": list(PEOPLE_ALL_ATTRS)}),
+            ("addNonMotorXY", {"nonMotorId": "1", "nonMotorTypeId": 1,
+                               "x": 1.0, "y": 2.0, "z": 0.0, "angle": 0.0}),
+            ("moveSingleNonMotor", {"nonMotorId": "1", "x": 1.0, "y": 2.0,
+                                    "z": 0.0, "angle": 0.0}),
+            ("removeNonMotor", {"nonMotorId": "1"}),
+        ]
+        responses = [(func, self._send(func, params)) for func, params in probes]
+        expected = ("5 条均 `请求失败：` 开头，且均**不含** `成功` / `未实现`"
+                    "（退化族：无 GUI 输入表 ⇒ runtime 恒未绑定）")
+        why = ""
+        for func, resp in responses:
+            if not resp.startswith("请求失败："):
+                why = f"{func} 没有 `请求失败：` 前缀：{_clip(resp)}"
+                break
+            if "成功" in resp:
+                why = f"{func} 出现成功形态：{_clip(resp)}"
+                break
+            if "未实现" in resp:
+                why = f"{func} 走了 `未实现` 兜底（命令必须被认领）：{_clip(resp)}"
+                break
+        actual = " | ".join(f"{func}={_clip(resp, 40)}" for func, resp in responses)
+        self._assert("NM_degenerate_claim", "getNonMotorIdList + 4",
+                     expected if not why else f"{expected}；原因={why}", actual, not why)
+
+    def _nmv_d3_keepalive(self, seq: str, label: str) -> None:
+        """D3 续活：一条坏参数命令之**后立刻**发 `getPeopleIdList`，期望 `[]`（连接没断）。
+
+        前置是 people 节把表清回了空态（`PE_pending_after_remove_step` + `F16/F17`），
+        故这里期望 `[]` 而不是「随便什么非错误串」：`[]` 同时证明「会话活着」与
+        「NMV 的失败没有污染行人表」。
+        """
+        resp = self._send("getPeopleIdList")
+        expected = f"`[]`（{label} 之后会话仍可答：D3 不关连接，且行人表未被污染）"
+        self._assert(seq, "getPeopleIdList(续活)",
+                     expected if resp == "[]" else f"{expected}；实际={_clip(resp)}",
+                     resp, resp == "[]")
+
     # ---------------------------------------------------------------- 报告
     def report(self) -> int:
-        """打印逐条表与结论、落日志，返回退出码（0 全绿 / 1 有失败）。"""
+        """打印逐条表与结论、落日志，返回退出码（0 全绿 / 1 有失败）。
+
+        汇总段**不再手抄各节项数**（TD-76）：每节项数由 [`Smoke._section_rows`] 用
+        `len(self.checks)` 的增量算出，并额外打印「分节之和 == 总」的一行自校验 ——
+        于是「总数」与「分节明细」永远是同一份事实，加删断言时不会出现旧版那种
+        「分项之和 ≠ 总数」的失真说明。
+        """
         failed = [c for c in self.checks if not c.ok]
         self.note("")
         if failed:
@@ -1876,27 +2208,38 @@ class Smoke:
                 self.note("-" * 70)
         total, passed = len(self.checks), len(self.checks) - len(failed)
         self.note("================ 汇总 ================")
-        self.note(f"通过 {passed}/{total}（车辆 23 条命令 + 后置断言 + 负例；"
-                  f"signal 节 7 条命令 + 17 条负例 + D3 续活 + 隔离性；"
-                  f"road 节 10 条命令 + 3 条写入的写/读/复原/读 + 21 条负例/契约项；"
-                  f"detector 节：空表侧 4 + 带采集点侧 5 + 负例 7 + D3 续活 1；"
-                  f"obstacle 节：2 条命令 6 项 + 负例 4 项 + D3 续活 1）")
+        self.note(f"通过 {passed}/{total}（各节项数见下方分节表，均由运行期 len(checks) 计数）")
+        rows = self._section_rows()
+        for name, count in rows:
+            if count:  # 空分组（例如没跑的节）不占一行
+                self.note(f"  {name}：{count} 项")
+        section_sum = sum(count for _, count in rows)
+        self.note(f"分节之和 {section_sum} == 总 {total}："
+                  f"{'一致' if section_sum == total else '不一致（有断言未分组）'}")
         self.note(self.counts_line(total))
         self.note("ALL GREEN" if not failed else f"FAILED {self.fail_count()}")
         self.write_log()
         return EXIT_OK if not failed else EXIT_FAILED
 
     def counts_line(self, total: int) -> str:
-        """「旧 + 新增 = 总」三计数（AC6）：旧/新在运行期算，不把 112 写死在代码里。
+        """「旧 + 新增 = 总」三计数（AC6）：三个数都在运行期算，不把 112 写死在代码里。
 
         `legacy_count` 由 [`Smoke.mark_legacy_boundary`] 在 detector 节之前记下；
         万一没记（例如只跑了 detector 节），旧数按总数兜底并明确标注，不静默算成 0。
+
+        `total` 入参只用于**交叉校验**：总数以 `len(self.checks)` 为准，若调用方传了一个
+        手抄/派生错的数，行尾会当场显示不一致（TD-76 的教训就是「另一个真相源」）。
         """
+        counted = len(self.checks)
         if self.legacy_count is None:
-            return f"计数：旧（未分段统计）+ 新增 {total} = 总 {total}"
-        return (f"计数：旧 {self.legacy_count}（车辆 + signal + road 三节，T-416 基线 112）"
-                f" + 新增 {total - self.legacy_count}（detector 节 T-417 + obstacle 节 T-501d）"
-                f" = 总 {total}")
+            return f"计数：旧（未分段统计）+ 新增 {counted} = 总 {counted}（total 入参 {total}）"
+        added = counted - self.legacy_count
+        line = (f"计数：旧 {self.legacy_count}（车辆 + signal + road 三节，运行期计数）"
+                f" + 新增 {added}（detector T-417 + obstacle T-501d + people/nmv T-601d2）"
+                f" = 总 {counted}")
+        if total != counted:
+            line += f"（⚠ total 入参 {total} ≠ len(checks) {counted}）"
+        return line
 
     def write_log(self) -> None:
         """把整段输出落日志（失败也落，便于定位）。"""
@@ -1997,7 +2340,8 @@ def _stop_instance(proc: subprocess.Popen[str], client: ProtoSocket | None, port
 
 def main(argv: list[str] | None = None) -> int:
     """入口：预检 → 起第一实例跑既有三节 + detector 空表侧 → 串行重启起第二实例跑
-    detector 带采集点侧 → 收尾（两个实例各杀一次 + 两个端口各复核一次）→ 退出码。
+    detector 带采集点侧 → obstacle / people / nmv 三节（同一第二实例、同一连接）
+    → 收尾（两个实例各杀一次 + 两个端口各复核一次）→ 退出码。
     """
     args = _parse_args(argv)
     root = _repo_root()
@@ -2043,8 +2387,10 @@ def main(argv: list[str] | None = None) -> int:
     print("=" * 78)
     print("T-109 协议冒烟：23 条车辆命令 + 5 条负例（真 socket）")
     print("          + T-211 signal 节：7 条信号命令 + 17 条负例 + D3 续活断言")
-    print("          + T-417 detector 节：4 条检测器命令 × 2 种路网构型（两个服务实例）")
+    print("          + T-417 detector：4 条检测器命令 × 2 种路网构型（两个服务实例）")
     print("          + T-501d obstacle 节：2 条障碍物命令（接在 detector 带采集点侧之后，同一实例）")
+    print("          + T-601d2 people 节：行人族 5 条（pending 四步 / 四属性数值 / 段序 / D3 续活）")
+    print("          + T-601d2 nmv 节：非机动车族 5 条退化应答 + 6 种参数错 + 逐条 D3 续活")
     print(f"exe={exe}")
     print(f"net={net}")
     print(f"port={args.port}  dt={args.dt}  log={log_path}")
@@ -2067,14 +2413,22 @@ def main(argv: list[str] | None = None) -> int:
     try:
         client = _connect(args.port)
         smoke = Smoke(client, log_path)
+        # 分节统计（TD-76）：每组起点在这里登记，项数在 report() 里由 len(checks) 之差算出。
+        smoke.begin_section("车辆族 T-109（命令 + 后置断言 + 负例）")
         fx = smoke.prepare()
         smoke.run_commands(fx)
         smoke.run_negatives(fx)
+        smoke.begin_section("signal 节 T-211（命令 + 负例 + D3 续活）")
         smoke.run_signals()
+        smoke.begin_section("road 节 T-307（命令 + 写/读/复原/读 + 负例/契约项）")
         smoke.run_roads()
+        # 隔离性守卫是 **signal 侧**的断言（S14），但必须先跑完 road 节（更多状态扰动 ⇒
+        # 隔离性证据更强）⇒ 它自成一组，报告里不被算进 road 节。
+        smoke.begin_section("signal 隔离性守卫 S14（road 节之后复核车辆命令未受影响）")
         smoke.run_post_signal_vehicle_probe()
 
         # ---- T-417 detector 节 · 空表侧（沿用第一实例：默认路网零采集点）
+        smoke.begin_section("detector 节 T-417（空表侧 + 带采集点侧 + 负例 + D3 续活）")
         smoke.mark_legacy_boundary()
         smoke.run_detector_empty()
 
@@ -2099,7 +2453,13 @@ def main(argv: list[str] | None = None) -> int:
         # ---- T-501d obstacle 节：同一第二实例、同一连接，**先 start 一次**清空障碍物
         # 表 + 复位形状种子（`start` 等价 `reset()`），再按「加 → 读 → 再加 → 再读」断言。
         # 不新增第三实例：本族命令不依赖路网内容（票面「高不确定点 1」）。
+        smoke.begin_section("obstacle 节 T-501d（命令 + 负例 + D3 续活）")
         smoke.run_obstacles()
+        # ---- T-601d2 两节：同一第二实例、同一连接（people 表在 obstacle 的 start 后为空）
+        smoke.begin_section("people 节 T-601d2（命令 + pending 四步 + 段序 + D3 续活）")
+        smoke.run_people()
+        smoke.begin_section("nmv 节 T-601d2（退化命令 + 参数错 + 逐条 D3 续活）")
+        smoke.run_nmv()
         exit_code = smoke.report()
     except (RuntimeError, ConnectionError, OSError) as exc:
         print(f"[env] 冒烟中止：{exc}", file=sys.stderr)
