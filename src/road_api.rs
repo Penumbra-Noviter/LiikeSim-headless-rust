@@ -18,6 +18,7 @@
 use serde_json::{Map, Value};
 
 use crate::network::Road;
+use crate::proto_util::java_float_text;
 use crate::sim::{Simulator, Vehicle};
 
 /// 本模块认领的路段族命令（`spec.md` §5.1 前两类）。
@@ -354,7 +355,7 @@ fn speed_or_accel(
 /// 对 `f64::MAX` 饱和到 `i64::MAX`），转 `f32` 后远超 `2^31` ⇒ 键被折成
 /// `"214748.36"`，不会溢出、也不会 panic。
 fn bucket_key(bucket: i64) -> String {
-    f32_text(round4_f32((bucket as f64 / 10.0) as f32))
+    java_float_text(round4_f32((bucket as f64 / 10.0) as f32))
 }
 
 // ---------------------------------------------------------------- 舍入与数值格式
@@ -426,23 +427,14 @@ fn round4_f32(x: f32) -> f32 {
 /// 与 `vehicle_api` 的 double 口径不同处在**输出文本**：原版这些字段是 `Float`，Gson 用
 /// `Float.toString` 打「能回读成同一 float 的最短十进制」（`20.3`、`214748.36`）；
 /// 若把 `f32` 拓宽成 `f64` 直接序列化会打成 `20.299999237060547`，与实测语料不符。
+///
+/// 文本形态的唯一实现在 [`java_float_text`]（T-801-02 升格为公共入口，本文件的私有副本
+/// `f32_text` 已删除；结果文件族同用那一份，不许再写第 3 份）。
 fn float_attr(x: f32) -> Value {
     let rounded = round4_f32(x);
     // `round4_f32` 的输出恒为有限值（NaN / ±∞ 都在饱和分支被折成整数），
     // 故 `unwrap_or` 的 `null` 分支不可达。
-    serde_json::from_str(&f32_text(rounded)).unwrap_or(Value::Null)
-}
-
-/// `f32` 的 Java `Float.toString()` 文本：最短可回读表示，且整数值必须带 `.0`。
-///
-/// Rust 的 `{}` 对 `f32` 也是最短表示，但整数值给 `-1` / `9` 而 Java 给 `-1.0` / `9.0`
-/// （实测语料要那个尾巴：`vehicleAverageSpeed:-1.0`、时间键 `"9.0"`）。
-fn f32_text(x: f32) -> String {
-    let mut text = format!("{x}");
-    if !text.contains(['.', 'e', 'E']) {
-        text.push_str(".0");
-    }
-    text
+    serde_json::from_str(&java_float_text(rounded)).unwrap_or(Value::Null)
 }
 
 // ---------------------------------------------------------------- 参数解析 / 文本形态
@@ -1779,7 +1771,7 @@ mod tests {
         assert_eq!(round4_f32(1e9), 214_748.359_375, "int 饱和点（O4 实测）");
         assert_eq!(round4_f32(-1e9), -214_748.359_375, "负侧同样 int 饱和");
         assert_eq!(
-            f32_text(round4_f32(1e9)),
+            java_float_text(round4_f32(1e9)),
             "214748.36",
             "原版输出串（O4 实测 214748.36）"
         );
@@ -1891,7 +1883,7 @@ mod tests {
         }
         // 1..37000 抽样：键恒等于 `bucket/10` 的最短 f32 表示
         for bucket in (1..=37000_i64).step_by(37) {
-            let want = f32_text((bucket as f64 / 10.0) as f32);
+            let want = java_float_text((bucket as f64 / 10.0) as f32);
             assert_eq!(
                 bucket_key(bucket),
                 want,
@@ -1900,20 +1892,6 @@ mod tests {
         }
     }
 
-    /// `f32_text` 的 Java `Float.toString()` 形态：整数值必须带 `.0`。
-    ///
-    /// 期望值取自实测语料：`vehicleAverageSpeed:-1.0`、时间键 `"9.0"` / `"11.2"`。
-    #[test]
-    fn f32_text_keeps_java_float_to_string_shape() {
-        for (raw, want) in [
-            (-1.0_f32, "-1.0"),
-            (9.0, "9.0"),
-            (0.0, "0.0"),
-            (11.2, "11.2"),
-            (20.3, "20.3"),
-            (214_748.359_375, "214748.36"),
-        ] {
-            assert_eq!(f32_text(raw), want, "f32_text({raw})");
-        }
-    }
+    // T-801-02：原 `f32_text_keeps_java_float_to_string_shape` 随实现迁入
+    // `proto_util::tests::java_float_text_keeps_java_float_to_string_shape`（测试与实现同文件）。
 }
