@@ -1,4 +1,5 @@
-//! 结果族（第 9 族）协议入口 + 两份结果文件的落盘器（T-801-03）。
+//! 结果族（第 9 族）协议入口 + 两份结果文件的落盘器（T-801-03 建族；T-801-04/05
+//! 接线后写的是**全量行**：队列表表头 + 每步每信控车道一行，轨迹表表头 + 每车每步一行）。
 //!
 //! # 源码依据（反编译源 `F:\rs\decompiled\com\nj\simapp\`）
 //!
@@ -74,7 +75,9 @@ impl ResultFileKind {
         }
     }
 
-    /// 本文件要写的**全文**（本票只有表头，见 `crate::result` 的模块文档）。
+    /// 本文件要写的**全文**：队列表 = 表头 + 每步每条信控车道一行（`queue_csv_text`），
+    /// 轨迹表 = 表头 + 每车每步一行（`trajectory_csv_text`）—— T-801-04/05 接线后即全量行，
+    /// T-801-03 阶段性的「只有表头」描述已过期（T-801-11 订正）。
     fn text(self, recorder: &ResultRecorder) -> String {
         match self {
             ResultFileKind::Queue => recorder.queue_csv_text(),
@@ -153,13 +156,15 @@ fn write_result_file(
             return None;
         }
     };
-    // 未覆盖（如实登记，T-801-10 复核 A-2）：下面这一支**没有测试覆盖**。
-    // 写入中途失败（磁盘满 / 句柄被外部关闭 / 介质掉线）在测试环境里**不可注入** ——
-    // `write_all` 的错误只能由真实 IO 故障触发，没有可构造的把柄（对照：创建失败那一支
-    // 可以用「目标名是已存在目录」构造，见 `create_failure_...` 用例）。
-    // 这一支仍然有结构性护栏（不是靠测试）：错误被吞掉、返回值恒为 [`SUCCESS_TEXT`]
-    // —— `show_simulation_result` 没有任何 early return；且本文件生产段有「不得 panic」
-    // 的检索断言。故这里的缺口是**错误路径行为未实测**，不是「静默成功」的缺陷。
+    // 写入中途失败（磁盘满 / 句柄被外部关闭 / 介质掉线）**可以在测试里构造**（T-801-11 订正：
+    // T-801-10 把这一支登记成「测试环境造不出把柄」，那是错的）：`write_all` 需要一个
+    // **已打开但写不进**的句柄，用「占满让位窗口 + 把兜底名做成被 `File::lock()` 拿住的空文件」
+    // 就能确定性地造出来 —— 见 `write_failure_still_returns_success_and_leaves_an_empty_file`：
+    // 空文件的 `CREATE_ALWAYS` 截断是 no-op ⇒ `create` 成功，随后的写入必然
+    // `ERROR_LOCK_VIOLATION`（实测 `os error 33`，原文见
+    // `.scratch/t801-simresult/evidence/T-801-11.md`）。
+    // 失败语义（R1/R2 不变）：错误只进 stderr、返回值仍是成功串；副作用是**留下一个
+    // 0 字节、命名合法的产物**（原版 `printStackTrace` 后同样留下未写完的文件）。
     if let Err(e) = file.write_all(kind.text(recorder).as_bytes()) {
         eprintln!("[liikesim-rs] 写{}结果文件失败：{e}", kind.label());
         return None;
@@ -545,7 +550,8 @@ mod tests {
     /// `ERROR_ACCESS_DENIED`、在类 Unix 上是 `EISDIR` —— **两种平台都必然 `Err`**。
     /// 刻意不用「只读目录 / 拒绝写 ACL」那条路：Windows 下 ACL 语义不稳定（票面 U3 已否）。
     ///
-    /// 时序：候选起点来自 `now_millis()`（不可注入），故窗口开在**将来**的 `base = now + LEAD`，
+    /// 时序：候选起点来自 `now_millis()`（真实时钟，无法注入），故窗口开在**将来**的
+    /// `base = now + LEAD`，
     /// 建完占位目录后自旋等到 `now >= base` 再调用。建目录本身要花毫秒级时间 ⇒ 留 `SLACK`
     /// 覆盖「窗口起点 → 真正调用」的延迟；万一 `LEAD` 不够（机器慢到窗口都过期了）就放大
     /// `LEAD` 重试，**不**让用例因为速度假红。
@@ -611,6 +617,165 @@ mod tests {
                 base + placeholders - 1
             );
             lead *= 4;
+        }
+    }
+
+    /// 写入失败分支（T-801-11，评审 Falsify 🟡 的机器佐证）：**已打开但写不进**的句柄
+    /// ⇒ 命令仍回成功串，只留下 0 字节产物。
+    ///
+    /// # 注入手法（为什么在 Windows 上确定）
+    /// `write_all` 的 `Err` 需要一个「已经打开成功、但写不进」的目标，故不能靠「目标不可创建」
+    /// （那是上一条 `create_failure_...` 测的 `File::create` 分支）。唯一同时满足
+    /// 「可打开」+「写不进」的构造是**字节范围锁**：
+    /// 1. 用一个**空**文件接 `std::fs::File::lock()`（std 1.89+，Windows 落 `LockFileEx`）
+    ///    —— 空文件的 `CREATE_ALWAYS` 截断是 no-op ⇒ 别人 `File::create` 仍成功，
+    ///    但写入必然 `ERROR_LOCK_VIOLATION`（本机实测 `Os { code: 33, .. }`）；
+    /// 2. `fresh_file_path` 会先让位找空闲毫秒戳，故还要占满整段候选窗口
+    ///    `[t, t + MAX_NAME_BUMP]`（`t` = 调用瞬间的毫秒戳）。`t` 取真实时钟、无法注入 ⇒
+    ///    开**将来**窗口再自旋等到期，并留 `SLACK` 毫秒余量覆盖「自旋退出 → 最后一次
+    ///    生产调用」的全部耗时（一次调用要扫 1000 个候选名，实测百毫秒级）⇒ 占位范围取
+    ///    `[base, base + SLACK + MAX_NAME_BUMP]`；
+    /// 3. 这些占位名全部 `hard_link` 到**少数几个**被锁文件 ⇒ 无论让位落到哪个名字，
+    ///    拿到的都是被锁的空文件（千余个真文件会拖垮用例清理，硬链接只花目录项）。
+    ///    NTFS 单个文件的硬链接上限是 **1024**（实测 `New-Item -ItemType HardLink` 超限即
+    ///    「试图在文件上创建超过文件系统支持的链接数」）⇒ 每 1000 个名字换一个锚文件，
+    ///    每个锚都锁住；`hard_link` 失败必须 panic 而非忽略 —— 窗口有洞就会退化成
+    ///    「写入其实成功了」，那是**假绿**。
+    ///
+    /// **前置自检**（防「测错分支」）：先在同一个锁下用 std 复演 `create` + `write_all`，
+    /// 断言 create 成功、write 失败 —— 平台行为若变，红点落在机制上而不是生产分支上。
+    ///
+    /// # 断言
+    /// ① `write_result_file` 回 `None` —— **只有** `Err` 分支会这样返回（把分支改成
+    ///    `let _ = file.write_all(...)` 就变 `Some(..)` ⇒ 红；改成 `unwrap()` ⇒ panic ⇒ 红）；
+    /// ② 命令层仍回**逐字**成功串（威胁模型 R1）；
+    /// ③ 目录里没有任何**非空**文件（失败只留 0 字节产物，不留半份数据）；
+    /// ④ 不 panic（能走到断言即证明）。
+    ///
+    /// 时序纪律：任何一次「窗口已滑出」都走 `continue` 重试（放大 `LEAD`），**不**让断言假红；
+    /// 相反，若让位真的写出文件，`dirty` 断言会红 —— 失败方向是「红」，不是「假绿」。
+    #[test]
+    fn write_failure_still_returns_success_and_leaves_an_empty_file() {
+        /// 余量（毫秒）：覆盖「自旋退出 → 最后一次生产调用」的全部耗时（含 2 次千名扫描；
+        /// 实测本机单次 `fresh_file_path` 千名 `exists()` ≈ 100–150 ms）。
+        const SLACK: u128 = 700;
+        /// 首轮窗口起点相对现在的提前量（毫秒）：须大于「建 2 个锚 + 千余硬链接」耗时
+        /// （实测约 550 ms）。
+        const LEAD: u128 = 1_500;
+        /// 每个锚文件挂多少个占位名（NTFS 硬链接上限 1024，留余量）。
+        const CHUNK: u128 = 1_000;
+
+        let tmp = TempDir::new("write-fail");
+        let mut rec = ResultRecorder::default();
+
+        let mut lead = LEAD;
+        let mut attempt = 0u8;
+        loop {
+            attempt += 1;
+            let base = now_millis() + lead;
+            let window = SLACK + MAX_NAME_BUMP + 1;
+            // ① 被锁的空文件（占位名的硬链接目标；每 1000 个名字一个锚）。
+            // 锚名带 `attempt`：重试必须换新锚，否则同一文件再挂 1000 个链接会超 NTFS 上限
+            // （os error 1142 ERROR_TOO_MANY_LINKS）。
+            let mut anchors: Vec<(PathBuf, File)> = Vec::new();
+            let setup_start = now_millis();
+            for bump in 0..window {
+                let idx = (bump / CHUNK) as usize;
+                while anchors.len() <= idx {
+                    let path = tmp
+                        .path()
+                        .join(format!("locked-anchor-{attempt}-{}", anchors.len()));
+                    let file = File::create(&path).expect("建锚文件");
+                    file.lock().expect("File::lock 失败（std < 1.89 或平台不支持？）");
+                    anchors.push((path, file));
+                }
+                let name = format!("{}{}", base + bump, ResultFileKind::Queue.suffix());
+                let target = tmp.path().join(&name);
+                match std::fs::hard_link(&anchors[idx].0, &target) {
+                    Ok(()) => {}
+                    // 重试时可能撞上上一轮已建的窗口 ⇒ 已存在是预期结果
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(e) => panic!(
+                        "占位硬链接失败（{name}）：{e}（窗口出洞 ⇒ 让位会找到空闲名 ⇒ 本用例假绿）"
+                    ),
+                }
+            }
+            eprintln!(
+                "[result_api] 占位窗口：{} 个名字 / {} 个锚，建链耗时 {} ms",
+                window,
+                anchors.len(),
+                now_millis().saturating_sub(setup_start)
+            );
+
+            // 前置自检：锁只挡写入、不挡打开 —— 否则本用例测的是 create 分支
+            let mut probe = File::create(&anchors[0].0).expect("create 必须成功（否则测的是 create 分支）");
+            let probe_err = probe
+                .write_all(b"x")
+                .expect_err("被锁区写入必须失败（锁没生效 ⇒ 本用例测不到 write 分支）");
+            eprintln!("[result_api] 注入自检：write_all 的失败原样 = {probe_err:?}");
+
+            // 建链接太慢（窗口起点已过期）⇒ 放大 LEAD 重试，而不是让断言假红。
+            if now_millis() > base + SLACK {
+                assert!(attempt < 4, "占位窗口连续 3 次没赶上（%TEMP% 建硬链接异常慢？）");
+                lead *= 4;
+                continue;
+            }
+            while now_millis() < base {
+                std::hint::spin_loop();
+            }
+
+            // 断言①：落盘函数必须回 None（`Err` 分支独有的返回形态）
+            let direct = write_result_file(ResultFileKind::Queue, &rec, tmp.path());
+            let after_direct = now_millis();
+            // 断言②：命令层仍回成功串
+            let resp = dispatch("showSimulationResult", &json!({}), &mut rec, tmp.path())
+                .expect("本族必须认领该命令");
+            let after_command = now_millis();
+            eprintln!(
+                "[result_api] 两次落盘耗时：{} ms / {} ms（窗口 {}..{}）",
+                after_direct.saturating_sub(base),
+                after_command.saturating_sub(base),
+                base,
+                base + SLACK
+            );
+
+            // 两次调用都必须落在覆盖窗口内；否则本轮结论不可信 ⇒ 重试（不假红、更不假绿）。
+            if after_direct > base + SLACK || after_command > base + SLACK {
+                assert!(attempt < 4, "两轮落盘调用超出占位窗口（%TEMP% 异常慢？）");
+                lead *= 4;
+                continue;
+            }
+
+            assert!(
+                direct.is_none(),
+                "写入失败必须回 None（回 Some(..) 说明 Err 分支被绕过）"
+            );
+            assert_eq!(resp, WANT_SUCCESS, "写盘失败仍必须回逐字成功串（R1）");
+
+            // 断言③：目录里没有任何非空文件 ⇒ 失败只留 0 字节产物
+            let mut dirty: Vec<(String, u64)> = Vec::new();
+            let mut queue_files = 0u128;
+            for entry in std::fs::read_dir(tmp.path()).expect("读目录") {
+                let entry = entry.expect("目录项");
+                if !entry.path().is_file() {
+                    continue;
+                }
+                let len = entry.metadata().expect("stat").len();
+                let name = entry.file_name().into_string().unwrap_or_default();
+                if name.ends_with("-simQueue.csv") {
+                    queue_files += 1;
+                }
+                if len > 0 {
+                    dirty.push((name, len));
+                }
+            }
+            assert!(
+                queue_files >= window,
+                "占位窗口必须被覆盖（≥{window} 个候选名），实际 {queue_files} 个 —— \
+                 窗口没盖满时让位会找到空闲名、写入成功，本用例就测不到失败分支"
+            );
+            assert!(dirty.is_empty(), "写入失败不得留下非空文件，实际 {dirty:?}");
+            return;
         }
     }
 

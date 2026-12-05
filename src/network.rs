@@ -342,6 +342,18 @@ pub struct Network {
     ///
     /// 缺属性 / 坏值 / 无 `<lane>` 元素（兜底构造路径）⇒ **表里没有该键** ⇒ 查询回 `0`，
     /// 与票面 AC8 的期望一致。
+    ///
+    /// **漏 `insert` 的守卫（T-801-11 补）**：侧表换掉了票面 AC8 想要的「编译期穷尽性」——
+    /// 将来新增第三条车道构造路径时忘记 `insert` **不会**编译失败，只会在队列表里
+    /// **静默少行**（[`Network::lane_node_id`] 的缺键兜底让「没登记」与「`nodeId` 真的是 0」
+    /// 都回同一个 `0`，下游无法区分）。本路网的两处车道构造点就是活样本：
+    /// `<lane>` 元素路径（`handle_element` 的 `"lane"` 臂，写本表）与兜底路径
+    /// （`parse_xml` 末尾 `road.lanes.is_empty()` 合成，**刻意不写**本表）。
+    /// 故补了 `tests::every_parsed_lane_has_a_lane_node_ids_entry`：它按「**凡来自 `<lane>`
+    /// 元素的车道都必须在表里有键**」断言，漏一条 `insert` 即红。
+    /// **为什么不做成编译期穷尽**：那要把节点号塞进 [`LaneInfo`]，而 `LaneInfo { … }` 的
+    /// 11 处字面量都在 `src/sim.rs`，与本批「`src/sim.rs` 零 diff」硬门直接冲突（见上段）；
+    /// 让两处构造点共用同一个构造函数属于架构重构，不在评审修复轮（T-801-11）范围。
     pub lane_node_ids: HashMap<(i32, i32), i32>,
     /// 主链（供简化路由用；真实路由以 static_routes 为准）
     pub edge_order: Vec<i32>,
@@ -1132,6 +1144,65 @@ mod tests {
         assert_eq!(net.lane_node_id(2, 1), 0, "坏值 nodeId=\"x\" ⇒ 0（不 panic）");
         assert_eq!(net.lane_node_id(3, 1), 0, "缺 nodeId 属性 ⇒ 0");
         assert_eq!(net.lane_node_id(9, 9), 0, "不存在的车道 ⇒ 0（不 panic）");
+    }
+
+    /// 解析**完备性**（T-801-11，评审 Spec/Architecture 🟡 `network.rs:345`）：凡来自 `<lane>`
+    /// 元素的车道，侧表里**必须有它的键** —— 这条断言是「漏写 `insert` ⇒ 队列文件静默少行」
+    /// 的守卫。
+    ///
+    /// 为什么不能靠 `lane_node_id` 的返回值判：缺键兜底回 `0`，而 `nodeId="0"` 的车道本来
+    /// 就该回 `0` ⇒ 「漏登记」与「真的是 0」在查询层**不可区分**。故这里换成
+    /// ①`keys()` 集合逐条比对（XML 字面量，不是实现重算）＋ ②反查 `net.roads[*].lanes`
+    /// （凡解析进车道表的东西都必须有键）。
+    ///
+    /// 可失败性：删掉 `handle_element` 里那条 `net.lane_node_ids.insert(...)` ⇒ ①集合变空、
+    /// ②第一条反查就红（实测原文见 `.scratch/t801-simresult/evidence/T-801-11.md`）；
+    /// 键错位（例如写成 `(lane, seg)`）⇒ ①的期望值是 XML 字面量集合，必然不等 ⇒ 红。
+    #[test]
+    fn every_parsed_lane_has_a_lane_node_ids_entry() {
+        let xml = r#"<root>
+  <routes>
+    <route roadNo="1" laneNum="2" length="100.0" width="7.0" geom="[0,0,0;100,0,0]"/>
+    <route roadNo="2" laneNum="3" length="50.0" width="10.5" geom="[100,0,0;150,0,0]"/>
+  </routes>
+  <lanes>
+    <lane roadsegId="1" laneNo="1" nodeId="3" speed="30.0" width="3.5"/>
+    <lane roadsegId="1" laneNo="2" nodeId="0" speed="30.0" width="3.5"/>
+    <lane roadsegId="2" laneNo="1" nodeId="2" speed="30.0" width="3.5"/>
+    <lane roadsegId="2" laneNo="2" speed="30.0" width="3.5"/>
+    <lane roadsegId="2" laneNo="3" nodeId="2" speed="30.0" width="3.5"/>
+  </lanes>
+</root>"#;
+        let net = parse_xml(xml).expect("合成 XML 应能解析");
+
+        // ① 键集合 == XML 里 5 个 `<lane>` 的 (roadsegId, laneNo) 字面量（含缺 nodeId 属性的那条）
+        let mut keys: Vec<(i32, i32)> = net.lane_node_ids.keys().copied().collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![(1, 1), (1, 2), (2, 1), (2, 2), (2, 3)],
+            "每条 `<lane>` 元素都必须在侧表里留下条目"
+        );
+
+        // ② 反查：解析进 `road.lanes` 的车道一条都不能少（覆盖两处构造点的回路）
+        let mut parsed = 0usize;
+        for (edge, road) in &net.roads {
+            for lane in &road.lanes {
+                assert!(
+                    net.lane_node_ids.contains_key(&(*edge, lane.no)),
+                    "车道 ({edge},{}) 已解析进 road.lanes，侧表却没有键 ⇒ 漏了一次 insert",
+                    lane.no
+                );
+                parsed += 1;
+            }
+        }
+        assert_eq!(parsed, 5, "前提：两路共 5 条车道（road1×2 + road2×3）");
+
+        // ③ 值也逐条对（缺 nodeId 属性那条必须是 0，不是「随便一个数」）
+        assert_eq!(net.lane_node_id(1, 1), 3);
+        assert_eq!(net.lane_node_id(1, 2), 0);
+        assert_eq!(net.lane_node_id(2, 2), 0, "缺 nodeId 属性 ⇒ 0");
+        assert_eq!(net.lane_node_id(2, 3), 2);
     }
 
     /// AC8：**无 `<lane>` 元素**的兜底构造路径 ⇒ 全 0（队列文件只有表头）。
