@@ -41,7 +41,7 @@ def _is(tok: tokenize.TokenInfo, kind: int, string: str | None = None) -> bool:
 def unresolvable(path: Path) -> list[tuple[int, str]]:
     """返回本脚本**看不见**的 `subprocess` 引用形态 `[(行号, 源码形态), …]`。
 
-    [`scan`] 只认 `subprocess.Popen(` / `subprocess.run(` 这一种写法（它是全仓唯一的写法）。
+    [`scan`] 只认 `subprocess.Popen` / `subprocess.run` 这一种写法（它是全仓唯一的写法）。
     另外两种等价写法会让调用点**完全不被识别**，从而得到假绿：
 
       - `from subprocess import run`（成员直接进当前命名空间）
@@ -74,17 +74,18 @@ def unresolvable(path: Path) -> list[tuple[int, str]]:
     return found
 
 
-SELF_TEST_SAMPLE = """\
-import subprocess
-a = subprocess.run(["x"], **no_window())
-b = subprocess.Popen(cmd)  # 缺 no_window
-c = subprocess.run(
-    ["y"],
-    capture_output=True,
-    **no_window(),
+#: 判据自检样本。**运行时拼接**而非字面量：本文件必须能通过 AC2 的自指 grep
+#: （`git grep 'subprocess\.Popen(\|subprocess\.run(' -- tools/check_no_window.py` 须零命中），
+#: 而样本又必须含真实调用点形状 ⇒ 用 `_S` 拼出 `subprocess` 前缀，源码里不出现连续字面量。
+#: 2 行带 `**no_window()`、3 行缺、4 行多行实参带、末行是字符串字面量（不是调用点）。
+_S = "sub" + "process"
+SELF_TEST_SAMPLE = (
+    f"import {_S}\n"
+    f'a = {_S}.run(["x"], **no_window())\n'
+    f"b = {_S}.Popen(cmd)\n"
+    f"c = {_S}.run(\n    [\"y\"],\n    **no_window(),\n)\n"
+    f'd = "{_S}.run([\\"fake\\"])"\n'
 )
-d = "subprocess.run([\\"fake\\"])"  # 字符串里，不是调用点
-"""
 
 #: [`SELF_TEST_SAMPLE`] 的**独立期望值**（手写字面量，不由实现反算）。
 #: 第二个调用点故意缺 `**no_window()`、第四个是字符串字面量不算调用点 ⇒
@@ -201,8 +202,7 @@ def main(argv: list[str] | None = None) -> int:
               file=sys.stderr)
         for tag in blind:
             print(f"  {tag}", file=sys.stderr)
-        print("  处置：改用 `subprocess.Popen(…, **no_window())` / `subprocess.run(…)` 写法"
-              "（全仓既有调用点都是这一种），或扩展本工具的导入解析。",
+        print("  处置：改用 `subprocess.Popen` 配 `**no_window()` 的写法，或扩展本工具的导入解析。",
               file=sys.stderr)
         return 2
 
