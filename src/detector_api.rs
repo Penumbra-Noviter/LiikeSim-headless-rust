@@ -10,7 +10,7 @@
 //! |---|---|---|
 //! | T-413 | `getDataCaptureIdList` | 已认领 |
 //! | T-414 | `getSingleDataCaptureInfo` | 已认领 |
-//! | T-415（本票） | `getMultipleDataCapturesInfo` / `getAllDataCapturesInfo` | **新认领 ⇒ 认领集合满 4 条** |
+//! | T-415 | `getMultipleDataCapturesInfo` / `getAllDataCapturesInfo` | **认领 ⇒ 认领集合满 4 条** |
 //!
 //! ## 两条退化命令（**看起来像 bug 的契约**）
 //!
@@ -510,7 +510,7 @@ mod tests {
         );
     }
 
-    /// 检测器族 4 条命令的名字（本票认领 **1** 条，随票递增到 4）。
+    /// 检测器族 4 条命令的名字（**终态即全量 4 条**，与 [`dispatch`] 的 `match` 分支一一对应）。
     const DETECTOR_COMMANDS: [&str; 4] = [
         "getDataCaptureIdList",
         "getSingleDataCaptureInfo",

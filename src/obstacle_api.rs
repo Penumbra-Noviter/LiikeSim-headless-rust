@@ -245,8 +245,9 @@ fn place_obstacle(params: &Value, sim: &mut Simulator) -> Result<(), ObstacleErr
             Ok(())
         }
         // 源码 `:30-32`：`throw new IllegalArgumentException("塌方事件尚未实现")`，
-        // **不生成任何对象**。这是「教育版限制」本身（`CollapseEvent` 构造点为零 ⇒ 不可达），
-        // 照抄而非真正实现（`CONSENSUS.md` §3-e）。
+        // **不生成任何对象**。这是「教育版限制」本身（`CollapseEvent` **零实例化** ⇒ 不可达；
+        // 其唯一 `CollapseObstacleDto` 构造点在 `CollapseEvent.java:39`，而 `new CollapseEvent`
+        // 全仓零命中），照抄而非真正实现（`CONSENSUS.md` §3-e）。
         "塌方" => Err(ObstacleError::Domain("塌方事件尚未实现".to_string())),
         // 源码 `:33-35`：`"未知的障碍物类型: " + type` —— 冒号后**恰好一个空格**
         other => Err(ObstacleError::Domain(format!("未知的障碍物类型: {other}"))),
@@ -604,7 +605,7 @@ mod tests {
 
     /// 验收 8（AC8·1/3，T-501a 时点）：本票只认领 `addObstacle` 一条。
     ///
-    /// **⚠ T-501b 起本测试的「读侧不认领」那半已失效**（本票认领了 `getAllObstaclesInfo`）——
+    /// **⚠ T-501b 起本测试的「读侧不认领」那半已失效**（T-501b 认领了 `getAllObstaclesInfo`）——
     /// 认领集合的**当前**断言归 `dispatch_claims_all_two_obstacle_commands`。
     /// 本函数保留下来只锁一件当时点成立且现在仍成立的事：**其它族与未知命令一律 `None`**
     ///（钩子不越界）。读侧那半在此显式改写，避免文件内出现两条互相矛盾的断言。
