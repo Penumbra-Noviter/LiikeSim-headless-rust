@@ -355,6 +355,37 @@ pub struct Vehicle {
 }
 
 impl Vehicle {
+    /// 该车此刻是否处于**路段相位**（在路段车道上，而不是还挂在上游连接器里）。
+    ///
+    /// **这是「里程为负 ⇒ 车在连接器相位」这一编码的唯一读出点。** 统计口径
+    /// （结果文件的队列参与、`getAllLanesInfo` 的车道统计、`getAllRoadsInfo` 的路段统计、
+    /// `timeVehicleAverageSpeed`）一律调它，**不要再写 `v.pos < 0.0` / `v.pos >= 0.0`**——
+    /// 那等于让每个消费者各自重推一遍 `sim` 的内部编码。
+    ///
+    /// 判据是**合取**：结构化答案 `conn.is_none()`（`None` = 在路段上）**且** 里程
+    /// `pos >= 0.0`。为什么不能只写 `conn.is_none()`——`addVehicle` 的 `position`
+    /// **不校验范围**（原版同，见 [`Landing::on_road`] 与 `vehicle_api::add_vehicle`），
+    /// 因此「`conn: None` 且 `pos < 0`」的路段相位车**可达**：实测
+    /// `{"vehicleId":"NEG5","vehicleTypeId":3,"edgeId":1,"laneId":1,"position":-5.0}`
+    /// ⇒ `添加车辆成功`，随后 `getSingleVehicleInfo` 回 `position: -5.0`（探针与原始输出见
+    /// `.scratch/td-burnout/evidence/probe-17.py`）。这类车**当前**被三处统计按「连接器相位」
+    /// 剔除（实测该车道 `vehicleNumber` 为 `0`），换成纯 `conn` 判据会把它算进车道统计
+    /// ⇒ 协议面静默漂移。合取在 `sim` 现有不变量（`conn.is_some()` ⇒ `pos < 0`）下与
+    /// `pos >= 0.0` **逐位等价**，由
+    /// `tests::on_road_phase_agrees_with_pos_sign_for_both_phases` 锁住。
+    ///
+    /// **唯一例外是 NaN**（`NaN < 0.0` 与 `NaN >= 0.0` 都是 `false`）：旧数值判据把 NaN 车
+    /// 当路段相位，合取把它剔除。NaN **不可经 socket 进入** `pos`（实测 `position:"NaN"`
+    /// ⇒ `position不是数字类型`、`1e400` ⇒ `JSON 解析错误 number out of range`，见
+    /// `.scratch/td-burnout/evidence/probe-17-falsify.py`），只有进程内构造才碰得到。
+    ///
+    /// **语义边界**：本方法只回答「在不在路段相位」，**不回答**「连接器进度是多少」。
+    /// 需要负里程**数值**的地方（[`Self::x_y`] 的向后外推、结果文件里连接器取段方向的兜底）
+    /// 仍旧直接读 `pos`——那里的负值是位移量，不是相位标记，混用会让几何算错。
+    pub fn on_road_phase(&self) -> bool {
+        self.conn.is_none() && self.pos >= 0.0
+    }
+
     /// 车辆当前坐标。
     ///
     /// **`pos < 0` 的语义**：车辆还停在上游连接器里（`update_vehicles` 的跨节点推进把
@@ -1965,8 +1996,8 @@ impl Simulator {
     ///
     /// 口径（与 `CONSENSUS.md` §3.1 同源）：
     /// - 统计**每条已存在的边**（原版遍历 `edgeDtoHashMap.keySet()`）；
-    /// - 分子是**在网 `isActive` 车**：本实现用 `v.pos >= 0` 过滤（`pos < 0` 即连接器
-    ///   相位，原版那类车已被移出 `laneVehicleNum`）；
+    /// - 分子是**在网 `isActive` 车**：本实现用 [`Vehicle::on_road_phase`] 过滤（排除连接器
+    ///   相位车，原版那类车已被移出 `laneVehicleNum`）；
     /// - 无车 ⇒ 写 `(0.0, 0.0)`（**不是 `-1`**）。
     ///
     /// 每步都写（不分整秒）⇒ 桶按 10 Hz 键累积、不淘汰（原版同样不淘汰）。
@@ -1979,7 +2010,7 @@ impl Simulator {
         // `BTreeMap` 而非 `HashMap`：写入顺序确定，不依赖 `HashMap` 迭代序。
         let mut acc: BTreeMap<i32, (f64, f64, u32)> = BTreeMap::new();
         for v in self.vehicles.values() {
-            if v.pos < 0.0 {
+            if !v.on_road_phase() {
                 continue;
             }
             let e = acc.entry(v.edge).or_insert((0.0, 0.0, 0));
@@ -9290,6 +9321,48 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
             sim.time_vehicle_speed_accel(2).get(&bucket),
             Some(&(0.0, 0.0)),
             "完全无车的边也每步写 (0.0, 0.0)"
+        );
+    }
+
+    /// 票 17 验收 5：**等价性锁定**——具名读出点 [`Vehicle::on_road_phase`] 与里程判据
+    /// `pos >= 0.0` 在当前不变量下同值。
+    ///
+    /// 三种形态各造一辆（期望值取自 `pos` 的**字面值**，不由读出点重算）：
+    /// ① 路段相位：`conn: None`、`pos = 40.0`；
+    /// ② 连接器相位：`conn: Some`、`pos = 10.0 − 20.0 = −10.0`（`progress − conn.len` 口径）；
+    /// ③ **可达的越界形态**：`conn: None` 且 `pos = −5.0` —— `addVehicle` 的 `position`
+    ///    不校验范围（实测 `{"position": -5.0}` ⇒ `添加车辆成功`、`getSingleVehicleInfo` 回
+    ///    `-5.0`，见 `.scratch/td-burnout/evidence/probe-17.py`），故「只看 `conn`」与
+    ///    「只看 `pos`」**在这一形态上不等价**。本测试钉住：该形态下读出点仍与
+    ///    `pos >= 0.0` 同值（`false`），而纯 `conn` 判据会给 `true` ⇒ 判据必须是合取。
+    ///    （③ 同时**锁住可达性前提**：若将来 `addVehicle` 开始夹 `position`，这里的前提断言
+    ///    仍成立，但「纯 conn 判据会分家」的论证需要重新评估。）
+    ///
+    /// 可失败性（实测红态见票 17 证据）：读出点改成 `self.conn.is_none()` ⇒ ③ 红；
+    /// 改成 `self.conn.is_some() && self.pos >= 0.0`（合取写反）⇒ ①② 全红。
+    #[test]
+    fn on_road_phase_agrees_with_pos_sign_for_both_phases() {
+        let mut sim = Simulator::new(Network::default(), 0.1);
+        put_car(&mut sim, "on_road", 1, 1, 40.0);
+        put_car(&mut sim, "in_conn", 2, 1, 10.0 - 20.0);
+        sim.vehicles.get_mut("in_conn").expect("车在网").conn =
+            Some(Conn { from_edge: 1, from_lane: 1, to_edge: 2, to_lane: 1, len: 20.0 });
+        put_car(&mut sim, "neg_pos", 1, 1, -5.0);
+
+        for (id, pos) in [("on_road", 40.0_f64), ("in_conn", -10.0), ("neg_pos", -5.0)] {
+            let v = sim.vehicles.get(id).expect("车在网");
+            assert_eq!(
+                v.on_road_phase(),
+                pos >= 0.0,
+                "「{id}」的读出点必须与 `pos >= 0.0` 同值（pos = {pos}）"
+            );
+        }
+        // ③ 的前提：这是 `conn: None` 的越界车 —— 纯 `conn` 判据会给 `true`（与现状分家）
+        let neg = sim.vehicles.get("neg_pos").expect("车在网");
+        assert!(neg.conn.is_none(), "前提：③ 的 `conn` 为 `None`（addVehicle 不写相位字段）");
+        assert!(
+            !neg.on_road_phase(),
+            "③ 不得算作路段相位 —— 三处统计的既有口径就是剔除它（协议面不得静默漂移）"
         );
     }
 

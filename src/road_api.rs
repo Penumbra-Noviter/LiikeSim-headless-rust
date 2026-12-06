@@ -235,12 +235,13 @@ fn edge_attrs(sim: &Simulator, road: &Road, names: &[String]) -> Map<String, Val
 ///
 /// 原版三项统计都取 `VehicleContainer.laneVehicleNum[edge]`，而车辆进入连接器时
 /// `UpdateVehicleLocation:213` 会把它从该表 `remove` 并移入 `intersectionVehicleNum`。
-/// 本实现没有这张表，用「`v.edge == edge` 且 `v.pos >= 0`」等价过滤
-/// （`pos < 0` 即连接器相位，见 `CODE_WIKI.md` §2.6 与 `sim.rs::conn_progress`）。
+/// 本实现没有这张表，用「`v.edge == edge` 且 [`Vehicle::on_road_phase`]」等价过滤
+/// （不在路段相位 = 连接器相位；相位判据的唯一读出点在 `sim.rs` 的 `Vehicle` 上，
+/// 见 `CODE_WIKI.md` §2.6）。
 fn edge_cars<'a>(sim: &'a Simulator, edge: i32) -> impl Iterator<Item = &'a Vehicle> {
     sim.vehicles
         .values()
-        .filter(move |v| v.edge == edge && v.pos >= 0.0)
+        .filter(move |v| v.edge == edge && v.on_road_phase())
 }
 
 /// `haltingNumber`：该边非 transfer 车中 `speed < 0.1` 的数量（**严格小于**）。

@@ -146,7 +146,8 @@ impl ResultRecorder {
     /// 2. **长度用几何折线长**（`getTravelPosRe` 读原版 `Road.length`，那是逐段累加的几何值）
     ///    ⇒ 走 [`crate::geom::lane_polyline_len`]，**不**读 `Road::length`（那是 XML 属性值）；
     /// 3. 参与条件 = `isActive() && getSpeed().floatValue() < 0.1` —— 本实现的等价判据是
-    ///    「在车道上（里程非负）+ 速度 < 0.1」。里程为负 = 连接器相位（原版车已被移出车道表）；
+    ///    「在路段相位（[`crate::sim::Vehicle::on_road_phase`]，唯一读出点）+ 速度 < 0.1」。
+    ///    不在路段相位 = 连接器相位（原版那类车已被移出车道表）；
     /// 4. 每步**每车道一行**（含无车的车道，值为 `0.0`）。
     ///
     /// 只读观察：不写 `Simulator` 的任何字段（`src/sim.rs` 全批零 diff 的结构性护栏）。
@@ -159,6 +160,8 @@ impl ResultRecorder {
         for (id, v) in &sim.vehicles {
             let (x, y) = v.x_y(&sim.net);
             // `pos < 0` = 连接器相位：取该路**首段**方向，与 `x_y` 的向后外推所用段一致（U2 兜底）。
+            // 注意这里读的是 `pos` **本身**（负值有意义），不是「是否在路段相位」——
+            // 后者一律走 `Vehicle::on_road_phase`（唯一读出点），两者是不同的问题。
             let radian = match sim.net.roads.get(&v.edge) {
                 Some(road) => crate::geom::segment_longitudinal_radian(road, v.pos),
                 None => 0.0,
@@ -194,7 +197,7 @@ impl ResultRecorder {
                 }
                 let mut max = 0.0_f32;
                 for v in sim.vehicles.values() {
-                    if v.edge != *edge || v.lane != lane || v.pos < 0.0 {
+                    if v.edge != *edge || v.lane != lane || !v.on_road_phase() {
                         continue; // 不在该车道 / 连接器相位
                     }
                     // 原版：`(double) speed.floatValue() < 0.1`（f32 收窄再与 double 字面量比）
