@@ -13,7 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use crate::detector::DetectorTable;
-use crate::geom::lane_center_offset;
+use crate::geom::{lane_center_offset, seg_normal};
 use crate::obstacle::ObstacleTable;
 use crate::network::{pos_within_road, Connector, LaneInfo, Network, Road, VehicleType};
 use crate::signal::{IntersectionTable, Light};
@@ -459,22 +459,30 @@ impl Vehicle {
 }
 
 /// 从路段起点沿首段方向**向后**外推 `back` 米（用于连接器内的车）。
+///
+/// 唯一的调用点是 [`Vehicle::x_y`]：`pos < 0` 表示车还停在上游连接器里（跨节点推进把
+/// 「已越过路段末端但未走完连接器」记成负里程），其语义与存在理由见那里的文档。
+/// 外推取 `points[0] → points[1]` 的单位方向 `(ux, uy)`，沿 **−u** 退 `back` 米，再沿
+/// 法向 `n = (-uy, ux)` 加车道偏移（法向与 [`interpolate`] / [`crate::geom::lane_point_at`]
+/// 同向 = 车道号增大侧）。
+///
+/// TD-35：方向/法向算术改由 [`crate::geom::seg_normal`] 提供（本函数原先自带一份
+/// 逐位同算术的副本：手算 `dx/seg_len` 后取法向的两个分量），两处不再存在漂移可能。
+///
+/// 退化：几何点 < 2 → 首点（无点则 `(0, 0)`）；首段零长或非有限（`seg_normal` 返回 `None`）
+/// → 首点。零长一侧与原自算版本的 `seg_len <= 1e-9` 回退**同值**；非有限段（长度溢出成
+/// `inf`）是委托后**唯一**的行为差异——旧代码在此走 `inf/inf = NaN`，现回退首点。
 fn extrapolate_back(road: &Road, back: f64, lane: i32) -> (f64, f64) {
     let points = &road.points;
     if points.len() < 2 {
         return (points.first().map(|p| p.0).unwrap_or(0.0), points.first().map(|p| p.1).unwrap_or(0.0));
     }
     let (ax, ay) = points[0];
-    let (bx, by) = points[1];
-    let dx = bx - ax;
-    let dy = by - ay;
-    let seg_len = (dx * dx + dy * dy).sqrt();
-    if seg_len <= 1e-9 {
+    let Some((_, nx, ny)) = seg_normal(points[0], points[1]) else {
         return (ax, ay);
-    }
-    let (ux, uy) = (dx / seg_len, dy / seg_len);
-    let nx = -uy;
-    let ny = ux;
+    };
+    // 单位方向 = 法向顺时针转 90°（`n = (-uy, ux)` 的逆），故 `u = (ny, -nx)`。
+    let (ux, uy) = (ny, -nx);
     let offset = lane_center_offset(road, lane);
     (ax - ux * back + nx * offset, ay - uy * back + ny * offset)
 }
@@ -4702,6 +4710,24 @@ mod tests {
         let (_, y_in) = interpolate(&r, 10.0, 2);
         let (_, y_back) = extrapolate_back(&r, 10.0, 2);
         assert!((y_in - y_back).abs() < 1e-6, "in={y_in} back={y_back}");
+
+        // TD-35：外推用的法向必须逐位来自 `geom::seg_normal`（全库唯一实现）。用斜段
+        // `(0,0) → (300,400)` 才可判别 `nx` 的符号（road4 是 +x 轴对齐段，`nx = -0.0`）。
+        // 独立来源期望值：手算 `len = 500`、`n = (-0.8, 0.6)`、`u = (0.6, 0.8)`，
+        // `back = 50`、车道 2 偏移 `+1.75` ⇒ `x = -0.6*50 - 0.8*1.75 = -31.4`、
+        // `y = -0.8*50 + 0.6*1.75 = -38.95`（十进制可精确表示，故用逐位相等）。
+        let mut diag = road4();
+        diag.points = vec![(0.0, 0.0), (300.0, 400.0)];
+        assert_eq!(extrapolate_back(&diag, 50.0, 2), (-31.4, -38.95));
+        // 委托同一性的逐位锁：外推结果与「直接用 `geom::seg_normal` 重组」完全相同。
+        let (_, gnx, gny) = crate::geom::seg_normal(diag.points[0], diag.points[1]).unwrap();
+        let (gux, guy) = (gny, -gnx);
+        let goff = lane_center_offset(&diag, 2);
+        assert_eq!(
+            extrapolate_back(&diag, 50.0, 2),
+            (0.0 - gux * 50.0 + gnx * goff, 0.0 - guy * 50.0 + gny * goff),
+            "外推法向必须与 geom::seg_normal 逐位一致"
+        );
     }
 
     /// 零长度折线不得除零（退化几何保护）。
@@ -4711,6 +4737,16 @@ mod tests {
         r.points = vec![(1.0, 2.0), (1.0, 2.0)];
         assert_eq!(extrapolate_back(&r, 5.0, 1), (1.0, 2.0));
         assert_eq!(interpolate(&r, 5.0, 1), (1.0, 2.0));
+
+        // TD-35：`seg_normal` 比原自算版本多拦一个「非有限段」。首段长度溢出成 `inf` 时
+        // 旧代码走除零得到 NaN（`inf/inf`），委托后回退首点——这是**唯一**的行为差异，
+        // 且只对非有限几何出现（真实路网/`runs/highM_decoded.xml` 全是有限坐标）。
+        r.points = vec![(0.0, 0.0), (-1e308 * 2.0, 0.0)];
+        assert_eq!(
+            extrapolate_back(&r, 5.0, 1),
+            (0.0, 0.0),
+            "非有限首段回退首点"
+        );
     }
 
     /// 折线 L 形（两段直角）的 `Road`：`(0,0) → (10,0) → (10,10)`，两车道各 3.5 m。
