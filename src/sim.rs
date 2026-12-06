@@ -1195,15 +1195,18 @@ fn pick_lane_candidate(candidates: &[LaneCandidate], tie_break: LaneTieBreak) ->
     candidates.iter().min_by_key(|c| key(c)).map(|c| c.lane)
 }
 
-/// `LaneTieBreak::FirstSeen` 语义的候选集构造（`preferred_change_lane` 的唯一构造点）。
+/// 相邻车道候选集的**唯一构造点**——「相邻车道怎么枚举」这条领域规则只剩这一处落点。
 ///
-/// 该分支不比较车辆数，故占用数在类型上标注为未知（`None`）。`reaches_next` 由调用方
-/// 以闭包给出——它需要路网状态，而判定逻辑留在 `pick_lane_candidate`，本函数只摆放候选。
+/// 两处调用点的差异全部由参数表达（TD-37）：`reaches_next` 与 `vehicle_count` 都由调用方以
+/// 闭包给出（它们需要路网状态），判定逻辑留在 `pick_lane_candidate`，本函数只摆放候选；
+/// `FirstSeen` 传 `|_| None`（占用**未知**，非假值 0）、`FewerVehicles` 传 `Some(count_lane)`。
+/// 两个闭包在同一轮迭代内、`push` 之前求值，不得拆成两趟（后一趟会读到过期车道索引）。
 fn first_seen_candidates(
     lane: i32,
     left_ok: bool,
     right_ok: bool,
     mut reaches_next: impl FnMut(i32) -> bool,
+    mut vehicle_count: impl FnMut(i32) -> Option<usize>,
 ) -> Vec<LaneCandidate> {
     let mut candidates: Vec<LaneCandidate> = Vec::new();
     for (cand, allowed) in [(lane - 1, left_ok), (lane + 1, right_ok)] {
@@ -1213,7 +1216,7 @@ fn first_seen_candidates(
         candidates.push(LaneCandidate {
             lane: cand,
             reaches_next: reaches_next(cand),
-            vehicle_count: None,
+            vehicle_count: vehicle_count(cand),
         });
     }
     candidates
@@ -2581,7 +2584,7 @@ impl Simulator {
         // `isAvailable`，故关闭的目标车道**仍可被选中**（复刻原版 O5 实测）。
         let candidates = first_seen_candidates(v.lane, left_ok, right_ok, |cand| {
             next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true)
-        })
+        }, |_| None)
         .into_iter()
         .filter(|c| self.change_target_admissible(v.edge, c.lane, v.params.type_id))
         .collect::<Vec<_>>();
@@ -4212,18 +4215,12 @@ impl Simulator {
         right_ok: bool,
         index: &LaneIndex,
     ) -> Option<i32> {
-        let mut cands: Vec<LaneCandidate> = Vec::new();
         let next_edge = v.route.first().copied();
-        for (cand, allowed) in [(v.lane - 1, left_ok), (v.lane + 1, right_ok)] {
-            if !allowed {
-                continue;
-            }
-            cands.push(LaneCandidate {
-                lane: cand,
-                reaches_next: next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true),
-                vehicle_count: Some(self.count_lane(v.edge, cand, index)),
-            });
-        }
+        // 候选枚举与 `preferred_change_lane` 共用 `first_seen_candidates`（TD-37）：
+        // 唯一差异是本分支多带车辆数 ⇒ 传 `Some(..)` 走 `FewerVehicles` 比较。
+        let cands = first_seen_candidates(v.lane, left_ok, right_ok, |cand| {
+            next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true)
+        }, |cand| Some(self.count_lane(v.edge, cand, index)));
         pick_lane_candidate(&cands, LaneTieBreak::FewerVehicles)
     }
 
@@ -5048,7 +5045,7 @@ mod tests {
     /// 若这里退回 `Some(0)`，读代码的人又会看到「0 是真值还是占位」的歧义。
     #[test]
     fn first_seen_candidates_carry_no_vehicle_count() {
-        let cands = first_seen_candidates(2, true, true, |_| true);
+        let cands = first_seen_candidates(2, true, true, |_| true, |_| None);
         assert_eq!(
             cands.iter().map(|c| c.lane).collect::<Vec<_>>(),
             vec![1, 3],
@@ -5061,7 +5058,7 @@ mod tests {
         );
 
         // 失败路径：两侧都不可用 ⇒ 空候选集（不 panic，交由 `pick_lane_candidate` 返回 None）。
-        let blocked = first_seen_candidates(1, false, false, |_| true);
+        let blocked = first_seen_candidates(1, false, false, |_| true, |_| None);
         assert!(blocked.is_empty(), "两侧都不可用时不得构造候选，实际 {:?}", blocked);
         assert_eq!(pick_lane_candidate(&blocked, LaneTieBreak::FirstSeen), None);
     }
