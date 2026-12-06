@@ -57,8 +57,11 @@ pub const SUCCESS_TEXT: &str = "显示仿真结果成功";
 /// 有界是为了不在异常文件系统上死循环。
 const MAX_NAME_BUMP: u128 = 1000;
 
-/// 一份结果文件的种类：决定**文件名后缀**与**内容来源**。
-#[derive(Debug, Clone, Copy)]
+/// 一份结果文件的种类：决定**文件名后缀**、**内容来源**与**该不该写**。
+///
+/// 三个「逐个属性」都不再靠按变体分派（一个例外见 [`Self::text`]）：后缀 / 标签 /
+/// 写盘策略统一登记在 [`SPECS`] 里 ⇒ **加第三类文件只改表**（TD-94）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ResultFileKind {
     /// `<millis>-simQueue.csv`（`SimResultUtilsV3.java:616`）
     Queue,
@@ -66,18 +69,95 @@ enum ResultFileKind {
     Trajectory,
 }
 
+/// 「这类文件该不该写」这条**策略**的取值（TD-94：策略回到种类自身，不再散在调用方）。
+#[derive(Debug, Clone, Copy)]
+enum WriteGate {
+    /// 无条件写：空数据也产出只有表头的文件（队列，`spec.md` §4.6）。
+    Always,
+    /// 轨迹表非空才写：把「`clear()` 不清轨迹表 ⇒ 重启后写出上一局旧数据」的泄漏
+    /// **结构性地**变成不可观测（表空 ⇒ 没有文件可写，`CONSENSUS.md` D7(a)）。
+    OnceTrajectoryHasRows,
+}
+
+impl WriteGate {
+    /// 在 `recorder` 当前状态下是否放行本种类。
+    ///
+    /// 刻意不用按变体分派：本文件有一条机械判据「按变体分派的表达式只留 1 处」
+    /// （TD-94 / AC4），而这两个分支的差别恰好就是「命中 [`WriteGate::Always`] 直接放行，
+    /// 否则看轨迹行数」。短路顺序不能反 —— `Always` 的种类不该去数行数。
+    fn allows(self, recorder: &ResultRecorder) -> bool {
+        matches!(self, WriteGate::Always) || recorder.trajectory_row_count() > 0
+    }
+}
+
+/// 一类结果文件的**逐个属性**：种类、文件名后缀、stderr 提示名、写盘策略。
+///
+/// 表驱动（见 [`SPECS`]）是 TD-94 的核心：加第三类文件时，「后缀 / 标签 / 该不该写」
+/// 三项**只在表里加一行**，取值处（[`ResultFileKind::suffix`] / [`ResultFileKind::label`] /
+/// [`ResultFileKind::should_write`]）与调用方 [`show_simulation_result`] 都不必改。
+struct ResultFileSpec {
+    /// 本行对应的种类 —— 查表键，同时锁住「表里每一行都指向一个真实变体」。
+    kind: ResultFileKind,
+    /// 文件名后缀，逐字照抄反编译源（`SimResultUtilsV3.java:616` / `:165`）。
+    suffix: &'static str,
+    /// stderr 提示用的名字（原版只 `printStackTrace`，本实现多给一个可读标签）。
+    label: &'static str,
+    /// 该不该写本文件（策略**数据**，判定唯一实现点是 [`ResultFileKind::should_write`]）。
+    gate: WriteGate,
+}
+
+/// 每个种类一行的静态属性表 —— 枚举变体的登记处（另一处是 [`ALL_KINDS`]）。
+///
+/// 两表靠 [`ResultFileSpec::kind`] 这个查表键对应，长度都写死 `2`：万一漏登记一行，
+/// [`ResultFileKind::spec`] 的兜底会让它退化成「少写一份 / 后缀为空」而不是 panic
+/// （威胁模型 R2：写盘路径不 panic）。
+const SPECS: [ResultFileSpec; 2] = [
+    ResultFileSpec {
+        kind: ResultFileKind::Queue,
+        suffix: "-simQueue.csv",
+        label: "队列",
+        gate: WriteGate::Always,
+    },
+    ResultFileSpec {
+        kind: ResultFileKind::Trajectory,
+        suffix: "-simTrajectory.csv",
+        label: "轨迹",
+        gate: WriteGate::OnceTrajectoryHasRows,
+    },
+];
+
+/// 写盘顺序表：**定长数组**，首元素必须是 [`ResultFileKind::Queue`]、次元素是
+/// [`ResultFileKind::Trajectory`]。
+///
+/// 顺序是用户可见契约（同一次调用先落队列文件、再落轨迹文件，`spec.md` §4.6），
+/// 故刻意用数组而**不是**任何无序容器：`std::collections` 里的集合都会丢掉次序，
+/// 那等于把这条契约变成实现细节，加第三类文件时顺序就不可控了。
+const ALL_KINDS: [ResultFileKind; 2] = [ResultFileKind::Queue, ResultFileKind::Trajectory];
+
 impl ResultFileKind {
+    /// 本种类在 [`SPECS`] 里的那一行。
+    ///
+    /// 回 `Option` 而不是直接索引或 `unwrap()`：落盘路径上不许 panic（威胁模型 R2，
+    /// 另有检索断言 `write_path_contains_no_panicking_error_handling` 兜底）。
+    /// 「表覆盖每个变体」这个不变式由 [`ALL_KINDS`] / [`SPECS`] 的定长与测试共同维持。
+    fn spec(self) -> Option<&'static ResultFileSpec> {
+        SPECS.iter().find(|spec| spec.kind == self)
+    }
+
     /// 文件名后缀（逐字照抄反编译源）。
+    ///
+    /// 查表不中时回 `""`（只有 [`SPECS`] 漏登记才会发生）：宁可写出一个名字怪异的产物，
+    /// 也不在写盘路径上 panic。
     fn suffix(self) -> &'static str {
-        match self {
-            ResultFileKind::Queue => "-simQueue.csv",
-            ResultFileKind::Trajectory => "-simTrajectory.csv",
-        }
+        self.spec().map_or("", |spec| spec.suffix)
     }
 
     /// 本文件要写的**全文**：队列表 = 表头 + 每步每条信控车道一行（`queue_csv_text`），
     /// 轨迹表 = 表头 + 每车每步一行（`trajectory_csv_text`）—— T-801-04/05 接线后即全量行，
     /// T-801-03 阶段性的「只有表头」描述已过期（T-801-11 订正）。
+    ///
+    /// 这是**唯一**保留按变体分派的方法：两类的正文来自 `ResultRecorder` 的两个不同
+    /// 方法（签名不同、返回 String），没法压成表里的静态数据（TD-94 / AC4）。
     fn text(self, recorder: &ResultRecorder) -> String {
         match self {
             ResultFileKind::Queue => recorder.queue_csv_text(),
@@ -85,12 +165,20 @@ impl ResultFileKind {
         }
     }
 
-    /// stderr 提示用的名字。
+    /// stderr 提示用的名字（查表不中时回「未知」，理由同 [`Self::suffix`]）。
     fn label(self) -> &'static str {
-        match self {
-            ResultFileKind::Queue => "队列",
-            ResultFileKind::Trajectory => "轨迹",
-        }
+        self.spec().map_or("未知", |spec| spec.label)
+    }
+
+    /// 本种类**该不该写**（TD-94 / AC1：这条策略的唯一实现点）。
+    ///
+    /// - 队列：**恒写**（空数据也产出只有表头的文件，`spec.md` §4.6）；
+    /// - 轨迹：**没有任何采样时不建文件**（`CONSENSUS.md` D7(a)）。
+    ///
+    /// 判据来自 [`WriteGate`] 这条策略数据，故这里也没有针对具体种类的分支。
+    /// 查表不中 ⇒ 不写：坏表时宁可少一份产物，也不写一份后缀为空的怪文件。
+    fn should_write(&self, recorder: &ResultRecorder) -> bool {
+        self.spec().is_some_and(|spec| spec.gate.allows(recorder))
     }
 }
 
@@ -114,21 +202,27 @@ pub fn dispatch(
     }
 }
 
-/// 命令本体：把两张记账表各落一份文件，然后回成功串。
+/// 命令本体：把各结果文件各落一份，然后回成功串。
 ///
-/// 两次落盘**各自独立容错**（`spec.md` §4.7）：一份失败不影响另一份，也不用 `?` 串联
+/// **本函数不认识任何具体文件种类**（TD-94 / AC2）：写哪几份、按什么顺序，由
+/// [`ALL_KINDS`] 的定长顺序给出；某一份该不该写，由种类自己的
+/// [`ResultFileKind::should_write`] 给出 ⇒ 加第三类文件不必改这里。
+///
+/// 多次落盘**各自独立容错**（`spec.md` §4.7）：一份失败不影响另一份，也不用 `?` 串联
 /// —— 任何 `?` 都会把错误漏出命令边界（那就是 R1 的违例形态）。
 ///
 /// **空数据语义**（`spec.md` §4.6，T-801-04 收窄 03 的恒写）：队列**恒写**（可只有表头），
 /// 轨迹**没有任何采样时不建文件**。这不是「省一次 IO」，而是把「`clear()` 不清轨迹表
 /// 导致重启后写出上一局旧数据」的泄漏**结构性地**变成不可观测：表为空 ⇒ 没有文件可写。
+/// 该判据住在 [`WriteGate`]（种类自己的策略），不再是本函数里的一个 `if`。
 ///
 /// 返回值恒为 [`SUCCESS_TEXT`]：这是 R1 的直接实现（写盘失败仍回成功串），
 /// 也是「失败串不可达」的结构原因（本函数没有任何 early return 分支）。
 fn show_simulation_result(recorder: &ResultRecorder, result_dir: &Path) -> String {
-    let _ = write_result_file(ResultFileKind::Queue, recorder, result_dir);
-    if recorder.trajectory_row_count() > 0 {
-        let _ = write_result_file(ResultFileKind::Trajectory, recorder, result_dir);
+    for kind in ALL_KINDS {
+        if kind.should_write(recorder) {
+            let _ = write_result_file(kind, recorder, result_dir);
+        }
     }
     SUCCESS_TEXT.to_string()
 }
@@ -322,14 +416,16 @@ mod tests {
     }
 
     /// AC3：一次调用在目标目录**恰好新增 2 个文件**，名字形如
-    /// `<13 位毫秒戳>-simQueue.csv` / `<13 位毫秒戳>-simTrajectory.csv`，且两文件非空。
+    /// `<13 位毫秒戳>-simQueue.csv` / `<13 位毫秒戳>-simTrajectory.csv`，且两文件非空；
+    /// 写盘顺序仍是**队列在前、轨迹在后**。
     ///
     /// 期望值的独立来源：反编译源 `SimResultUtilsV3.java:616` / `:165` 的文件名拼法
     /// （`path + currentTimeMillis() + "-simQueue.csv"`），以及原版实测产物
     /// `1796470440285-simQueue.csv` / `1796470440697-simTrajectory.csv`。
     ///
     /// 可失败性：文件名不带时间戳（固定名）⇒ 命名形态断言红；只写一个文件 ⇒ 计数红；
-    /// 写空文件 ⇒ 非空断言红。
+    /// 写空文件 ⇒ 非空断言红；写盘顺序表反成 `[Trajectory, Queue]` ⇒ 末尾的位置断言红
+    /// （实测 MUT5，`evidence/04.md`）。
     #[test]
     fn one_call_creates_exactly_two_correctly_named_non_empty_files() {
         let tmp = TempDir::new("ac3");
@@ -357,6 +453,22 @@ mod tests {
             let len = std::fs::metadata(tmp.path().join(name)).expect("stat").len();
             assert!(len > 0, "{name} 不得是空文件");
         }
+
+        // 写盘顺序（队列在前、轨迹在后）**没法从产物反推**：两个文件落在同一目录、后缀不同，
+        // 只有毫秒戳的先后可能体现它，而同一毫秒内先后相等 ⇒ 只能直接锁顺序表（TD-94 / AC3）。
+        // 只锁相对位置、不锁全长：将来加第三类文件时这条不会假红。
+        let queue_pos = ALL_KINDS
+            .iter()
+            .position(|k| *k == ResultFileKind::Queue)
+            .expect("ALL_KINDS 必须登记队列文件");
+        let traj_pos = ALL_KINDS
+            .iter()
+            .position(|k| *k == ResultFileKind::Trajectory)
+            .expect("ALL_KINDS 必须登记轨迹文件");
+        assert!(
+            queue_pos < traj_pos,
+            "写盘顺序契约：队列必须在轨迹之前（实际位置队列 {queue_pos} / 轨迹 {traj_pos}）"
+        );
     }
 
     /// AC4（字节级）：两份文件的**真实字节**等于「表头 + 数据行（若有）+ `0x0D 0x0A`」。
@@ -858,6 +970,44 @@ mod tests {
         seed_trajectory(&mut rec);
         let (_, names2) = call(&mut rec, &tmp, &json!({}));
         assert_eq!(names2.len(), 3, "第二次调用必须新增队列 + 轨迹两份，实际 {names2:?}");
+    }
+
+    /// TD-94 / AC1：「该类文件**该不该写**」这条策略住在枚举自己身上，两个分界各一断言。
+    ///
+    /// 为什么单独一条：上面 `no_samples_...` 是从**落盘结果**（文件数）反推策略，
+    /// 走的是 `dispatch` 全链；这条直接问策略本身 ⇒ 把「策略」与「写盘」解耦，
+    /// 将来加第三类文件时新策略有直接的落点，不必再靠文件计数间接验证。
+    ///
+    /// 期望值的独立来源：`spec.md` §4.6「队列恒产出文件 / 无采样不建轨迹文件」+
+    /// `CONSENSUS.md` D7(a)（`clear()` 不清 `carTrajectoryMap` ⇒ 空表不得产出文件）。
+    /// 断言里**不**出现任何「按被测代码重算期望」的写法：分界由上面的规范原文给出。
+    ///
+    /// 可失败性：把 `should_write` 写成恒 `true` ⇒ 空轨迹那条红（正是修复前散在调用方
+    /// 的那个 `if` 被删掉的形态）；写成恒 `false` ⇒ 队列那条红；把队列也挂上「看行数」
+    /// ⇒ 第一条队列断言红。
+    #[test]
+    fn should_write_gates_queue_always_and_trajectory_by_rows() {
+        let mut rec = ResultRecorder::default();
+        assert_eq!(rec.trajectory_row_count(), 0, "前提：新建的记账器没有轨迹行");
+        assert!(
+            ResultFileKind::Queue.should_write(&rec),
+            "队列必须恒写：空数据也要产出只有表头的文件（spec.md §4.6）"
+        );
+        assert!(
+            !ResultFileKind::Trajectory.should_write(&rec),
+            "空轨迹不得写轨迹文件（CONSENSUS.md D7(a)：上一局旧轨迹必须结构性不可观测）"
+        );
+
+        seed_trajectory(&mut rec);
+        assert!(rec.trajectory_row_count() > 0, "前提：放一条采样后轨迹表非空");
+        assert!(
+            ResultFileKind::Trajectory.should_write(&rec),
+            "有采样就必须写轨迹文件"
+        );
+        assert!(
+            ResultFileKind::Queue.should_write(&rec),
+            "队列恒写：不受轨迹行数影响"
+        );
     }
 
     /// 撞名让位分支的**确定性**复现（`two_calls_...` 只在真撞上毫秒时才走到这条分支 ⇒ 概率性覆盖）。
