@@ -47,6 +47,8 @@
 
 use serde_json::Value;
 
+use crate::proto_util::{fail_with, string_list};
+use crate::proto_util::java_string_list as java_list;
 use crate::sim::Simulator;
 
 /// 本模块认领的车道族命令（`spec.md` §5.1）—— **测试侧清单**。
@@ -105,12 +107,14 @@ mod prefix {
     pub const SET_RESTRICT: &str = "设置车道限行类型失败：";
 }
 
-/// 命令失败串的唯一构造点：`{前缀}{正文}`（不加分隔符、不做消毒）。
-fn fail_with(prefix: &str, body: impl std::fmt::Display) -> String {
-    format!("{prefix}{body}")
-}
-
 // ---------------------------------------------------------------- 参数与序列化小工具
+//
+// **T-801-09a（TD-51 第二阶段）**：本段原有三份私有副本已删除 —— `fail_with`
+// （逐字同 `proto_util::fail_with`）、`string_list`（逐字同 `proto_util::string_list`）、
+// `java_list(&[String])`（逐字同 `proto_util::java_string_list`）。
+// 现从 `crate::proto_util` 导入，本模块内**行为零变化**（协议面逐字不变，
+// 既有 `mod tests` 一字未改全绿即证）。`java_list` 用 `use ... as java_list` 别名保留
+// 本模块的调用名，避免为一处改名而动 3 个调用点 + 测试名。
 
 /// 取一个 `i32` 参数，语义**逐条对齐**原版的
 /// `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))`：
@@ -123,9 +127,15 @@ fn fail_with(prefix: &str, body: impl std::fmt::Display) -> String {
 /// 原版上述任一失败都会抛在 `FutureTask` **之外** ⇒ 关掉 socket；本实现回错误串、
 /// 不 panic、不断连接（用户裁决 D3/D4）。
 ///
-/// 与 `vehicle_api::int_param` 是**有意保留的重复**（同名同义、各自私有一份）：
-/// 跨族抽公共 helper 会扩两族刚收口的协议面，且两族的错误串前缀/校验顺序不同
-/// （`vehicle_api.rs` 的 `int_param` 文档已立此裁决）。
+/// 与 `vehicle_api::int_param` 目前仍是**两份**逐字相同的实现，但这**不是**「有意保留的
+/// 重复」：本段旧注释曾以「两族的错误串前缀/校验顺序不同」为由说明保留，该理由已被实测
+/// **否证**（TD-51 展开段：四份 `int_param` 的函数体逐 token 完全相同，372 字符全等，
+/// 错误串都是 `{key}不是数字类型`）。
+///
+/// 仍不合并的真实原因是**时序**：`int_param` 的接受面正被 TD-79 复核（`|v| >= 1e7` 的
+/// 整值在 Java 侧必抛、本实现接受 ⇒ 是否按 `Integer.parseInt` 面收窄），
+/// 迁移与「接受面收窄」耦合 ⇒ 由 **T-801-09b** 先裁决目标语义再动。
+/// 本票（09a）**有意不动**这 4 份副本与其对应测试。
 fn int_param(params: &Value, key: &str) -> Result<i32, String> {
     let err = || format!("{key}不是数字类型");
     let Some(v) = params.get(key) else { return Err(err()) };
@@ -139,14 +149,6 @@ fn int_param(params: &Value, key: &str) -> Result<i32, String> {
         }
     }
     Err(err())
-}
-
-/// Java `List.toString()` 形态的列表文本：`[1, 2]`（逗号 + **一个空格**、无引号），空 `[]`。
-///
-/// 训练端 `interface_socket` 用 `strip("[]").split(",")` 解析这类响应，带引号即错。
-/// 与 `vehicle_api::java_list` 同形同义（该函数私有，故本模块各留一份）。
-fn java_list(items: &[String]) -> String {
-    format!("[{}]", items.join(", "))
 }
 
 /// Java `Integer.MAX_VALUE` 的 `f64` 值（`Math.round(float)` 的饱和点）。
@@ -334,22 +336,6 @@ fn lane_attr_value(
         }
         _ => Err(format!("未知车道参数请求: {key}")),
     }
-}
-
-/// 取参数里的字符串列表（`attributes`）：
-/// `Err` 是原版内层消息（`attributes不是列表类型` / `attributes中包含非字符串类型`）。
-fn string_list(params: &Value, key: &str) -> Result<Vec<String>, String> {
-    let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
-        return Err(format!("{key}不是列表类型"));
-    };
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        match item.as_str() {
-            Some(s) => out.push(s.to_string()),
-            None => return Err(format!("{key}中包含非字符串类型")),
-        }
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------- 读 1：getLaneIdList

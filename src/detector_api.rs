@@ -58,7 +58,11 @@ mod prefix {
     /// `PROJECT_REFERENCE.md` §4 #22 用户裁决 D3）：缺必填键 / 键值不可转 ⇒
     /// `请求失败：<键名>不是数字类型`。与 `server.rs` 的既有兜底
     /// `请求失败：未实现 <func>` 同前缀（同一句法、不同正文）。
-    pub const REQUEST: &str = "请求失败：";
+    ///
+    /// **T-801-09a 起改为 `pub use`**（原为 4 份逐字副本之一，TD-51 第二阶段收敛）：
+    /// 常量本体已上提到 [`crate::proto_util::REQUEST`]，本行只做再导出 ⇒
+    /// 调用点 `prefix::REQUEST` **一字未改**（本文件 + 另三族共 4 处引用面）。
+    pub use crate::proto_util::REQUEST;
 }
 
 /// 内层错误的**类别** —— 决定外层加哪个前缀（`spec.md` §3.2 第 3 行 / D3 裁决）。

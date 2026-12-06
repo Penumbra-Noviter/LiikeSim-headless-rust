@@ -54,7 +54,11 @@ mod prefix {
     /// 与 `server.rs` 的兜底 `请求失败：未实现 <func>`、`detector_api::prefix::REQUEST`
     /// 同前缀（同一句法、不同正文）。契约：`CONSENSUS.md` §3-d-2 第 1–6 行 +
     /// `PROJECT_REFERENCE.md` §4 #22（用户裁决 D3：缺必填键**不关连接**）。
-    pub const REQUEST: &str = "请求失败：";
+    ///
+    /// **T-801-09a 起改为 `pub use`**（原为 4 份逐字副本之一，TD-51 第二阶段收敛）：
+    /// 常量本体在 [`crate::proto_util::REQUEST`]，本行只做再导出 ⇒ 调用点
+    /// `prefix::REQUEST` **一字未改**。
+    pub use crate::proto_util::REQUEST;
 
     /// `addObstacle` 的**族内**失败前缀（`添加障碍物失败：`，全角冒号）。
     ///

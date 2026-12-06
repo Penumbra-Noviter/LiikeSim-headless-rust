@@ -1,7 +1,13 @@
-//! TD-51 迁移进度：下表 helper 已全部与其首个消费者同票落地；4 个既有协议 module 仍持各自副本
-//! （迁移清单见 `TECH_DEBT.md` TD-51）。删除本模块前先跑 `git grep -c 'fn int_param' -- src`。
+//! TD-51 迁移进度：下表 helper 已全部与其首个消费者同票落地。**T-801-09a 起**
+//! `fail_with` / `string_list` / `java_list`（两型）/ `请求失败：` 常量在 `src/` 下**只剩本模块
+//! 这一处定义**：`lane_api` / `road_api` / `vehicle_api` 的私有副本已删，四族 `mod prefix`
+//! 的 `REQUEST` 副本已改为 `pub use`；
+//! 仍待迁的只有 `int_param`（4 份）与 `int_list`（4 份，语义分叉未裁决 ⇒ 不合并，
+//! 见 `TECH_DEBT.md` TD-51 展开段）。
+//! 复核进度一律用 TD-51 展开段末列出的那六条**带左括号**的判据命令
+//! （此处不重复写出它们：注释里出现判据字面量会给命令本身制造假阳性）。
 //!
-//! **本模块现 10 个 `pub fn`，下表即全量清单**（`git grep -c '^pub fn ' -- src/proto_util.rs` ⇒ 10）；
+//! **本模块现 11 个 `pub fn`，下表即全量清单**（`git grep -c '^pub fn ' -- src/proto_util.rs` ⇒ 11）；
 //! 每个 helper 都与它的首个消费者同票落地（`spec.md` §8.5「每个 helper 与它的首个消费者同票落地」）：
 //!
 //! | helper | 首个消费者 | 落地票 |
@@ -12,15 +18,21 @@
 //! | `round_double` | `obstacle_api::get_all_obstacles_info` 的三属性回读 | T-501b |
 //! | [`finite_f32_param`] | `people_api::add_people_xy` 的 `x`/`y`/`z`/`angle`（`obstacle_api::add_obstacle` 的私有副本同时迁入） | T-601b1 |
 //! | [`java_float_text`] / [`java_double_text`] | `road_api::float_attr`（原 `f32_text`）/ `vehicle_api::coord_error`（原 `java_double`），两份私有副本同票删除 | T-801-02 |
+//! | [`java_string_list`] | `lane_api::get_lane_id_list`（原 `java_list(&[String])`）/ `vehicle_api` 三条 id 列表，三份私有副本同票删除 | T-801-09a |
+//!
+//! 另有 `pub const` [`REQUEST`]（`请求失败：`）—— **不是** `pub fn`，不入上表计数：
+//! T-801-09a 起四族 `mod prefix` 的 4 份副本改为 `pub use crate::proto_util::REQUEST`。
 //!
 //! **为什么不一次落全**：任何 helper 若先于它的消费者落地，它就是 `dead_code`，
 //! 直接破 `^warning: ≤ 18`（当前基线 18 已顶格），而 `#[allow(dead_code)]` 在
 //! `proto_util` 上**不属 D1 授权**（D1 只限 `main.rs` 的那 1 处）。
 //! ⇒ 每个 helper 必须与首个消费者同票落地。
 //!
-//! **4 个既有协议 module 仍持各自私有副本**（`lane_api` / `road_api` / `signal_api` /
-//! `vehicle_api` 各有一份 `java_list` 或等价实现）。本票**不改它们任何一行**
-//! （TD-51 `(a-lite)` 边界）：迁移是独立一件事，触发条件见 `TECH_DEBT.md` TD-51 的 T3。
+//! **仍未迁的同族副本**（T-801-09a 装订时实测）：`int_param` 4 份、`int_list` 4 份
+//! —— 前者与 09b 的接受面收窄耦合，后者**不是纯搬迁**（`proto_util` 版走饱和面
+//! `java_number_int_value`，`road`/`lane`/`signal`/`vehicle` 三份走拒绝面
+//! `is_finite && fract==0 && |x| <= i32::MAX` ⇒ **合并即改协议接受面**）。
+//! ⇒ 这两族由 09b 先裁决目标语义再动，本模块**不要**顺手合并。
 
 use serde_json::Value;
 
@@ -43,11 +55,83 @@ pub fn java_list(ids: &[i32]) -> String {
     format!("[{}]", items.join(", "))
 }
 
+/// Java `List.toString()` 文本的**字符串元素**形态：`[a, b]` —— 逗号 + **一个空格**、
+/// 元素**无引号**；空列表为 `[]`。
+///
+/// ## 为什么是独立具名入口（不是 `java_list` 的重载）
+///
+/// Rust **没有同名不同参的重载**，而这两型在语义上是两个东西：
+///
+/// | 入口 | 元素类型 | 谁在用 | 判据性质 |
+/// |---|---|---|---|
+/// | [`java_list`] | `&[i32]` | 边/车道/检测点 id 列表 | 整数文本，**恰好也是合法 JSON** |
+/// | `java_string_list` | `&[String]` | 车牌式裸 token（`EXT_A`）/ 前推点子列表 | **必须**让 `json.loads` 失败 |
+///
+/// 两者的**共同契约**只有三条（无引号 / 逗号后恰好一个空格 / 空表 `[]`），
+/// 实现恰好都是 `format!("[{}]", items.join(", "))`。合并成一个泛型入口虽可行，
+/// 但那会让「元素是否加引号」这件事从**函数名**退化成运行时类型魔法
+/// （`String` 元素若走 `Display` 会得到与整数同形的串，一旦有人给 `String` 元素
+/// 包了引号就静默改变协议）。具名分离让「哪一型该出现在哪条命令上」是一眼可读的事实。
+///
+/// ## 契约（与 [`java_list`] 同）
+///
+/// 训练端 `interface_socket` 用 `strip("[]").split(",")` 解析这类响应，**带引号即错**。
+/// 形态必须**显式拼**：旧实现用 `format!("{:?}", items)`（Rust `Debug`）在本例上恰好同形，
+/// 那是巧合而不是契约（`road_api` 的 AC4）。
+///
+/// ## 迁移来源（T-801-09a，TD-51 第二阶段）
+///
+/// 原为 **2 份逐字副本**：`lane_api::java_list`（`:148`）与 `vehicle_api::java_list`
+/// （`:1115`），两份函数体逐 token 完全相同（`format!("[{}]", items.join(", "))`）。
+/// 两份已删，调用点改 `java_string_list`。协议面零漂移（既有测试一字不改全绿即证）。
+///
+/// # 例
+///
+/// ```text
+/// java_string_list(&[])                      ⇒  "[]"
+/// java_string_list(&["EXT".into(), "A".into()])  ⇒  "[EXT, A]"   ← 无引号
+/// ```
+pub fn java_string_list(items: &[String]) -> String {
+    format!("[{}]", items.join(", "))
+}
+
 // ---------------------------------------------------------------- 参数与序列化小工具（T-414）
+
+/// **参数解析失败**的协议前缀：`请求失败：`（**全角**冒号，不带族前缀）。
+///
+/// 契约三处同句（`spec.md` §3.2 第 3 行 · `CONSENSUS.md` §1.2 / §7 G6 ·
+/// `PROJECT_REFERENCE.md` §4 #22 用户裁决 D3）：缺必填键 / 键值不可转 ⇒
+/// `请求失败：<键名>不是数字类型`。与 `server.rs` 的兜底 `请求失败：未实现 <func>`
+/// 同前缀（同一句法、不同正文）—— 两处**同前缀不同源**是既有事实，本常量只是把
+/// 四族的**副本**收敛成一处，不合并 `server.rs` 那一处（它不带族、归封帧层所有）。
+///
+/// **为什么是 `pub const` 而不是函数**：它是纯文本契约，没有逻辑；`fail_with` 负责拼装。
+/// 全角冒号是契约的一部分（半角会静默改协议文本，`vehicle_api` 的
+/// `protocol_prefixes_are_locked_verbatim` 对族前缀锁了同一性质）。
+///
+/// ## 迁移来源（T-801-09a，TD-51 第二阶段）
+///
+/// 本常量原为 **4 份逐字副本**，分别在 `detector_api` / `obstacle_api` / `people_api` /
+/// `nmv_api` 各自的 `mod prefix` 里。现四族统一改为
+/// `pub use crate::proto_util::REQUEST;`（仍在各自的 `mod prefix` 内，故调用点
+/// `prefix::REQUEST` **一字不改**）。协议面**零漂移**：四条串逐字相同，本次是纯搬移。
+///
+/// 每新增一个协议族都要再复制一份的历史到此结束 —— 新族只需 `pub use`。
+///
+/// 拼装例（`text` 围栏而非 `rust`：本仓 `src/` 零 doctest，加一条会改 `cargo test` 的
+/// 目标计数，而本票的硬门是测试数 +0）：
+///
+/// ```text
+/// fail_with(REQUEST, "edgeId不是数字类型")  ⇒  "请求失败：edgeId不是数字类型"
+/// ```
+pub const REQUEST: &str = "请求失败：";
 
 /// 命令失败串的唯一构造点：`{前缀}{正文}`（不加分隔符、不做消毒）。
 ///
-/// 与 `lane_api::fail_with` 同形同义（该函数私有，故本模块各留一份，见 TD-51）。
+/// T-801-09a 起本函数是 `src/` 下**唯一实现**：`lane_api::fail_with`（`:109`）与
+/// `vehicle_api::fail_with`（`:400`）两份逐字副本已删除，两族改
+/// `use crate::proto_util::fail_with`。
+///
 /// **不做 `\r`/`\n` 消毒**是有意的：封帧层（`server::frame_response`）负责把响应压成
 /// 一行，本层若也消毒就会造成两处职责重叠、且与既有 4 族不一致。
 pub fn fail_with(prefix: &str, body: impl std::fmt::Display) -> String {
@@ -138,6 +222,13 @@ pub fn finite_f32_param(params: &Value, key: &str) -> Result<f64, String> {
 /// ——后者正是 `DataCaptureRetrieval.getSingleDataCaptureInfo:89` 的
 /// `attributeRaw.stream().allMatch(String.class::isInstance)`，它发生在**遍历之前**
 /// （所以非字符串类型的报错先于任何属性求值，AC1③ 的命门）。
+///
+/// T-801-09a 起本函数是 `src/` 下**唯一实现**：`lane_api::string_list`（`:340`）与
+/// `vehicle_api::string_list`（`:299`）两份逐字副本已删除，两族改
+/// `use crate::proto_util::string_list`。协议面零漂移（两条内层串与两段校验顺序均未变）。
+///
+/// ⚠ 与 [`java_string_list`] 不是一回事：那个是**输出**装配（`Vec<String>` → Java 文本），
+/// 这个是**输入**解析（JSON `Value` → `Vec<String>`）。名字相近，方向相反。
 pub fn string_list(params: &Value, key: &str) -> Result<Vec<String>, String> {
     let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
         return Err(format!("{key}不是列表类型"));
