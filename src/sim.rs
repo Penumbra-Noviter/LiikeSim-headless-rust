@@ -317,7 +317,9 @@ pub struct Vehicle {
     /// 目标车道（`setSingleVehicleTargetLane` / `setMultipleVehiclesTargetLane`）。
     ///
     /// 对齐原版 `finalTargetLaneId`：**永不清空**（原版全仓只有一处写、无任何 reset 点），
-    /// 跨路段后仍生效。本票只落字段与生命周期，换道钩子由目标车道票接入。
+    /// 跨路段后仍生效。**换道钩子已接线**（非「待接入」）：生产代码里本字段的唯一读者是
+    /// `classify_forced_lc`，由 `lane_change_decisions` → `lc_forced_intent` 在换道决策
+    /// 第 1 步调用；无目标时为 `None` ⇒ 默认路径一个字段都不多写、一条判定都不多走。
     pub final_target_lane: Option<i32>,
     /// 路径覆盖计划 `{边 → 该边上的目标边}`（`setSingleVehicleRoute` 的 `routeMap`）。
     /// 默认空 = 不覆盖，随车辆移除/`reset()` 消失。

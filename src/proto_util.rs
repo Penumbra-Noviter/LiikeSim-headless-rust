@@ -1,6 +1,8 @@
-//! TD-51 第一阶段：本模块当前只有 detector_api 一个消费者，4 个既有协议 module 仍持各自副本（迁移清单见 TECH_DEBT.md TD-51）。删除本模块前先跑 git grep -c 'fn int_param'。
+//! TD-51 迁移进度：下表 helper 已全部与其首个消费者同票落地；4 个既有协议 module 仍持各自副本
+//! （迁移清单见 `TECH_DEBT.md` TD-51）。删除本模块前先跑 `git grep -c 'fn int_param' -- src`。
 //!
-//! **本票只落 1 个 helper**（`spec.md` §8.5「每个 helper 与它的首个消费者同票落地」）：
+//! **本模块现 10 个 `pub fn`，下表即全量清单**（`git grep -c '^pub fn ' -- src/proto_util.rs` ⇒ 10）；
+//! 每个 helper 都与它的首个消费者同票落地（`spec.md` §8.5「每个 helper 与它的首个消费者同票落地」）：
 //!
 //! | helper | 首个消费者 | 落地票 |
 //! |---|---|---|
@@ -73,13 +75,29 @@ pub fn int_param(params: &Value, key: &str) -> Result<i32, String> {
 
 /// 取一个**有限 JSON 数字**参数并 `as f32 as f64` 窄化；否则 `Err("{key}不是数字类型")`。
 ///
-/// 接受面的三条边界（`CONSENSUS.md` §1.2 / §3.4 + 用户裁决 D3 的项目口径）：
+/// 接受面的四条边界（`CONSENSUS.md` §1.2 / §3.4 + 用户裁决 D3 的项目口径）：
 ///
 /// | 输入 | 结果 | 理由 |
 /// |---|---|---|
 /// | 有限 `Number`，且 `as f32` 仍有限 | 窄化后接受 | 复刻原版 `Float.parseFloat` 后形参是 `float` 的窄化（`ClientRequest:1663` / `:1686-1689`） |
 /// | 缺失 / 字符串 / 字符串数字 `"22.5"` / `null` / 数组 / 对象 / 布尔 | `Err` | 只接受 JSON 数字（与 `vehicle_api::coord_param`、`lane_api::set_lane_speed_limit` 同口径） |
-/// | `NaN` / `±∞` / **超 f32 范围**（`1e300`） | `Err` | `NaN`/`∞` 进状态后 Gson 序列化会抛（不可复刻）；超 f32 范围窄化后成 `±∞`，必须在此拒，不得静默存 `inf` |
+/// | `NaN` / `±∞` | `Err` | **防御性 / 参数 JSON 路径结构不可达** —— 拦截发生在入口值那条 `!is_finite`，见下节；`NaN`/`∞` 进状态后 Gson 序列化会抛（不可复刻） |
+/// | **超 f32 范围**（如 `1e300`，是有限 `Number`） | `Err` | **真正的拦截点**在窄化后那条 `!is_finite` —— 窄化后成 `±∞`，必须在此拒，不得静默存 `inf` |
+///
+/// ## 两条 `!is_finite` 的分工（**别往错的那条加断言**）
+///
+/// - **入口值那条（`if !value.is_finite()`）是防御分支，从协议路径结构不可达**：
+///   `Value::as_f64` 只对 `Value::Number` 成功，而 `serde_json::Number` **无法表示非有限值**
+///   （`Number::from_f64` 对 `NaN`/`±∞` 返回 `None`；`json!(f64::NAN)` 到本层已是 `null`）。
+///   `NaN`/`±∞` 被挡在这里靠的是**结构**（它们根本进不了 `Value::Number`），不是这个判断。
+/// - **窄化后那条（`if !narrowed.is_finite()`）才是真正的拦截点**：`1e300` 是**有限**
+///   `Value::Number`，能过前一条，但 `as f32` 溢出成 `±∞` ⇒ 必须在此拒。判据力全在这一条
+///   （`obstacle_api` / `people_api` 的 `1e300` 用例都靠它）。
+///
+/// ⚠ **判别样本必须是 `1e300`**：不要改用「指数 999」那种超 f64 范围的写法 —— 那个量级
+/// 在 `serde_json::from_str` 层就 `Err(NumberOutOfRange)`（本仓 `serde_json` 1.0.154 的
+/// `de.rs`：`f64_from_parts` 一判出 `is_infinite` 即报错），测的是 JSON 解析器、
+/// 对本函数**零判据力**（`1e300` 则是合法 `Number`，能一路走到窄化后那条判断）。
 ///
 /// ## ⚠ 它**不做舍入**，也不是 [`round_float`]
 ///
