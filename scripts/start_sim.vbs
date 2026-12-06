@@ -6,10 +6,21 @@
 '   3) wscript scripts\start_sim.vbs [路网.xml] [端口] [exe 路径]
 '
 ' 输出：追加写到 runs\server_<端口>.log（stdout + stderr），不弹控制台。
+'       端口拼不出数字时（如 "abc"）退化为固定名 runs\server_start_sim.log。
 ' 停止：双击 scripts\stop_sim.vbs（或 taskkill /F /IM liikesim-rs.exe）。
 '
 ' 失败可见性（波末增量审核 A-1）：端口非法/端口被占用/路网不存在/启动超时都会弹窗报错并给日志尾部，
 ' **不再静默 exit 0**——「起了但没起来」是最难查的一类问题。
+'
+' 平台事实（TD-89 实测，不要重新踩）：
+'   · `cscript //B`（批量/无人值守）下**裸 MsgBox 会让脚本静默终止、退出码变成 0** ⇒
+'     Fail 里的 MsgBox 必须包 `On Error Resume Next`，否则失败又变回「看不见的成功」；
+'     无人值守调用**不能只看退出码，必须读日志**（日志是唯一可见通道）。
+'   · 同一模式下 `WScript.Echo` 的输出也被抑制（实测：`//B` 下裸 Echo 无 stdout）
+'     ⇒ 无人值守时日志是**唯一**通道；Fail 里的 Echo 只能在非批量 cscript 下看到。
+'   · 日志目录与日志文件名必须在**任何一条** Fail 之前确定 —— 旧版把 logDir 放在端口校验之后，
+'     端口写错时 Fail 的守卫因目录变量为空而跳过写日志（实测：该分支日志长度 138→138 无变化）。
+'   · 每条失败分支的形态统一为「写日志 + 弹窗 + 非零 Quit」，不允许静默成功。
 '
 ' 为什么用 .vbs：`WScript.Shell.Run(cmd, 0, False)` 的第二个参数 0 = 隐藏窗口；
 ' 这是 Windows 上双击即可、且**完全不闪控制台**的最短路径（.bat/.cmd 自身必然先开一个控制台）。
@@ -17,7 +28,7 @@
 Option Explicit
 
 Dim fso, shell, here, root, exePath, netPath, port, portNum, args
-Dim logDir, logPath, cmd, rc, i
+Dim logDir, logPath, cmd, rc, i, convErr
 Set fso = CreateObject("Scripting.FileSystemObject")
 Set shell = CreateObject("WScript.Shell")
 here = fso.GetParentFolderName(WScript.ScriptFullName)     ' <repo>\scripts
@@ -35,17 +46,37 @@ If WScript.Arguments.Count >= 3 Then exePath = WScript.Arguments(2)
 ' MsgBox 用 On Error Resume Next 包住：cscript //B（批量模式）下弹窗不可用，若不包会以「运行时错误」
 ' 静默中断并让退出码变成 0（实测：//B + MsgBox 的脚本一律 exit 0）——那样失败又变回不可见。
 Sub Fail(msg)
-    Dim f
+    Dim f, logged
+    logged = False
     On Error Resume Next
-    If fso.FolderExists(logDir) Then
-        Set f = fso.OpenTextFile(logPath, 8, True)
+    logDir = EnsureLogDir()                        ' 目录不存在就先建（建目录逻辑的唯一出处）
+    Err.Clear
+    Set f = fso.OpenTextFile(logPath, 8, True)
+    If Err.Number = 0 Then
         f.WriteLine "[" & Now & "] start_sim FAILED: " & msg
         f.Close
+        logged = True
     End If
+    Err.Clear
+    ' 日志确实写不出（目录不可写等）时的兜底通道。放在 MsgBox 之前：超时或无人值守环境下
+    ' 弹窗可能阻塞或不可见，先输出消息才能被管道/重定向捕到。
+    If Not logged Then WScript.Echo "start_sim FAILED: " & msg
+    Err.Clear
     MsgBox msg, 16, "start_sim"
+    Err.Clear
     On Error GoTo 0
     WScript.Quit 1
 End Sub
+
+' 日志目录（建目录逻辑的**唯一出处**：正文与 Fail 共用，不再两处各写一份且可能不一致）
+Function EnsureLogDir()
+    Dim d
+    d = root & "\runs"
+    On Error Resume Next
+    If Not fso.FolderExists(d) Then fso.CreateFolder(d)
+    On Error GoTo 0
+    EnsureLogDir = d
+End Function
 
 ' 日志尾部（最后 20 行），失败时随消息一起给
 Function LogTail()
@@ -76,13 +107,26 @@ Function LogTail()
     LogTail = out
 End Function
 
-If Not IsNumeric(port) Then Fail "端口不是数字：" & port
-portNum = CLng(port)
-If portNum < 1 Or portNum > 65535 Then Fail "端口超出范围（1..65535）：" & port
+' ---- 日志路径必须**先于任何 Fail** 确定 ----
+' TD-89：旧版把 logDir 放在端口校验之后 ⇒ 端口写错时 Fail 的守卫因目录变量为空而跳过写日志。
+logDir = EnsureLogDir()
+logPath = logDir & "\server_start_sim.log"      ' 端口拼不出数字时的固定退化名
 
-logDir = root & "\runs"
-If Not fso.FolderExists(logDir) Then fso.CreateFolder(logDir)
+If Not IsNumeric(port) Then Fail "端口不是数字：" & port
+
+' CLng 必须先拦溢出（"1e99"、20 位数字）：溢出会抛运行时错误，在 //B 下静默 exit 0 ——
+' 正是本票要消灭的形态。包 On Error 取错误号，复位后再走 Fail，不让它逃成「静默成功」。
+convErr = 0
+On Error Resume Next
+portNum = CLng(port)
+convErr = Err.Number
+Err.Clear
+On Error GoTo 0
+If convErr <> 0 Then Fail "端口无法转成整数（超出 CLng 范围或格式非法）：" & port
+
+' CLng 成功后才把文件名带上数字（便于按参数定位日志；超范围时也保留数字）
 logPath = logDir & "\server_" & portNum & ".log"
+If portNum < 1 Or portNum > 65535 Then Fail "端口超出范围（1..65535）：" & port
 
 If Not fso.FileExists(exePath) Then Fail "找不到服务端：" & exePath & "（请先 cargo build --release）"
 If Not fso.FileExists(netPath) Then Fail "找不到路网文件：" & netPath & vbCrLf & "用法：cscript //nologo scripts\start_sim.vbs <路网.xml> [端口]"
