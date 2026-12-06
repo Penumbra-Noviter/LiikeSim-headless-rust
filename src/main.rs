@@ -9,10 +9,7 @@
 
 use std::path::Path;
 
-// 采集点表只被 `sim.rs` 用到重建/采样四件套；`id_list` / `point` / `num_at` / `avg_at`
-// 的消费者是 T-413 起的 `detector_api`（尚未落地），故 bin target 侧先按 `lane_state`
-// 既有做法标注（lib target 侧是 `pub mod`，无此问题）。
-#[allow(dead_code)]
+// 采集点表：`rebuild` / `sample` / `is_empty` 由 `sim.rs` 消费，`id_list` / `point` / `num_at` / `avg_at` 由 `detector_api`（T-413 起）消费 ⇒ 已有消费者，不加 `#[allow(dead_code)]`（lib target 侧是 `pub mod`，本无此问题）。
 mod detector;
 mod detector_api;
 mod geom;
@@ -46,10 +43,9 @@ mod obstacle_api;
 // —— 这两个访问器只有单测在读（`len()` 的消费者是 `server.rs` / `people_api.rs` 的断言，
 // `pending_counts()` 的唯一存在理由是 `clear()` 的可观测性），净警告增量 0。
 // 处置同型先例：`T-501b` 回收 `obstacle` 模块级 allow 后给 `len` / `view` 挂方法级 allow。
-// **本仓的模块级 `#[allow(dead_code)]` 现有三处**：`detector`（本文件 `:15`）、
-// `lane_state`（`:24`）、`result`（下方 `mod result` 的**上一行**；不写行号以免随注释漂移）。
+// **本仓的模块级 `#[allow(dead_code)]` 现有两处**：`lane_state` 与 `result`（各自都在自己 `mod` 的**上一行**；不写行号以免随注释漂移）。
 // 数它用 `git grep -c '^#\[allow(dead_code)\]' -- src/main.rs`（行首锚点区分模块级与方法级）。
-// 别再写成「唯一」或「两处」：前者被 `T-601f` 的 F-01 证伪过，后者是 `T-801-03`
+// 历史上数错过两次：`T-601f` 的 F-01 已证伪「唯一」；另一版是 `T-801-03`
 // 新增 `result` 后没同步的旧数（`T-801-11` 订正）。
 mod people;
 mod people_api;
