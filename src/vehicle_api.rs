@@ -26,6 +26,8 @@ use crate::geom::{
 };
 use crate::network::Network;
 use crate::proto_util::java_double_text;
+use crate::proto_util::{fail_with, string_list};
+use crate::proto_util::java_string_list as java_list;
 use crate::sim::{Landing, RouteEdge, Simulator, Vehicle, VehicleParams};
 
 /// 22 个车辆属性的键名，**名称照抄**原版（共识 §1.4 / research §2.11 的 switch case 全集）。
@@ -295,20 +297,9 @@ pub fn vehicle_attrs(
     Ok(out)
 }
 
-/// 取参数里的字符串列表；`Err` 是原版内层消息（`{key}不是列表类型` / `{key}中包含非字符串类型`）。
-fn string_list(params: &Value, key: &str) -> Result<Vec<String>, String> {
-    let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
-        return Err(format!("{key}不是列表类型"));
-    };
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        match item.as_str() {
-            Some(s) => out.push(s.to_string()),
-            None => return Err(format!("{key}中包含非字符串类型")),
-        }
-    }
-    Ok(out)
-}
+// T-801-09a（TD-51 第二阶段）：本段原有的私有 `string_list` 已删，改调
+// `proto_util::string_list`（逐字同实现，含「先判数组 → 再全量预检字符串」的顺序）。
+// 本模块是它的第 2 个消费者（第 1 个是 `detector_api`）。
 
 /// `getMultipleVehiclesInfo`（research §1 #11）：`{id: {attr: value}}`。
 ///
@@ -391,15 +382,18 @@ mod prefix {
 /// **文本是协议契约**（`tools/m1_parity_diff.py` 逐字比对），此处只为消除「加一条命令动两处」
 /// 的样板（技术债 TD-32）。
 ///
+/// **T-801-09a（TD-51 第二阶段）起本私有副本已删**：改调 `proto_util::fail_with`
+/// （逐字同实现 `format!("{prefix}{body}")`）。收敛的是 TD-32 之后的**跨模块**重复
+/// —— TD-32 只把本模块内的 11 条前缀收成一处，没消掉 `lane_api` 那份同形副本。
+/// 本模块 `mod tests` 的 12 条 `fail_with` 断言**一字未改**仍在跑（测试随实现走：
+/// 它们经 `use crate::proto_util::fail_with` 覆盖的是同一份实现）。
+///
 /// # 参数
 /// - `prefix`：协议前缀，取 [`prefix`] 模块里的常量。
 /// - `body`：正文，任意 [`Display`]；`&str` / `String` / 数字 / `format_args!` 均可。
 ///
 /// # 返回
 /// 拼接结果，不额外分配前缀（`prefix` 为 `&str`，`format!` 只分配一次最终 `String`）。
-fn fail_with(prefix: &str, body: impl std::fmt::Display) -> String {
-    format!("{prefix}{body}")
-}
 
 // ---------------------------------------------------------------- 写入 6 条
 //
@@ -1107,14 +1101,6 @@ const VEHICLE_STAT_ATTRS: [&str; 4] = [
     "edgeAverageSpeed",
     "edgeAverageAcceleration",
 ];
-
-/// Java `List.toString()` 形态的字符串列表：`[a, b]`（逗号 + 空格、**无引号**），空 `[]`。
-///
-/// 训练端 `interface_socket` 用 `strip("[]").split(",")` 解析这类响应，带引号即错
-/// （共识 §1.0 第 3 行 / 工单验收 7）。
-fn java_list(items: &[String]) -> String {
-    format!("[{}]", items.join(", "))
-}
 
 /// `getDepartedVehicleIdList`（#12）：**本步**出发的增量（`step()` 开头清表）。
 ///

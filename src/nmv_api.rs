@@ -46,8 +46,12 @@ use crate::proto_util::fail_with;
 use crate::sim::Simulator;
 
 /// 失败串的唯一前缀（`请求失败：`，全角冒号；与 `server.rs` 兜底及各族 `prefix::REQUEST` 同前缀）。
+///
+/// **T-801-09a 起改为 `pub use`**（原为 4 份逐字副本之一，TD-51 第二阶段收敛）：
+/// 常量本体在 [`crate::proto_util::REQUEST`]，本模块只做再导出 ⇒ 调用点
+/// `prefix::REQUEST` **一字未改**（本文件 10 处 `fail_with(prefix::REQUEST, ..)`）。
 mod prefix {
-    pub const REQUEST: &str = "请求失败：";
+    pub use crate::proto_util::REQUEST;
 }
 
 /// 未绑定时的内层串（`NonMotorRuntimeRegistry.java:29-35` 的 ISE 消息，逐字）。

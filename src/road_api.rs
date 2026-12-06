@@ -18,7 +18,7 @@
 use serde_json::{Map, Value};
 
 use crate::network::Road;
-use crate::proto_util::java_float_text;
+use crate::proto_util::{java_float_text, java_list};
 use crate::sim::{Simulator, Vehicle};
 
 /// 本模块认领的路段族命令（`spec.md` §5.1 前两类）。
@@ -459,19 +459,14 @@ fn int_param(params: &Value, key: &str) -> Result<i32, String> {
     Err(err())
 }
 
-/// Java `List.toString()` 形态：`[a, b]`（逗号 + 空格、**无引号**），空 `[]`。
-///
-/// 训练端 `interface_socket` 用 `strip("[]").split(",")` 解析这类响应，带引号即错。
-/// 形态必须**显式拼**：旧实现用 `format!("{:?}", edges)`（Rust Debug）在本例上恰好同形，
-/// 那是巧合而不是契约（票面 AC4）。
-fn java_list(items: &[i32]) -> String {
-    let parts: Vec<String> = items.iter().map(|i| i.to_string()).collect();
-    format!("[{}]", parts.join(", "))
-}
-
 /// 整数列表参数：列表类型 → 元素类型两段校验（`edgeIdList` 用）。
 ///
 /// 元素走 [`number_as_i32`]（原版 `((Number) edgeId).intValue()`）。
+///
+/// **T-801-09a 不动本函数**（`int_list` 一族 4 份不在 09a 范围：`proto_util` 版走饱和面、
+/// 本模块走拒绝面 ⇒ 合并即改协议接受面，须由 09b 先裁决目标语义）。
+/// 同票删掉的是它上方的私有 `java_list(&[i32])` 副本，调用点改
+/// `proto_util::java_list`（逐字同实现）。
 fn int_list(params: &Value, key: &str) -> Result<Vec<i32>, String> {
     let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
         return Err(format!("{key}不是列表类型"));
