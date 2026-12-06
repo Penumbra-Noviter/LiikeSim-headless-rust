@@ -629,8 +629,11 @@ def compare_shape(case: "Case", expected: Any, actual: Any) -> tuple[bool, str]:
     * 键值为 `obstaclePoints` 形态（`[[num,num],…]`）⇒ 只断三条不变量
       （顶点数 / 角度等分 / 半径区间，见 [`check_points_shape`]）；**两侧各自验**，
       任一侧违约都判不一致；
-    * 其它键 ⇒ 退化为 `json_semantic` 的逐值比较（**不放松**：
-      `obstacleType` / `obstacleCenterPoint` 必须逐值相等）。
+    * 其它键 ⇒ 走 [`_json_diff`] 递归逐值比较（**不放松**，与 `json_semantic` 同一套
+      类型严格口径：`obstacleType` / `obstacleCenterPoint` 必须逐值相等）。
+      **内层不是对象**（标量 / 数组）时同样走 `_json_diff`，不再回落到
+      `compare_json_semantic` —— 那里的入参是原文而非已解析值（同值判红 + 非 str 标量抛
+      `AttributeError`，两条都是本函数被 `T-03` 修掉的假红/逃逸路径）。
 
     >>> class _C: shape = {"size": 5.0, "center": [0.0, 0.0]}
     >>> compare_shape(_C(), '{"Rock_0":{"obstacleType":"落石"}}',
@@ -670,9 +673,14 @@ def compare_shape(case: "Case", expected: Any, actual: Any) -> tuple[bool, str]:
     for top_key in sorted(exp):
         inner_e, inner_a = exp[top_key], act[top_key]
         if not isinstance(inner_e, dict) or not isinstance(inner_a, dict):
-            ok, why = compare_json_semantic(inner_e, inner_a)
-            if not ok:
-                return False, f"$.{top_key}: {why}"
+            # 两侧都已是**解析后的 JSON 值**（标量 / 数组），不是响应文本。此处**不得**再走
+            # `compare_json_semantic`：它假定入参是原文，会 `value.strip()`（非 str 标量 ⇒
+            # `AttributeError` 逃出 `main`，破三值退出码契约）或把 `"落石"` 再 `json.loads`
+            # 一次（同值两侧被判「不是合法 JSON」⇒ 假红）。故与顶层走同一条 `_json_diff`
+            # 递归入口：类型/键集合/值都严格，且接受已解析值。
+            diffs = _json_diff(inner_e, inner_a, f"$.{top_key}")
+            if diffs:
+                return False, "；".join(diffs[:6]) + ("…" if len(diffs) > 6 else "")
             continue
         keys_e, keys_a = sorted(inner_e), sorted(inner_a)
         if keys_e != keys_a:
@@ -734,9 +742,31 @@ def compare_case(case: Case, actual: str) -> Row:
     if comparator is None:
         return Row(case.id, case.cmd, case.mode, case.expected, actual, CAT_MISMATCH,
                    f"未知 mode {case.mode!r}（语料缺陷）")
-    ok, why = comparator(case.expected, actual)
+    ok, why = _guarded_compare(case, comparator, actual)
     return Row(case.id, case.cmd, case.mode, case.expected, actual,
                CAT_CONSISTENT if ok else CAT_MISMATCH, "" if ok else why)
+
+
+def _guarded_compare(case: Case, comparator: Any, actual: str) -> tuple[bool, str]:
+    """在**三值退出码边界**上兜住比对原语的类型异常。
+
+    比对原语假定「语料给文本、实测给文本」，但 `expected` 也可能被写成数字/对象
+    （语料缺陷），或某条路径把**已解析值**传进只接受 `str` 的原语。这类
+    `AttributeError` / `TypeError` 若逃出 `compare_case`，会穿透 `main` 的
+    `except (RuntimeError, ConnectionError, OSError)` ⇒ 工具以 traceback 结束，
+    退出码不再是约定的「0 全绿 / 1 有失败 / 2 环境错误」。
+
+    因此就地折成**不一致**（附原语名与异常类型）：
+    * 不吞成「通过」——`CAT_MISMATCH` 计入失败，退出码仍会是 1；
+    * 不静默——`note` 写明是哪个 mode 抛的哪类异常，报告里看得到。
+    **只捕这两类**：`RuntimeError` / `OSError` / `ConnectionError` 各有既定的
+    环境错误处置（`main` 折退出码 2、`run_case` 折连接断开），不得在这里被改判。
+    """
+    try:
+        return comparator(case.expected, actual)
+    except (AttributeError, TypeError) as exc:
+        return False, (f"比对原语 {case.mode} 抛 {type(exc).__name__}: {exc}"
+                       f"（取值形态越界，已折成不一致而非向外抛）")
 
 
 # --------------------------------------------------------------------------- 黄金语料
@@ -1027,6 +1057,31 @@ def run_self_test(golden: Golden | None = None, log: Any = print) -> int:
     check("shape 在 validate_golden 的 mode 白名单内",
           not [p for p in validate_golden(shape_golden) if "mode=" in p],
           "；".join(validate_golden(shape_golden)))
+
+    # ⑪⑫ 内层**不是对象**的分支（T-03 修掉的两条假红/逃逸路径）——
+    #    这两条自检是「已解析标量不得再当 JSON 文本解析」的机械锚点：
+    #    * ⑪ 同值字符串：修前回落 `compare_json_semantic` ⇒ 把 `"落石"` 再 `json.loads`
+    #      一次 ⇒ 两侧同值被判「不是合法 JSON」（**假红**，与真差异无法区分）；
+    #    * ⑫ 同值浮点：修前同一路 `value.strip()` ⇒ `AttributeError`，而 `main` 只捕
+    #      `(RuntimeError, ConnectionError, OSError)` ⇒ 异常逃出、三值退出码契约被破。
+    #    两者都是 `compare_shape` 的**直接**判据（不经 socket），故可在此纯函数自检。
+    #    **每条都双向断言**（同值判一致 + 异值判不一致）：只断「同值判一致」的话，分支被改成
+    #    「恒判一致」（`_json_diff` 恒返回空表）也照样绿 —— 那样的自检没有判据力。
+    ok_same, why_same = compare_shape(shape_case, {"Rock_0": "落石"}, {"Rock_0": "落石"})
+    ok_diff, _ = compare_shape(shape_case, {"Rock_0": "落石"}, {"Rock_0": "落石2"})
+    check("shape/内层同值字符串判一致、异值判不一致（已解析标量不得再当 JSON 文本解析）",
+          ok_same and not ok_diff, why_same or "异值被判一致（判据被放松成恒绿）")
+
+    escaped = ""
+    try:
+        ok_same, why_same = compare_shape(shape_case, {"Rock_0": 5.0}, {"Rock_0": 5.0})
+        ok_diff, _ = compare_shape(shape_case, {"Rock_0": 5.0}, {"Rock_0": 6.0})
+    except Exception as exc:  # noqa: BLE001 - 自检要**观测**异常是否逃逸，不是吞掉
+        ok_same = ok_diff = False
+        why_same, escaped = "", f"{type(exc).__name__}: {exc}"
+    check("shape/内层同值浮点判一致、异值判不一致且全程不抛异常（AttributeError 不得逃出）",
+          ok_same and not ok_diff and not escaped,
+          escaped or why_same or "异值被判一致（判据被放松成恒绿）")
 
     # --- 回归断言：前置复位失败必须是 `不一致`，不得降级成「未覆盖」 ---
     # （防复发：本工具首版把复位失败归 `未覆盖`，于是「成功串被改」只让 37 项全变
