@@ -1004,16 +1004,20 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 
 ## 7. 诊断工具全表
 
-> **工具数口径**（M3 收尾实测，勿混用）：`doc_sync` 的 `tools()` 计 **39** =
-> `tools/` **顶层** `*.py`（**38** 个）+ `*.ps1`（1 个），**不含** `tools/shadow/`；
-> 若按「`tools/*.py` **递归**」数则是 38（`shadow/src` 下的辅助文件不计）。
-> 本文件 §7 登记数与 `doc_sync` 的 **39** 对齐（机械标记见 §7 末）。
+> **工具数口径**（td-burnout 02 收尾实测，勿混用）：`doc_sync` 的 `tools()` 计 **40** =
+> `tools/` **顶层** `*.py`（**39** 个）+ `*.ps1`（1 个），**不含** `tools/shadow/`；
+> 若按「`tools/*.py` **递归**」数则是 **42**（多出的 3 个是
+> `tools/golden/m4_datacapture/derive_corpus.py` / `tools/golden/m5_obstacles/derive_corpus.py` /
+> `tools/golden/m6_people_nmv/derive_corpus.py`，均在 `tools/` 子目录下；
+> `tools/shadow/` 下**没有 `.py`**，只有 `README.md` 与一份 Java 参考实现）。
+> 本文件 §7 登记数与 `doc_sync` 的 **40** 对齐（机械标记见 §7 末）。
 
 ### 7.0 公共入口（被 §7 其它工具 import，本身不是诊断工具）
 
 | 模块 | 用途 |
 |---|---|
 | `tools/_spawn.py` | **Windows 无窗启动的唯一入口**：`no_window()` 在 Windows 上返回 `{"creationflags": subprocess.CREATE_NO_WINDOW}`、其它平台返回 `{}`，调用点统一写 `**no_window()`；治的是「Python 工具召唤 `liikesim-rs.exe serve` / `taskkill` / `java.exe` 时闪过黑色控制台窗口」（T-801-08）。判定逻辑只此一处，不在各工具里复制 `os.name == "nt"` 三元式（TD-51/53/82 同族的「第 N 份副本」防治）。`python tools/_spawn.py` 是它的自检（exit 0/1） |
+| `tools/check_no_window.py` | **`_spawn.py` 约定的机械判据**：`tools/*.py` 里每个 `subprocess.Popen` / `subprocess.run` 调用点的实参列表内都必须出现 `**no_window()`。用 `tokenize`（不是文本 grep）——调用点多为多行写法，而纯括号配对会把 docstring 里的用法示例误数成调用点。**三值退出码契约**：`0` = 范围内零漏 / `1` = 有漏（逐条打印 `文件:行号`）/ `2` = 用法或 IO 错、或**无法扫描**（目录不存在、无 `.py`、源码语法错、出现 `from subprocess import run` 或 `import subprocess as sp` 这类本脚本解析不了的写法、以及**工具自身判据自检失效**）。「查不到」与「查到了没问题」刻意分成两个结论，绝不因为扫不出来就报 0。`--allowlist a.py,b.py` 给定时，范围外的漏项只作 `[OUT-OF-SCOPE]` 上报（不判失败但不许静默）。调用点清单的数字**不写在这里**：每次运行自打印「合计调用点 N 处 / 已带 M 处」，本页不存第二份会漂移的数 |
 
 **连接器样本口径（贯穿所有轨迹对照工具）**：原版 `is_transfer=1` 时**保留 `from_edge/from_lane`
 （上游）**，`position` 是**连接器进度**（正数，0–40 m）；本实现记 `pos < 0`，而 `edge` 是
@@ -1165,7 +1169,7 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 > 别在别处另抄一份。`m2_parity_diff.py` **不启动 jar**（只读入库的黄金语料）。
 
 <!-- doc_sync:begin tools_count -->
-`tools/` 下脚本共 **39** 个，本文件 §7 登记 **39** 个。
+`tools/` 下脚本共 **40** 个，本文件 §7 登记 **40** 个。
 
 登记完整。
 <!-- doc_sync:end -->
