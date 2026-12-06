@@ -68,13 +68,6 @@ impl VehicleParams {
     }
 }
 
-/// 跟驰模型（docs/03 §3.1：默认 Krauss，followingModel="IDM" 时用 IDM）
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum FollowingModel {
-    Krauss,
-    Idm,
-}
-
 // ---- LC2013 常量（docs/03 §4、§8 SimPropertyConst）---------------------------
 const LC_CHANGE_LEFT_THRESHOLD: f64 = 0.5;
 const LC_CHANGE_RIGHT_THRESHOLD: f64 = 0.75;
@@ -860,7 +853,6 @@ pub struct Simulator {
     /// 步内偏移 timeStep，累积到 >= 1.0 时归零并推进整秒
     pub time_step: f64,
     pub dt: f64,
-    pub following_model: FollowingModel,
     pub vehicles: HashMap<String, Vehicle>,
     next_id: u64,
     rsu_speed_limit_kmh: f64,
@@ -1594,6 +1586,26 @@ impl SimConfig {
     }
 }
 
+/// 「本步是否有位移」的判据下界（米）。本步位移 `step_len = next_speed × dt` **不超过**
+/// 它 ⇒ 视作没动，位移段采集点不产样本。
+///
+/// **不是采样区间宽**：区间宽是 `pos_after - pos_before`，四支各有各的算法（内推支 = `step_len`，
+/// 跨节点/驶出支 = `road_len - pos`，落地支 = 连接器溢出量）。守卫判的是**本步位移**，
+/// 所以区间宽**可以小于本常量**（钩子②③的 `road_len - pos` 恒 `< step_len`，钩子④的溢出量
+/// 只受自己的 `> 0.0` 判据约束）而仍然上样 —— 两个量不可互相代入。
+/// 见 [`sample_capture_points`](Simulator::sample_capture_points) 的守卫段。
+const MIN_MOVE_FOR_SAMPLE: f64 = 0.01;
+
+/// 本步是否真的挪了动（`step_len > MIN_MOVE_FOR_SAMPLE`）。
+///
+/// 旧写法是裸比较 `step_len <= 0.01` 的早退；抽出具名谓词后，读者不必再自行换算
+/// 「守卫判的位移量」与「实际采样区间宽」这两个不同的量（TD-71）。
+///
+/// 负值（倒车/数值噪声）与 `0.0` 都判「没动」。
+fn has_moved(step_len: f64) -> bool {
+    step_len > MIN_MOVE_FOR_SAMPLE
+}
+
 impl Simulator {
     /// 生产入口：读进程环境变量（`SimConfig::from_env`）后构造。
     ///
@@ -1628,7 +1640,6 @@ impl Simulator {
             time: 0.0,
             time_step: 0.0,
             dt,
-            following_model: FollowingModel::Krauss,
             vehicles: HashMap::new(),
             next_id: 0,
             rsu_speed_limit_kmh: 0.0,
@@ -2885,17 +2896,21 @@ impl Simulator {
     /// 位移段采集点采样 —— 四个调用点共用的**唯一调用形状**（T-419 起为 4 支）。
     ///
     /// 四个调用点（全部在 road 相位，连接器相位不采样 —— `spec.md` §6.5「跨节点支」行，假设 A2）：
-    /// 1. 钩子① road 相位内推支：`(pos_before, pos_before + d)`；
+    /// 1. 钩子① road 相位内推支：`(pos_before, pos_before + step_len)`；
     /// 2. 钩子② 跨节点支：`(pos_before, road_len)`；
     /// 3. 钩子③ 驶出支（`next_hop == None`）：`(pos_before, road_len)`，同钩子②口径
     ///    —— 原版先 `throughLane` 后判无连接（`UpdateVehicleLocation.java:183-213`）；
     /// 4. 钩子④ 落地支（一步走完连接器）：新边 `(0.0, overflow)`，
-    ///    `overflow = d − remaining − conn_len` —— 原版剩余里程继续走新路段（`:185`）。
+    ///    `overflow = step_len − remaining − conn_len` —— 原版剩余里程继续走新路段（`:185`）。
+    ///
+    /// **`step_len` 与区间宽是两个量**（TD-71）：形参 `step_len` 是**本步用于算位移的速度**
+    /// `next_speed × dt`，不是 `v.speed` 旧值（`spec.md` §6.5「速度值」行），四支传同一个值；
+    /// 而区间宽 `pos_after − pos_before` 逐支不同（见上列四支：`step_len` / `road_len − pos` /
+    /// 连接器溢出量）。旧代码把守卫写成裸比较，读者得自己换算出「守卫判的不是区间宽」。
     ///
     /// 两道守卫，顺序即成本：
-    /// 1. `d <= 0.01` ⇒ 本步不产样本。`d` 是**本步用于算位移的速度** `next_speed × dt`，
-    ///    不是 `v.speed` 旧值（`spec.md` §6.5「速度值」行）。四支传同一个 `d`：
-    ///    它是「本步有没有位移」的判据，不是区间宽度。
+    /// 1. `!has_moved(step_len)` ⇒ 本步不产样本（谓词 = `step_len > MIN_MOVE_FOR_SAMPLE`，
+    ///    常量 `0.01`）。判的**只有本步位移**，与区间宽无关。
     /// 2. 表空 ⇒ 立即返回：默认路网 0 个采集点，热路径成本 = 一个布尔判断
     ///    （G1 结构性护栏，`spec.md` §8.2「`is_empty()` 是 G1 护栏」）。
     ///
@@ -2908,9 +2923,9 @@ impl Simulator {
         pos_before: f64,
         pos_after: f64,
         speed: f64,
-        d: f64,
+        step_len: f64,
     ) {
-        if d <= 0.01 || self.detector.is_empty() {
+        if !has_moved(step_len) || self.detector.is_empty() {
             return;
         }
         let sec = self.time.round() as i32;
@@ -3231,6 +3246,8 @@ impl Simulator {
                 }
                 // 钩子①（road 相位内推支，`pos += d` 之后）：区间 `(pos_before, pos_before + d)`。
                 // `v` 是本步前的克隆 ⇒ `v.pos` 就是 pos_before（未被上面的 `get_mut` 改动）。
+                // 区间宽 = `pos_after − pos_before` = `d`（本步位移），**只有这一支两者相等**；
+                // 末实参 `d` 是「本步位移」判据，不是区间宽。
                 self.sample_capture_points(v.edge, v.lane, v.pos, v.pos + d, speed, d);
                 continue;
             }
@@ -3247,6 +3264,8 @@ impl Simulator {
                 // （`UpdateVehicleLocation.java:183-213`）⇒ 末段落在采样并集内。
                 // 不走这支则路网末端附近的采集点被静默少计（评审探针 F1：`@999.5` 只记 1/20）。
                 // 速度与 `d` 与钩子②同口径（`spec.md` §6.5「速度值」行）。
+                // 区间宽 = `pos_after − pos_before` = `road_len − pos`，**与本步位移 `d` 不是同一个数**
+                // （本支 `d > remaining` 才进来 ⇒ 区间宽恒 `< d`）；末实参 `d` 只作位移判据。
                 self.sample_capture_points(v.edge, v.lane, v.pos, road_len, speed, d);
                 let now = self.current_time();
                 self.stat_leave_edge(id, v.edge, now);
@@ -3314,6 +3333,8 @@ impl Simulator {
             }
             // 钩子②（跨节点支）：只采**本路段** `(pos_before, road_len)` 这一段；
             // 连接器上的里程不采样（`spec.md` §6.5「跨节点支」行，假设 A2）。
+            // 区间宽 = `pos_after − pos_before` = `road_len − pos`，**与本步位移 `d` 不是同一个数**
+            // （`d > remaining` 才进本支 ⇒ 区间宽恒 `< d`）；末实参 `d` 只作位移判据。
             self.sample_capture_points(v.edge, v.lane, v.pos, road_len, speed, d);
             // 一步走完连接器 ⇒ 本步就落到新边（进入时刻 = 当前时刻，与 `edge_enter_time` 同点）
             if landed {
@@ -3325,6 +3346,9 @@ impl Simulator {
                 // = 落地后的新边 `pos`；`dt = 0.1` 下需 > 200 m/s 才可达（`dt = 1.0` 可达）。
                 let overflow = progress - conn_len;
                 if overflow > 0.0 {
+                    // 区间宽 = `pos_after − pos_before` = `overflow`（连接器溢出量
+                    // `d − remaining − conn_len`），**与本步位移 `d` 不是同一个数**；
+                    // 末实参 `d` 只作位移判据 —— 本支另有 `overflow > 0.0` 自己的一道区间非空判据。
                     self.sample_capture_points(to_edge, to_lane, 0.0, overflow, speed, d);
                 }
                 self.stat_enter_edge(id, to_edge, now);
@@ -4601,20 +4625,6 @@ impl Simulator {
     /// `type_base_max_speed` 覆盖回 XML 原值。只做表读写，不改动力学路径。
     pub fn set_type_max_speed(&mut self, type_id: i32, v: f64) {
         self.type_max_speed.insert(type_id, v);
-    }
-
-    /// 调试：待补发队列长度（入口受阻积压量）
-    pub fn debug_backlog(&self) -> u32 {
-        self.demands.iter().map(|d| d.deferred).sum()
-    }
-
-    /// 调试：返回各需求源 (road_no, 未放行秒数, 顺延车数)
-    pub fn debug_arrival(&self) -> Vec<(i32, usize, u32)> {
-        let mut v: Vec<(i32, usize, u32)> = self.demands.iter()
-            .map(|s| (s.road_no, s.buckets.len(), s.deferred))
-            .collect();
-        v.sort_by_key(|x| x.0);
-        v
     }
 }
 
@@ -10195,7 +10205,8 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         assert_eq!(a.avg_at(1), b.avg_at(1), "同一步两点均速必须相等");
     }
 
-    /// 验收 4（AC4）：`d > 0.01` 守卫 —— `d = 0.005 m` 的一步**不产生任何样本**。
+    /// 验收 4（AC4）：`has_moved` 守卫（`step_len > MIN_MOVE_FOR_SAMPLE` = `0.01`）
+    /// —— `d = 0.005 m` 的一步**不产生任何样本**。
     ///
     /// 构型：`speed = 0.05`、`dt = 0.1` ⇒ `d = 0.005 m ≤ 0.01`。
     /// **明确不用静止车**：`d == 0` 时区间 `[pos, pos)` 天然空集，断言恒绿（无判据力）。
