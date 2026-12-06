@@ -248,7 +248,8 @@ fn lane_polyline_len(road: &crate::network::Road) -> f64 {
 ///
 /// **车源口径**（`CONSENSUS.md` §3.1）：原版三项都从 `VehicleContainer.laneVehicleNum`
 /// 取，而车辆进入连接器时会被 `remove` ⇒ **不含连接器相位车**。本实现没有那张表，
-/// 统一按 `v.edge == e && v.lane == l && v.pos >= 0` 过滤（`pos < 0` 即连接器相位）。
+/// 统一按 `v.edge == e && v.lane == l` 且 [`crate::sim::Vehicle::on_road_phase`] 过滤
+/// （相位判据的唯一读出点；不在路段相位 = 连接器相位）。
 ///
 /// `停车`判定照抄 `getLaneHaltingNumber`：`vehicleDto.getSpeed().floatValue() < 0.1`
 /// —— 车速先当 `f32` 再**加宽**成 `f64` 与字面量 `0.1` 比较（严格小于）。
@@ -260,7 +261,7 @@ fn lane_vehicle_stats(sim: &Simulator, edge: i32, lane: i32) -> (u32, u32, f32) 
     let mut halting = 0u32;
     let mut speed_sum = 0.0f32;
     for v in sim.vehicles.values() {
-        if v.edge != edge || v.lane != lane || v.pos < 0.0 {
+        if v.edge != edge || v.lane != lane || !v.on_road_phase() {
             continue;
         }
         number += 1;
