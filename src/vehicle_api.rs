@@ -21,8 +21,8 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 
 use crate::geom::{
-    forward_path_points, java_float, lane_boundary_distance, project_to_connector, project_to_lane,
-    LaneBoundary,
+    forward_path_points, java_float, lane_boundary_distance, lane_exists, project_to_connector,
+    project_to_lane, LaneBoundary,
 };
 use crate::network::Network;
 use crate::proto_util::java_double_text;
@@ -665,7 +665,7 @@ fn int_list(params: &Value, key: &str, display: &str) -> Result<Vec<i32>, String
 
 /// 车道号是否存在于**该车当前路段**（原版 `setSingleVehicleTargetLane` 的校验）。
 fn lane_on_road(sim: &Simulator, edge: i32, lane: i32) -> bool {
-    sim.net.roads.get(&edge).is_some_and(|r| r.lane_numbers.contains(&lane))
+    sim.net.roads.get(&edge).is_some_and(|r| lane_exists(r, lane))
 }
 
 /// `setSingleVehicleTargetLane`（#9）：只写 `final_target_lane`（**永不清**），不搬车。
@@ -976,7 +976,8 @@ fn add_vehicle(params: &Value, sim: &mut Simulator) -> String {
         Ok(v) => v,
         Err(e) => return fail_with(prefix::ADD, e),
     };
-    if !road.lane_numbers.contains(&lane) {
+    // TD-52：判据走唯一实现点（`road` 已借出，直接用它而不是再查一次 `sim`）。
+    if !lane_exists(road, lane) {
         return fail_with(prefix::ADD, format_args!("路段{edge}的车道{lane}不存在"));
     }
     let pos = match coord_param(params, "position") {
@@ -1206,7 +1207,7 @@ fn vehicle_lane_distance(params: &Value, sim: &Simulator, boundary: LaneBoundary
     let (x, y) = v.x_y(&sim.net);
     match lane_boundary_distance(road, lane, v.pos, x, y, boundary) {
         Some(d) => java_float(d),
-        None if !road.lane_numbers.contains(&lane) => {
+        None if !lane_exists(road, lane) => {
             fail_with(prefix::GET, format_args!("车辆所在路段{}中不存在车道{lane}", v.edge))
         }
         // 防御：车道存在但入参非有限（几何上游一律拒绝，这里不 panic）

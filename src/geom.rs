@@ -180,8 +180,11 @@ pub fn project_to_lane(net: &Network, x: f64, y: f64) -> Option<(i32, i32, f64)>
     best.map(|((_, edge, lane), pos)| (edge, lane, pos))
 }
 
-/// 车道号是否存在于该路段（`lane_numbers` 是路网里真实存在的车道集合）。
-fn lane_exists(road: &Road, lane: i32) -> bool {
+/// 「这条路上有没有这条车道」—— **全库唯一判据**（TD-52）：判据取 `Road.lane_numbers`
+/// （XML 真实出现的 `laneNo` 集合），**不是** `1..=lane_num`（`network.rs:687` 只在个数相等
+/// 时才采用 XML 编号 ⇒ 稀疏编号路网上不同答）。消费方：本模块 [`lane_boundary_distance`]、
+/// `sim.rs::lane_exists`（三谓词经它）、`vehicle_api`（`lane_on_road` + 投放校验 + 车道边界错误串）。
+pub(crate) fn lane_exists(road: &Road, lane: i32) -> bool {
     road.lane_numbers.contains(&lane)
 }
 
