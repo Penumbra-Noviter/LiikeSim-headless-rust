@@ -84,7 +84,10 @@ pub fn lane_center_offset(road: &Road, lane: i32) -> f64 {
 
 /// 单位法向与长度的单段几何帧：`(len, nx, ny)`，法向与 `sim.rs::interpolate` 同向
 /// （`n = (-dy, dx)/len`，即车道号增大侧）。零长/非有限段返回 `None`。
-fn seg_normal(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64, f64)> {
+///
+/// **本函数是全库唯一的段几何帧实现**：`geom::lane_point_at`（⇒ `sim.rs::interpolate`）与
+/// `sim.rs::extrapolate_back`（TD-35 起）都委托它，方向/法向算术与退化判据只在这里维护一处。
+pub(crate) fn seg_normal(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64, f64)> {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let len = (dx * dx + dy * dy).sqrt();
     if !len.is_finite() || len <= 1e-9 {
