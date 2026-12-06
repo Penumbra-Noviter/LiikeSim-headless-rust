@@ -131,8 +131,8 @@ class Probe:
         """连接被原版关掉后重连 + 重 `start`（原版的场景已随连接丢弃）。"""
         try:
             self.sim._sock.close()  # 连接已被对端关闭，本地句柄直接释放
-        except Exception:
-            pass
+        except Exception as exc:  # 对端已关 ⇒ 本地 close 可能报错，但**必须留痕**
+            print(f"[warn] 旧连接句柄释放失败（不影响后续重连）：{exc!r}", file=sys.stderr)
         self.sim = SocketSim(port=self.port, timeout=30.0)
         return self.start()
 
