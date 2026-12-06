@@ -2258,16 +2258,14 @@ impl Simulator {
     // （T-301 的 O5 原版在线实测 + 源码逐行重核，见 `tools/golden/m3_roads.json`
     // `open_items.O5`）。合并成一个谓词只能靠哨兵值区分，反而更难读，故按源码事实拆三层。
 
-    /// `(edge, lane)` 是否是路网里**真实存在**的车道（边存在 且 `1 <= lane <= lane_num`）。
-    ///
-    /// 车道编号在原版是 `Integer`（可为 0/负数），本实现的车道号来自
-    /// `Road.lane_numbers`，故「不存在的车道号」必须由这一处明确拒绝，
-    /// 而不是让三个谓词各自越界判断（那会是三份会漂移的副本）。
+    /// `(edge, lane)` 是否是**真实存在**的车道（边存在 且 `lane` 在 `Road.lane_numbers` 里）。
+    /// **委托** [`crate::geom::lane_exists`]（TD-52：全库唯一判据；原先此处自带区间口径）。
+    /// 签名与语义（「车道存在吗」）不变 ⇒ `lane_open` / `change_target_admissible` / `hop_admissible` 一行不动。
     fn lane_exists(&self, edge: i32, lane: i32) -> bool {
         self.net
             .roads
             .get(&edge)
-            .is_some_and(|r| lane >= 1 && lane <= r.lane_num as i32)
+            .is_some_and(|r| crate::geom::lane_exists(r, lane))
     }
 
     /// 「能不能**从**这条车道开出去」—— **只看开闭**，不看限行。
@@ -9922,6 +9920,23 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
             assert!(!sim.lane_open(1, lane), "lane={lane} 超出 lane_num ⇒ 不可出发");
             assert!(!sim.change_target_admissible(1, lane, type_id), "lane={lane} 超出 lane_num");
             assert!(!sim.hop_admissible(1, lane, type_id), "lane={lane} 超出 lane_num");
+        }
+    }
+
+    /// **TD-52** 判别：存在性只认 XML 的 `laneNo` 集合，不认 `1..=lane_num` 区间（本路网两者恒同值）。
+    #[test]
+    fn lane_existence_follows_xml_lane_numbers_not_the_interval() {
+        for (lane_numbers, absent, present) in [(vec![2], 1, 2), (vec![1, 3], 2, 1)] {
+            let mut net = Network::default();
+            let mut road = lc_road(1, 300.0, 2);
+            road.lane_numbers = lane_numbers.clone();
+            net.roads.insert(1, road);
+            let sim = Simulator::new(net, 0.1);
+            let road = sim.net.roads.get(&1).expect("合成网必有边 1");
+            assert!(!crate::geom::lane_exists(road, absent), "{lane_numbers:?} 没有车道 {absent}");
+            assert!(!sim.lane_exists(1, absent), "{lane_numbers:?} 没有车道 {absent}（区间口径）");
+            assert!(crate::geom::lane_exists(road, present), "{lane_numbers:?} 有车道 {present}");
+            assert!(sim.lane_exists(1, present), "{lane_numbers:?} 有车道 {present}");
         }
     }
 
