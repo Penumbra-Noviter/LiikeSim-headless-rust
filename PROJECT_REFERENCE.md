@@ -643,6 +643,41 @@ TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与�
     **未实测**（源码可推；判别样本 U4：跑到有车驶离后看该车编号的最后一行时刻是否等于驶离时刻）。
     若将来实测证明原版确有此形态，按「照抄」实现而非继续登记。影响面：轨迹行数 = `1 + Σ步 在网车数`
     （原版会略多）。
+49. **重复 `dcNo`：本实现「一次采样让该点 `num += 2`」，原版是「两个独立实体各 `num += 1`」**。
+    **现象**：同一份路网 XML 里出现两条 `dcNo` 相同的 `<capturePoint>` 时，一次跨越该点的采样会让
+    `getSingleDataCaptureInfo` 读到的 `vehicleNum` 一次 `+2`（`vehicleAverageSpeed` 的均值权重同样
+    按两次累加）；原版桶里是两个实体各 `+1`，而 `dataCapturePointIdMap` 只指向后读入的那个
+    ⇒ 从 id 侧看只观测到「后一个」的各 `+1`。
+    **原版行为**：`Init.initDataCapture` 对每条都 `new DataCapturePoint(旧)` 造**独立实体**
+    （`Init.java:307`），再 `idMap.put(dcNo, 新实体)`（`:308`，同键后写覆盖）+ 桶 `add(新实体)`
+    （`:309`，同桶追加）⇒ 桶里两个实体、id 表指最后一个。
+    **本实现行为**：`src/detector.rs` 的 `DetectorTable::rebuild` 同样建两张表、同样后写覆盖 + 同桶
+    追加，但桶里存的是 **`dcNo`**（`by_edge_lane: BTreeMap<(i32, i32), Vec<i32>>`）⇒ 采样时两次
+    `by_id` 解析到**同一个** `CapturePoint`，两次 `record` 打在同一点上。
+    **为什么这样选**：要严格对齐得让桶持有独立实体快照，那会引入「同一 id 两份状态」的第二份真相，
+    与 `spec.md` §8.1 的「静态定义 / 动态统计」两层分工相悖；收益只在退化输入上可见，代价是长期的
+    双份状态维护 ⇒ **不改**。
+    **性质**：退化输入（正常路网 `dcNo` 唯一）、**无测试覆盖**、正常路网两条路径**等价**。
+    按 `AGENTS.md` §3.1 登记为**标定项**：代码侧双向登记见 `src/detector.rs` 的
+    `DetectorTable::rebuild` 文档注释（两处是同一处偏离，改一处须同步另一处）。
+50. **坏采集点属性：本实现逐个字段静默回落默认值，原版让整张路网加载失败**。
+    **现象**：`<capturePoint>` 的 `dcNo` / `nodeId` / `roadNo` / `laneNo` 溢出 `i32` 或非数字、
+    `location` 非数字、以及任一属性**缺失**时，该条采集点**照旧入表**，坏字段取 `0` / `0.0`
+    （`src/network.rs` 的 `capturePoint` 分支逐个 `attr_i32(...).unwrap_or(0)` /
+    `attr_f64(...).unwrap_or(0.0)`）；本批另外新增一行**非致命** stderr 诊断点名坏属性。
+    **原版行为**：`DataCapturePointService.readDataCapturePoints` 是裸 `Integer.parseInt` /
+    `Double.parseDouble`（`:315-320`；缺失属性传 `null` 同样抛 `NumberFormatException`），异常落到
+    读 XML 工具层的 `catch (Exception)`（`XMLUtils.java:503-507`）⇒ `e.printStackTrace()` +
+    `showMsg("路网文件为空或者内容有误！")` + **`return false`（整网加载失败）**。
+    **本实现行为**：只回落该字段 —— 加载照旧成功、`capture_points` 长度不变、返回的错误面不变。
+    **为什么这样选**：**用户裁决（TD-68）：不改行为**。复刻「整网失败」意味着任一在用路网里的一条
+    坏属性就能毁掉整张路网的容错，而容错正是本实现有意保留的能力；保真收益不抵这个代价。故登记为
+    **标定项**，不按缺陷修。
+    **诊断（本批新增）**：加载时向 **stderr** 打一行
+    `[net-warn] capturePoint[<序号>] 属性解析失败已静默回落默认值：<属性名> 缺失 / <属性名>="<原文>" 非法 …`，
+    一行一条采集点、前缀统一、**非致命**（不改加载成败与返回的错误面）。默认路网无
+    `<dataCapturePoints>` 段 ⇒ 默认输出逐字不变（G1 护栏）。代码侧双向登记见 `src/network.rs` 的
+    `capture_point_attr_diag` 文档注释与 `capturePoint` 分支的标定项注释。
 
 > **M4 的 7 条已知差异逐条处置**（`CONSENSUS.md` §7 的 G1–G7；T-418 AC5）。**逐条给判定**，
 > 可观测的登记、不可观测的写明理由；本节不重复 `CODE_WIKI.md` 的数字。
