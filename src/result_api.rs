@@ -670,7 +670,10 @@ mod tests {
     ///
     /// 断言四件事：① 命令仍回**逐字**成功串（威胁模型 R1）；② 不 panic（能走到断言即证明）；
     /// ③ 该次调用**不产生**任何 `-simQueue.csv`（`TempDir::file_names` 只数**文件**、不数目录
-    /// ⇒ 上面建的 1001 个占位目录不干扰这条）；④ 占位窗口本身没被写坏（目录数守恒）。
+    /// ⇒ 上面建的 1001 个占位目录不干扰这条）；④ 占位窗口本身没被写坏
+    /// —— 口径是「**`dispatch` 调用前后目录数不变**」（调用前快照 `before`，调用后比 `after`），
+    /// 不是「等于 `placeholders` 这个常量」。后者在重试后必然假红（重试不清上一轮的占位目录，
+    /// 每轮 `base` 不同 ⇒ 旧目录不复用也不删除，2 轮就是 2×），详见 `before` 处的注释。
     ///
     /// 可失败性：把 `create` 的 `Err` 分支改成 `unwrap` ⇒ `dispatch` 当场 panic ⇒ 本用例红
     /// （实测原文见 `evidence/T-801-10.md` 突变③）。
@@ -709,15 +712,31 @@ mod tests {
                 std::hint::spin_loop();
             }
 
+            // 守恒基线：**调用前**快照目录数，重试轮次无关。
+            //
+            // 为什么不拿 `placeholders` 当期望值（T-FIXRA 的根因）：重试会在**同一个**
+            // 临时目录里留下上一轮的整窗占位 —— 每轮 `base` 不同 ⇒ 旧目录既不复用也不清理，
+            // 于是「重试 1 次 = 2×placeholders」。拿常量比就等于让「为防止假红而加的重试」
+            // 自己把守恒断言判红（负载下实测 `left: 2130 / right: 1065`），
+            // 那是**假红**：见红就改的反射会因此去改本来正确的代码。
+            // 快照式断言对重试次数不敏感，且不比常量弱 —— 它同时禁止「多建」与「少建」。
+            let before = std::fs::read_dir(tmp.path()).expect("读目录").count() as u128;
+            assert!(
+                before >= placeholders,
+                "前提：本轮占位窗口必须真的建出来（≥{placeholders} 个条目，含历轮遗留），\
+                 实际 {before} 个 —— 窗口没盖满时让位会找到空闲名、本用例测不到失败分支"
+            );
+
             let resp = dispatch("showSimulationResult", &json!({}), &mut rec, tmp.path())
                 .expect("本族必须认领该命令");
             let files = tmp.file_names();
             if files.is_empty() {
                 assert_eq!(resp, WANT_SUCCESS, "创建结果文件失败仍必须回逐字成功串（R1）");
+                let after = std::fs::read_dir(tmp.path()).expect("读目录").count() as u128;
                 assert_eq!(
-                    std::fs::read_dir(tmp.path()).expect("读目录").count() as u128,
-                    placeholders,
-                    "占位目录数必须守恒（本次调用不得额外建出/删掉条目）"
+                    after, before,
+                    "占位目录数必须守恒（本次调用不得额外建出/删掉条目；\
+                     快照 {before} → {after}，重试留下的旧窗口不回退、只比调用前后）"
                 );
                 return;
             }
