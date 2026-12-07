@@ -192,8 +192,10 @@ impl ResultRecorder {
             let mut lanes = road.lane_numbers.clone();
             lanes.sort_unstable();
             for lane in lanes {
-                if sim.net.lane_node_id(*edge, lane) == 0 {
-                    continue; // 原版：`lane.getNodeId() != 0` 才统计
+                // 原版：`lane.getNodeId() != 0` 才统计。节点号是车道自己的字段（TD-98），
+                // 找不到该车道 ⇒ 无节点号可言 ⇒ 0（与旧侧表缺键兜底同义）。
+                if road.lane(lane).map_or(0, |l| l.node_id) == 0 {
+                    continue;
                 }
                 let mut max = 0.0_f32;
                 for v in sim.vehicles.values() {
@@ -386,12 +388,26 @@ mod tests {
     }
 
     /// 合成路网：每条路沿 +x、`geom` 是**几何长**、`attr` 是 XML `length` 属性值（两者可不同），
-    /// `node` 非 0 时写入 `lane_node_ids`（= 参与队列统计的信控车道）。
+    /// `node` 非 0 时写进该路每条车道的 `node_id`（= 参与队列统计的信控车道；TD-98 起是
+    /// `LaneInfo` 字段，不再是 `Network` 上的侧表）。
     ///
     /// `spec` 的每项 = `(edge, 几何长, 属性长, 车道数, 节点编号)`。
     fn queue_net(spec: &[(i32, f64, f64, usize, i32)]) -> Network {
         let mut net = Network::default();
         for &(edge, geom, attr, lanes, node) in spec {
+            let lane_numbers: Vec<i32> = (1..=lanes as i32).collect();
+            let lane_infos: Vec<crate::network::LaneInfo> = lane_numbers
+                .iter()
+                .map(|&no| crate::network::LaneInfo {
+                    no,
+                    width: 3.5,
+                    speed: 30.0,
+                    acceleration: false,
+                    solid_left: Vec::new(),
+                    solid_right: Vec::new(),
+                    node_id: node,
+                })
+                .collect();
             net.roads.insert(
                 edge,
                 Road {
@@ -401,17 +417,12 @@ mod tests {
                     width: 3.5 * lanes as f64,
                     points: vec![(0.0, 0.0), (geom, 0.0)],
                     lane_widths: vec![3.5; lanes],
-                    lane_numbers: (1..=lanes as i32).collect(),
-                    lanes: Vec::new(),
+                    lane_numbers,
+                    lanes: lane_infos,
                     speed_limit: 30.0,
                     name: String::new(),
                 },
             );
-            if node != 0 {
-                for lane in 1..=lanes as i32 {
-                    net.lane_node_ids.insert((edge, lane), node);
-                }
-            }
         }
         net.edge_order = spec.iter().map(|s| s.0).collect();
         net
@@ -866,7 +877,7 @@ mod tests {
     /// 把 `>= 0.1` 写成 `> 0.1` ⇒ 速度 0.1 的车被计入 ⇒ 最后一条断言红。
     #[test]
     fn queue_aggregation_survives_degenerate_lanes_and_threshold_edges() {
-        // (a) 空车道表：节点编号表里有键也不得产行（`lane_numbers` 是遍历源）
+        // (a) 空车道编号表：车道对象与节点号都在，也不得产行（`lane_numbers` 是遍历源）
         let mut net = queue_net(&[(1, 100.0, 100.0, 1, 1)]);
         net.roads.get_mut(&1).expect("路 1").lane_numbers.clear();
         let sim = Simulator::new(net, 0.1);

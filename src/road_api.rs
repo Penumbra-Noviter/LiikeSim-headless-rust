@@ -481,6 +481,8 @@ mod tests {
                     acceleration: false,
                     solid_left: Vec::new(),
                     solid_right: Vec::new(),
+                    // 节点号不参与 `getAllRoadsInfo` / `getSingleRoadInfo` 的响应。
+                    node_id: 0,
                 })
                 .collect(),
             speed_limit: 30.0,
