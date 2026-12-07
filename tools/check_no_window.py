@@ -17,6 +17,11 @@
 
 判据可失败性：删掉任意一处 `**no_window()` ⇒ 该调用点被报出「文件:行号」并 exit 1。
 
+**「属于哪个调用点」按层判**（期末审核 Falsify #2 修复）：`**no_window()` 只在**本调用点的
+实参列表那一层**算数。外层是 `subprocess.run`、实参写成 `run(build(cmd, **no_window()))` 时，
+那个 `**no_window()` 是 `build` 的实参 ⇒ 外层 `run` 仍然缺标志 ⇒ 必须报出来（旧版只按 `depth`
+找外层闭括号、置 `ok` 时不判层 ⇒ 这种嵌套形状被判绿，`run` 照弹窗）。
+
 调用点清单基线**不在本文件里另存第二份数字**（本项目「数字只写一处」）：本脚本每次运行
 都自打印「合计调用点 N 处 / 已带 M 处」，要核对清单就看那次输出，别在此处抄一个会漂移的数。
 """
@@ -34,6 +39,8 @@ __all__ = [
     "SELF_TEST_BLIND",
     "SELF_TEST_BLIND_CLEAN",
     "SELF_TEST_BLIND_WANT",
+    "SELF_TEST_NESTED",
+    "SELF_TEST_NESTED_WANT",
     "SELF_TEST_SAMPLE",
     "SELF_TEST_WANT",
     "main",
@@ -209,6 +216,27 @@ SELF_TEST_BLIND_CLEAN = (
     f"proc = {_S}.Popen(cmd, stderr=err, **no_window())\n"
 )
 
+#: **嵌套形态**自检样本（期末审核 Falsify #2）：`**no_window()` 挂在**内层**调用上时，
+#: 外层 `subprocess.run/Popen` 仍然缺标志 ⇒ 必须判 `False`。四个调用点覆盖四种层次：
+#:   1. `run(build(cmd, **no_window()), check=True)` —— 内层深度 2，外层缺；
+#:   2. `run(outer(inner(cmd, **no_window())), check=True)` —— 内层深度 3，外层缺；
+#:   3. `run(build(cmd, **no_window()), **no_window())` —— 内外都带 ⇒ 绿；
+#:   4. `run(build(cmd), **no_window())` —— 只在外层带 ⇒ 绿。
+#: 与 [`SELF_TEST_SAMPLE`] 一样运行时拼接 `_S`，保证本文件自身通过 AC2 自指 grep。
+SELF_TEST_NESTED = (
+    f"import {_S}\n"
+    f"def go(cmd):\n"
+    f"    a = {_S}.run(build(cmd, **no_window()), check=True)\n"
+    f"    b = {_S}.run(outer(inner(cmd, **no_window())), check=True)\n"
+    f"    c = {_S}.run(build(cmd, **no_window()), **no_window())\n"
+    f"    d = {_S}.run(build(cmd), **no_window())\n"
+)
+
+#: [`SELF_TEST_NESTED`] 的**独立期望值**（手写字面量）：前两行判缺，后两行判绿。
+#: 旧判据（不判层）在这份样本上会得到 `[(3, True), (4, True), (5, True), (6, True)]`
+#: ⇒ 与期望不等 ⇒ `_self_check` 立刻红，正是本样本的存在理由。
+SELF_TEST_NESTED_WANT = [(3, False), (4, False), (5, True), (6, True)]
+
 
 def _tokens(text: str) -> list[tokenize.TokenInfo]:
     """把源码文本切成 token 列表。"""
@@ -216,7 +244,15 @@ def _tokens(text: str) -> list[tokenize.TokenInfo]:
 
 
 def _scan_tokens(toks: list[tokenize.TokenInfo]) -> list[tuple[int, bool]]:
-    """在 token 列表里找 `subprocess.Popen/run(` 调用点，返 `[(行号, 是否带 **no_window())]`。"""
+    """在 token 列表里找 `subprocess.Popen/run(` 调用点，返 `[(行号, 是否带 **no_window())]`。
+
+    **`ok` 只在 `depth == 1` 时置位**——`depth` 从调用点的 `(` 起算（`toks[i + 3]` 那个开括号
+    把 `depth` 自增到 1，故**本调用的实参列表那一层就是 `depth == 1`**，`depth == 0` 已在闭括号
+    处 `break`）。不判层的话，写成 `run(build(cmd, **no_window()))` 会把 `build` 的实参
+    记到外层 `run` 头上 ⇒ 打印「范围内漏 0 处」并 exit 0，而 `run` 根本没拿到
+    `creationflags` ⇒ **门禁假绿**（期末审核 Falsify #2 实测形状）。嵌套的四种形态
+    （内层深度 2 / 内层深度 3 / 内外都带 / 只外层带）由 [`SELF_TEST_NESTED`] 锁住。
+    """
     out: list[tuple[int, bool]] = []
     for i in range(len(toks) - 3):
         if not (_is(toks[i], tokenize.NAME, "subprocess")
@@ -236,7 +272,7 @@ def _scan_tokens(toks: list[tokenize.TokenInfo]) -> list[tuple[int, bool]]:
                 depth -= 1
                 if depth == 0:
                     break
-            elif (_is(t, tokenize.OP, "**") and j + 3 < len(toks)
+            elif (depth == 1 and _is(t, tokenize.OP, "**") and j + 3 < len(toks)
                   and _is(toks[j + 1], tokenize.NAME, "no_window")
                   and _is(toks[j + 2], tokenize.OP, "(")
                   and _is(toks[j + 3], tokenize.OP, ")")):
@@ -262,6 +298,10 @@ def _self_check() -> int:
     第三项检查 [`SELF_TEST_BLIND_CLEAN`] 反向锁住**过度报告**：真仓 `_spawn.py` 的
     `getattr(subprocess, "CREATE_NO_WINDOW", 0)` 不是调用点、也逃不出判据，必须判空 ——
     否则本工具会把真仓从 exit 0 逼成 exit 2，门禁变成噪声没人愿意跑。
+
+    第四项检查 [`SELF_TEST_NESTED`] 锁住**嵌套层次**：`**no_window()` 挂在 `run` 的
+    **内层**实参上时（`run(build(cmd, **no_window()))`），外层 `run` 仍然缺标志，必须判 `False`。
+    删掉 [`_scan_tokens`] 里 `depth == 1` 那一半条件，本项立刻红（期末审核 Falsify #2 的复现样本）。
     """
     try:
         got = _scan_tokens(_tokens(SELF_TEST_SAMPLE))
@@ -270,6 +310,20 @@ def _self_check() -> int:
         return 1
     if got != SELF_TEST_WANT:
         print(f"[FAIL] 扫描逻辑失效：样本实测 {got}，期望 {SELF_TEST_WANT}", file=sys.stderr)
+        return 1
+
+    # 嵌套层次判据（期末审核 Falsify #2）：不判层的话这里期望前两条 `False` 会实测成 `True`。
+    try:
+        nested = _scan_tokens(_tokens(SELF_TEST_NESTED))
+    except (tokenize.TokenError, SyntaxError) as exc:
+        print(f"[FAIL] 嵌套样本无法解析: {exc}", file=sys.stderr)
+        return 1
+    if nested != SELF_TEST_NESTED_WANT:
+        print(
+            f"[FAIL] 嵌套层次判据失效：样本实测 {nested}，期望 {SELF_TEST_NESTED_WANT}"
+            f"（内层 `**no_window()` 不得记到外层调用点头上）",
+            file=sys.stderr,
+        )
         return 1
 
     try:

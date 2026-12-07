@@ -141,41 +141,6 @@ fn add_people_xy(params: &Value, sim: &mut Simulator) -> String {
     }
 }
 
-/// `addPeopleXY` 的 `peopleTypeId` 参数 —— **本票（T-801-09b）起收回公共臂**。
-///
-/// ## 窄修历史（M6 修复轮 1 → 09b 撤销）
-///
-/// M6 修复轮 1 / F1 曾在本族加一档私有收窄（判 `|v| >= 1e7`），因为当时
-/// [`proto_util::int_param`] 的公共接受面是 `|v| <= i32::MAX`，与本键的原版语义分叉。
-/// **09b 把 `int_param` 的公共语义按 TD-79 收窄到 `|v| < 1e7` 之后，本族的私有判据与
-/// 公共判据逐条重合** ⇒ 保留它就是两层重复判断（TD-51/64 同族的「窄修化石」）。
-/// 故此处只做转发，语义归一处。
-///
-/// ## 为什么本键与另五族同面（不是巧合）
-///
-/// 原版是 `Integer.parseInt(clientRequestParameter.get("peopleTypeId").toString()
-/// .replaceAll("\\.0*$",""))`（`socket/ClientRequest.java:1685`），而
-/// `ClientRequest` 用 `TypeToken<Map<String,Object>>` 反序列化 ⇒ JSON 数字**恒为 `Double`**
-/// ⇒ 文本由 `Double.toString` 定 ⇒ 它在 **`|v| >= 1e7`** 切科学计数法
-/// （`1.0E7`），`replaceAll("\\.0*$","")` 对 `"1.0E7"` **不动**（`.0` 后面还跟着 `E7`）
-/// ⇒ `parseInt` 抛。**另 30 处 `Integer.parseInt` 无例外**，同一个面
-/// ⇒ 收窄必须落在公共 `int_param` 上，而不是各族各加一档。
-///
-/// ## 期望值来源（真 JRE 1.8.0_421 实测，非推演）
-///
-/// `9999999.0 → "9999999.0"` ⇒ 剥成 `"9999999"` ⇒ **通过**；
-/// `10000000.0 → "1.0E7"` ⇒ **抛**（切换点正是 `|v| = 1e7`，负数侧同理）。
-/// 本族的边界回归由 `people_type_id_rejects_double_to_string_scientific_notation` 锁住
-/// （该测试在本票**一字未改**，改公共语义后仍全绿 —— 这就是「窄修与公共判据重合」的证据）。
-///
-/// 该语句在原版位于 `FutureTask` **之前**（`:1690`），`addPeopleXY` 与
-/// `handleClientRequest` 整段都无 try/catch ⇒ 异常逃出 ⇒ `ClientHandler` 只捕
-/// `IOException` ⇒ **关连接、零响应**。按 D3 契约改写为 `请求失败：peopleTypeId不是数字类型`。
-fn people_type_id_param(params: &Value) -> Result<i32, String> {
-    // 只保留「本族键名 + 本族错误串」这一层：判据本体（|v| < 1e7、整值、有限）在公共臂
-    int_param(params, "peopleTypeId")
-}
-
 /// [`add_people_xy`] 的内层形态：先六个外层解析，再族内校验，最后入队。
 ///
 /// 返回**未加前缀**的分类错误（见 [`PeopleError`]）；前缀只由 [`PeopleError::render`] 加一次。
@@ -200,7 +165,35 @@ fn place_person(params: &Value, sim: &mut Simulator) -> Result<(), PeopleError> 
     };
     // 段 2：`peopleTypeId` —— 解析面同 `Integer.parseInt(replaceAll("\\.0*$",""))`（`:1685`），
     // 值**丢弃**（源码不使用）。放在坐标之前：源码实参求值自左向右。
-    let _people_type_id = people_type_id_param(params).map_err(PeopleError::Param)?;
+    //
+    // 直调公共臂 [`int_param`]（**票 10 AC6**：原先那个只剩一行转发的私有包装是
+    // Middle Man —— 1 个调用点、0 行为增量，已删）。本族的键名就是 `peopleTypeId`，
+    // 错误串由公共臂按 key 拼成 `{key}不是数字类型` ⇒ 报文与转发层还在时**逐字相同**。
+    //
+    // ## 为什么本键与另五族同面（不是巧合）
+    //
+    // 原版是 `Integer.parseInt(clientRequestParameter.get("peopleTypeId").toString()
+    // .replaceAll("\\.0*$",""))`（`socket/ClientRequest.java:1685`），而
+    // `ClientRequest` 用 `TypeToken<Map<String,Object>>` 反序列化 ⇒ JSON 数字**恒为 `Double`**
+    // ⇒ 文本由 `Double.toString` 定 ⇒ 它在 **`|v| >= 1e7`** 切科学计数法
+    // （`1.0E7`），`replaceAll("\\.0*$","")` 对 `"1.0E7"` **不动**（`.0` 后面还跟着 `E7`）
+    // ⇒ `parseInt` 抛。**另 30 处 `Integer.parseInt` 无例外**，同一个面
+    // ⇒ 收窄必须落在公共 `int_param` 上，而不是各族各加一档。
+    //
+    // 窄修历史：M6 修复轮 1 / F1 曾在本族加一档私有收窄（判 `|v| >= 1e7`），因为当时公共臂的
+    // 接受面是 `|v| <= i32::MAX`；**票 09b** 把公共语义按 TD-79 收窄到 `|v| < 1e7` 之后两者
+    // 逐条重合 ⇒ 私有判据成了「窄修化石」（TD-51/64 同族），先降为一行转发、**票 10** 再删掉。
+    //
+    // 期望值来源（真 JRE 1.8.0_421 实测，非推演）：`9999999.0 → "9999999.0"` ⇒ 剥成
+    // `"9999999"` ⇒ **通过**；`10000000.0 → "1.0E7"` ⇒ **抛**（切换点正是 `|v| = 1e7`，
+    // 负数侧同理）。本族的边界回归由
+    // `people_type_id_rejects_double_to_string_scientific_notation` 锁住（该测试未改一字，
+    // 删掉转发层后仍全绿 —— 这就是「那一层零行为增量」的证据）。
+    //
+    // 该语句在原版位于 `FutureTask` **之前**（`:1690`），`addPeopleXY` 与
+    // `handleClientRequest` 整段都无 try/catch ⇒ 异常逃出 ⇒ `ClientHandler` 只捕
+    // `IOException` ⇒ **关连接、零响应**。按 D3 契约改写为 `请求失败：peopleTypeId不是数字类型`。
+    let _people_type_id = int_param(params, "peopleTypeId").map_err(PeopleError::Param)?;
     // 段 3：四个坐标/角度参数，顺序 x → y → z → angle（源码 `:1686-1689`）。
     // `finite_f32_param` 复刻 `Float.parseFloat → float 形参 → 宽化 double` 的 **f32 窄化**，
     // 只对 `x`/`y` 保留结果，`z`/`angle` 解析后丢弃（见本函数文档）。
