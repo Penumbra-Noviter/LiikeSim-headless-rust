@@ -68,6 +68,9 @@ mod proto_util;
 // **回收前置**：给这两个访问器找到 bin target 的生产消费者；或按 `obstacle.rs` /
 // `people.rs` 的先例改成方法级 `#[cfg_attr(not(test), allow(dead_code))]`
 // （后者要动 `src/result.rs`，不在本注释票范围）。
+// 队列聚合口径（TD-91，从 `result.rs` 切出的独立变化原因）：**bin target 是独立编译单元**，
+// 故与 `lib.rs` 各声明一次（同 `java_number` 的判据）。消费者是 `result::record_step` ⇒ 不加 allow。
+mod queue_stat;
 #[allow(dead_code)]
 mod result;
 // 结果族协议入口 + 落盘器：`dispatch` 由 `server.rs` 的第 9 族调用，
