@@ -269,7 +269,8 @@ pub fn segment_longitudinal_radian(road: &Road, pos: f64) -> f64 {
 /// **本函数的消费者**（两处，都是「原版读几何 `Road.length`」的位置）：
 /// - 协议 `laneLength` 属性 —— `lane_api` 的 `lane_attr_value` 分支（交 `round_double`
 ///   四位舍入）；开放项 O6 实测 11/11 车道吻合、残差 ≤ 3.5e-5（纯四位舍入误差）；
-/// - 队列口径的「车道长 − 车里程」（`VehicleDto.getTravelPosRe`；见 `result.rs`）。
+/// - 队列口径的「车道长 − 车里程」（`VehicleDto.getTravelPosRe`；见 `queue_stat.rs`——
+///   票 23 起队列口径已从 `result.rs` 搬到独立模块，`result.rs` 只留序列化）。
 ///
 /// 「误读 `Road::length`」的实现会被既有断言打红：本路网 road1 属性 `209.24` vs 几何
 /// `209.2325`、road5 `150.0` vs `150.0036`，差值都远超 `laneLength` 的 1e-4 容差
