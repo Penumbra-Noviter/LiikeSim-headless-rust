@@ -220,17 +220,12 @@ impl DetectorTable {
 mod tests {
     use super::*;
 
-    /// 手搓一条采集点定义（`spec.md` §8.7：下游一律手搓结构，不重跑解析）。
-    fn spec(dc_no: i32, road_no: i32, lane_no: i32, location: f64) -> CapturePointSpec {
-        CapturePointSpec {
-            dc_no,
-            dc_name: format!("cp{dc_no}"),
-            location,
-            node_id: 1,
-            road_no,
-            lane_no,
-        }
-    }
+    /// 手搓一条采集点定义，保留原名 `spec`（票 21）。
+    ///
+    /// 构造路径归 [`crate::network::capture_point`]（收敛八处夹具，加字段只改一处）。
+    /// 用**别名**而非包装函数 ⇒ 14 处调用点零改动、本模块字面量计数归零
+    /// （`spec.md` §8.7：下游一律手搓结构，不重跑解析）。
+    use crate::network::capture_point as spec;
 
     /// 只带采集点、其余字段全默认的路网。
     fn net_of(specs: Vec<CapturePointSpec>) -> Network {

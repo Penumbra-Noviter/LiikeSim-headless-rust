@@ -386,23 +386,21 @@ fn window_average_speed(point: &CapturePoint, interval: i32, time: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::network::{CapturePointSpec, Network};
+    use crate::network::{capture_point, Network};
     use crate::sim::Simulator;
     use serde_json::json;
     use std::collections::BTreeSet;
 
     /// 只有采集点、没有任何路段与需求源的路网（本票的命令只读采集点表）。
+    ///
+    /// 四元组布局 `(dc_no, road_no, lane_no, location)` 逐字对应
+    /// [`capture_point`] 的形参顺序（票 21 收敛：字面量归 `crate::network`）。
     fn net_with_points(points: &[(i32, i32, i32, f64)]) -> Network {
         let mut net = Network::default();
         net.capture_points = points
             .iter()
-            .map(|&(dc_no, road_no, lane_no, location)| CapturePointSpec {
-                dc_no,
-                dc_name: format!("cp{dc_no}"),
-                location,
-                node_id: 1,
-                road_no,
-                lane_no,
+            .map(|&(dc_no, road_no, lane_no, location)| {
+                capture_point(dc_no, road_no, lane_no, location)
             })
             .collect();
         net

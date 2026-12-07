@@ -723,6 +723,33 @@ fn infer_edge_order(net: &Network) -> Vec<i32> {
     order
 }
 
+/// 测试侧**唯一**的 [`CapturePointSpec`] 构造路径（`spec.md` §8.7：下游一律手搓结构，
+/// 不重跑解析）。
+///
+/// 收敛前夹具把同一个六字段形状在 `detector` / `detector_api` / `server` / `sim` 各写
+/// 一遍（共八处；加字段要改九处，且夹具与生产同形 ⇒ 改名会漏）。
+/// 生产解析那处**不调用本函数**（票 21 AC2）：那六行各自绑一个 `attr_*` 结果，
+/// 「属性缺失 / 坏值 ⇒ 字段**各自独立**回落」的解析纪律必须在原地可见。
+/// 字段走 [`Default`] 再逐个赋值 ⇒ 将来加字段连本函数都不用改。
+/// `dc_name` 取 `cp{dc_no}`、`node_id` 取 `1`：沿用收敛前夹具的字面值（`sim` 两处曾用
+/// `"A"` / `"B"`，但 `dc_name` 不参与采样判定，也没有任何断言读它）。
+#[cfg(test)]
+pub(crate) fn capture_point(
+    dc_no: i32,
+    road_no: i32,
+    lane_no: i32,
+    location: f64,
+) -> CapturePointSpec {
+    let mut point = CapturePointSpec::default();
+    point.dc_no = dc_no;
+    point.dc_name = format!("cp{dc_no}");
+    point.location = location;
+    point.node_id = 1;
+    point.road_no = road_no;
+    point.lane_no = lane_no;
+    point
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
