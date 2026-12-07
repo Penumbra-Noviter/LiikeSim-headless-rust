@@ -144,6 +144,9 @@ impl DetectorTable {
     /// 这种退化输入上可观测（正常路网 `dcNo` 唯一，两者等价）。若要严格对齐，需让桶持有
     /// 独立实体快照——那会引入「同一 id 两份状态」的第二份真相，与 `spec.md` §8.1 的
     /// 两层分工相悖，故本票不实现。
+    ///
+    /// **已按 `AGENTS.md` §3.1 登记为标定项**：`PROJECT_REFERENCE.md` §4 **#49**
+    /// （本注释与 §4 #49 是同一处偏离的双向登记：一处描述、一处可查，改一处必须同步另一处）。
     pub fn rebuild(&mut self, net: &Network) {
         self.by_id.clear();
         self.by_edge_lane.clear();

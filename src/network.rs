@@ -393,10 +393,55 @@ fn attr_bool(attrs: &[(Vec<u8>, Vec<u8>)], name: &str) -> Option<bool> {
     attr_val(attrs, name).map(|s| s.to_lowercase() == "true")
 }
 
+/// 一条 `<capturePoint>` 的**坏属性**诊断行（五个数值属性全好 ⇒ `None`）。
+///
+/// 属性名照 `DataCapturePointService.java:315-320`（`dcName` 是自由文本、不解析 ⇒ 不会失败，
+/// 故只核对另外五个数值属性）；「缺失」与「非法」都算失败——原版两者都抛
+/// `NumberFormatException`，落到 XML 工具层的 `try/catch`（`XMLUtils.java:503-507`）⇒ 整网加载失败。
+/// 本实现改为**静默回落默认值 + 打这一行诊断**，是**标定项**而非源码事实
+/// （`PROJECT_REFERENCE.md` §4 #50，`AGENTS.md` §3.1 要求的「代码注释 + §4」双向登记）。
+fn capture_point_attr_diag(index: usize, attrs: &[(Vec<u8>, Vec<u8>)]) -> Option<String> {
+    // (属性名, 是否按整数解析)。判定复用 `attr_i32` / `attr_f64` 的同一套解析口径，
+    // 避免「诊断说坏了、回落判定却说没坏」两套说法。
+    const NUM_ATTRS: [(&str, bool); 5] = [
+        ("dcNo", true),
+        ("location", false),
+        ("nodeId", true),
+        ("roadNo", true),
+        ("laneNo", true),
+    ];
+    let mut bad: Vec<String> = Vec::new();
+    for (name, is_int) in NUM_ATTRS {
+        let parsed = if is_int {
+            attr_i32(attrs, name).is_some()
+        } else {
+            attr_f64(attrs, name).is_some()
+        };
+        if parsed {
+            continue;
+        }
+        bad.push(match attr_val(attrs, name) {
+            None => format!("{name} 缺失"),
+            Some(raw) => format!("{name}=\"{raw}\" 非法"),
+        });
+    }
+    if bad.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "[net-warn] capturePoint[{index}] 属性解析失败已静默回落默认值：{}（标定项，见 PROJECT_REFERENCE.md §4 #50；非致命，加载结果照旧）",
+        bad.join("、")
+    ))
+}
+
 /// 处理一个元素（Start 或 Empty 共用）：按标签名分派写入 net / 临时槽。
+///
+/// `diag` 是**非致命诊断**的去处（生产路径传 [`std::io::stderr`]，见 [`parse_xml`]）；
+/// 目前唯一的消费者是坏采集点属性（`PROJECT_REFERENCE.md` §4 #50）。
 #[allow(clippy::too_many_arguments)]
 fn handle_element(
     net: &mut Network,
+    diag: &mut dyn std::io::Write,
     lane_speeds: &mut HashMap<i32, Vec<f64>>,
     lane_widths: &mut HashMap<i32, Vec<f64>>,
     lane_nums: &mut HashMap<i32, Vec<i32>>,
@@ -578,11 +623,18 @@ fn handle_element(
         }
         "capturePoint" => {
             // 六个属性名逐字照 `DataCapturePointService.java:315-320`。坏值（非数字
-            // `location`、缺 `dcNo`）按本文件既有的 `attr_*` 纪律回落默认值、不 panic
-            // ——原版这里是裸 `Integer.parseInt` / `Double.parseDouble`，会抛
-            // `NumberFormatException`；本实现不复刻「解析期异常」（票面 AC2 明确要求回落）。
+            // `location`、缺 `dcNo`、`dcNo` 溢出 `i32`）按本文件既有的 `attr_*` 纪律回落
+            // 默认值、不 panic ——原版这里是裸 `Integer.parseInt` / `Double.parseDouble`，
+            // 会抛 `NumberFormatException`；本实现不复刻「解析期异常」（票面 AC2 明确要求回落）。
             // 无「值必须为正」过滤：原版 `readDataCapturePoints` 无条件 `add`（`:322`），
             // 所以坏属性的点也照旧入表。
+            //
+            // **标定项（偏离源码，已登记 `PROJECT_REFERENCE.md` §4 #50）**：原版的异常会落到
+            // XML 工具层的 `try/catch`（`XMLUtils.java:503-507`）⇒ 打印堆栈 + 弹
+            // 「路网文件为空或者内容有误！」+ **整网加载失败**；本实现只回落该字段。
+            // 不改为整网失败是**用户裁决**（改回去会毁掉路网容错）。下面那行诊断是
+            // **非致命**的：只写诊断流，加载成败 / `capture_points` 内容 / 返回的错误面都不变。
+            let index = net.capture_points.len();
             net.capture_points.push(CapturePointSpec {
                 dc_no: attr_i32(&attrs, "dcNo").unwrap_or(0),
                 dc_name: attr_val(&attrs, "dcName").unwrap_or_default(),
@@ -591,6 +643,9 @@ fn handle_element(
                 road_no: attr_i32(&attrs, "roadNo").unwrap_or(0),
                 lane_no: attr_i32(&attrs, "laneNo").unwrap_or(0),
             });
+            if let Some(line) = capture_point_attr_diag(index, &attrs) {
+                let _ = writeln!(diag, "{line}");
+            }
         }
         _ => {}
     }
@@ -608,7 +663,16 @@ fn parse_geom(s: &str) -> Vec<(f64, f64)> {
         .collect()
 }
 
+/// 解析路网 XML 文本，非致命诊断写 stderr。
 fn parse_xml(xml: &str) -> Result<Network, String> {
+    parse_xml_with_diag(xml, &mut std::io::stderr())
+}
+
+/// 同 [`parse_xml`]，但把**非致命诊断**写进 `diag` 而不固定为 stderr。
+///
+/// 生产路径（[`load_network`] 与上面的 [`parse_xml`]）传 [`std::io::stderr`]；测试传
+/// `Vec<u8>` 以便断言诊断文本——**诊断的产出与写出是同一条代码路径**，不是两份实现。
+fn parse_xml_with_diag(xml: &str, diag: &mut dyn std::io::Write) -> Result<Network, String> {
     let mut net = Network::default();
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
@@ -628,11 +692,11 @@ fn parse_xml(xml: &str) -> Result<Network, String> {
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
-                handle_element(&mut net, &mut lane_speeds, &mut lane_widths, &mut lane_nums, &mut lane_infos,
+                handle_element(&mut net, diag, &mut lane_speeds, &mut lane_widths, &mut lane_nums, &mut lane_infos,
                                &mut in_routes, &mut in_lanes, &mut current_car_route, &e)?;
             }
             Ok(Event::Empty(e)) => {
-                handle_element(&mut net, &mut lane_speeds, &mut lane_widths, &mut lane_nums, &mut lane_infos,
+                handle_element(&mut net, diag, &mut lane_speeds, &mut lane_widths, &mut lane_nums, &mut lane_infos,
                                &mut in_routes, &mut in_lanes, &mut current_car_route, &e)?;
             }
             Ok(Event::End(e)) => {
@@ -1026,6 +1090,10 @@ mod tests {
     /// 默认值是票面写死的 `0` / `0.0`（不是「跳过该条」）：原版
     /// `DataCapturePointService.readDataCapturePoints` 无条件 `add`（`:322`）⇒ 坏属性的点
     /// 照样进表，本实现只在取值上回落。
+    ///
+    /// 同时锁定**非致命诊断**（`PROJECT_REFERENCE.md` §4 #50）：每条有坏属性的采集点产出
+    /// **一行** `[net-warn] capturePoint[<序号>] …`，点名缺失/非法的属性；属性全好的采集点
+    /// 零输出。诊断流由 `parse_xml_with_diag` 注入 ⇒ 断言的是**生产同一条代码路径**。
     #[test]
     fn malformed_capture_point_attributes_fall_back_without_panic() {
         let xml = r#"<root>
@@ -1035,7 +1103,8 @@ mod tests {
     <capturePoint roadNo="2" laneNo="1" dcNo="12" dcName="全坏" location="NaN-ish" nodeId="x"/>
   </dataCapturePoints>
 </root>"#;
-        let net = parse_xml(xml).expect("坏属性不得导致解析失败");
+        let mut diag_buf: Vec<u8> = Vec::new();
+        let net = parse_xml_with_diag(xml, &mut diag_buf).expect("坏属性不得导致解析失败");
         assert_eq!(net.capture_points.len(), 3, "坏属性的点仍入表（原版无条件 add）");
 
         assert_eq!(net.capture_points[0].dc_no, 0, "缺 dcNo ⇒ 0");
@@ -1048,6 +1117,37 @@ mod tests {
         assert_eq!(net.capture_points[2].dc_no, 12, "nodeId 坏值不影响 dcNo");
         assert_eq!(net.capture_points[2].location, 0.0, "location 非数字 ⇒ 0.0");
         assert_eq!(net.capture_points[2].node_id, 0, "nodeId=\"x\" ⇒ 0");
+
+        // ---- 非致命诊断（§4 #50）：一行一条采集点、点名坏属性、不误报好属性 ----
+        let diag = String::from_utf8(diag_buf).expect("诊断行是 UTF-8");
+        let lines: Vec<&str> = diag.lines().collect();
+        assert_eq!(lines.len(), 3, "三条采集点各一行诊断，实得：{diag:?}");
+        let has = |i: usize, needle: &str| {
+            assert!(lines[i].contains(needle), "lines[{i}] 缺 {needle:?}：{:?}", lines[i]);
+        };
+        let lacks = |i: usize, needle: &str| {
+            assert!(!lines[i].contains(needle), "lines[{i}] 误报 {needle:?}：{:?}", lines[i]);
+        };
+        has(0, "[net-warn] capturePoint[0] "); // 统一前缀 + 采集点序号（0 起的 XML 序）
+        has(0, "dcNo 缺失");
+        lacks(0, "location"); // 该条其它属性是好的
+        lacks(0, "nodeId");
+        has(1, "[net-warn] capturePoint[1] ");
+        has(1, "location=\"abc\" 非法"); // 坏值要带原文
+        lacks(1, "dcNo"); // dcNo=11 是好的
+        has(2, "[net-warn] capturePoint[2] ");
+        has(2, "location=\"NaN-ish\" 非法"); // 同一行多个坏属性都要点名
+        has(2, "nodeId=\"x\" 非法");
+
+        // 反向：属性全好 ⇒ **零**诊断（否则等于每次加载都刷屏）。
+        let mut clean: Vec<u8> = Vec::new();
+        parse_xml_with_diag(r#"<root><dataCapturePoints><capturePoint roadNo="1" laneNo="1" dcNo="1" dcName="ok" location="10.0" nodeId="1"/></dataCapturePoints></root>"#, &mut clean)
+            .expect("正常属性应能解析");
+        assert!(
+            clean.is_empty(),
+            "六个属性全好 ⇒ 不得有诊断，实得：{:?}",
+            String::from_utf8_lossy(&clean)
+        );
     }
 
     /// 验收 8（AC8）：`id_list()` **升序**，且**两种 XML 插入序**（`17` 先 / `5` 先）
