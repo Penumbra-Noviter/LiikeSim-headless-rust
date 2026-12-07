@@ -150,22 +150,6 @@ mod prefix {
 // 本模块原有的三份私有副本随本票（TD-53）全部删除，副本名见 `TECH_DEBT.md` 的 TD-53 条目
 // （**此处不写副本名**：判据命令按名字 grep，注释里出现副本名会给命令本身制造假阳性）。
 
-/// 车道的**几何折线长**（米）：**委托** [`crate::geom::lane_polyline_len`]（全库唯一实现）。
-///
-/// 源码依据 `Road.java:83-96`：原版 `Road.length` 是构造时逐段 `p1.distance(p2)` 累加的
-/// **几何值**，与 XML `length` 属性无关 —— 所以 `laneLength` 属性取的是几何长
-/// （开放项 O6 的 11/11 实测，残差 ≤ 3.5e-5 纯 4 位舍入）。
-///
-/// 本实现 `Road.length` 字段是 **XML 属性值**（动力学标定用，`CONSENSUS.md` §3.2 明令不动），
-/// 因此协议侧必须另算，不能读该字段：road 1 属性 `209.24` vs 几何 `209.2325`、
-/// road 5 属性 `150.0` vs 几何 `150.0036`，两条都能把「误用属性」的实现打红。
-///
-/// T-801-05：原私有实现已删除（队列口径也要几何长 ⇒ 否则就是第 3 份同名实现），
-/// 保留本薄封装只是为了让调用点读起来仍是「车道长」这个领域词。
-fn lane_polyline_len(road: &crate::network::Road) -> f64 {
-    crate::geom::lane_polyline_len(road)
-}
-
 /// 一条车道的车辆统计三元组 `(车辆数, 停车数, 速度均值分子)`。
 ///
 /// **车源口径**（`CONSENSUS.md` §3.1）：原版三项都从 `VehicleContainer.laneVehicleNum`
@@ -249,7 +233,7 @@ fn lane_attr_value(
             Ok(Value::from(crate::java_number::round_float(f64::from(mean), 4)))
         }
         "laneLength" => Ok(Value::from(crate::java_number::round_double(
-            lane_polyline_len(road),
+            crate::geom::lane_polyline_len(road),
             4,
         ))),
         "speedLimit" => {
