@@ -379,6 +379,16 @@ impl Vehicle {
     /// ⇒ `position不是数字类型`、`1e400` ⇒ `JSON 解析错误 number out of range`，见
     /// `.scratch/td-burnout/evidence/probe-17-falsify.py`），只有进程内构造才碰得到。
     ///
+    /// **上述「只有进程内构造才碰得到」一度是错的（波次 B 审核 F2 实测）**：`pos` 的 NaN
+    /// 有一个**非 socket** 的来源 —— 步长 `dt`。旧 `main.rs` 用
+    /// `args[i + 1].parse().unwrap_or(0.1)` 读 `--dt`，而 `"NaN".parse::<f64>()` 返回 `Ok(NaN)`
+    /// ⇒ `d = speed × NaN = NaN` ⇒ 落地支写出 `pos = NaN, conn = None`，接着本方法把该车
+    /// 从车道统计剔除，`getSingleVehicleInfo` 却仍回 `position: 0.0`
+    /// ⇒ 协议面「`position: 0.0` 却不在该车道」的矛盾读数（A/B 实测：`--dt 0.1` 该车道
+    /// `1 → 1`，`--dt NaN` `1 → 0`）。现在 `dt` 经 [`validate_dt`] 堵在入口
+    /// （CLI 的 `--dt` 与 `server::serve` 走同一道），该来源重新不可达；
+    /// **残留的进程内构造路径**（测试直接摆 `pos = NaN`）仍按本例外处理，故合取保留。
+    ///
     /// **语义边界**：本方法只回答「在不在路段相位」，**不回答**「连接器进度是多少」。
     /// 需要负里程**数值**的地方（[`Self::x_y`] 的向后外推、结果文件里连接器取段方向的兜底）
     /// 仍旧直接读 `pos`——那里的负值是位移量，不是相位标记，混用会让几何算错。
@@ -1635,6 +1645,54 @@ const MIN_MOVE_FOR_SAMPLE: f64 = 0.01;
 /// 负值（倒车/数值噪声）与 `0.0` 都判「没动」。
 fn has_moved(step_len: f64) -> bool {
     step_len > MIN_MOVE_FOR_SAMPLE
+}
+
+/// 仿真步长 `dt` 的定义域校验：**必须是正的有限数**，否则返回人可读的错误串。
+///
+/// 为什么必须有这一层（波次 B 审核 F2，实测）：`dt` 一旦取到 `NaN`，`d = speed × dt`
+/// 即 `NaN` ⇒ `d <= remaining` 为假 ⇒ 走跨节点支 ⇒ `progress < conn_len` 为假 ⇒ 落地支
+/// 写出 `pos = NaN, conn = None`。而 [`Vehicle::on_road_phase`] 对 `NaN` 的判据（`pos >= 0.0`
+/// 为假）会把这台车从车道统计里剔除，`getSingleVehicleInfo` 却仍回 `position: 0.0`
+/// ⇒ 协议面出现「`position: 0.0` 却不在该车道」的**矛盾读数**。
+///
+/// 同一机制也覆盖 `dt = ±inf`（`speed × inf = inf`，位移无穷）与 `dt <= 0`
+/// （时间倒流/不前进：`time_step` 永不累积满 1.0，整秒边界永不触发，且位移为 0 或负）。
+///
+/// **堵在入口而非改判据**：票 17 的例外声明说的是「NaN 只有进程内构造才碰得到」，
+/// 该主张的可达性来自 CLI 不校验 `dt`。校验放进定义域后，socket 侧与非 socket 侧
+/// （`serve` / 库调用方）走同一个 choke point，例外重新变为不可达。
+pub fn validate_dt(dt: f64) -> Result<(), String> {
+    if !dt.is_finite() {
+        return Err(format!(
+            "步长 dt 必须是正的有限数，收到 {dt}（非有限值会让位移变成 NaN/inf，\
+             落地支写出与车道统计矛盾的读数）"
+        ));
+    }
+    if dt <= 0.0 {
+        return Err(format!(
+            "步长 dt 必须是正的有限数，收到 {dt}（非正值使时间不前进：\
+             整秒边界永不触发，车辆一动也不动）"
+        ));
+    }
+    Ok(())
+}
+
+/// 命令行步长实参 → 已校验的 `dt`。解析与定义域校验**合成一步**，失败即返回错误串。
+///
+/// 为什么不让调用点自己 `parse().unwrap_or(0.1)`（波次 B 审核 F2 的病灶）：那个写法把
+/// **两类**失败压成同一个「退回默认值」：
+///
+/// ① 解析不了（`"abc"`）—— 用户以为自己设了步长，实际用的是 0.1，无声无息；
+/// ② **解析成功但值非法**（`"NaN"` / `"inf"`）—— `f64::from_str` 接受这些串并回 `Ok`，
+///    于是 `unwrap_or` 连触发机会都没有，`NaN` 一路进内核，产出与车道统计矛盾的读数。
+///
+/// 所以这里刻意**不提供默认值**：步长是决定物理量的参数，猜它比报错危险得多。
+pub fn parse_dt_arg(raw: &str) -> Result<f64, String> {
+    let dt: f64 = raw
+        .parse()
+        .map_err(|e| format!("步长 dt 无法解析为数字，收到 {raw:?}：{e}"))?;
+    validate_dt(dt)?;
+    Ok(dt)
 }
 
 impl Simulator {
@@ -10548,5 +10606,71 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
             "空表不得因跑仿真被建起来（`is_empty()` 快路径 = 默认路径零成本）"
         );
         assert!(sim.detector.id_list().is_empty(), "id 列表必须始终为空");
+    }
+
+    /// 波次 B 审核 F2：**步长 dt 的定义域校验必须把非法值堵在入口**。
+    ///
+    /// 修前实测（`--dt NaN`，报告 F2）：`main.rs:91` 的 `parse().unwrap_or(0.1)` 对 `"NaN"`
+    /// **解析成功**（`"NaN".parse::<f64>()` = `Ok(NaN)`）⇒ 进程起得来 ⇒ `d = speed × NaN =
+    /// NaN` ⇒ 落地支写出 `pos = NaN, conn = None` ⇒ 协议面出现「`position: 0.0` 却不在该车道」。
+    ///
+    /// 期望值全部来自票面判据（`--dt NaN` / `inf` / `-0.1` / `0` 必须被拒绝），
+    /// 以及「`0.1` 这类合法步长仍须工作」，**不由被测实现反算**。
+    #[test]
+    fn inc_dt_must_be_a_positive_finite_number() {
+        // 非法：NaN、±inf、非正 —— 票面点名的四种 ＋ `1e400` 这类溢出成 inf 的输入。
+        let bad = [
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            -0.1,
+            0.0,
+            -0.0,
+        ];
+        for dt in bad {
+            let got = validate_dt(dt);
+            assert!(
+                got.is_err(),
+                "dt = {dt} 必须被拒绝（否则 speed × dt 会给出 NaN/inf 位移，\
+                 落地支写出矛盾读数），实际 {got:?}"
+            );
+            // 错误串必须点出「收到的是什么」，否则 CLI 用户看不出为何起不来。
+            let msg = got.unwrap_err();
+            assert!(
+                msg.contains(&dt.to_string()),
+                "错误串须回显收到的值 {dt}，实际：{msg}"
+            );
+        }
+
+        // 合法：票面要求实测确认「既有合法用法不被改变」。
+        for dt in [0.1, 1.0, 0.05, 0.5] {
+            assert!(
+                validate_dt(dt).is_ok(),
+                "合法步长 dt = {dt} 不得被拒绝（协议面行为须保持不变）"
+            );
+        }
+    }
+
+    /// 波次 B 审核 F2 的**真正病灶**：`main.rs` 旧写法 `args[i+1].parse().unwrap_or(0.1)`
+    /// 把两类失败（解析不了 / 解析成功但值非法）**都静默吞成 0.1**。
+    ///
+    /// 其中第二类最隐蔽：`"NaN".parse::<f64>()` 返回 `Ok(NaN)`（Rust 的 `f64::from_str`
+    /// 接受 "NaN"/"inf"/"-inf"），于是 `unwrap_or` 根本没机会触发，NaN 直接进了仿真内核。
+    /// 本测试锁住「字符串 → 已校验步长」这一层：**五种非法输入全部 `Err`，合法值原样通过**。
+    ///
+    /// 期望值来自票面判据（`--dt NaN` / `inf` / `-0.1` / `0` 必须拒绝 ＋ `--dt 0.1` 合法），
+    /// `"abc"` 是票面自审清单点名的第五种。
+    #[test]
+    fn inc_dt_arg_is_parsed_and_validated_in_one_step() {
+        for bad in ["NaN", "inf", "-inf", "-0.1", "0", "abc", ""] {
+            assert!(
+                parse_dt_arg(bad).is_err(),
+                "命令行步长 {bad:?} 必须被拒绝（不得静默退化成默认值 0.1）"
+            );
+        }
+
+        // 合法值必须**原样**通过（不是退化成某个默认值）。
+        assert_eq!(parse_dt_arg("0.1").expect("0.1 合法"), 0.1);
+        assert_eq!(parse_dt_arg("0.05").expect("0.05 合法"), 0.05);
     }
 }

@@ -23,12 +23,23 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import io
 import sys
 import tokenize
 from pathlib import Path
 
-__all__ = ["CALLS", "SELF_TEST_SAMPLE", "SELF_TEST_WANT", "main", "scan", "unresolvable"]
+__all__ = [
+    "CALLS",
+    "SELF_TEST_BLIND",
+    "SELF_TEST_BLIND_CLEAN",
+    "SELF_TEST_BLIND_WANT",
+    "SELF_TEST_SAMPLE",
+    "SELF_TEST_WANT",
+    "main",
+    "scan",
+    "unresolvable",
+]
 
 CALLS = ("Popen", "run")
 
@@ -41,36 +52,115 @@ def _is(tok: tokenize.TokenInfo, kind: int, string: str | None = None) -> bool:
 def unresolvable(path: Path) -> list[tuple[int, str]]:
     """返回本脚本**看不见**的 `subprocess` 引用形态 `[(行号, 源码形态), …]`。
 
-    [`scan`] 只认 `subprocess.Popen` / `subprocess.run` 这一种写法（它是全仓唯一的写法）。
-    另外两种等价写法会让调用点**完全不被识别**，从而得到假绿：
+    [`scan`] 只认 `subprocess.Popen` / `subprocess.run` 这一种写法（全仓沿用）。
+    凡是让调用点**逃出**这一写法的形态，都会让本工具得到假绿（打印「合计调用点 0 处」并
+    exit 0 —— 「没查」被冒充成「没问题」）。
 
-      - `from subprocess import run`（成员直接进当前命名空间）
-      - `import subprocess as sp`（模块换了名字）
+    **判据是白名单，不是黑名单**（波次 B 审核 F7 的教训）：起初按「枚举已知别名形态」
+    实现，审核点名的三种能抓到，但同一家族的另外五种（元组解包、列表下标、海象、
+    dict 持有、`functools.partial`）仍然假绿。别名形态是**开放集合**，枚举法天然漏项。
+    现在改为反过来问：`subprocess` 这个模块名与它的 [`CALLS`] 成员，**只允许出现在**
+    下面三种位置，其余一律 fail-closed：
 
-    **不猜它们的语义**（解析别名到调用点等于写半个导入解析器，且判据会随写法漂移），
-    而是 fail-closed：发现就把它们报出来，由 [`main`] 判 exit 2「无法扫描」。
-    「查不到」与「查到了没问题」必须是两个结论 —— 这正是本工具的 exit 2 契约存在的理由。
+      1. `import subprocess`（原名导入，没有 `as`）；
+      2. `subprocess.<非 CALLS 成员>`（读常量/异常类型，如 `subprocess.STDOUT`）；
+      3. `subprocess.Popen` / `subprocess.run` —— 且该属性必须是**调用的函数本身**。
+
+    第 3 条的「必须是函数本身」是关键：`subprocess.run` 一旦被当作**值**传递
+    （赋给变量、塞进 dict、喂给 `partial`、装进元组/列表），它就有了第二个名字，
+    而本工具不知道那个名字。`getattr(subprocess, "run")` 同理（属性名是字符串）。
+
+    唯一豁免的是「取非 CALLS 常量」的 `getattr`：`getattr(subprocess, "CREATE_NO_WINDOW", 0)`
+    不是调用点、也逃不出判据（`_spawn.py` 就这么写），报它会让真仓从 exit 0 变成 exit 2，
+    把门禁变成噪声 —— 门禁一旦吵，就没人愿意跑。
+
+    **为什么用 `ast` 而不是 `tokenize`**：上述判断全是**结构**问题（谁是谁的父节点、
+    属性是不是调用的函数），token 层面看不出层次。字符串与注释天然不参与（`ast` 只看
+    语法树），故 docstring 里的用法示例不会被误报 —— 这也是本文件能通过自身 AC2
+    自指 grep 的原因。
     """
-    toks = list(tokenize.generate_tokens(io.StringIO(path.read_text(encoding="utf-8")).readline))
+    return _blind_spots(path.read_text(encoding="utf-8"))
+
+
+def _seg(text: str, node: ast.AST) -> str:
+    """取节点在源码里的首行原文（用于错误串里回显「写成了什么样」）。"""
+    span = ast.get_source_segment(text, node) or ast.dump(node)
+    return span.split("\n")[0].strip()
+
+
+def _getattr_const(call: ast.Call) -> str | None:
+    """若 `call` 形如 `getattr(<任意>, "<字符串常量>", …)`，返回那个常量串。"""
+    if not (isinstance(call.func, ast.Name) and call.func.id == "getattr"):
+        return None
+    if len(call.args) >= 2 and isinstance(call.args[1], ast.Constant) \
+            and isinstance(call.args[1].value, str):
+        return call.args[1].value
+    return None
+
+
+def _blind_spots(text: str) -> list[tuple[int, str]]:
+    """[`unresolvable`] 的纯文本版本（抽出来是为了让判据自检不必落临时文件）。"""
+    tree = ast.parse(text)
+    mod = "subprocess"
+
+    # 父节点表：判据要问「这个出现位置属于什么结构」，而 ast 节点不自带父指针。
+    parent: dict[int, ast.AST] = {}
+    for node in ast.walk(tree):
+        for child in ast.iter_child_nodes(node):
+            parent[id(child)] = node
+
+    def is_call_func(node: ast.AST) -> bool:
+        """`node` 是不是某个调用的函数本身（`node(...)`）。"""
+        p = parent.get(id(node))
+        return isinstance(p, ast.Call) and p.func is node
+
     found: list[tuple[int, str]] = []
-    for i, tok in enumerate(toks):
-        if _is(tok, tokenize.NAME, "from") and i + 2 < len(toks) \
-                and _is(toks[i + 1], tokenize.NAME, "subprocess") \
-                and _is(toks[i + 2], tokenize.NAME, "import"):
-            names = []
-            for j in range(i + 3, len(toks)):
-                if _is(toks[j], tokenize.NAME) and toks[j].string in CALLS:
-                    names.append(toks[j].string)
-                elif not (_is(toks[j], tokenize.OP, ",") or _is(toks[j], tokenize.NAME, "as")
-                          or _is(toks[j], tokenize.NAME)):
-                    break
-            if names:
-                found.append((tok.start[0], f"from subprocess import {', '.join(names)}"))
-        elif _is(tok, tokenize.NAME, "import") and i + 3 < len(toks) \
-                and _is(toks[i + 1], tokenize.NAME, "subprocess") \
-                and _is(toks[i + 2], tokenize.NAME, "as") \
-                and _is(toks[i + 3], tokenize.NAME):
-            found.append((tok.start[0], f"import subprocess as {toks[i + 3].string}"))
+    for node in ast.walk(tree):
+        # 导入语句单独判：别名导入把模块/成员交到另一个名字上。
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name == mod and a.asname:
+                    found.append((node.lineno, f"import {mod} as {a.asname}"))
+            continue
+        if isinstance(node, ast.ImportFrom) and node.module == mod:
+            names = [a.name for a in node.names]
+            # `import *` 让成员逃逸且连名字都不给出；`run as r` 同属别名 ⇒ 一并 fail-closed。
+            if any(n in CALLS for n in names) or "*" in names:
+                found.append((node.lineno, f"from {mod} import {', '.join(names)}"))
+            continue
+
+        # 模块名本身的每一次出现：只允许白名单形状（见 [`unresolvable`]）。
+        if isinstance(node, ast.Name) and node.id == mod:
+            p = parent.get(id(node))
+            if isinstance(p, ast.alias):
+                continue  # `import subprocess`（带 asname 的已在上面报过）
+            if isinstance(p, ast.Attribute) and p.value is node:
+                continue  # 由下方 Attribute 分支统一判，避免同一行报两次
+            if isinstance(p, ast.Call) and p.args and p.args[0] is node:
+                const = _getattr_const(p)
+                if const is not None and const not in CALLS:
+                    continue  # 只读常量标志（`CREATE_NO_WINDOW` / `STDOUT` …），合法
+                # `getattr(subprocess, "run")`：属性名是字符串 ⇒ 别名无从追踪。
+                found.append((node.lineno, _seg(text, p)))
+                continue
+            found.append((node.lineno, _seg(text, node)))
+            continue
+
+        # `subprocess.run` / `subprocess.Popen` 的位置：
+        # 是本次调用的函数 ⇒ 合法（[`scan`] 认得）；否则已经被赋予第二个名字 ⇒ fail-closed。
+        if (isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name)
+                and node.value.id == mod):
+            if node.attr not in CALLS:
+                continue  # `subprocess.STDOUT` 一类常量/异常类型：不是调用点，报不动判据
+            if is_call_func(node):
+                continue  # 本工具认得的标准调用点，交给 [`scan`] 判 `**no_window()`
+            # **类型注解不算逃逸**：`-> tuple[subprocess.Popen[bytes], …]` /
+            # `x: subprocess.Popen[str] | None` 只是标注，既不是调用点也不产生别名。
+            # 真仓多个工具这么写（`m1_parity_diff` / `proto_smoke` …），误报会把门禁逼红。
+            p = parent.get(id(node))
+            if isinstance(p, ast.Subscript) and p.value is node:
+                continue
+            found.append((node.lineno, _seg(text, node)))
     return found
 
 
@@ -91,6 +181,33 @@ SELF_TEST_SAMPLE = (
 #: 第二个调用点故意缺 `**no_window()`、第四个是字符串字面量不算调用点 ⇒
 #: 三条性质（多行实参、缺漏检出、字符串不误判）一次全锁。
 SELF_TEST_WANT = [(2, True), (3, False), (4, True)]
+
+#: 假绿面自检样本：五种**逃出** `subprocess.Popen/run` 字面写法、因而本工具看不见的形态。
+#: 与 [`SELF_TEST_SAMPLE`] 一样运行时拼接，保证本文件自身通过 AC2 自指 grep。
+#: 行号对应：1 `_R` 函数重绑定 / 2 `s` 模块重绑定 / 3 `getattr`（属性名是字符串）。
+SELF_TEST_BLIND = (
+    f"import {_S}\n"
+    f"_R = {_S}.run\n"
+    f"s = {_S}\n"
+    f'x = getattr({_S}, "run")\n'
+)
+SELF_TEST_BLIND_WANT = [
+    (2, f"{_S}.run"),        # 赋值右值 ⇒ `run` 有了第二个名字
+    (3, f"{_S}"),            # 赋值右值 ⇒ 模块有了第二个名字
+    (4, f'getattr({_S}, "run")'),  # 属性名是字符串 ⇒ 别名无从追踪
+]
+
+#: **必须判绿**的对照样本：真仓 `_spawn.py` 的写法。它取 `CREATE_NO_WINDOW` 常量
+#: （非调用点、逃不出判据）再正常调用 `Popen` —— 期望值 = 空列表。
+#: 若判据把「任何 `subprocess` 出现」都报出来，真仓会从 exit 0 变成 exit 2，
+#: 门禁沦为噪声。这条与上面的 BLIND 样本**成对**存在：一个防漏报，一个防误报。
+SELF_TEST_BLIND_CLEAN = (
+    f"import os\n"
+    f"import {_S}\n"
+    f'flags = getattr({_S}, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0\n'
+    f"err = {_S}.STDOUT\n"
+    f"proc = {_S}.Popen(cmd, stderr=err, **no_window())\n"
+)
 
 
 def _tokens(text: str) -> list[tokenize.TokenInfo]:
@@ -134,11 +251,17 @@ def scan(path: Path) -> list[tuple[int, bool]]:
 
 
 def _self_check() -> int:
-    """判据自检：本工具的扫描逻辑必须仍能认出 [`SELF_TEST_SAMPLE`] 的三个调用点。
+    """判据自检：本工具的扫描逻辑必须仍能认出 [`SELF_TEST_SAMPLE`] 的三个调用点，
+    且假绿面检测必须仍能认出 [`SELF_TEST_BLIND`] 的三处逃逸形态。
 
     返 `0` = 通过，`1` = 判据失效。**存在理由**：扫描逻辑若被改坏成恒返回空，主流程会打印
     「合计调用点 0 处」并 **exit 0** —— 那是假绿（「没查」被当成「没问题」）。本自检用
-    **手写期望值** [`SELF_TEST_WANT`] 堵住这条路：删掉 [`_scan_tokens`] 的函数体，此处立刻报红。
+    **手写期望值** [`SELF_TEST_WANT`] / [`SELF_TEST_BLIND_WANT`] 堵住这条路：
+    删掉 [`_scan_tokens`] 或 [`_blind_spots`] 的函数体，此处立刻报红。
+
+    第三项检查 [`SELF_TEST_BLIND_CLEAN`] 反向锁住**过度报告**：真仓 `_spawn.py` 的
+    `getattr(subprocess, "CREATE_NO_WINDOW", 0)` 不是调用点、也逃不出判据，必须判空 ——
+    否则本工具会把真仓从 exit 0 逼成 exit 2，门禁变成噪声没人愿意跑。
     """
     try:
         got = _scan_tokens(_tokens(SELF_TEST_SAMPLE))
@@ -147,6 +270,30 @@ def _self_check() -> int:
         return 1
     if got != SELF_TEST_WANT:
         print(f"[FAIL] 扫描逻辑失效：样本实测 {got}，期望 {SELF_TEST_WANT}", file=sys.stderr)
+        return 1
+
+    try:
+        blind = _blind_spots(SELF_TEST_BLIND)
+    except SyntaxError as exc:
+        print(f"[FAIL] 假绿面自检样本无法解析: {exc}", file=sys.stderr)
+        return 1
+    if blind != SELF_TEST_BLIND_WANT:
+        print(
+            f"[FAIL] 假绿面检测失效：样本实测 {blind}，期望 {SELF_TEST_BLIND_WANT}",
+            file=sys.stderr,
+        )
+        return 1
+
+    try:
+        clean = _blind_spots(SELF_TEST_BLIND_CLEAN)
+    except SyntaxError as exc:
+        print(f"[FAIL] 对照样本无法解析: {exc}", file=sys.stderr)
+        return 1
+    if clean != []:
+        print(
+            f"[FAIL] 假绿面检测过度报告：干净样本实测 {clean}，期望 []（真仓会被误判 exit 2）",
+            file=sys.stderr,
+        )
         return 1
     return 0
 

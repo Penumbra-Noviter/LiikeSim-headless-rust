@@ -86,7 +86,12 @@ fn log_req(req: &str, resp: &str) {
 ///
 /// 结果文件的落盘目录在这里**一次性**定为 [`result_api::DEFAULT_RESULT_DIR`]
 /// （生产路径只有这一个来源；测试走 [`ServerState::new`] 的构造期参数）。
+///
+/// **非法步长在此拒绝**（[`sim::validate_dt`]）：这是库级 choke point，`main.rs` 的 CLI
+/// 校验只是让用户早点看到提示；直接调用本函数的库/测试代码同样走这一道，
+/// 因此 `dt = NaN` 一类值无法绕过入口溜进仿真内核（波次 B 审核 F2）。
 pub fn serve(net_path: &Path, dt: f64, port: u16) -> Result<(), String> {
+    crate::sim::validate_dt(dt)?;
     let net = load_network(net_path)?;
     let state = Arc::new(ServerState::new(
         Simulator::new(net, dt),
@@ -2330,5 +2335,24 @@ mod tests {
         assert!(body.contains(nasty), "id 必须**原样**写入（不消毒、不转义）：{body:?}");
         // 命令之后连接仍可用（同一 state 上的后续请求照常应答）
         assert_eq!(ask(&state, "getSimulationTime", "{}"), "0.1000");
+    }
+
+    /// 波次 B 审核 F2：`serve` 是**库级**的 choke point —— 非法步长必须在
+    /// 「读路网 / 绑端口」之前就返回 `Err`，不能先起服务再让矛盾读数暴露给客户端。
+    ///
+    /// 判据取法：故意给**不存在的路网路径**。若校验发生在 `load_network` 之后，
+    /// 拿到的是路网读取错误 ⇒ 断言「错误串提到 dt」会红，本测试因此能区分
+    /// 「dt 被拒」与「恰好因为路径不存在而失败」这两种不同原因。
+    #[test]
+    fn inc_serve_rejects_invalid_dt_before_touching_the_network() {
+        let missing = Path::new("no-such-network-file.xml");
+        for dt in [f64::NAN, f64::INFINITY, -0.1, 0.0] {
+            let got = serve(missing, dt, 0);
+            let msg = got.expect_err("非法 dt 必须让 serve 返回 Err（不得起服务）");
+            assert!(
+                msg.contains("dt") && msg.contains(&dt.to_string()),
+                "错误串须指明是 dt 的问题并回显收到的值 {dt}，实际：{msg}"
+            );
+        }
     }
 }

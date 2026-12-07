@@ -88,7 +88,22 @@ fn main() {
             while i < args.len() {
                 match args[i].as_str() {
                     "--net" if i + 1 < args.len() => { net = args[i + 1].clone(); i += 2; }
-                    "--dt" if i + 1 < args.len() => { dt = args[i + 1].parse().unwrap_or(0.1); i += 2; }
+                    // 旧写法是 `args[i + 1].parse().unwrap_or(0.1)`：它对 `"NaN"` / `"inf"`
+                    // **解析成功**（`f64::from_str` 接受这些串），于是 `unwrap_or` 不触发，
+                    // NaN 一路进内核 ⇒ `d = speed × NaN` ⇒ 落地支写出 `pos = NaN, conn = None`
+                    // ⇒ 协议面「`position: 0.0` 却不在该车道」（波次 B 审核 F2 实测）。
+                    // 现在改为显式拒绝：非法步长给出错误串并以非零码退出，不猜用户想要什么。
+                    "--dt" if i + 1 < args.len() => {
+                        match sim::parse_dt_arg(&args[i + 1]) {
+                            Ok(v) => dt = v,
+                            Err(e) => {
+                                eprintln!("参数错误: {e}");
+                                eprintln!("用法: liikesim-rs serve --net <路网.xml> [--dt 0.1] [--port 7000]");
+                                std::process::exit(2);
+                            }
+                        }
+                        i += 2;
+                    }
                     "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(7000); i += 2; }
                     _ => i += 1,
                 }
