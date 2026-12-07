@@ -259,16 +259,25 @@ pub fn segment_longitudinal_radian(road: &Road, pos: f64) -> f64 {
 
 /// 路段折线的**几何总长**（米）：逐段 `hypot` 累加。
 ///
-/// 源码依据 `simulation/car/sprite/Road.java:88-105`：原版 `Road.length` 是构造路网时
-/// 逐段 `p1.distance(p2)` 累加出来的**几何值**，与路网 XML 的 `length` 属性无关。
+/// 源码依据 `simulation/car/sprite/Road.java:86-105` 的方法 `calculateSegmentProperties`：
+/// 原版构造路网时逐段 `p1.distance(p2)` 累加，末行 `this.length = totalLength`
+/// （`Road.java:104`）⇒ 原版 `Road.length` 是**几何值**，与 XML 的 `length` 属性无关。
 ///
 /// 注意本实现 `Road::length` 字段是 **XML 属性值**（动力学标定用，`CONSENSUS.md` §3.2
-/// 明令不动）⇒ 需要「原版里程口径」的调用方必须走本函数，不能读该字段：
-/// - `lane_api` 的 `laneLength` 属性（开放项 O6：本路网 road1 属性 `209.24` vs 几何 `209.2325`、
-///   road5 `150.0` vs `150.0036`）；
-/// - 队列口径的「车道长 − 车里程」（`VehicleDto.getTravelPosRe` 读的是原版几何 `Road.length`）。
+/// 明令不动）⇒ 需要「原版里程口径」的调用方必须走本函数，不能读该字段。
 ///
-/// **本函数是全库唯一实现**：`lane_api::lane_polyline_len` 自 T-801-05 起删除，改为调用这里。
+/// **本函数的消费者**（两处，都是「原版读几何 `Road.length`」的位置）：
+/// - 协议 `laneLength` 属性 —— `lane_api` 的 `lane_attr_value` 分支（交 `round_double`
+///   四位舍入）；开放项 O6 实测 11/11 车道吻合、残差 ≤ 3.5e-5（纯四位舍入误差）；
+/// - 队列口径的「车道长 − 车里程」（`VehicleDto.getTravelPosRe`；见 `result.rs`）。
+///
+/// 「误读 `Road::length`」的实现会被既有断言打红：本路网 road1 属性 `209.24` vs 几何
+/// `209.2325`、road5 `150.0` vs `150.0036`，差值都远超 `laneLength` 的 1e-4 容差
+/// （`lane_api` 的 `lane_length_differs_from_road_length_attribute`）。
+///
+/// **本函数是全库唯一实现**：`lane_api` 曾有同名私有实现（T-801-05 删除、改为委托本函数）
+/// 与随之保留的同名薄封装；TD-95 连薄封装一起删掉、调用点直连这里 ⇒ 全库只剩本文件
+/// 这一处定义（判据按名字 grep `lane_polyline_len`，命中全在 `src/geom.rs`）。
 ///
 /// 非有限或退化的段（长度 0 / `NaN`）**跳过**：`hypot` 对它们本就贡献 0，显式跳过只是
 /// 让 `NaN` 顶点不会把总长污染成 `NaN`（原版 `Point.distance` 遇 NaN 顶点同样给 NaN，
