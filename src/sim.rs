@@ -916,58 +916,13 @@ pub struct Simulator {
     pub stats: SimStats,
     /// 需求层诊断（注入成败计数）
     pub spawn: SpawnStats,
-    /// 标定参数：跟驰安全间距的附加余量（对齐原版实测「间距 = 2*v + 5」的平衡关系）
-    pub min_gap_extra: f64,
-    /// 诊断开关（环境变量 LS_NO_* =1 时关闭对应机制，用于定位瓶颈）
-    pub enable_zip: bool,
-    pub enable_lc: bool,
-    pub enable_mandatory_slow: bool,
-    pub enable_lookahead: bool,
-    /// 诊断：是否把「还在连接器里（pos<0）」的车当作下一路段的可见前车
-    pub enable_conn_leader: bool,
-    /// 强制换道减速的触发距离（离路段末端多少米内才礼让减速）
-    pub mandatory_slow_distance: f64,
-    /// 是否复刻原版距末端 < 40 m 时的硬停车 stop()
-    pub enable_mandatory_stop: bool,
-    /// zipper 合流的额外间距（源码 5 m；`LS_ZIP_GAP` 可覆盖，用于标定扫描）
-    pub zip_extra_gap: f64,
-    /// zipper 合流作用区半径，以合流点（连接器末端）为原点（源码 30 m；`LS_ZIP_ZONE` 可覆盖）
-    pub zip_zone: f64,
-    /// 标定项：进口车道「到路段末端」多少米内的车也纳入合流队列
-    /// （`LS_ZIP_APPROACH`，默认 30 m；`=0` 为源码字面行为，见 `ZIP_APPROACH_ZONE`）
-    pub zip_approach_zone: f64,
-    /// 投放初速覆盖（诊断用，`LS_INIT_SPEED`）；None = 按源码公式计算
-    init_speed_override: Option<f64>,
-    /// 连接器入口准入阈值（米）：同一条连接器上最落后的车必须已推进这么多米，才允许
-    /// 下一辆车驶入连接器。`LS_CONN_GAP` 覆盖，默认 0 = 关闭（只保留连接器内跟驰）。
-    /// 见速度循环里「连接器入口准入」一段的机理说明。
-    pub conn_entry_clear: f64,
-    /// 入口区长度（米）：车心距路段起点小于该值视为「入口区」。
-    /// `LS_ENTRY_ZONE` 覆盖，默认 `DEFAULT_ENTRY_ZONE_M`。
-    pub entry_zone: f64,
-    /// 入口区内的跟驰安全间距余量（米），`LS_ENTRY_GAP` 覆盖。
-    /// 默认等于 `min_gap_extra`（即不区分，保持旧行为）。
-    pub entry_gap_extra: f64,
-    /// 连接器驻留实验（`LS_CONN_HOLD=<s>`，默认 0 = 关）：车辆进连接器后的头 `hold` 秒内，
-    /// 若到下游车道头车的总距离小于 `conn_hold_gap`，则速度置 0。**仅用于量化「复刻原版
-    /// 连接器入口 1 s 驻留」对宏观指标的影响，默认关闭**——该现象的机理未解出，
-    /// 不能当源码事实使用（详见 README「第 5 轮」5.3）。
-    pub conn_hold: f64,
-    /// 见 `conn_hold`（`LS_CONN_HOLD_GAP`，默认 45 m）
-    pub conn_hold_gap: f64,
-    /// 合流（zipper）队列里跟车时用的 Krauss 安全间距余量（米）。`LS_ZIP_KRAUSS_EXTRA` 覆盖，
-    /// **默认 `None` = 沿用位置相关余量**（入口区 `entry_gap_extra`、其余 `min_gap_extra`），
-    /// 与旧行为逐位一致。
+    /// **全部 `LS_*` 开关 / 标定参数的唯一持有者**（TD-55）。
     ///
-    /// 2026-11-25 已证实原版连接器停车全部来自 `zipperMergeVehicles`（见 README「第 5 轮」5.9）：
-    /// 它调 `followSpeed(gap − 5.0)`，而 Krauss 内部只减 XML `minGap(2.5)`，所以原版 zipper 的
-    /// 实际要求是「半车长 5 + zipper 的 5 + minGap 2.5」。本实现在这之上又叠加了
-    /// `min_gap_extra`（5 m）→ 比原版严 5 m。设 `=0` 可让 zipper 口径与原版逐项对齐
-    /// （实测停车 384 → 18，证明停车确实全部由 zipper 产生）。
-    pub zip_krauss_extra: Option<f64>,
-    /// 入口门控对新投放车辆的豁免窗口（秒）。原版 transfer 态实测 ≈2 s（见 `entry_clear`）。
-    /// `LS_ENTRY_FREE_S=0` 可恢复严格门控做对照。
-    pub entry_free_s: f64,
+    /// 此前这里把这些字段逐字段镜像成 24 个同名 `pub` 字段（另有 1 个私有镜像），构造时
+    /// 写 25 行 `cfg.` 拷贝；构造之后除测试外零写入点 ⇒ 那 25 个字段只是访问路径的中间层。
+    /// 现在读配置一律经 `self.cfg.<name>`：配置只有一个来源，加一个配置项只改
+    /// [`SimConfig`] 一处。字段级 doc（含源码依据与实测结论）也随之下沉到 `SimConfig` 侧。
+    pub cfg: SimConfig,
     /// 当前是否有车在 VSL 控制区（加速车道所在路段 + 上游 100 m）内
     pub merge_area_occupied: bool,
     /// VSL 控制区：含加速车道的路段
@@ -980,45 +935,6 @@ pub struct Simulator {
     type_base_max_speed: HashMap<i32, f64>,
     /// 每辆车是否已 latch 住 VSL 限速（对应 OBU 的 currentVslLimit）
     vsl_latched: HashMap<String, bool>,
-    /// 换道执行期「目标车道后车让行」（`LC2013ModelImpl.calculateFollowerSpeedWhenChangingLane`）。
-    ///
-    /// **默认关闭**：机制已按源码复刻且实测能生效（946 车辆步 = 换道执行步的 1.9%），但对验收是
-    /// 净负收益——8 项验收 5/8 → 2/8（merge 11.271→11.034 破护栏、lane_changes 2243→2257 出界、
-    /// 注入 0.622→0.615 跌出下限），换来的只是 halting 0.037→0.043。它与 `adjustSpeed`
-    /// 一样是「原版有、本实现默认不采用」的机制，`LS_LC_YIELD=1` 可打开做对照。
-    pub enable_lc_yield: bool,
-    /// 该机制里后车跟驰的间距余量覆盖：`LS_LC_YIELD_GAP=<m>`，`None` = 沿用与其他跟驰一致的
-    /// 位置相关余量（入口区 `entry_gap_extra`、其余 `min_gap_extra`）。
-    /// 原版这里调的是 `KraussModelImpl.followSpeed`，**只减 XML `minGap`**，故 `=0` 是源码口径。
-    pub lc_yield_gap_extra: Option<f64>,
-    /// 换道概率用源码字面公式 `calculateLaneChangeProbability`（`LS_LC_PROB=1` 打开）。
-    ///
-    /// 默认关：本实现此前用近似式 `0.5·min(gap_leader/20,1)+0.5`（恒 ≥ 0.5）。原版公式是
-    /// `max(0.5, (1−f)·exp(gap_follower − v_follower) + f·gap_leader/gap2pred)`，
-    /// 其中 `f = factorDrivingStyle = 0.8`（源码常量，见 `LC_FACTOR_DRIVING_STYLE`）。
-    /// 两者形状完全不同：原版在「目标车道后有紧贴的后车」时把概率抬高（该后车已让出空间），
-    /// 在本实现里没有任何对应项。这是 README「下一步」① 的候选之一。
-    pub lc_prob_source: bool,
-    /// 换道完成时把四个增益累积器归零（原版 `initAllParameter`，`LS_LC_RESET_GAIN=1` 打开）。
-    ///
-    /// 默认关：本实现此前从不重置，增益单调累积 → 「意愿」一旦为真就永久为真。
-    /// `LC2013ModelImpl.java:1069`（`executeLaneChange` 走完横向偏移时分）会调
-    /// `initAllParameter`，其 141-152 行清掉 `left/right` × `speed/space` 四个累积量。
-    pub lc_reset_gain: bool,
-    /// 车道线位置边界：`pos` 不在路段 `[0, length]` 上时两个方向都判「禁止换道」
-    /// （源码 `LaneDto.isLeftLaneChangeAllowed:117-119` 的第一道边界，`LS_LC_LINE_BOUND=1` 打开）。
-    ///
-    /// 默认关：本实现此前只做实线区间判定，缺这条边界——连接器相位（`pos < 0`）的车因此
-    /// 获得了源码里没有的换道许可。先实测触发量再决定是否入默认（共识 §4 阶段 3 +
-    /// 用户拍板 Q2「默认关，先测」）。命中次数见 `SimStats::lc_line_bound_hit`。
-    pub lc_line_bound: bool,
-    /// 逃离被占用加速车道：相邻车道是加速车道且有车时，无条件想换到该加速车道的**另一侧**
-    /// （源码 `getTargetLane:564-574` 的目标车道 + `isWillingToChangeLane:187-191` 的意愿触发）。
-    ///
-    /// 默认关：这是 T-001 批唯一有真实轨迹位移的机制，而 `lane_changes` 验收带余量仅 0.013%。
-    /// 规则本身**不做安全判定**（只看「那边是加速车道且非空」），安全性交给执行闸门一票否决；
-    /// 是否入默认由 `DEV_LOG.md` T-001f 节的前置判据 + 7 项验收决定。
-    pub lc_accel_escape: bool,
     // ---- M1 车辆实体族的三张新表（全部默认空 ⇒ 默认轨迹零影响，共识 §4.1）----
     /// 本步**出发**的车辆 id 增量（`getDepartedVehicleIdList`）。
     ///
@@ -1299,7 +1215,7 @@ struct LaneChangeAllowance {
 ///    `pos_within_road` 给出）。
 ///
 /// **第 3 步受 `LS_LC_LINE_BOUND` 门控，默认路径不参与判定**：上界只在
-/// `self.lc_line_bound == true` 时由调用点传入，默认（开关关）一路传 `None`。
+/// `self.cfg.lc_line_bound == true` 时由调用点传入，默认（开关关）一路传 `None`。
 /// 因此源码那条位置边界在默认构建里**根本不执行**，连同 `pos_within_road` 的
 /// `NaN` 保守性一起不生效——这是有意的已知差异，不是"实测不可达"。
 /// 开关打开后的实测为判负（见 `PROJECT_REFERENCE.md` §4 #20、`CODE_WIKI.md` §6.3）。
@@ -1515,14 +1431,23 @@ fn env_flag_default_on(get: &dyn Fn(&str) -> Option<String>, name: &str) -> bool
 ///
 /// # 字段与默认值
 ///
-/// 字段与 `Simulator` 的同名开关/标定字段**一一对应**（同名 ⇒ 接线错误在构造处一眼可见），
+/// **本结构体是配置值在进程里的唯一持有形态**：`Simulator` 只持有一个 `cfg: SimConfig`，
+/// 全仓 `sim.cfg.<name>` 是读配置的唯一路径（TD-55）。此前 `Simulator` 把这些字段逐字段
+/// 镜像成同名 `pub` 字段，构造后除测试外零写入点 ⇒ 那 24 个字段只是访问路径的中间层，
+/// 加一个配置项要在两处各改一遍。
+///
+/// 因此**字段级 doc 全部挂在这里**，包括每项的源码依据、实测结论与「实测净负收益 /
+/// 打开做对照」这类溯源信息——镜像字段时代它们挂错了侧，现在回到唯一持有者身上。
+///
 /// 每个字段的默认值 = 「该环境变量未设时的现行默认」，由 `Default` 统一给出（见其实现：
 /// 直接以「全部未设」的 lookup 走同一条解析路径，不另抄一份默认值）。
 #[derive(Debug, Clone)]
 pub struct SimConfig {
-    /// 跟驰安全间距附加余量（`LS_MIN_GAP_EXTRA`，标定项，默认 `DEFAULT_MIN_GAP_EXTRA`）
+    /// 跟驰安全间距附加余量（`LS_MIN_GAP_EXTRA`，标定项，默认 `DEFAULT_MIN_GAP_EXTRA`）。
+    /// 标定参数：对齐原版实测「间距 = 2*v + 5」的平衡关系；`=0` 即源码字面口径。
     pub min_gap_extra: f64,
-    /// `LS_NO_ZIP`（默认开）：=1 关闭 zipper 合流
+    /// `LS_NO_ZIP`（默认开）：=1 关闭 zipper 合流。
+    /// 诊断开关（环境变量 LS_NO_* =1 时关闭对应机制，用于定位瓶颈）。
     pub enable_zip: bool,
     /// `LS_NO_LC`（默认开）：=1 关闭换道模块
     pub enable_lc: bool,
@@ -1530,45 +1455,99 @@ pub struct SimConfig {
     pub enable_mandatory_slow: bool,
     /// `LS_NO_LOOKAHEAD`（默认开）：=1 关闭跨连接器前视
     pub enable_lookahead: bool,
-    /// `LS_IGNORE_CONN_LEADER`（默认开）：=1 不再把连接器里的车当可见前车
+    /// `LS_IGNORE_CONN_LEADER`（默认开）：=1 不再把连接器里的车当可见前车。
+    /// 诊断：是否把「还在连接器里（pos<0）」的车当作下一路段的可见前车
     pub enable_conn_leader: bool,
-    /// 强制换道减速触发距离（`LS_MAND_SLOW_DIST`，默认 1e9 = 等效全路段）
+    /// 强制换道减速触发距离（`LS_MAND_SLOW_DIST`，默认 1e9 = 等效全路段）。
+    /// 触发距离 = 离路段末端多少米内才礼让减速。
     pub mandatory_slow_distance: f64,
-    /// `LS_MAND_STOP`（默认关）：=1 复刻原版距末端硬停车
+    /// `LS_MAND_STOP`（默认关）：=1 复刻原版距末端硬停车。
+    /// 是否复刻原版距末端 < 40 m 时的硬停车 stop()。原版在「加速车道且距末端 < 80 m
+    /// 且无安全间隙」时硬停车；本实现默认**不开**：实测训练奖励会从 +0.66 掉到 −3.95
+    /// （目标车道本身拥堵时停车后无法再起步，形成死锁式过度拥堵）。
     pub enable_mandatory_stop: bool,
-    /// zipper 额外间距（`LS_ZIP_GAP`，源码 5 m）
+    /// zipper 额外间距（`LS_ZIP_GAP`，源码 5 m）。
+    /// `LS_ZIP_GAP=<m>` 可覆盖，用于标定扫描。
     pub zip_extra_gap: f64,
-    /// zipper 作用区半径（`LS_ZIP_ZONE`，源码 30 m）
+    /// zipper 作用区半径（`LS_ZIP_ZONE`，源码 30 m）。
+    /// 以合流点（连接器末端）为原点。
     pub zip_zone: f64,
-    /// 进口车道纳入合流队列的「到路段末端」距离（`LS_ZIP_APPROACH`，标定项，默认 30 m）
+    /// 进口车道纳入合流队列的「到路段末端」距离（`LS_ZIP_APPROACH`，标定项，默认 30 m）。
+    /// `LS_ZIP_APPROACH=0` 为源码字面行为，见 `ZIP_APPROACH_ZONE`（即 `=0` 即关）
     pub zip_approach_zone: f64,
-    /// 投放初速覆盖（`LS_INIT_SPEED`）；`None` = 按源码公式计算
+    /// 投放初速覆盖（`LS_INIT_SPEED`）；`None` = 按源码公式计算。诊断用。
     pub init_speed_override: Option<f64>,
-    /// 连接器入口准入阈值（`LS_CONN_GAP`，默认 0 = 关闭）
+    /// 连接器入口准入阈值（`LS_CONN_GAP`，默认 0 = 关闭）。
+    /// 单位米：同一条连接器上最落后的车必须已推进这么多米，才允许下一辆车驶入连接器。
+    /// 默认 0 = 关闭（只保留连接器内跟驰）。见速度循环里「连接器入口准入」一段的机理说明。
     pub conn_entry_clear: f64,
-    /// 入口区长度（`LS_ENTRY_ZONE`，默认 `DEFAULT_ENTRY_ZONE_M`）
+    /// 入口区长度（`LS_ENTRY_ZONE`，默认 `DEFAULT_ENTRY_ZONE_M`）。
+    /// 单位米：车心距路段起点小于该值视为「入口区」。
     pub entry_zone: f64,
-    /// 入口区跟驰间距余量（`LS_ENTRY_GAP`，默认 `DEFAULT_ENTRY_GAP_EXTRA`）
+    /// 入口区跟驰间距余量（`LS_ENTRY_GAP`，默认 `DEFAULT_ENTRY_GAP_EXTRA`）。
+    /// 单位米。默认等于 `min_gap_extra`（即不区分，保持旧行为）。
     pub entry_gap_extra: f64,
-    /// 连接器驻留实验（`LS_CONN_HOLD`，默认 0 = 关）
+    /// 连接器驻留实验（`LS_CONN_HOLD`，默认 0 = 关）。
+    /// `LS_CONN_HOLD=<s>`：车辆进连接器后的头 `hold` 秒内，若到下游车道头车的总距离小于
+    /// `conn_hold_gap`，则速度置 0。**仅用于量化「复刻原版连接器入口 1 s 驻留」对宏观指标的
+    /// 影响，默认关闭**——该现象的机理未解出，不能当源码事实使用（详见 README「第 5 轮」5.3）。
     pub conn_hold: f64,
-    /// 驻留实验的间距阈值（`LS_CONN_HOLD_GAP`，默认 45 m）
+    /// 驻留实验的间距阈值（`LS_CONN_HOLD_GAP`，默认 45 m）。见 `conn_hold`。
     pub conn_hold_gap: f64,
-    /// 合流队列跟驰的 Krauss 间距余量（`LS_ZIP_KRAUSS_EXTRA`）；`None` = 沿用位置相关余量
+    /// 合流队列跟驰的 Krauss 间距余量（`LS_ZIP_KRAUSS_EXTRA`）；`None` = 沿用位置相关余量。
+    /// 单位米，用于合流（zipper）队列里跟车时。**默认 `None` = 沿用位置相关余量**（入口区
+    /// `entry_gap_extra`、其余 `min_gap_extra`），与旧行为逐位一致。
+    ///
+    /// 2026-11-25 已证实原版连接器停车全部来自 `zipperMergeVehicles`（见 README「第 5 轮」5.9）：
+    /// 它调 `followSpeed(gap − 5.0)`，而 Krauss 内部只减 XML `minGap(2.5)`，所以原版 zipper 的
+    /// 实际要求是「半车长 5 + zipper 的 5 + minGap 2.5」。本实现在这之上又叠加了
+    /// `min_gap_extra`（5 m）→ 比原版严 5 m。设 `=0` 可让 zipper 口径与原版逐项对齐
+    /// （实测停车 384 → 18，证明停车确实全部由 zipper 产生）。
     pub zip_krauss_extra: Option<f64>,
-    /// 入口门控对新投放车辆的豁免窗口（`LS_ENTRY_FREE_S`，默认 `DEFAULT_ENTRY_FREE_S`）
+    /// 入口门控对新投放车辆的豁免窗口（`LS_ENTRY_FREE_S`，默认 `DEFAULT_ENTRY_FREE_S`）。
+    /// 单位秒。原版 transfer 态实测 ≈2 s（见 `entry_clear`）。`LS_ENTRY_FREE_S=0` 可恢复
+    /// 严格门控做对照。
     pub entry_free_s: f64,
-    /// `LS_LC_YIELD`（默认关）：=1 打开换道执行期后车让行
+    /// `LS_LC_YIELD`（默认关）：=1 打开换道执行期后车让行。
+    /// 机制出处 `LC2013ModelImpl.calculateFollowerSpeedWhenChangingLane`。**默认关闭**：机制已按
+    /// 源码复刻且实测能生效（946 车辆步 = 换道执行步的 1.9%），但对验收是净负收益——8 项验收
+    /// 5/8 → 2/8（merge 11.271→11.034 破护栏、lane_changes 2243→2257 出界、注入 0.622→0.615
+    /// 跌出下限），换来的只是 halting 0.037→0.043。它与 `adjustSpeed` 一样是「原版有、本实现
+    /// 默认不采用」的机制，`LS_LC_YIELD=1` 可打开做对照。
     pub enable_lc_yield: bool,
-    /// 让行机制的后车间距余量（`LS_LC_YIELD_GAP`）；`None` = 沿用位置相关余量
+    /// 让行机制的后车间距余量（`LS_LC_YIELD_GAP`）；`None` = 沿用位置相关余量。
+    /// `LS_LC_YIELD_GAP=<m>`，`None` = 沿用与其他跟驰一致的位置相关余量（入口区
+    /// `entry_gap_extra`、其余 `min_gap_extra`）。原版这里调的是 `KraussModelImpl.followSpeed`，
+    /// **只减 XML `minGap`**，故 `=0` 是源码口径。
     pub lc_yield_gap_extra: Option<f64>,
-    /// `LS_LC_PROB`（默认关）：=1 用源码字面换道概率公式
+    /// `LS_LC_PROB`（默认关）：=1 用源码字面换道概率公式。
+    /// 用源码字面公式 `calculateLaneChangeProbability`（`LS_LC_PROB=1` 打开）。默认关：本实现
+    /// 此前用近似式 `0.5·min(gap_leader/20,1)+0.5`（恒 ≥ 0.5）。原版公式是
+    /// `max(0.5, (1−f)·exp(gap_follower − v_follower) + f·gap_leader/gap2pred)`，
+    /// 其中 `f = factorDrivingStyle = 0.8`（源码常量，见 `LC_FACTOR_DRIVING_STYLE`）。
+    /// 两者形状完全不同：原版在「目标车道后有紧贴的后车」时把概率抬高（该后车已让出空间），
+    /// 在本实现里没有任何对应项。这是 README「下一步」① 的候选之一。
     pub lc_prob_source: bool,
-    /// `LS_LC_RESET_GAIN`（默认关）：=1 换道完成时归零四个增益累积器
+    /// `LS_LC_RESET_GAIN`（默认关）：=1 换道完成时归零四个增益累积器。
+    /// 原版 `initAllParameter`（`LS_LC_RESET_GAIN=1` 打开）。默认关：本实现此前从不重置，
+    /// 增益单调累积 → 「意愿」一旦为真就永久为真。`LC2013ModelImpl.java:1069`
+    /// （`executeLaneChange` 走完横向偏移时分）会调 `initAllParameter`，其 141-152 行清掉
+    /// `left/right` × `speed/space` 四个累积量。
     pub lc_reset_gain: bool,
-    /// `LS_LC_LINE_BOUND`（默认关）：=1 启用「pos 越界即禁换」的车道线边界
+    /// `LS_LC_LINE_BOUND`（默认关）：=1 启用「pos 越界即禁换」的车道线边界。
+    /// 车道线位置边界：`pos` 不在路段 `[0, length]` 上时两个方向都判「禁止换道」（源码
+    /// `LaneDto.isLeftLaneChangeAllowed:117-119` 的第一道边界，`LS_LC_LINE_BOUND=1` 打开）。
+    /// 默认关：本实现此前只做实线区间判定，缺这条边界——连接器相位（`pos < 0`）的车因此
+    /// 获得了源码里没有的换道许可。先实测触发量再决定是否入默认（共识 §4 阶段 3 +
+    /// 用户拍板 Q2「默认关，先测」）。命中次数见 `SimStats::lc_line_bound_hit`。
     pub lc_line_bound: bool,
-    /// `LS_LC_ACCEL_ESCAPE`（默认关）：=1 启用逃离被占用加速车道
+    /// `LS_LC_ACCEL_ESCAPE`（默认关）：=1 启用逃离被占用加速车道。
+    /// 逃离被占用加速车道：相邻车道是加速车道且有车时，无条件想换到该加速车道的**另一侧**
+    /// （源码 `getTargetLane:564-574` 的目标车道 + `isWillingToChangeLane:187-191` 的意愿触发）。
+    ///
+    /// 默认关：这是 T-001 批唯一有真实轨迹位移的机制，而 `lane_changes` 验收带余量仅 0.013%。
+    /// 规则本身**不做安全判定**（只看「那边是加速车道且非空」），安全性交给执行闸门一票否决；
+    /// 是否入默认由 `DEV_LOG.md` T-001f 节的前置判据 + 7 项验收决定。
     pub lc_accel_escape: bool,
 }
 
@@ -1743,41 +1722,14 @@ impl Simulator {
             conn_index,
             stats: SimStats::default(),
             spawn: SpawnStats::default(),
-            min_gap_extra: cfg.min_gap_extra,
-            enable_zip: cfg.enable_zip,
-            enable_lc: cfg.enable_lc,
-            enable_mandatory_slow: cfg.enable_mandatory_slow,
-            enable_lookahead: cfg.enable_lookahead,
-            enable_conn_leader: cfg.enable_conn_leader,
-            mandatory_slow_distance: cfg.mandatory_slow_distance,
-            // 原版在「加速车道且距末端 < 80 m 且无安全间隙」时硬停车 stop()；本实现默认**不开**：
-            // 实测训练奖励会从 +0.66 掉到 -3.95（目标车道本身拥堵时停车后无法再起步，
-            // 形成死锁式过度拥堵）。需要复刻时用 LS_MAND_STOP=1 打开。
-            enable_mandatory_stop: cfg.enable_mandatory_stop,
-            zip_extra_gap: cfg.zip_extra_gap,
-            zip_zone: cfg.zip_zone,
-            zip_approach_zone: cfg.zip_approach_zone,
-            init_speed_override: cfg.init_speed_override,
-            conn_entry_clear: cfg.conn_entry_clear,
-            entry_zone: cfg.entry_zone,
-            entry_gap_extra: cfg.entry_gap_extra,
-            conn_hold: cfg.conn_hold,
-            conn_hold_gap: cfg.conn_hold_gap,
-            zip_krauss_extra: cfg.zip_krauss_extra,
-            entry_free_s: cfg.entry_free_s,
+            // 配置**整对象持有**，不再逐字段拷贝（TD-55）：`Simulator` 读配置只有一个路径。
+            cfg: cfg.clone(),
             merge_area_occupied: false,
             vsl_zone_edges: Vec::new(),
             vsl_upstream: Vec::new(),
             type_max_speed: HashMap::new(),
             type_base_max_speed: HashMap::new(),
             vsl_latched: HashMap::new(),
-            // 默认关闭：见字段注释（净负收益，`LS_LC_YIELD=1` 打开做对照）
-            enable_lc_yield: cfg.enable_lc_yield,
-            lc_yield_gap_extra: cfg.lc_yield_gap_extra,
-            lc_prob_source: cfg.lc_prob_source,
-            lc_reset_gain: cfg.lc_reset_gain,
-            lc_line_bound: cfg.lc_line_bound,
-            lc_accel_escape: cfg.lc_accel_escape,
             departed_tick: Vec::new(),
             arrived_tick: Vec::new(),
             veh_stats: BTreeMap::new(),
@@ -2431,7 +2383,7 @@ impl Simulator {
             if v.edge != edge || v.lane != lane {
                 return false;
             }
-            if self.time - v.edge_enter_time < self.entry_free_s {
+            if self.time - v.edge_enter_time < self.cfg.entry_free_s {
                 return false;
             }
             v.pos - 0.5 * (new_len + v.params.length) < SEEN_DISTANCE
@@ -2444,7 +2396,7 @@ impl Simulator {
         // 诊断覆盖：入口 dwell = 15 m / 初速，初速因此直接决定入口放行容量
         // （原版实测 7.1 m/s、本实现 5.7 m/s → dwell 2.0 vs 2.5 s → 注入率 0.726 vs 0.619）。
         // `LS_INIT_SPEED=<m/s>` 只用于把这条因果链证伪/证实，不参与默认行为。
-        if let Some(v) = self.init_speed_override {
+        if let Some(v) = self.cfg.init_speed_override {
             return v.clamp(0.0, params.max_speed);
         }
         let mut pred: Option<(&Vehicle, f64)> = None;
@@ -2676,7 +2628,7 @@ impl Simulator {
         let Some(cur) = road.lane(v.lane) else { return None };
         let lane_num = road.lane_num as i32;
         // 方向可用性只由 S3 一处判定；位置边界只在 `LS_LC_LINE_BOUND=1` 时传入路段长度
-        let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, self.lc_line_bound.then_some(road.length));
+        let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, self.cfg.lc_line_bound.then_some(road.length));
         let (left_ok, right_ok) = (allow.left_ok && cur_open, allow.right_ok && cur_open);
         let next_edge = v.route.first().copied();
         // **T-306 消费点 ③**：候选定下来后按 [`Self::change_target_admissible`]
@@ -2907,7 +2859,7 @@ impl Simulator {
     /// **不是**车道限速——原版跟驰分支里车道限速并不参与上限，
     /// 只有在没有前车（`freeSpeed`）时才用 `min(车道限速, maxSpeed)`。
     fn follow_speed_at(&self, ego: f64, gap: f64, pred: f64, pred_max_decel: f64, params: &VehicleParams, _cap: f64) -> f64 {
-        self.follow_speed_with_extra(ego, gap, pred, pred_max_decel, params, self.min_gap_extra)
+        self.follow_speed_with_extra(ego, gap, pred, pred_max_decel, params, self.cfg.min_gap_extra)
     }
 
     /// 与 `follow_speed_at` 同，但安全间距余量按**车辆所在位置**取。
@@ -2916,7 +2868,7 @@ impl Simulator {
     /// 两个余量都是标定项，取值依据见 `DEFAULT_ENTRY_GAP_EXTRA` 的注释。
     fn follow_speed_for(&self, pos: f64, ego: f64, gap: f64, pred: f64, pred_max_decel: f64,
                         params: &VehicleParams) -> f64 {
-        let extra = if pos < self.entry_zone { self.entry_gap_extra } else { self.min_gap_extra };
+        let extra = if pos < self.cfg.entry_zone { self.cfg.entry_gap_extra } else { self.cfg.min_gap_extra };
         self.follow_speed_with_extra(ego, gap, pred, pred_max_decel, params, extra)
     }
 
@@ -3032,12 +2984,12 @@ impl Simulator {
         let lc_stats = self.lane_change_decisions(&ids, &index);
 
         // 2) 合流控速表（zipper merge）：(车辆的额外虚拟前车, gap)
-        let zip = if self.enable_zip { self.zipper_constraints() } else { HashMap::new() };
+        let zip = if self.cfg.enable_zip { self.zipper_constraints() } else { HashMap::new() };
 
         // 2b) 换道执行期目标车道后车让行（`calculateFollowerSpeedWhenChangingLane`）：
         //     原版在 `mainLaneChange` 里先写好后车的 `speedAdjustment`，同一物理步的
         //     `calculateSpeed` 末尾才取 min。这里同样先建表、再在速度循环里取 min。
-        let lc_yield = if self.enable_lc_yield { self.lane_change_yield_caps(&index) } else { HashMap::new() };
+        let lc_yield = if self.cfg.enable_lc_yield { self.lane_change_yield_caps(&index) } else { HashMap::new() };
 
         // 3) 计算下一步速度
         let mut next_speed: HashMap<String, f64> = HashMap::with_capacity(ids.len());
@@ -3128,7 +3080,7 @@ impl Simulator {
             // `LS_NO_LOOKAHEAD=1` 关闭这一段（实验对照开关）。未接线前该开关**零行为**
             // （期末四轴 C1 实测：`=1` 与默认的 G1 哈希相同），已在此接上真实门控；
             // 默认 `enable_lookahead = true` ⇒ 默认路径逐字节不变。
-            if self.enable_lookahead && own_leader.is_none() && v.conn.is_none() {
+            if self.cfg.enable_lookahead && own_leader.is_none() && v.conn.is_none() {
                 if let Some((to_edge, to_lane, conn_len)) =
                     self.next_hop(v.edge, v.lane, &v.route, params.type_id)
                 {
@@ -3159,7 +3111,7 @@ impl Simulator {
             }
             // 合流（zipper）：额外 5 m 间距
             if let Some(&(gap, pred_speed, pred_decel)) = zip.get(id) {
-                let zipped = match self.zip_krauss_extra {
+                let zipped = match self.cfg.zip_krauss_extra {
                     Some(extra) => self.follow_speed_with_extra(
                         v.speed, gap, pred_speed, pred_decel, &params, extra),
                     None => self.follow_speed_for(
@@ -3175,10 +3127,10 @@ impl Simulator {
             // 在目标车道本身已拥堵时硬停车会形成永久死锁（车停在离路口 40 m 处永不
             // 再启动），而原版只是因为它那条车道没堵才没暴露。减速到 0.3*maxSpeed
             // 仍能保留「礼让+继续前进到路口」的语义。
-            let urgent = (road.length - v.pos) < self.mandatory_slow_distance;
-            if self.enable_mandatory_slow && urgent && v.mandatory && !self.has_safe_change_target(&v, &index) {
+            let urgent = (road.length - v.pos) < self.cfg.mandatory_slow_distance;
+            if self.cfg.enable_mandatory_slow && urgent && v.mandatory && !self.has_safe_change_target(&v, &index) {
                 stats_delta.mandatory_slow += 1;
-                if self.enable_mandatory_stop {
+                if self.cfg.enable_mandatory_stop {
                     // 源码字面版：加速车道内距末端 < 80 m 直接 stop()
                     let adjusted = if (road.length - v.pos - 0.5 * params.length) < 80.0 {
                         (v.speed - params.max_decel * self.dt).max(0.0)
@@ -3242,14 +3194,14 @@ impl Simulator {
             // 本实现默认（`conn_entry_clear = 0`）不做额外准入，只保留连接器内的跟驰；
             // `LS_CONN_GAP=<m>` 打开「连接器尾部车必须已推进 <m> 米才准驶入」的准入判定，
             // 复刻原版观测到的合流点排队（停车发生在连接器入口 3–6 m / 路段末端）。
-            if self.conn_entry_clear > 0.0 && v.conn.is_none() {
+            if self.cfg.conn_entry_clear > 0.0 && v.conn.is_none() {
                 if let Some((_te, _tl, conn_len)) =
                     self.next_hop(v.edge, v.lane, &v.route, params.type_id)
                 {
                     let remaining = road.length - v.pos;
                     if remaining <= speed * self.dt + 1e-9 {
                         let tail = self.conn_tail_progress(v.edge, v.lane, id);
-                        if tail < self.conn_entry_clear {
+                        if tail < self.cfg.conn_entry_clear {
                             let capped = ((remaining - 0.05).max(0.0) / self.dt).min(speed);
                             if capped < speed - 1e-9 {
                                 stats_delta.conn_blocked += 1;
@@ -3263,13 +3215,13 @@ impl Simulator {
             // 连接器驻留实验（默认关）：量化「复刻原版 1 s 入口驻留」对宏观指标的影响。
             // 原版实测：停驶恰 1.00 s、起点 transferPos 3.4–5.5 m、且 96% 的停车对应的
             // 目标车道头车总距 < 50 m（详见 README「第 5 轮」5.3）。机理未解出，故仅做实验开关。
-            if self.conn_hold > 0.0 {
+            if self.cfg.conn_hold > 0.0 {
                 if let Some(c) = v.conn {
                     let progress = Self::conn_progress(v.pos, c.len);
                     let head_gap = self.leader_in_lane(&index, c.to_edge, c.to_lane, 0.0, id)
                         .map(|(g, _, _)| g + (c.len - progress))
                         .unwrap_or(f64::INFINITY);
-                    if (self.current_time() - v.conn_t0) < self.conn_hold && head_gap < self.conn_hold_gap {
+                    if (self.current_time() - v.conn_t0) < self.cfg.conn_hold && head_gap < self.cfg.conn_hold_gap {
                         speed = 0.0;
                     }
                 }
@@ -3660,7 +3612,7 @@ impl Simulator {
     ) -> Option<(f64, f64, f64)> {
         let list = index.get(&(to_edge, to_lane))?;
         // 从最近的开始找第一个 pos > -conn_len 的车
-        let skip_conn = !self.enable_conn_leader;
+        let skip_conn = !self.cfg.enable_conn_leader;
         let mut best: Option<(f64, &String)> = None;
         for (pos, id) in list {
             if id == &v.id {
@@ -3865,7 +3817,7 @@ impl Simulator {
                 let road_len = self.net.roads.get(&v.edge).map(|r| r.length).unwrap_or(0.0);
                 // 进口车仍在路段上：到合流点的距离 = 到路段末端的距离 + 连接器长度
                 let s = (road_len - v.pos) + conn_len;
-                if s <= self.zip_zone || (road_len - v.pos) <= self.zip_approach_zone {
+                if s <= self.cfg.zip_zone || (road_len - v.pos) <= self.cfg.zip_approach_zone {
                     entries.push((s, v.id.clone()));
                 }
             }
@@ -3878,7 +3830,7 @@ impl Simulator {
                 // 493），但 merge 速度 11.27→11.05 跌破护栏、lane_changes 2243→2251 出界。
                 // 与第 4 轮「照抄 zipper 源码口径反而离原版更远」同方向，故保留旧口径。
                 if v.edge == m.to_edge && v.lane == m.to_lane
-                    && v.pos >= -self.zip_zone && v.pos <= self.zip_zone
+                    && v.pos >= -self.cfg.zip_zone && v.pos <= self.cfg.zip_zone
                 {
                     // 收录点 ②（连接器内车 / 合流点附近车）：与收录点 ① 同一判据。
                     //
@@ -3914,7 +3866,7 @@ impl Simulator {
                     continue;
                 }
                 let spacing = s_cur - s_pred;
-                let gap = spacing - 0.5 * (cur.params.length + pred.params.length) - self.zip_extra_gap;
+                let gap = spacing - 0.5 * (cur.params.length + pred.params.length) - self.cfg.zip_extra_gap;
                 out.insert(id_cur.clone(), (gap, pred.speed, pred.params.max_decel));
             }
         }
@@ -3943,7 +3895,7 @@ impl Simulator {
         // 未接线前该开关**零行为**（期末四轴 C1 实测：`=1` 与默认的 G1 哈希相同、
         // `lc_start_left/right` 仍为 1493/488），已在此接上真实门控；
         // 默认 `enable_lc = true` ⇒ 默认路径逐字节不变，全部 `lc_*` 计数器不变。
-        if !self.enable_lc {
+        if !self.cfg.enable_lc {
             return stats_delta;
         }
         for id in ids {
@@ -4024,7 +3976,7 @@ impl Simulator {
             lane_num,
             cur_lane,
             v.pos,
-            self.lc_line_bound.then_some(road.length),
+            self.cfg.lc_line_bound.then_some(road.length),
         );
         // 命中量**只在这里记**一次（礼让减速与安全目标探测处不计数）。
         // 口径：位置边界否决了**至少一个原本被实线判定放行**的方向才记一次
@@ -4068,7 +4020,7 @@ impl Simulator {
         // 两侧「是加速车道且有车」的判定与判定顺序都委托纯函数 `accel_escape_side`
         // （源码条件 `lane != null && lane.isAcceleration() && !getVehicleDtos().isEmpty()`，
         // 确定性占用口径复用 `count_lane`）。
-        let escape_side: Option<i32> = if self.lc_accel_escape && !mandatory {
+        let escape_side: Option<i32> = if self.cfg.lc_accel_escape && !mandatory {
             let occupied_accel =
                 |adj: i32| road.lane(adj).is_some_and(|l| l.acceleration) && self.count_lane(v.edge, adj, index) > 0;
             accel_escape_side(occupied_accel(v.lane - 1), occupied_accel(v.lane + 1))
@@ -4276,7 +4228,7 @@ impl Simulator {
         // --- 概率 ---
         let prob = if mandatory {
             1.0
-        } else if self.lc_prob_source {
+        } else if self.cfg.lc_prob_source {
             self.lane_change_probability_source(v, road, target, index)
         } else {
             let gap_leader = self.leader_of(index, v).map(|(g, _, _)| g).unwrap_or(1000.0);
@@ -4477,7 +4429,7 @@ impl Simulator {
         let lane_num = road.lane_num as i32;
         // 方向可用性只由 S3 一处判定；位置边界只在 `LS_LC_LINE_BOUND=1` 时传入路段长度
         // （此处不计数：命中量只在 `lane_change_decisions` 记，避免三处重复计数）
-        let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, self.lc_line_bound.then_some(road.length));
+        let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, self.cfg.lc_line_bound.then_some(road.length));
         let left_safe = allow.left_ok && self.is_safe_for_target(v, v.edge, v.lane - 1, index);
         let right_safe = allow.right_ok && self.is_safe_for_target(v, v.edge, v.lane + 1, index);
         left_safe || right_safe
@@ -4557,7 +4509,7 @@ impl Simulator {
             };
             let Some(follower) = self.vehicles.get(&fid) else { continue };
             // 与原版一致：后车按本换道车的速度/最大减速度算跟驰安全速度。
-            let cap = match self.lc_yield_gap_extra {
+            let cap = match self.cfg.lc_yield_gap_extra {
                 Some(extra) => self.follow_speed_with_extra(
                     follower.speed, gap, v.speed, v.params.max_decel, &follower.params, extra),
                 None => self.follow_speed_for(
@@ -4616,7 +4568,7 @@ impl Simulator {
                 // 全部归零**（`LC2013ModelImpl.java:141-152`）。本实现此前只清 `change`，
                 // 增益只增不减，车辆换过一次道后「意愿」永久为真，于是会反复左右换道。
                 // 这条由 `LS_LC_RESET_GAIN` 打开做对照（默认关 = 保持既有标定行为）。
-                if self.lc_reset_gain {
+                if self.cfg.lc_reset_gain {
                     veh.left_speed_gain = 0.0;
                     veh.left_space_gain = 0.0;
                     veh.right_speed_gain = 0.0;
@@ -6856,7 +6808,7 @@ mod tests {
             let mut off = Simulator::new(three_lane_net(), 0.1);
             put_car(&mut off, "v1", 1, 1, 100.0);
             off.vehicles.get_mut("v1").expect("车在网").final_target_lane = Some(3);
-            off.enable_lc = false;
+            off.cfg.enable_lc = false;
             for _ in 0..5 {
                 off.step();
             }
@@ -6909,7 +6861,7 @@ mod tests {
                  —— 前提不成立时下面的「关闭后为 0」不具证伪力"
             );
             let mut la_off = Simulator::new(la_net(), 0.1);
-            la_off.enable_lookahead = false;
+            la_off.cfg.enable_lookahead = false;
             for _ in 0..900 {
                 la_off.step();
             }
@@ -7109,17 +7061,17 @@ mod tests {
     /// 写成表能让「开关名拼错」「字段漏接」在编译期或 `unreachable!` 处暴露。
     fn field_by_name(sim: &Simulator, name: &str) -> bool {
         match name {
-            "LS_MAND_STOP" => sim.enable_mandatory_stop,
-            "LS_LC_YIELD" => sim.enable_lc_yield,
-            "LS_LC_PROB" => sim.lc_prob_source,
-            "LS_LC_RESET_GAIN" => sim.lc_reset_gain,
-            "LS_LC_LINE_BOUND" => sim.lc_line_bound,
-            "LS_LC_ACCEL_ESCAPE" => sim.lc_accel_escape,
-            "LS_NO_ZIP" => sim.enable_zip,
-            "LS_NO_LC" => sim.enable_lc,
-            "LS_NO_MANDATORY_SLOW" => sim.enable_mandatory_slow,
-            "LS_NO_LOOKAHEAD" => sim.enable_lookahead,
-            "LS_IGNORE_CONN_LEADER" => sim.enable_conn_leader,
+            "LS_MAND_STOP" => sim.cfg.enable_mandatory_stop,
+            "LS_LC_YIELD" => sim.cfg.enable_lc_yield,
+            "LS_LC_PROB" => sim.cfg.lc_prob_source,
+            "LS_LC_RESET_GAIN" => sim.cfg.lc_reset_gain,
+            "LS_LC_LINE_BOUND" => sim.cfg.lc_line_bound,
+            "LS_LC_ACCEL_ESCAPE" => sim.cfg.lc_accel_escape,
+            "LS_NO_ZIP" => sim.cfg.enable_zip,
+            "LS_NO_LC" => sim.cfg.enable_lc,
+            "LS_NO_MANDATORY_SLOW" => sim.cfg.enable_mandatory_slow,
+            "LS_NO_LOOKAHEAD" => sim.cfg.enable_lookahead,
+            "LS_IGNORE_CONN_LEADER" => sim.cfg.enable_conn_leader,
             other => unreachable!("未登记的开关名：{other}"),
         }
     }
@@ -7288,7 +7240,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
     /// lane3 一辆车占用加速车道（触发逃逸规则），目标 lane1 保持空。
     fn escape_sim(accel_escape: bool) -> Simulator {
         let mut sim = Simulator::new(escape_net(), 0.1);
-        sim.lc_accel_escape = accel_escape;
+        sim.cfg.lc_accel_escape = accel_escape;
         put_car(&mut sim, "ego", 1, 2, 300.0);
         put_car(&mut sim, "accel", 1, 3, 800.0);
         sim
@@ -7303,7 +7255,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         // 这样「把概率闸门丢弃一律记进本字段」的混装实现会把计数抬到非零，
         // 而正确实现（只在逃逸来源上计数）恒为 0。
         let mut sim = Simulator::new(three_lane_net(), 0.1);
-        sim.lc_accel_escape = false;
+        sim.cfg.lc_accel_escape = false;
         put_car(&mut sim, "ego", 1, 2, 300.0);
         {
             let v = sim.vehicles.get_mut("ego").unwrap();
@@ -7806,8 +7758,8 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         let out = sim.zipper_constraints();
         assert_eq!(out.len(), 1, "只有 behind 应拿到约束（ahead 是队首、far 在作用区外）：{out:?}");
         let (gap, speed, decel) = out["behind"];
-        let expected_gap = 20.0 - 0.5 * (5.0 + 5.0) - sim.zip_extra_gap;
-        assert!((gap - expected_gap).abs() < 1e-9, "gap={gap}，手算 s差20 − 半车长5 − zip_extra={}", sim.zip_extra_gap);
+        let expected_gap = 20.0 - 0.5 * (5.0 + 5.0) - sim.cfg.zip_extra_gap;
+        assert!((gap - expected_gap).abs() < 1e-9, "gap={gap}，手算 s差20 − 半车长5 − zip_extra={}", sim.cfg.zip_extra_gap);
         assert_eq!(speed, 20.0, "前车速度取 pred 的（put_car 默认 20）");
         assert!((decel - 9.0).abs() < 1e-12, "前车 maxDecel 取 pred 的（默认车型 9.0）：{decel}");
         assert!(!out.contains_key("ahead"), "队首车不应有约束");
@@ -7835,7 +7787,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
             let out = sim.zipper_constraints();
             assert_eq!(out.len(), 1, "round {round}：两车等距，只有后者拿约束：{out:?}");
             let (gap, ..) = out["beta"];
-            let expected = -0.5 * (5.0 + 5.0) - sim.zip_extra_gap;
+            let expected = -0.5 * (5.0 + 5.0) - sim.cfg.zip_extra_gap;
             assert!(
                 (gap - expected).abs() < 1e-9,
                 "round {round}：等距时 id 小者（alpha）必须是 pred ⇒ beta 的 gap = {expected}，实得 {gap}"
@@ -8567,7 +8519,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         );
         assert_eq!(out.len(), 1, "滤掉红灯后只剩 green_behind 一条约束：{out:?}");
         let (gap, ..) = out["green_behind"];
-        let expected = (35.0 - 15.0) - 0.5 * (5.0 + 5.0) - sim.zip_extra_gap;
+        let expected = (35.0 - 15.0) - 0.5 * (5.0 + 5.0) - sim.cfg.zip_extra_gap;
         assert!(
             (gap - expected).abs() < 1e-9,
             "green_behind 的虚拟前车必须是 green_ahead（不是被剔除的 red_car）\
@@ -9071,7 +9023,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         assert!(out.contains_key("green_behind"), "绿灯进口的后车必须拿到约束：{out:?}");
         assert!(!out.contains_key("yellow_car"), "黄灯进口的车必须被剔除（既非键、也非前车）：{out:?}");
         let (gap, ..) = out["green_behind"];
-        let expected = (35.0 - 20.0) - 0.5 * (5.0 + 5.0) - sim.zip_extra_gap;
+        let expected = (35.0 - 20.0) - 0.5 * (5.0 + 5.0) - sim.cfg.zip_extra_gap;
         assert!(
             (gap - expected).abs() < 1e-9,
             "green_behind 的前车必须是 green_ahead ⇒ gap = 15 − 5 − extra = {expected}，实得 {gap}"
