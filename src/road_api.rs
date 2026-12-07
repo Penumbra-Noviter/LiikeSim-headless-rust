@@ -18,7 +18,7 @@
 use serde_json::{Map, Value};
 
 use crate::network::Road;
-use crate::proto_util::{java_float_text, java_list};
+use crate::proto_util::{int_param, java_float_text, java_list};
 use crate::sim::{Simulator, Vehicle};
 
 /// 本模块认领的路段族命令（`spec.md` §5.1 前两类）。
@@ -442,23 +442,19 @@ fn float_attr(x: f32) -> Value {
 
 /// 整数参数（原版 `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))`）。
 ///
-/// `1` 与 `1.0` 都接受（原版吃掉 `.0` 尾巴）；缺键 / 非数字 / 非整数 / 超 `i32` 范围 ⇒ `Err`。
-/// 越界**一律按类型错误**：Rust 的 `as` 会静默截断（`2³²+3` 曾被截成 3，见
-/// `signal_api::int_param` 的同一条注释）。与 `signal_api` 写法一致（模块内私有 helper，
-/// 两族各持一份是既有惯例，不跨模块借私有函数）。
-fn int_param(params: &Value, key: &str) -> Result<i32, String> {
-    let err = || format!("{key}不是数字类型");
-    let Some(v) = params.get(key) else { return Err(err()) };
-    if let Some(i) = v.as_i64() {
-        return i32::try_from(i).map_err(|_| err());
-    }
-    if let Some(f) = v.as_f64() {
-        if f.is_finite() && f.fract() == 0.0 && f.abs() <= i32::MAX as f64 {
-            return Ok(f as i32);
-        }
-    }
-    Err(err())
-}
+/// `1` 与 `1.0` 都接受（原版吃掉 `.0` 尾巴）；缺键 / 非数字 / 非整数 / **`|v| >= 1e7`**
+/// ⇒ `Err`。
+///
+/// ## 上界是 `|v| < 1e7` 而不是 `i32::MAX`（T-801-09b / TD-79）
+///
+/// 原版在该键上的文本由 `Double.toString` 决定（`ClientRequest` 用
+/// `TypeToken<Map<String,Object>>` ⇒ JSON 数字恒 `Double`），它在 `|v| >= 1e7` 切科学
+/// 计数法 ⇒ `replaceAll("\\.0*$","")` 不改 `"1.0E7"` ⇒ `parseInt` 抛。真 JRE 实测：
+/// `1_000_000` 过、`10_000_000` 拒、`2147483647` **拒**（不是 i32 溢出）。
+///
+/// 越界**一律按类型错误**（不是静默截断）。**实现唯一**：语义本体在
+/// [`crate::proto_util::int_param`]，本处只是 `use` 导入（定义数用 TD-51 展开段末那条
+/// 带左括号的判据命令复核）。
 
 /// 整数列表参数：列表类型 → 元素类型两段校验（`edgeIdList` 用）。
 ///
@@ -1589,16 +1585,26 @@ mod tests {
 
     /// AC8 Falsify ②：`edgeId` 负数 / 极大值 / 极小值 ⇒ 错误串，**不 panic、不越界**。
     ///
-    /// 负数与极小值走「路段不存在」分支（`HashMap::get` 对任意键都安全）；
-    /// 极大值超 `i32` 走参数层错误串。
+    /// ## ⚠ 本测试的期望在 T-801-09b（TD-79）被**纠正过一次**，依据是真 JRE 实测
+    ///
+    /// 改前这条测试断言 `i32::MIN` / `i32::MAX` 走「路段x不存在」分支（即 `int_param` **接受**
+    /// 它们）。那与 Java 相反：原版文本是 `Double.toString` 产物，
+    /// `2147483647.0 → "2.147483647E9"`、`-2147483648.0 → "-2.147483648E9"`，
+    /// `replaceAll("\\.0*$","")` 不动它们 ⇒ `Integer.parseInt` **抛**
+    /// （真 JRE 1.8.0_421 实测）。故两值必须走**参数层**错误串。
+    ///
+    /// 负数侧仍走「路段不存在」（`-1` 的文本 `"-1.0"` 剥成 `"-1"` ⇒ `parseInt` 通过）。
+    ///
+    /// **可失败性**：`int_param` 若回到 `|v| <= i32::MAX` 旧面 ⇒ 本测试后两条立刻红。
     #[test]
     fn falsify_bad_edge_id_is_an_error_string() {
         let mut sim = sim_with(net_with(vec![road(1, 2)]));
+        // ① 界内（`|v| < 1e7`）：解析成功 ⇒ 走「路段不存在」
         for (edge, want) in [
             (-1_i64, "获取路段信息失败：路段-1不存在"),
             (0, "获取路段信息失败：路段0不存在"),
-            (i32::MIN as i64, "获取路段信息失败：路段-2147483648不存在"),
-            (i32::MAX as i64, "获取路段信息失败：路段2147483647不存在"),
+            (9_999_999, "获取路段信息失败：路段9999999不存在"),
+            (-9_999_999, "获取路段信息失败：路段-9999999不存在"),
         ] {
             assert_eq!(
                 ask(
@@ -1610,15 +1616,25 @@ mod tests {
                 "edgeId = {edge}"
             );
         }
-        // 超 i32 范围 ⇒ 参数层（不是「路段x不存在」）
-        assert_eq!(
-            ask(
-                "getSingleEdgeInfo",
-                &json!({"edgeId": i64::MAX, "attributes": []}),
-                &mut sim
-            ),
-            "请求失败：edgeId不是数字类型"
-        );
+        // ② 界外（`|v| >= 1e7`）⇒ 参数层错误串。**注意 `i32::MIN`/`i32::MAX` 也在这里**：
+        //    它们完全在 i32 范围内，但 Java 侧文本是科学计数法 ⇒ `parseInt` 抛。
+        for edge in [
+            i32::MIN as i64,
+            i32::MAX as i64,
+            10_000_000,
+            -10_000_000,
+            i64::MAX,
+        ] {
+            assert_eq!(
+                ask(
+                    "getSingleEdgeInfo",
+                    &json!({"edgeId": edge, "attributes": []}),
+                    &mut sim
+                ),
+                "请求失败：edgeId不是数字类型",
+                "edgeId = {edge}：Java Double.toString 切科学计数法 ⇒ parseInt 抛 ⇒ 参数层"
+            );
+        }
     }
 
     /// AC8 Falsify ③：极长属性名 / 空字符串属性名 ⇒ 未知参数错误串（不 panic）。

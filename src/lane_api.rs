@@ -47,7 +47,7 @@
 
 use serde_json::Value;
 
-use crate::proto_util::{fail_with, string_list};
+use crate::proto_util::{fail_with, int_param, string_list};
 use crate::proto_util::java_string_list as java_list;
 use crate::sim::Simulator;
 
@@ -115,41 +115,27 @@ mod prefix {
 // 现从 `crate::proto_util` 导入，本模块内**行为零变化**（协议面逐字不变，
 // 既有 `mod tests` 一字未改全绿即证）。`java_list` 用 `use ... as java_list` 别名保留
 // 本模块的调用名，避免为一处改名而动 3 个调用点 + 测试名。
+//
+// **T-801-09b（TD-51 第二阶段第二半 / TD-79）**：私有 `int_param` 副本同样已删除，
+// 改从 `crate::proto_util` 导入（唯一实现）。**这是本票唯一改变协议面的地方**：
+// 接受面按 TD-79 从 `|v| <= i32::MAX` 收窄到 `|v| < 1e7`（原版 `Integer.parseInt` 的真实面，
+// 真 JRE 1.8.0_421 实测背书）。其余所有串（成功串、其他错误串）**逐字不变**。
+// 被这一收窄改变期望的既有断言见本文件 `falsify_bad_edge_id_is_an_error_string` 的说明。
 
 /// 取一个 `i32` 参数，语义**逐条对齐**原版的
 /// `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))`：
 ///
 /// - `1` / `1.0` 接受（`"1.0".replaceAll("\\.0*$", "")` ⇒ `"1"`）；
 /// - `1.9` 拒绝（只去掉 `.0*` 结尾 ⇒ `"1.9"` ⇒ `NumberFormatException`）；
-/// - 超出 `i32` 拒绝（`parseInt` 抛 `NumberFormatException`）；
+/// - **`|v| >= 1e7` 拒绝**（`Double.toString` 切科学计数法 ⇒ `"1.0E7"` ⇒ `parseInt` 抛）；
 /// - 缺失 / 非数字 / `NaN` 拒绝。
 ///
 /// 原版上述任一失败都会抛在 `FutureTask` **之外** ⇒ 关掉 socket；本实现回错误串、
 /// 不 panic、不断连接（用户裁决 D3/D4）。
 ///
-/// 与 `vehicle_api::int_param` 目前仍是**两份**逐字相同的实现，但这**不是**「有意保留的
-/// 重复」：本段旧注释曾以「两族的错误串前缀/校验顺序不同」为由说明保留，该理由已被实测
-/// **否证**（TD-51 展开段：四份 `int_param` 的函数体逐 token 完全相同，372 字符全等，
-/// 错误串都是 `{key}不是数字类型`）。
-///
-/// 仍不合并的真实原因是**时序**：`int_param` 的接受面正被 TD-79 复核（`|v| >= 1e7` 的
-/// 整值在 Java 侧必抛、本实现接受 ⇒ 是否按 `Integer.parseInt` 面收窄），
-/// 迁移与「接受面收窄」耦合 ⇒ 由 **T-801-09b** 先裁决目标语义再动。
-/// 本票（09a）**有意不动**这 4 份副本与其对应测试。
-fn int_param(params: &Value, key: &str) -> Result<i32, String> {
-    let err = || format!("{key}不是数字类型");
-    let Some(v) = params.get(key) else { return Err(err()) };
-    if let Some(i) = v.as_i64() {
-        return i32::try_from(i).map_err(|_| err());
-    }
-    if let Some(f) = v.as_f64() {
-        // `2.0` → 2；`2.5` / 非有限 / 超范围 → 类型错误（原版 `Integer.parseInt` 抛异常）
-        if f.is_finite() && f.fract() == 0.0 && f.abs() <= i32::MAX as f64 {
-            return Ok(f as i32);
-        }
-    }
-    Err(err())
-}
+/// **实现唯一**（T-801-09b）：语义本体在 [`crate::proto_util::int_param`]，本处只是
+/// `use` 导入。TD-51 展开段记载的「四份函数体逐 token 完全相同（372 字符全等）」
+/// 到此收敛为 1 份 —— 定义数用 TD-51 展开段末那条带左括号的判据命令复核。
 
 /// Java `Integer.MAX_VALUE` 的 `f64` 值（`Math.round(float)` 的饱和点）。
 const JAVA_INT_MAX_AS_F64: f64 = 2_147_483_647.0;

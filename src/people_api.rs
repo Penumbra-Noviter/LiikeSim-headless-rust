@@ -141,46 +141,39 @@ fn add_people_xy(params: &Value, sim: &mut Simulator) -> String {
     }
 }
 
-/// `addPeopleXY` 的 `peopleTypeId` 参数：在 [`proto_util::int_param`] 的接受面上**再收窄一档**
-/// （M6 期末评审修复轮 1 / F1）。
+/// `addPeopleXY` 的 `peopleTypeId` 参数 —— **本票（T-801-09b）起收回公共臂**。
 ///
-/// ## 为什么不能直接用 `int_param`（行为分叉，已实测）
+/// ## 窄修历史（M6 修复轮 1 → 09b 撤销）
+///
+/// M6 修复轮 1 / F1 曾在本族加一档私有收窄（判 `|v| >= 1e7`），因为当时
+/// [`proto_util::int_param`] 的公共接受面是 `|v| <= i32::MAX`，与本键的原版语义分叉。
+/// **09b 把 `int_param` 的公共语义按 TD-79 收窄到 `|v| < 1e7` 之后，本族的私有判据与
+/// 公共判据逐条重合** ⇒ 保留它就是两层重复判断（TD-51/64 同族的「窄修化石」）。
+/// 故此处只做转发，语义归一处。
+///
+/// ## 为什么本键与另五族同面（不是巧合）
 ///
 /// 原版是 `Integer.parseInt(clientRequestParameter.get("peopleTypeId").toString()
-/// .replaceAll("\\.0*$",""))`（`socket/ClientRequest.java:1685`）。JSON 数字经 Gson
-/// 反序列化成 **`Double`** ⇒ `Double.toString` 对 **`|v| >= 1e7`** 切**科学计数法**：
+/// .replaceAll("\\.0*$",""))`（`socket/ClientRequest.java:1685`），而
+/// `ClientRequest` 用 `TypeToken<Map<String,Object>>` 反序列化 ⇒ JSON 数字**恒为 `Double`**
+/// ⇒ 文本由 `Double.toString` 定 ⇒ 它在 **`|v| >= 1e7`** 切科学计数法
+/// （`1.0E7`），`replaceAll("\\.0*$","")` 对 `"1.0E7"` **不动**（`.0` 后面还跟着 `E7`）
+/// ⇒ `parseInt` 抛。**另 30 处 `Integer.parseInt` 无例外**，同一个面
+/// ⇒ 收窄必须落在公共 `int_param` 上，而不是各族各加一档。
 ///
-/// | 值 | `Double.toString` | `replaceAll("\\.0*$","")` | `Integer.parseInt` |
-/// |---|---|---|---|
-/// | `9999999` | `"9999999.0"` | `"9999999"` | 通过 |
-/// | `10000000` | `"1.0E7"` | `"1.0E7"`（不动：`.0` 后面还跟着 `E7`） | **抛 `NumberFormatException`** |
-/// | `-10000000` | `"-1.0E7"` | `"-1.0E7"` | **抛** |
+/// ## 期望值来源（真 JRE 1.8.0_421 实测，非推演）
 ///
-/// 该语句在 `FutureTask` **之前**（`:1690`）、`addPeopleXY` 内无 try/catch，
-/// `handleClientRequest` 整个方法体（`:54-272`）也没有 try/catch ⇒ 异常逃出 ⇒
-/// `ClientHandler` 只捕 `IOException` ⇒ **关连接、零响应**。
-/// 按本批 D3 契约（原版关连接 ⇒ 本实现回 `请求失败：…`）⇒ 必须在此报 `peopleTypeId不是数字类型`。
+/// `9999999.0 → "9999999.0"` ⇒ 剥成 `"9999999"` ⇒ **通过**；
+/// `10000000.0 → "1.0E7"` ⇒ **抛**（切换点正是 `|v| = 1e7`，负数侧同理）。
+/// 本族的边界回归由 `people_type_id_rejects_double_to_string_scientific_notation` 锁住
+/// （该测试在本票**一字未改**，改公共语义后仍全绿 —— 这就是「窄修与公共判据重合」的证据）。
 ///
-/// ## ⚠ 这是 `Double.toString` 的**十进制表示边界**，不是 i32 溢出
-///
-/// `2_147_483_647` 本身完全在 i32 范围内（[`proto_util::int_param`] 会收），
-/// 但原版在 `parseInt` **之前**就已因科学计数法失败。判据写成 `> i32::MAX`（或
-/// `f.abs() > i32::MAX as f64`）**等于没修**；写成 `> 1e7`（漏等号）则边界侧的
-/// `10000000` 漏判。负数侧按**绝对值**判（`abs()`），不是按有符号比较。
-///
-/// ## 收窄范围
-///
-/// **只收窄本族这一个键**，不动 [`proto_util::int_param`] 的公共语义——
-/// 另五族（`detector_api` / `lane_api` / `road_api` / `signal_api` / `vehicle_api`）
-/// 的同类键仍有同一接受面，是否同样收窄需独立评估（`TECH_DEBT.md` TD-79）。
+/// 该语句在原版位于 `FutureTask` **之前**（`:1690`），`addPeopleXY` 与
+/// `handleClientRequest` 整段都无 try/catch ⇒ 异常逃出 ⇒ `ClientHandler` 只捕
+/// `IOException` ⇒ **关连接、零响应**。按 D3 契约改写为 `请求失败：peopleTypeId不是数字类型`。
 fn people_type_id_param(params: &Value) -> Result<i32, String> {
-    let value = int_param(params, "peopleTypeId")?;
-    // `i64` 中转：`i32::MIN.abs()` 在 debug 构建会 panic；`unsigned_abs` 也可，但这里要
-    // 与「按绝对值比较」的语义写在一处，用 `i64` 更直白。
-    if i64::from(value).abs() >= 10_000_000 {
-        return Err("peopleTypeId不是数字类型".to_string());
-    }
-    Ok(value)
+    // 只保留「本族键名 + 本族错误串」这一层：判据本体（|v| < 1e7、整值、有限）在公共臂
+    int_param(params, "peopleTypeId")
 }
 
 /// [`add_people_xy`] 的内层形态：先六个外层解析，再族内校验，最后入队。

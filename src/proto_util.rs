@@ -1,13 +1,24 @@
 //! TD-51 迁移进度：下表 helper 已全部与其首个消费者同票落地。**T-801-09a 起**
 //! `fail_with` / `string_list` / `java_list`（两型）/ `请求失败：` 常量在 `src/` 下**只剩本模块
 //! 这一处定义**：`lane_api` / `road_api` / `vehicle_api` 的私有副本已删，四族 `mod prefix`
-//! 的 `REQUEST` 副本已改为 `pub use`；
-//! 仍待迁的只有 `int_param`（4 份）与 `int_list`（4 份，语义分叉未裁决 ⇒ 不合并，
-//! 见 `TECH_DEBT.md` TD-51 展开段）。
+//! 的 `REQUEST` 副本已改为 `pub use`。
+//!
+//! **T-801-09b 起 `int_param` 也收敛到本模块**（另一件是 `java_int_value` 升格为公开入口，
+//! 见 TD-82）：`lane_api` / `road_api` / `signal_api` / `vehicle_api` 四份私有副本已删。
+//! 该票**同时把接受面按 TD-79 收窄到 `|v| < 1e7`**（原版 `Integer.parseInt` 的真实面，
+//! 真 JRE 1.8.0_421 实测背书）——这是全票**唯一**改变协议面的地方。
+//!
+//! 仍待迁的只有 `int_list`（4 份）。**它在 09b 裁决后仍不合并**，理由已变：
+//! 不是「语义未裁决」，而是**两份都不是错的、且合并会改协议面**——
+//! 原版三处 `getMultiple*Info` 全是 `((Number)x).intValue()`（饱和面，与
+//! [`java_int_value`] 一致），而 `road`/`signal` 的「拒绝面」是**偏离 Java 的那一侧**；
+//! 把它们并进 [`int_list`] 会把 `edgeIdList` / `trafficLightIdList` 的接受面
+//! 从「拒绝 `1e300`/`1.5`」放宽成「饱和/截断」，超出本票「唯一允许变化的协议面」授权。
+//! ⇒ 该偏离由后续票单独裁决，本模块**不要**顺手合并。
 //! 复核进度一律用 TD-51 展开段末列出的那六条**带左括号**的判据命令
 //! （此处不重复写出它们：注释里出现判据字面量会给命令本身制造假阳性）。
 //!
-//! **本模块现 11 个 `pub fn`，下表即全量清单**（`git grep -c '^pub fn ' -- src/proto_util.rs` ⇒ 11）；
+//! **本模块现 12 个 `pub fn`，下表即全量清单**（`git grep -c '^pub fn ' -- src/proto_util.rs` ⇒ 12）；
 //! 每个 helper 都与它的首个消费者同票落地（`spec.md` §8.5「每个 helper 与它的首个消费者同票落地」）：
 //!
 //! | helper | 首个消费者 | 落地票 |
@@ -19,20 +30,15 @@
 //! | [`finite_f32_param`] | `people_api::add_people_xy` 的 `x`/`y`/`z`/`angle`（`obstacle_api::add_obstacle` 的私有副本同时迁入） | T-601b1 |
 //! | [`java_float_text`] / [`java_double_text`] | `road_api::float_attr`（原 `f32_text`）/ `vehicle_api::coord_error`（原 `java_double`），两份私有副本同票删除 | T-801-02 |
 //! | [`java_string_list`] | `lane_api::get_lane_id_list`（原 `java_list(&[String])`）/ `vehicle_api` 三条 id 列表，三份私有副本同票删除 | T-801-09a |
+//! | [`java_int_value`] | `proto_util::int_list` 的元素转换（原私有 `java_number_int_value`）；`nmv_api::int_value` 收成薄包装 | T-801-09b |
 //!
 //! 另有 `pub const` [`REQUEST`]（`请求失败：`）—— **不是** `pub fn`，不入上表计数：
 //! T-801-09a 起四族 `mod prefix` 的 4 份副本改为 `pub use crate::proto_util::REQUEST`。
 //!
 //! **为什么不一次落全**：任何 helper 若先于它的消费者落地，它就是 `dead_code`，
-//! 直接破 `^warning: ≤ 18`（当前基线 18 已顶格），而 `#[allow(dead_code)]` 在
+//! 直接破 `^warning: ≤ 18`（当前基线 16），而 `#[allow(dead_code)]` 在
 //! `proto_util` 上**不属 D1 授权**（D1 只限 `main.rs` 的那 1 处）。
 //! ⇒ 每个 helper 必须与首个消费者同票落地。
-//!
-//! **仍未迁的同族副本**（T-801-09a 装订时实测）：`int_param` 4 份、`int_list` 4 份
-//! —— 前者与 09b 的接受面收窄耦合，后者**不是纯搬迁**（`proto_util` 版走饱和面
-//! `java_number_int_value`，`road`/`lane`/`signal`/`vehicle` 三份走拒绝面
-//! `is_finite && fract==0 && |x| <= i32::MAX` ⇒ **合并即改协议接受面**）。
-//! ⇒ 这两族由 09b 先裁决目标语义再动，本模块**不要**顺手合并。
 
 use serde_json::Value;
 
@@ -138,23 +144,61 @@ pub fn fail_with(prefix: &str, body: impl std::fmt::Display) -> String {
     format!("{prefix}{body}")
 }
 
-/// 取一个 `i32` 参数，语义**逐条对齐**原版的 `Integer.parseInt` 面：
-/// `2.0` ⇒ `2`；`2.5` / 非有限 / 超 `i32` 范围 / 非数字 / 缺失 ⇒ `Err("{key}不是数字类型")`。
+/// `Double.toString` 切科学计数法的量级门槛 —— **`int_param` 的真接受面**。
 ///
-/// 与 `lane_api::int_param` 逐字同形（TD-51：迁移统一属独立事项，本票只新建副本）。
+/// 不是 `i32` 范围：`2147483647` 本身完全在 `i32` 内，但它的 Java 文本是
+/// `"2.147483647E9"`，`Integer.parseInt` 在**数值溢出之前**就已因形态失败。
+/// 见 [`int_param`] 的机理说明与 `int_param_accepts_only_below_1e7_like_java_parse_int`。
+const JAVA_DOUBLE_PLAIN_TEXT_LIMIT: f64 = 10_000_000.0; // 1e7
+
+/// 取一个 `i32` 参数，语义**逐条对齐**原版 `Integer.parseInt(x.toString().replaceAll("\\.0*$",""))`：
+/// `2.0` ⇒ `2`；`2.5` / 非有限 / **`|v| >= 1e7`** / 非数字 / 缺失 ⇒ `Err("{key}不是数字类型")`。
+///
+/// ## 上界是 `|v| < 1e7`，不是 `|v| <= i32::MAX`（TD-79 收窄）
+///
+/// 原版 `x` 是 `Map<String,Object>` 里的值（`ClientRequest` 用
+/// `TypeToken<Map<String,Object>>` 反序列化 ⇒ JSON 数字**恒为 `Double`**），文本由
+/// `Double.toString` 决定，它在 **`|v| >= 1e7`** 切科学计数法；`replaceAll("\\.0*$","")`
+/// **不动** `"1.0E7"`（`.0` 后面还跟着 `E7`）⇒ `parseInt` 抛。真 JRE 1.8.0_421 实测：
+///
+/// | 值 | `Double.toString` | `parseInt` |
+/// |---|---|---|
+/// | `9999999` | `"9999999.0"` | 通过 |
+/// | `10000000` | `"1.0E7"` | **抛** |
+/// | `-10000000` | `"-1.0E7"` | **抛** |
+/// | `2147483647` | `"2.147483647E9"` | **抛**（不是 i32 溢出） |
+/// | `-2147483648` | `"-2.147483648E9"` | **抛** |
+///
+/// `ClientRequest.java` 的 30 处 `Integer.parseInt` 无例外，5 族（`detector`/`lane`/`road`/
+/// `signal`/`vehicle`）的同类键全在这条面上 ⇒ 本函数的收窄对它们一致生效，不是为某一族特设。
+/// `peopleTypeId`（`ClientRequest.java:1685`）同面，故 `people_api` 的窄修可收回本臂。
+///
+/// ## 判据形态
+///
+/// 整数形态（`Value::as_i64` 成功）与浮点形态**必须同结论** —— 旧实现两侧都错
+/// （整数形态走 `i32::try_from` 放行 `2147483647`、浮点形态走 `abs() <= i32::MAX` 也放行）。
+/// 原版两种 JSON 形态经 Gson 后都是 `Double`，不存在第二条路。故这里把整数形态也先
+/// 归一到 `f64` 再判界，判据只有一条。
+///
+/// `i32` 范围检查仍然**保留**（`|v| < 1e7` 已在 `i32` 内，但显式写出是为了在将来门槛
+/// 变动时不静默失守）。
 pub fn int_param(params: &Value, key: &str) -> Result<i32, String> {
     let err = || format!("{key}不是数字类型");
     let Some(v) = params.get(key) else { return Err(err()) };
-    if let Some(i) = v.as_i64() {
-        return i32::try_from(i).map_err(|_| err());
+    // 整数形态与浮点形态归一到同一个 f64 判据：Gson 两侧都是 `Double`，无第二条接受路径。
+    let Some(f) = v.as_f64() else { return Err(err()) };
+    if !f.is_finite() || f.fract() != 0.0 {
+        return Err(err());
     }
-    if let Some(f) = v.as_f64() {
-        // `2.0` → 2；`2.5` / 非有限 / 超范围 → 类型错误（原版 `Integer.parseInt` 抛异常）
-        if f.is_finite() && f.fract() == 0.0 && f.abs() <= i32::MAX as f64 {
-            return Ok(f as i32);
-        }
+    // `Double.toString` 在 |v| >= 1e7 切科学计数法 ⇒ 原版 parseInt 在数值溢出前就已失败
+    if f.abs() >= JAVA_DOUBLE_PLAIN_TEXT_LIMIT {
+        return Err(err());
     }
-    Err(err())
+    // 防御：门槛若将来放宽，仍不得静默 `as` 截断
+    if f < f64::from(i32::MIN) || f > f64::from(i32::MAX) {
+        return Err(err());
+    }
+    Ok(f as i32)
 }
 
 /// 取一个**有限 JSON 数字**参数并 `as f32 as f64` 窄化；否则 `Err("{key}不是数字类型")`。
@@ -260,7 +304,7 @@ pub fn int_list(params: &Value, key: &str) -> Result<Vec<i32>, String> {
     };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        match java_number_int_value(item) {
+        match java_int_value(item) {
             Some(v) => out.push(v),
             None => return Err(format!("{key}中包含非数字类型")),
         }
@@ -268,8 +312,42 @@ pub fn int_list(params: &Value, key: &str) -> Result<Vec<i32>, String> {
     Ok(out)
 }
 
-/// Java `((Number) x).intValue()`：非 `Number` ⇒ `None`；`Number` ⇒ 向零截断并饱和到 `i32`。
-fn java_number_int_value(v: &Value) -> Option<i32> {
+/// Java `((Number) x).intValue()` 的**唯一实现**（TD-82 升格为公开入口）：
+/// 非 `Number` ⇒ `None`；`Number` ⇒ **向零截断**并**饱和**到 `i32` 极值。
+///
+/// ## 与 [`int_param`] 的区别是源码事实，不是笔误
+///
+/// | | [`java_int_value`] | [`int_param`] |
+/// |---|---|---|
+/// | 原版入口 | `((Number) x).intValue()`（`DataCaptureRetrieval:131` / `EdgeValueRetrieval:254` / `TrafficLightsValueRetrieval:132`） | `Integer.parseInt(x.toString().replaceAll("\\.0*$",""))` |
+/// | `7.5` | `7`（向零截断） | `Err`（文本 `"7.5"` 抛） |
+/// | `1e300` | `i32::MAX`（饱和） | `Err`（文本 `"1e+300"` 抛） |
+/// | `2147483647` | `i32::MAX` | `Err`（`"2.147483647E9"` 抛） |
+///
+/// 两个原版入口不同 ⇒ 两个 Rust 入口必须不同。**不要**「统一简化」成一者。
+///
+/// ## 语义来源（Java 规范，非本实现发明）
+///
+/// `Number.intValue()` 在 `Double` 上的实现是 `(int) doubleValue()`；JLS §5.1.3 的
+/// `double → int` 窄化规定：向零截断、`NaN ⇒ 0`、超范围饱和到 `Integer.MIN/MAX_VALUE`。
+/// 整数形态走 `i64` 分支再 clamp —— 与「先转 `f64` 再截断」在 `|v| > 2^53` 上数值不同
+/// （`f64` 损失低位），但**饱和结论一致**，而饱和后的值才是本函数的输出（`i32`），
+/// 故两条路径在所有输入上输出相同。保留 `i64` 分支是为了不做无谓的精度损失。
+///
+/// ## `NaN ⇒ 0` 分支结构上不可达（如实注记，不造假样本）
+///
+/// `f.is_nan()` 那条永远不会命中：本函数只接受 `&Value`，而 `serde_json::Number`
+/// **无法表示非有限值**（`Number::from_f64(NaN)` 返回 `None`，`json!(f64::NAN)` 到本层
+/// 已是 `null` ⇒ 走 `as_f64() == None` ⇒ `None`，不是 `Some(0)`）。
+/// 该分支保留为对 Java 语义的**完整记录**（`(int)NaN == 0` 是规范值），
+/// 但**没有测试覆盖它、也不应该为它编造样本**——能给 `&Value` 的"NaN 样本"只可能是
+/// `Value::Null` 或字符串，而它们按 Java 也不是 `Number`。
+///
+/// ## 消费者
+///
+/// [`int_list`]（检测器族 `dataCaptureIdList`）与 `nmv_api::int_value` 的算术核心
+/// （后者在本票收成薄包装，只保留它自己的参数层语义：缺失/null/错误串）。
+pub fn java_int_value(v: &Value) -> Option<i32> {
     if let Some(i) = v.as_i64() {
         return Some(i.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
     }
@@ -646,6 +724,153 @@ mod tests {
         assert_eq!(int_param(&p, "e"), Err("e不是数字类型".to_string()), "1e300 超 i32 范围");
         assert_eq!(int_param(&p, "f"), Err("f不是数字类型".to_string()), "null 不是数字");
         assert_eq!(int_param(&p, "缺"), Err("缺不是数字类型".to_string()), "缺失键");
+    }
+
+    /// TD-79 的**接受面收窄**：`int_param` 的上界是 **`|v| < 1e7`**，不是 `|v| <= i32::MAX`。
+    ///
+    /// ## 为什么上界是 1e7 而不是 i32::MAX（机理，不是 i32 溢出）
+    ///
+    /// 原版解析是 `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))`，而 `x` 在
+    /// `TypeToken<Map<String,Object>>` 反序列化后**恒为 `Double`** ⇒ 文本由 `Double.toString` 定，
+    /// 它在 **`|v| >= 1e7`** 时切**科学计数法**（`1.0E7`）；`replaceAll("\\.0*$","")` 对 `"1.0E7"`
+    /// **不动**（`\.0*$` 要求 `.0` 之后即串尾，而这里跟着 `E7`）⇒ `parseInt` 抛
+    /// `NumberFormatException`。故 `2147483647` 这个**完全在 i32 范围内的数**在 `parseInt`
+    /// **之前**就已失败。判据写成 `> i32::MAX` 等于没修（TD-79 原判据不完整之处）。
+    ///
+    /// ## 期望值来源（**实测**，非推演、非实现重算）
+    ///
+    /// 用原版运行时真 JRE `jjs`（`java version "1.8.0_421"`）跑
+    /// `Double.toString` + `replaceAll` + `Integer.parseInt`，逐条打印：
+    ///
+    /// ```text
+    /// 9999999       | toString=9999999.0      | stripped=9999999      | parseInt=OK 9999999
+    /// 10000000      | toString=1.0E7          | stripped=1.0E7        | parseInt=NFE
+    /// -10000000     | toString=-1.0E7         | stripped=-1.0E7       | parseInt=NFE
+    /// 2147483647    | toString=2.147483647E9  | stripped=2.147483647E9| parseInt=NFE
+    /// -2147483648   | toString=-2.147483648E9 | stripped=-2.147483648E9| parseInt=NFE
+    /// 9999999.5     | toString=9999999.5      | stripped=9999999.5    | parseInt=NFE
+    /// ```
+    ///
+    /// ## 可失败性（三条互相独立）
+    ///
+    /// - 判据漏收窄（仍是 `|v| <= i32::MAX`）⇒ ①②③④ 四条超界断言全红；
+    /// - 判据写成 `> 1e7`（漏等号）⇒ `10000000` / `-10000000` 两条仍回 `Ok` ⇒ 红；
+    /// - 只判正侧（不取 `abs`）⇒ 负数侧两条红；
+    /// - 收得**过窄**（连 `9999999` 也拒）⇒ ⑤ 两条界内断言红。
+    #[test]
+    fn int_param_accepts_only_below_1e7_like_java_parse_int() {
+        // ① 边界外侧：`Double.toString` 切科学计数法 ⇒ 原版 `parseInt` 抛 ⇒ 必须 `Err`
+        for bad in [
+            10_000_000_i64,
+            -10_000_000,
+            2_147_483_647,  // 完全在 i32 内，但文本是 "2.147483647E9"
+            -2_147_483_648, // i32::MIN 本身，文本 "-2.147483648E9"
+            12_345_678,
+        ] {
+            assert_eq!(
+                int_param(&json!({ "v": bad }), "v"),
+                Err("v不是数字类型".to_string()),
+                "{bad}：Java 侧 Double.toString 是科学计数法 ⇒ parseInt 抛 ⇒ 必须拒"
+            );
+        }
+        // 整数形态与浮点形态**同结论**（这正是 TD-79 指出的原分叉：旧实现整数形态走
+        // `i64::try_from` 回 Ok，浮点形态走 `abs() <= i32::MAX` 也回 Ok —— 两侧都错）
+        assert_eq!(
+            int_param(&json!({ "v": 10_000_000_i64 }), "v"),
+            Err("v不是数字类型".to_string()),
+            "整数形态 JSON（Gson 侧仍是 Double）"
+        );
+        assert_eq!(
+            int_param(&json!({ "v": 10_000_000.0 }), "v"),
+            Err("v不是数字类型".to_string()),
+            "浮点形态 JSON"
+        );
+
+        // ② 界内侧：`9999999` 的文本是 `"9999999.0"` ⇒ `replaceAll` 剥成 `"9999999"` ⇒ 通过。
+        //    这条是防「收得过头」的反向判据（改成 `> 1e6` 之类会红）。
+        assert_eq!(
+            int_param(&json!({ "v": 9_999_999_i64 }), "v"),
+            Ok(9_999_999),
+            "9999999 的 Java 文本是 9999999.0 ⇒ 剥 .0 后 parseInt 通过"
+        );
+        assert_eq!(
+            int_param(&json!({ "v": -9_999_999_i64 }), "v"),
+            Ok(-9_999_999),
+            "负数侧同样按绝对值判界"
+        );
+        // ③ 半整值仍拒（`"9999999.5"` 的 parseInt 抛，与上界无关的那条既有语义不得被改动波及）
+        assert_eq!(
+            int_param(&json!({ "v": 9_999_999.5 }), "v"),
+            Err("v不是数字类型".to_string()),
+            "非整值 ⇒ 类型错误（与 1e7 收窄无关，防收窄顺手放松这条）"
+        );
+    }
+
+    /// `java_int_value`（TD-82）：Java `((Number) x).intValue()` 的**唯一算术核心**。
+    ///
+    /// ## 语义（与原版三个站点逐条对齐）
+    ///
+    /// `DataCaptureRetrieval.getMultipleDataCapturesInfo:131` / `EdgeValueRetrieval
+    /// .getMultipleEdgesInfo:254` / `TrafficLightsValueRetrieval.getMultipleTrafficLightsInfo:132`
+    /// 三处都是 `((Number) x).intValue()`：**向零截断**（不是 `Math.round`、不是 `floor`）
+    /// + **饱和到 `i32` 极值**（不是拒绝）。这与 [`int_param`] 的 `parseInt` 面**相反**
+    /// （那边非整值/超界一律拒），两个原版入口不同是源码事实。
+    ///
+    /// ## 期望值来源（**独立来源**，不由实现重算）
+    ///
+    /// Java `Number.intValue()` 是接口方法、`Double.intValue()` 的定义即
+    /// `(int) doubleValue()`，而 JLS §5.1.3 的 `double → int` 窄化规定：
+    /// 向零截断、`NaN ⇒ 0`、超出范围饱和到 `Integer.MIN/MAX_VALUE`。
+    /// 本测试的期望值是**手算符合写死的十进制字面量**。
+    ///
+    /// ## 可失败性
+    ///
+    /// 改用 `round()` ⇒ `-7.9` 得 `-8` ⇒ 红；改用 `floor()` ⇒ `-7.9` 得 `-8` ⇒ 红；
+    /// 不饱和（改成 `try_from(x).ok()`，即 road/signal 的拒绝面）⇒ `1e300` / `1e20` 例红；
+    /// 把 `i64` 分支改成 `i32::try_from(i).ok()` ⇒ `9999999999` 例红。
+    #[test]
+    fn java_int_value_truncates_and_saturates_like_java_number_int_value() {
+        // ① 向零截断（四个方向各取一例：正超、负超、正整、负小数）
+        for (input, want) in [(7.5_f64, 7), (-7.9, -7), (7.0, 7), (-0.9, 0)] {
+            assert_eq!(
+                java_int_value(&json!(input)),
+                Some(want),
+                "{input} 必须向零截断成 {want}（round 会给 -8，floor 也会给 -8）"
+            );
+        }
+        // ② 整数形态直接原样（不经过 f64，避免 2^53 以上的精度损失）
+        assert_eq!(java_int_value(&json!(7)), Some(7), "整数");
+        assert_eq!(
+            java_int_value(&json!(9_007_199_254_740_993_i64)),
+            Some(i32::MAX),
+            "2^53+1：走 i64 分支饱和（若先转 f64 会损失精度，但饱和结论不变）"
+        );
+        // ③ 饱和到 i32 极值（**不是**拒绝 —— 这正是它与 `int_param` 的分界线）
+        assert_eq!(java_int_value(&json!(1e300)), Some(i32::MAX), "1e300 ⇒ 饱和 MAX");
+        assert_eq!(java_int_value(&json!(-1e300)), Some(i32::MIN), "−1e300 ⇒ 饱和 MIN");
+        assert_eq!(java_int_value(&json!(9_999_999_999_i64)), Some(i32::MAX), "超 i32 的整数 ⇒ MAX");
+        assert_eq!(
+            java_int_value(&json!(-9_999_999_999_i64)),
+            Some(i32::MIN),
+            "超 i32 的负整数 ⇒ MIN"
+        );
+        // ④ 与 int_param 的**判别对**：同一个 1e300 两入口结论相反（源码事实，不是笔误）
+        assert_eq!(
+            int_param(&json!({"v": 1e300}), "v"),
+            Err("v不是数字类型".to_string()),
+            "int_param 侧拒（parseInt 面）"
+        );
+        assert_eq!(
+            java_int_value(&json!(1e300)),
+            Some(i32::MAX),
+            "java_int_value 侧饱和（intValue 面）—— 两入口必须不同"
+        );
+        // ⑤ 非 Number ⇒ None（字符串/布尔/null/数组/对象都不是 `Number`）
+        for not_number in [json!("7"), json!(true), json!(null), json!([7]), json!({"a": 7})] {
+            assert_eq!(java_int_value(&not_number), None, "{not_number} 不是 Number");
+        }
+        // ⑥ `-0.0` ⇒ 0（不是 -1，也不是 None）
+        assert_eq!(java_int_value(&json!(-0.0)), Some(0), "-0.0 ⇒ 0");
     }
 
     /// `string_list` 的两段校验（T-414 的 `attributes`）：

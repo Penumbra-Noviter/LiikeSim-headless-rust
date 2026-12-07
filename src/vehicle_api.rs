@@ -26,7 +26,7 @@ use crate::geom::{
 };
 use crate::network::Network;
 use crate::proto_util::java_double_text;
-use crate::proto_util::{fail_with, string_list};
+use crate::proto_util::{fail_with, int_param, string_list};
 use crate::proto_util::java_string_list as java_list;
 use crate::sim::{Landing, RouteEdge, Simulator, Vehicle, VehicleParams};
 
@@ -615,30 +615,25 @@ fn set_multiple_vehicles_max_speed(params: &Value, sim: &mut Simulator) -> Strin
 /// 取整数参数（`laneId` / `edgeId` / `vehicleTypeId`）：JSON 整数直接取；`2.0` 也接受
 /// （原版用 `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))` 吃掉 Gson 的 `.0` 尾巴）。
 ///
-/// **越界一律按类型错误**（返回 `{key}不是数字类型`）：`i64` 分支必须先做范围检查再转 `i32`，
-/// 否则 Rust 的 `as` 会**静默截断**——波末审核实测 `vehicleTypeId: 4294967299`（2³²+3）被截成
-/// 3 并返回「添加车辆成功」，`4294967301` 的错误串还会引用客户端从未发过的 5。
-/// 口径与 [`int_list`] 的 `|x| <= i32::MAX` 守卫一致（原版 `Integer.parseInt` 对超范围也抛）。
+/// **越界一律按类型错误**（返回 `{key}不是数字类型`），不得用 `as` **静默截断** ——
+/// 波末审核实测 `vehicleTypeId: 4294967299`（2³²+3）被截成 3 并返回「添加车辆成功」，
+/// `4294967301` 的错误串还会引用客户端从未发过的 5。
 ///
-/// **裁决锚（TD-41 / M2 T-205，`CONSENSUS.md` §16.3）**：本函数与 `signal_api.rs` 的同名
-/// `int_param` 属**有意保留的重复**——签名与全部可执行语句逐字相同，仅本份多一行
-/// 「`2.0` → 2」的口径注释；**不合并**：不提 `pub(crate)`（会扩 `vehicle_api` 刚收口的
-/// 协议面，后人勿重复提议），跨族共享若确需应新建 `proto_util` 模块承载
-/// （本批不做，需独立设计两族的错误串前缀/校验顺序差异）。
-fn int_param(params: &Value, key: &str) -> Result<i32, String> {
-    let err = || format!("{key}不是数字类型");
-    let Some(v) = params.get(key) else { return Err(err()) };
-    if let Some(i) = v.as_i64() {
-        return i32::try_from(i).map_err(|_| err());
-    }
-    if let Some(f) = v.as_f64() {
-        // `2.0` → 2；`2.5` / 非有限 / 超范围 → 类型错误（原版 `Integer.parseInt` 抛异常）
-        if f.is_finite() && f.fract() == 0.0 && f.abs() <= i32::MAX as f64 {
-            return Ok(f as i32);
-        }
-    }
-    Err(err())
-}
+/// ## 上界是 `|v| < 1e7` 而不是 `i32::MAX`（T-801-09b / TD-79）
+///
+/// 原版文本由 `Double.toString` 决定（`ClientRequest` 用 `TypeToken<Map<String,Object>>`
+/// ⇒ JSON 数字**恒为 `Double`**），它在 `|v| >= 1e7` 切科学计数法；`replaceAll("\\.0*$","")`
+/// 不动 `"1.0E7"` ⇒ `parseInt` 抛。真 JRE 1.8.0_421 实测：`9999999` 过、
+/// `10000000`/`-10000000`/`2147483647`/`-2147483648` 全抛。
+/// ⇒ **`edgeId: 2147483647` 在本实现也是类型错误**，不再走「路段不存在」。
+///
+/// ## 裁决锚的结局（TD-41 / M2 T-205 → 本票）
+///
+/// 旧注释称本份与 `signal_api` 的同名函数属「有意保留的重复」，并写明「跨族共享若确需
+/// 应新建 `proto_util` 模块承载（本批不做，需独立设计两族的错误串前缀/校验顺序差异）」。
+/// 那个前提已被实测否证（四份函数体逐 token 全等，错误串都是 `{key}不是数字类型`），
+/// **T-801-09b 走的就是它指的路**：语义本体在 [`crate::proto_util::int_param`]，
+/// 本处只是 `use` 导入。
 
 /// 整数列表（批量目标车道用）；`display` 是错误串里用的名字（原版变量叫 `targetLanes`，
 /// 实测错误串写的是 `targetLaneList`，见 `spike-orig-online.md` §Q4(f)）。
@@ -3414,13 +3409,24 @@ mod tests {
                      &serde_json::json!({"vehicleId": "v", "laneId": 4_294_967_299i64}),
                      &mut sim).expect("认领"),
             "获取失败：laneId不是数字类型");
-        // i32 边界本身仍然合法（只拒绝越界，不拒绝大数）：会走到「路段不存在」而不是类型错误
+        // **T-801-09b（TD-79）纠正**：`i32::MAX` **不是**合法值 —— 它完全在 i32 范围内，
+        // 但原版 `Double.toString(2147483647.0)` = `"2.147483647E9"` ⇒ `parseInt` 抛
+        // （真 JRE 1.8.0_421 实测）。改前这条断言「只拒绝越界，不拒绝大数」与 Java 相反。
         assert_eq!(
             dispatch("addVehicle",
                      &serde_json::json!({"vehicleId": "MAXI", "vehicleTypeId": 3,
                                          "edgeId": i32::MAX as i64, "laneId": 1, "position": 5.0}),
                      &mut sim).expect("认领"),
-            format!("添加车辆失败：路段{}不存在", i32::MAX));
+            "添加车辆失败：edgeId不是数字类型");
+        assert!(!sim.vehicles.contains_key("MAXI"), "i32::MAX 已超 parseInt 面，不得落车");
+        // 接受面内的极大值仍然合法（走「路段不存在」而不是类型错误）——这是「收窄不等于
+        // 一律拒绝大数」的反向判据
+        assert_eq!(
+            dispatch("addVehicle",
+                     &serde_json::json!({"vehicleId": "MAXI", "vehicleTypeId": 3,
+                                         "edgeId": 9_999_999, "laneId": 1, "position": 5.0}),
+                     &mut sim).expect("认领"),
+            "添加车辆失败：路段9999999不存在");
     }
 
     /// 同族数值入口的越界复核：`int_list`（批量车道）/ `edge_no`（路径边号，`parse::<i32>`）/
