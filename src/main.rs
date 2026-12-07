@@ -5,7 +5,11 @@
 //! getEdgeIdList/getSingleEdgeInfo 等），使 `训练程序/main.py` 可零改动接入。
 //!
 //! 用法：
-//!   liikesim-rs serve --net <路网.xml> --dt 0.1 --port 7000
+//!   liikesim-rs serve --net <路网.xml> --dt 0.1 --port 7000 [--result-dir <落盘根>]
+//!
+//! `--result-dir`（可选，TD-96）覆盖结果文件落盘根：不传写生产默认值 `C:\simfiles\`
+//! （`spec.md` §4.6），传了写该目录。它只影响**本进程**，客户端请求参数永远改不了落盘位置
+//! （威胁模型 R3）—— 用途是让第三方断言工具（`tools/proto_smoke.py`）指向自己的目录。
 
 use std::path::Path;
 
@@ -91,6 +95,8 @@ fn main() {
             let mut net = String::new();
             let mut dt = 0.1;
             let mut port = 7000u16;
+            // TD-96（票 26）：落盘根的 CLI 覆盖，空 = 不覆盖（沿用 `C:\simfiles\`）。走 CLI 而非 `LS_*`：它是进程实例属性而非行为标定开关，且 `LS_*` 计数是硬常量 25。
+            let mut result_dir = String::new();
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
@@ -105,21 +111,24 @@ fn main() {
                             Ok(v) => dt = v,
                             Err(e) => {
                                 eprintln!("参数错误: {e}");
-                                eprintln!("用法: liikesim-rs serve --net <路网.xml> [--dt 0.1] [--port 7000]");
+                                eprintln!("用法: liikesim-rs serve --net <路网.xml> [--dt 0.1] [--port 7000] [--result-dir <落盘根>]");
                                 std::process::exit(2);
                             }
                         }
                         i += 2;
                     }
                     "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(7000); i += 2; }
+                    "--result-dir" if i + 1 < args.len() => { result_dir = args[i + 1].clone(); i += 2; }
                     _ => i += 1,
                 }
             }
             if net.is_empty() {
-                eprintln!("用法: liikesim-rs serve --net <路网.xml> [--dt 0.1] [--port 7000]");
+                eprintln!("用法: liikesim-rs serve --net <路网.xml> [--dt 0.1] [--port 7000] [--result-dir <落盘根>]");
                 std::process::exit(2);
             }
-            if let Err(e) = server::serve(Path::new(&net), dt, port) {
+            // 不传 `--result-dir` ⇒ `None` ⇒ 落生产默认值 `C:\simfiles\`（行为与今天一致）。
+            let result_dir = if result_dir.is_empty() { None } else { Some(Path::new(&result_dir)) };
+            if let Err(e) = server::serve(Path::new(&net), dt, port, result_dir) {
                 eprintln!("启动失败: {e}");
                 std::process::exit(1);
             }
@@ -155,7 +164,8 @@ fn main() {
         _ => {
             println!("liikesim-rs 0.1.0 — LiikeSim headless 原型");
             println!("子命令:");
-            println!("  serve --net <路网.xml> [--dt 0.1] [--port 7000]   启动 socket 服务");
+            println!("  serve --net <路网.xml> [--dt 0.1] [--port 7000] [--result-dir <落盘根>]");
+            println!("                                                    启动 socket 服务");
             println!("  diag  <路网.xml>                                  解析诊断");
         }
     }
