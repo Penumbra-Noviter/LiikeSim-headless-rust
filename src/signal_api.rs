@@ -34,6 +34,375 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
         _ => None,
     }
 }
+
+/// `getMultipleTrafficLightsInfo`：一次查多个交叉口，`{id: {attrs}}`。
+///
+/// 三条反直觉语义（全部实测，`probe-signals.json`）：
+/// 1. **不存在的 id 静默跳过**（部分成功）：请求 `[1,99]` 得 `{"1":{…}}`，不报错。
+///    原版只往 stdout 打一行 `交叉口[…]不存在`；我们**不打 stdout**（避免污染服务日志），
+///    行为面等价（共识 §3.1 #3）。
+/// 2. `trafficLightIdList` 必须**是列表且元素全为数字**：
+///    `trafficLightIdList不是列表类型` / `trafficLightIdList中包含非数字类型`。
+/// 3. `attributes` 类错误由装配处抛出并**冒泡 ⇒ 整条命令失败**（不做「每个 id 各自成败」）。
+///
+/// 重复 id：后写覆盖（同 id 只出现一次），无实测，按「map 语义」实现。
+fn get_multiple_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
+    let ids = match int_list(params, "trafficLightIdList", "trafficLightIdList") {
+        Ok(v) => v,
+        Err(e) => return format!("获取信号灯信息失败：{e}"),
+    };
+    let names = match light_attr_names(params) {
+        Ok(n) => n,
+        Err(e) => return format!("获取信号灯信息失败：{e}"),
+    };
+    let mut out = Map::new();
+    for id in ids {
+        let Some(inter) = sim.signals.intersection(id) else {
+            continue; // 部分成功：静默跳过
+        };
+        if inter.phases.is_empty() {
+            continue;
+        }
+        out.insert(id.to_string(), Value::Object(light_attrs(inter, &names)));
+    }
+    serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// `getAllTrafficLightsInfo`：一次查全部交叉口，`{id: {attrs}}`。
+///
+/// **反直觉点（实测）**：`attributes` 缺失 = **报错**（`err.all_noattrs` ⇒
+/// `获取信号灯信息失败：attributes不是列表类型`），与车辆族 `getAllVehiclesInfo`
+/// 的「缺失视为全量」**相反**。
+///
+/// 遍历全部 id，**无「不存在」分支**（id 全部来自表内键集，天然不存在缺席问题）。
+/// 空表 ⇒ `{}`（未实测，按 map 语义）。
+fn get_all_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
+    let names = match light_attr_names(params) {
+        Ok(n) => n,
+        Err(e) => return format!("获取信号灯信息失败：{e}"),
+    };
+    let mut out = Map::new();
+    for (id, inter) in sim.signals.intersections() {
+        if inter.phases.is_empty() {
+            continue;
+        }
+        out.insert(id.to_string(), Value::Object(light_attrs(inter, &names)));
+    }
+    serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// 整数列表参数；`display` 是错误串里用的名字（原版变量名即 `trafficLightIdList`）。
+///
+/// 元素必须能转整数：`1` / `1.0` 都行；`"a"` / `null` / `true` / `[]` / `{}` /
+/// 超 `i32` 范围 ⇒ 一律 `{display}中包含非数字类型`（**越界不静默截断**）。
+fn int_list(params: &Value, key: &str, display: &str) -> Result<Vec<i32>, String> {
+    let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
+        return Err(format!("{display}不是列表类型"));
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for item in arr {
+        let f = item.as_i64().map(|i| i as f64).or_else(|| item.as_f64());
+        match f.filter(|x| x.is_finite() && x.fract() == 0.0 && x.abs() <= i32::MAX as f64) {
+            Some(x) => out.push(x as i32),
+            None => return Err(format!("{display}中包含非数字类型")),
+        }
+    }
+    Ok(out)
+}
+
+/// 交叉口属性白名单：**只有 3 个**（`TrafficLightsValueRetrieval:95-118` 的 switch case 全集）。
+///
+/// 与车辆族的 `AttrMode` 相反，本族对未知属性**报错**（不静默忽略），
+/// 这是实测确认的原版语义（`probe-signals.json` 的 `err.attrs_unknown`）。
+const LIGHT_ATTRS: [&str; 3] = ["currentPhaseId", "isCyclePoint", "phases"];
+
+/// 解析 `attributes` 参数：必须是**字符串列表**，元素必须全在白名单内。
+///
+/// 校验顺序照抄原版（实测四条错误串分别对应三处校验）：
+/// ① 不是数组 ⇒ `attributes不是列表类型`；
+/// ② 有非字符串元素 ⇒ `attributes中包含非字符串类型`；
+/// ③ 逐个查白名单 ⇒ `未知交叉口交通信号灯参数请求: <attr>`（**末尾是冒号 + 空格**）。
+///
+/// 返回的 `Vec` 保持请求顺序（装配时按它输出键，键序因此可复现）。
+fn light_attr_names(params: &Value) -> Result<Vec<String>, String> {
+    let Some(arr) = params.get("attributes").and_then(|v| v.as_array()) else {
+        return Err("attributes不是列表类型".to_string());
+    };
+    let mut names = Vec::with_capacity(arr.len());
+    for item in arr {
+        let Some(name) = item.as_str() else {
+            return Err("attributes中包含非字符串类型".to_string());
+        };
+        if !LIGHT_ATTRS.contains(&name) {
+            return Err(format!("未知交叉口交通信号灯参数请求: {name}"));
+        }
+        names.push(name.to_string());
+    }
+    Ok(names)
+}
+
+/// 一个交叉口的属性装配（4 条读取命令共用**唯一实现点**）。
+///
+/// 语义来源 `TrafficLightsValueRetrieval:24-100`：
+/// - `currentPhaseId` = `now_phase`（裸整数）；
+/// - `isCyclePoint` = `now_cycle_time == cycle_time ? 1 : 0`（裸整数）。本路网**恒 0**
+///   （共识 §4.4，400+ 采样实测）—— 因为 `phase_change` 在同一函数内把 `now_cycle_time`
+///   归 1，客户端永远观测不到相等那一刻。照公式实现、照实返回 0，**不为它建「环点」语义**；
+/// - `phases` = `{phaseNo: {phaseNo, phaseName, phaseState, nextPhaseNo, phaseDuration}}`，
+///   五个键固定、值全为整数或字符串（无 4 位舍入问题）。
+///
+/// 键序用 `BTreeMap`（serde_json 默认）⇒ 确定可复现；原版 Gson 的 `HashMap` 序不可依赖，
+/// 对拍只比键集合 + 值。
+fn light_attrs(inter: &Intersection, names: &[String]) -> Map<String, Value> {
+    let mut out = Map::new();
+    for name in names {
+        let value = match name.as_str() {
+            "currentPhaseId" => json!(inter.now_phase),
+            "isCyclePoint" => json!(i32::from(inter.now_cycle_time == inter.cycle_time)),
+            "phases" => {
+                let mut phases = Map::new();
+                for (no, phase) in &inter.phases {
+                    phases.insert(no.to_string(), json!({
+                        "phaseNo": phase.no,
+                        "phaseName": phase.name,
+                        "phaseState": phase.state,
+                        "nextPhaseNo": phase.next,
+                        "phaseDuration": phase.duration,
+                    }));
+                }
+                Value::Object(phases)
+            }
+            // 白名单已在 `light_attr_names` 里挡住未知键，这里只是防御性兜底。
+            _ => Value::Null,
+        };
+        out.insert(name.clone(), value);
+    }
+    out
+}
+
+/// `getSingleTrafficLightInfo`：查一个交叉口，只返回请求的属性。
+///
+/// 校验顺序照抄原版（`TrafficLightsValueRetrieval:24-31` 的实测四条错误串）：
+/// ① 交叉口存在 ⇒ `获取信号灯信息失败：交叉口{id}不存在`（**无冒号**）；
+/// ② `attributes` 必须是列表 / 元素必须全字符串 / 未知键报错（由 `light_attr_names` 承担）；
+/// ③ `phases` 为空 ⇒ `获取信号灯信息失败：交叉口{id}当前相位为空`
+///    （**仅源码字面，未实测** —— 本路网两节点都有相位，不可触发）。
+///
+/// `trafficLightId` 缺键 / 坏类型 ⇒ 沿用 `server.rs` 既有风格回 `请求失败：…`，
+/// **不 panic、不断连接**（用户裁决 D3）。
+fn get_single_traffic_light_info(params: &Value, sim: &Simulator) -> String {
+    let id = match int_param(params, "trafficLightId") {
+        Ok(id) => id,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    let Some(inter) = sim.signals.intersection(id) else {
+        return format!("获取信号灯信息失败：交叉口{id}不存在");
+    };
+    // 校验顺序：交叉口存在性在前（原版先取 dto 再校验 attributes），故这里在拿到 inter 之后
+    // 才解析 attributes —— 顺序若颠倒，`trafficLightId:99 + attributes:{}` 会回
+    // `attributes不是列表类型` 而非 `交叉口99不存在`。
+    let names = match light_attr_names(params) {
+        Ok(n) => n,
+        Err(e) => return format!("获取信号灯信息失败：{e}"),
+    };
+    if inter.phases.is_empty() {
+        return format!("获取信号灯信息失败：交叉口{id}当前相位为空");
+    }
+    let out = light_attrs(inter, &names);
+    serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
+}
+
+/// 整数参数（原版 `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))`）。
+///
+/// `int` 与 `1.0` 都接受（原版吃掉 Gson 的 `.0` 尾巴）；缺键 / 非数字 / 非整数 /
+/// **`|v| >= 1e7`** ⇒ `Err`。
+///
+/// ## 上界是 `|v| < 1e7` 而不是 `i32::MAX`（T-801-09b / TD-79）
+///
+/// 原版文本由 `Double.toString` 决定（`TypeToken<Map<String,Object>>` ⇒ JSON 数字恒
+/// `Double`）：`2147483647.0 → "2.147483647E9"`、`10000000.0 → "1.0E7"`
+/// ⇒ `replaceAll("\\.0*$","")` 不动 ⇒ `parseInt` 抛（真 JRE 1.8.0_421 实测）。
+/// 故 `phaseId: 2147483647` 在本实现也是**类型错误**，不是「相位不存在」。
+///
+/// 越界**一律按类型错误**（不是静默截断）。**实现唯一**：语义本体在
+/// [`crate::proto_util::int_param`]（定义数用 TD-51 展开段末那条带左括号的判据命令复核）。
+
+/// `setCurrentPhaseId`：把某交叉口切到指定相位，**立刻**改变车辆看到的灯。
+///
+/// 源码依据 `ClientRequest.setCurrentPhaseId:1096-1119`（参数解析 + 失败前缀 + 成功串）
+/// 与 `ChangeTrafficLightsState.setCurrentPhaseId:22-43`（三处写入 + 立刻 `connectionSignalChange`）。
+///
+/// 校验顺序**即语义**（顺序写错会回错的串）：
+/// ① `trafficLightId` 解析（数字类）→ ② `phaseId` 解析（数字类）→ ③ 交叉口存在
+///    ⇒ `设置信号灯相位失败：交叉口{id}不存在`（**无冒号**，见 [`RejectReason`] 注释）
+///    → ④ 相位存在 ⇒ `设置信号灯相位失败：相位{id}不存在`
+///    → ⑤ 写 `now_phase` + `now_cycle_time` → ⑥ 刷 `now_light`。
+///
+/// 缺必填键 ⇒ `请求失败：<键名>不是数字类型`（用户裁决 D3/D4：**不断连接、不 panic**；
+/// 原版此处是 `NullPointerException` 直接关 socket，无串可抄，见 `CONSENSUS.md` §8 #7）。
+///
+/// 成功串 `设置信号灯相位成功`（实测 `probe-signals.json` 的 `set.id.2`）。
+fn set_current_phase_id(params: &Value, sim: &mut Simulator) -> String {
+    // ① ② 参数解析**先于**一切形态校验（D4：缺键优先落到参数解析层）
+    let id = match int_param(params, "trafficLightId") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    let phase_id = match int_param(params, "phaseId") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    // ③④⑤⑥ 交给内核 seam；拒因在这里装配成串
+    match sim.signals.apply_phase(id, phase_id) {
+        Ok(()) => "设置信号灯相位成功".to_string(),
+        // ⚠ **无冒号**：原版 `ChangeTrafficLightsState:25` 是 `"交叉口" + trafficLightId + "不存在"`，
+        // 而 setPhaseState 那条（`:49`）是 `"交叉口:" + …`。这条不对称是原版缺陷，必须逐字复刻。
+        Err(RejectReason::NoIntersection) => {
+            format!("设置信号灯相位失败：交叉口{id}不存在")
+        }
+        Err(RejectReason::NoPhase) => {
+            format!("设置信号灯相位失败：相位{phase_id}不存在")
+        }
+        // setCurrentPhaseId 不调 `setPhaseState` 的两条长度/字符校验，这两支不可达；
+        // 仍如实装配（不 panic），防止将来内核侧改动造成静默吞错。
+        Err(RejectReason::LengthMismatch) => {
+            "设置信号灯相位失败：相位状态长度不匹配".to_string()
+        }
+        Err(RejectReason::BadChar) => {
+            "设置信号灯相位失败：相位状态包含G、R、Y以外的字符".to_string()
+        }
+    }
+}
+
+/// `setPhaseState`：改写某相位的红绿灯字符串，**不立刻**改变车辆看到的灯。
+///
+/// 源码依据 `ClientRequest.setPhaseState:1121-1145`（参数解析 + 失败前缀 + 成功串）
+/// 与 `ChangeTrafficLightsState.setPhaseState:46-81`（校验顺序 + 重建映射，
+/// **不调** `connectionSignalChange`）。
+///
+/// 校验顺序**即语义**：
+/// ① `trafficLightId` 解析 → ② `phaseId` 解析 → ③ `state` 解析（**文本类**）
+///    → ④ 交叉口存在 ⇒ `…失败：交叉口:{id}不存在`（**有冒号**）
+///    → ⑤ 相位存在 ⇒ `…失败：相位{id}不存在`
+///    → ⑥ 长度相等 ⇒ `…失败：相位状态长度不匹配`
+///    → ⑦ 逐字符 ∈ `{G,R,Y}` ⇒ `…失败：相位状态包含G、R、Y以外的字符`
+///    → ⑧ 写 `phase.state` + 重建该相位映射 → ⑨ **不**刷 `now_light`。
+///
+/// ⑥ 必须在 ⑦ 之前（票面验收 2 的反例：长度错且字符也错时报告长度）。
+///
+/// 成功串 `设置信号灯相位状态成功`（实测 `set.state.RRR` / `set.state.GGG`）。
+fn set_phase_state(params: &Value, sim: &mut Simulator) -> String {
+    // ①② 数字类参数
+    let id = match int_param(params, "trafficLightId") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    let phase_id = match int_param(params, "phaseId") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    // ③ 文本类参数。
+    //
+    // **本实现自定口径，原版无串可抄**：原版 `ClientRequest:1124` 直接
+    // `clientRequestParameter.get("state").toString()`，缺键即 NPE **关闭 socket 连接**
+    //（`AGENTS.md` §6 已列为坑，故无法实测该错误响应）。本实现按用户裁决 D3 改为回错误串，
+    // 句式沿用数字类的 D3 风格：`请求失败：state不是字符串类型`。
+    // 非字符串形态（数字 / null / 数组 / 对象 / 布尔）一律同一串 —— 原版对非字符串会走
+    // `toString()` 得到 `"1"`/`"[a, b]"` 这类脏串再落到长度校验，本实现不复刻那条路径。
+    let state = match params.get("state") {
+        Some(Value::String(s)) => s.as_str(),
+        _ => return "请求失败：state不是字符串类型".to_string(),
+    };
+    // ④~⑨ 交给内核 seam
+    match sim.signals.apply_state(id, phase_id, state) {
+        Ok(()) => "设置信号灯相位状态成功".to_string(),
+        // ⚠ **有冒号**：原版 `ChangeTrafficLightsState:49` 是 `"交叉口:" + …`（与本文件
+        // `set_current_phase_id` 的无冒号版本**必须不同**，这是原版缺陷的逐字复刻）。
+        Err(RejectReason::NoIntersection) => {
+            format!("设置信号灯相位状态失败：交叉口:{id}不存在")
+        }
+        Err(RejectReason::NoPhase) => {
+            format!("设置信号灯相位状态失败：相位{phase_id}不存在")
+        }
+        Err(RejectReason::LengthMismatch) => {
+            "设置信号灯相位状态失败：相位状态长度不匹配".to_string()
+        }
+        Err(RejectReason::BadChar) => {
+            "设置信号灯相位状态失败：相位状态包含G、R、Y以外的字符".to_string()
+        }
+    }
+}
+
+/// `setPhaseDuration`：改某相位的绿灯时长，整个路口的周期表与当前时钟自动跟着调整。
+///
+/// 源码依据 `ClientRequest.setPhaseDuration:1147-1171`（参数解析 + 失败前缀 + 成功串）
+/// 与 `ChangeTrafficLightsState.setPhaseDuration:83-122`（校验顺序 + 环重走 + 时钟平移）。
+///
+/// 校验顺序**即语义**：
+/// ① `trafficLightId` 解析 → ② `phaseId` 解析 → ③ `duration` 解析（数字类）
+///    → ④ 交叉口存在 ⇒ `…失败：交叉口:{id}不存在`（**有冒号**）
+///    → ⑤ 相位存在 ⇒ `…失败：相位{id}不存在`
+///    → ⑥ `duration > 0` ⇒ `…失败：相位时间duration应该为正值`
+///    → ⑦ 环重走重建 `phase_time`/`cycle_time` + 平移时钟（**不**刷灯色）。
+///
+/// `duration` 用 `int_param` 解析：`30` 与 `30.0` 都接受（原版 `:1150` 同一
+/// `replaceAll("\\.0*$", "")` 表达式）；缺键 / 非数字 / 超 `i32` 范围 ⇒
+/// `请求失败：duration不是数字类型`（用户裁决 D4：缺键优先落到参数解析层，不断连接）。
+///
+/// 成功串 `设置信号灯相位持续时间成功`（实测 `probe-signals.json` 的 `set.dur.30`）。
+fn set_phase_duration(params: &Value, sim: &mut Simulator) -> String {
+    // ①②③ 参数解析**先于**一切形态校验（D4）
+    let id = match int_param(params, "trafficLightId") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    let phase_id = match int_param(params, "phaseId") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    let duration = match int_param(params, "duration") {
+        Ok(v) => v,
+        Err(e) => return format!("请求失败：{e}"),
+    };
+    // ④~⑦ 交给内核 seam
+    match sim.signals.apply_duration(id, phase_id, duration) {
+        Ok(()) => "设置信号灯相位持续时间成功".to_string(),
+        // ⚠ **有冒号**：原版 `ChangeTrafficLightsState:87` 是 `"交叉口:" + …`，与
+        // `set_current_phase_id` 的无冒号版本（`:25`）**相反**，与 `set_phase_state`（`:49`）同侧。
+        // 三条命令各自装配 —— 这是结构上防止冒号不对称被抹平的唯一办法。
+        Err(DurationError::NoIntersection) => {
+            format!("设置信号灯相位持续时间失败：交叉口:{id}不存在")
+        }
+        Err(DurationError::NoPhase) => {
+            format!("设置信号灯相位持续时间失败：相位{phase_id}不存在")
+        }
+        Err(DurationError::NonPositiveDuration) => {
+            "设置信号灯相位持续时间失败：相位时间duration应该为正值".to_string()
+        }
+        // **本实现自定，非源码事实**（用户裁决 D2）：原版此处无环守卫会挂死，无串可抄；
+        // 前缀逐字照抄（`ClientRequest:1156`），内层串自定义。
+        Err(DurationError::BrokenChain { phase_id }) => {
+            format!("设置信号灯相位持续时间失败：相位配置错误：相位{phase_id}的下一相位不存在")
+        }
+    }
+}
+
+/// `getTrafficLightIdList`：返回**所有 `num > 0` 节点**的 id 列表，Java `List.toString()` 形态。
+///
+/// 源码依据 `ClientRequest:1007-1020` + `TrafficLightsValueRetrieval`：id 集合来自
+/// `Director.getIntersectionDtoHashMap()` 的键集，即 `Init.initIntersectionDto:236-249`
+/// 按 `node.getNum() > 0` 建的全部节点（**`tl` 不参与任何判定**）。
+///
+/// 顺序：原版是 `HashMap.keySet()`，**不可依赖**；本实现取 `BTreeMap` 键序（升序，确定可复现），
+/// 对拍按集合比。空路网 ⇒ `[]`（在线未实测，按 Java 空 List 文本形态实现）。
+///
+/// 失败串前缀 `获取信号灯列表失败：` 存在（源码字面），但本命令无参数可校验，
+/// 正常路径不产生它 —— **仅源码字面，未实测**。
+fn get_traffic_light_id_list(sim: &Simulator) -> String {
+    let ids: Vec<String> = sim.signals.intersections().keys().map(|id| id.to_string()).collect();
+    format!("[{}]", ids.join(", "))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1246,372 +1615,3 @@ mod tests {
         }
     }
 }
-
-/// `getMultipleTrafficLightsInfo`：一次查多个交叉口，`{id: {attrs}}`。
-///
-/// 三条反直觉语义（全部实测，`probe-signals.json`）：
-/// 1. **不存在的 id 静默跳过**（部分成功）：请求 `[1,99]` 得 `{"1":{…}}`，不报错。
-///    原版只往 stdout 打一行 `交叉口[…]不存在`；我们**不打 stdout**（避免污染服务日志），
-///    行为面等价（共识 §3.1 #3）。
-/// 2. `trafficLightIdList` 必须**是列表且元素全为数字**：
-///    `trafficLightIdList不是列表类型` / `trafficLightIdList中包含非数字类型`。
-/// 3. `attributes` 类错误由装配处抛出并**冒泡 ⇒ 整条命令失败**（不做「每个 id 各自成败」）。
-///
-/// 重复 id：后写覆盖（同 id 只出现一次），无实测，按「map 语义」实现。
-fn get_multiple_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
-    let ids = match int_list(params, "trafficLightIdList", "trafficLightIdList") {
-        Ok(v) => v,
-        Err(e) => return format!("获取信号灯信息失败：{e}"),
-    };
-    let names = match light_attr_names(params) {
-        Ok(n) => n,
-        Err(e) => return format!("获取信号灯信息失败：{e}"),
-    };
-    let mut out = Map::new();
-    for id in ids {
-        let Some(inter) = sim.signals.intersection(id) else {
-            continue; // 部分成功：静默跳过
-        };
-        if inter.phases.is_empty() {
-            continue;
-        }
-        out.insert(id.to_string(), Value::Object(light_attrs(inter, &names)));
-    }
-    serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
-}
-
-/// `getAllTrafficLightsInfo`：一次查全部交叉口，`{id: {attrs}}`。
-///
-/// **反直觉点（实测）**：`attributes` 缺失 = **报错**（`err.all_noattrs` ⇒
-/// `获取信号灯信息失败：attributes不是列表类型`），与车辆族 `getAllVehiclesInfo`
-/// 的「缺失视为全量」**相反**。
-///
-/// 遍历全部 id，**无「不存在」分支**（id 全部来自表内键集，天然不存在缺席问题）。
-/// 空表 ⇒ `{}`（未实测，按 map 语义）。
-fn get_all_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
-    let names = match light_attr_names(params) {
-        Ok(n) => n,
-        Err(e) => return format!("获取信号灯信息失败：{e}"),
-    };
-    let mut out = Map::new();
-    for (id, inter) in sim.signals.intersections() {
-        if inter.phases.is_empty() {
-            continue;
-        }
-        out.insert(id.to_string(), Value::Object(light_attrs(inter, &names)));
-    }
-    serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
-}
-
-/// 整数列表参数；`display` 是错误串里用的名字（原版变量名即 `trafficLightIdList`）。
-///
-/// 元素必须能转整数：`1` / `1.0` 都行；`"a"` / `null` / `true` / `[]` / `{}` /
-/// 超 `i32` 范围 ⇒ 一律 `{display}中包含非数字类型`（**越界不静默截断**）。
-fn int_list(params: &Value, key: &str, display: &str) -> Result<Vec<i32>, String> {
-    let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
-        return Err(format!("{display}不是列表类型"));
-    };
-    let mut out = Vec::with_capacity(arr.len());
-    for item in arr {
-        let f = item.as_i64().map(|i| i as f64).or_else(|| item.as_f64());
-        match f.filter(|x| x.is_finite() && x.fract() == 0.0 && x.abs() <= i32::MAX as f64) {
-            Some(x) => out.push(x as i32),
-            None => return Err(format!("{display}中包含非数字类型")),
-        }
-    }
-    Ok(out)
-}
-
-/// 交叉口属性白名单：**只有 3 个**（`TrafficLightsValueRetrieval:95-118` 的 switch case 全集）。
-///
-/// 与车辆族的 `AttrMode` 相反，本族对未知属性**报错**（不静默忽略），
-/// 这是实测确认的原版语义（`probe-signals.json` 的 `err.attrs_unknown`）。
-const LIGHT_ATTRS: [&str; 3] = ["currentPhaseId", "isCyclePoint", "phases"];
-
-/// 解析 `attributes` 参数：必须是**字符串列表**，元素必须全在白名单内。
-///
-/// 校验顺序照抄原版（实测四条错误串分别对应三处校验）：
-/// ① 不是数组 ⇒ `attributes不是列表类型`；
-/// ② 有非字符串元素 ⇒ `attributes中包含非字符串类型`；
-/// ③ 逐个查白名单 ⇒ `未知交叉口交通信号灯参数请求: <attr>`（**末尾是冒号 + 空格**）。
-///
-/// 返回的 `Vec` 保持请求顺序（装配时按它输出键，键序因此可复现）。
-fn light_attr_names(params: &Value) -> Result<Vec<String>, String> {
-    let Some(arr) = params.get("attributes").and_then(|v| v.as_array()) else {
-        return Err("attributes不是列表类型".to_string());
-    };
-    let mut names = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(name) = item.as_str() else {
-            return Err("attributes中包含非字符串类型".to_string());
-        };
-        if !LIGHT_ATTRS.contains(&name) {
-            return Err(format!("未知交叉口交通信号灯参数请求: {name}"));
-        }
-        names.push(name.to_string());
-    }
-    Ok(names)
-}
-
-/// 一个交叉口的属性装配（4 条读取命令共用**唯一实现点**）。
-///
-/// 语义来源 `TrafficLightsValueRetrieval:24-100`：
-/// - `currentPhaseId` = `now_phase`（裸整数）；
-/// - `isCyclePoint` = `now_cycle_time == cycle_time ? 1 : 0`（裸整数）。本路网**恒 0**
-///   （共识 §4.4，400+ 采样实测）—— 因为 `phase_change` 在同一函数内把 `now_cycle_time`
-///   归 1，客户端永远观测不到相等那一刻。照公式实现、照实返回 0，**不为它建「环点」语义**；
-/// - `phases` = `{phaseNo: {phaseNo, phaseName, phaseState, nextPhaseNo, phaseDuration}}`，
-///   五个键固定、值全为整数或字符串（无 4 位舍入问题）。
-///
-/// 键序用 `BTreeMap`（serde_json 默认）⇒ 确定可复现；原版 Gson 的 `HashMap` 序不可依赖，
-/// 对拍只比键集合 + 值。
-fn light_attrs(inter: &Intersection, names: &[String]) -> Map<String, Value> {
-    let mut out = Map::new();
-    for name in names {
-        let value = match name.as_str() {
-            "currentPhaseId" => json!(inter.now_phase),
-            "isCyclePoint" => json!(i32::from(inter.now_cycle_time == inter.cycle_time)),
-            "phases" => {
-                let mut phases = Map::new();
-                for (no, phase) in &inter.phases {
-                    phases.insert(no.to_string(), json!({
-                        "phaseNo": phase.no,
-                        "phaseName": phase.name,
-                        "phaseState": phase.state,
-                        "nextPhaseNo": phase.next,
-                        "phaseDuration": phase.duration,
-                    }));
-                }
-                Value::Object(phases)
-            }
-            // 白名单已在 `light_attr_names` 里挡住未知键，这里只是防御性兜底。
-            _ => Value::Null,
-        };
-        out.insert(name.clone(), value);
-    }
-    out
-}
-
-/// `getSingleTrafficLightInfo`：查一个交叉口，只返回请求的属性。
-///
-/// 校验顺序照抄原版（`TrafficLightsValueRetrieval:24-31` 的实测四条错误串）：
-/// ① 交叉口存在 ⇒ `获取信号灯信息失败：交叉口{id}不存在`（**无冒号**）；
-/// ② `attributes` 必须是列表 / 元素必须全字符串 / 未知键报错（由 `light_attr_names` 承担）；
-/// ③ `phases` 为空 ⇒ `获取信号灯信息失败：交叉口{id}当前相位为空`
-///    （**仅源码字面，未实测** —— 本路网两节点都有相位，不可触发）。
-///
-/// `trafficLightId` 缺键 / 坏类型 ⇒ 沿用 `server.rs` 既有风格回 `请求失败：…`，
-/// **不 panic、不断连接**（用户裁决 D3）。
-fn get_single_traffic_light_info(params: &Value, sim: &Simulator) -> String {
-    let id = match int_param(params, "trafficLightId") {
-        Ok(id) => id,
-        Err(e) => return format!("请求失败：{e}"),
-    };
-    let Some(inter) = sim.signals.intersection(id) else {
-        return format!("获取信号灯信息失败：交叉口{id}不存在");
-    };
-    // 校验顺序：交叉口存在性在前（原版先取 dto 再校验 attributes），故这里在拿到 inter 之后
-    // 才解析 attributes —— 顺序若颠倒，`trafficLightId:99 + attributes:{}` 会回
-    // `attributes不是列表类型` 而非 `交叉口99不存在`。
-    let names = match light_attr_names(params) {
-        Ok(n) => n,
-        Err(e) => return format!("获取信号灯信息失败：{e}"),
-    };
-    if inter.phases.is_empty() {
-        return format!("获取信号灯信息失败：交叉口{id}当前相位为空");
-    }
-    let out = light_attrs(inter, &names);
-    serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
-}
-
-/// 整数参数（原版 `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))`）。
-///
-/// `int` 与 `1.0` 都接受（原版吃掉 Gson 的 `.0` 尾巴）；缺键 / 非数字 / 非整数 /
-/// **`|v| >= 1e7`** ⇒ `Err`。
-///
-/// ## 上界是 `|v| < 1e7` 而不是 `i32::MAX`（T-801-09b / TD-79）
-///
-/// 原版文本由 `Double.toString` 决定（`TypeToken<Map<String,Object>>` ⇒ JSON 数字恒
-/// `Double`）：`2147483647.0 → "2.147483647E9"`、`10000000.0 → "1.0E7"`
-/// ⇒ `replaceAll("\\.0*$","")` 不动 ⇒ `parseInt` 抛（真 JRE 1.8.0_421 实测）。
-/// 故 `phaseId: 2147483647` 在本实现也是**类型错误**，不是「相位不存在」。
-///
-/// 越界**一律按类型错误**（不是静默截断）。**实现唯一**：语义本体在
-/// [`crate::proto_util::int_param`]（定义数用 TD-51 展开段末那条带左括号的判据命令复核）。
-
-/// `setCurrentPhaseId`：把某交叉口切到指定相位，**立刻**改变车辆看到的灯。
-///
-/// 源码依据 `ClientRequest.setCurrentPhaseId:1096-1119`（参数解析 + 失败前缀 + 成功串）
-/// 与 `ChangeTrafficLightsState.setCurrentPhaseId:22-43`（三处写入 + 立刻 `connectionSignalChange`）。
-///
-/// 校验顺序**即语义**（顺序写错会回错的串）：
-/// ① `trafficLightId` 解析（数字类）→ ② `phaseId` 解析（数字类）→ ③ 交叉口存在
-///    ⇒ `设置信号灯相位失败：交叉口{id}不存在`（**无冒号**，见 [`RejectReason`] 注释）
-///    → ④ 相位存在 ⇒ `设置信号灯相位失败：相位{id}不存在`
-///    → ⑤ 写 `now_phase` + `now_cycle_time` → ⑥ 刷 `now_light`。
-///
-/// 缺必填键 ⇒ `请求失败：<键名>不是数字类型`（用户裁决 D3/D4：**不断连接、不 panic**；
-/// 原版此处是 `NullPointerException` 直接关 socket，无串可抄，见 `CONSENSUS.md` §8 #7）。
-///
-/// 成功串 `设置信号灯相位成功`（实测 `probe-signals.json` 的 `set.id.2`）。
-fn set_current_phase_id(params: &Value, sim: &mut Simulator) -> String {
-    // ① ② 参数解析**先于**一切形态校验（D4：缺键优先落到参数解析层）
-    let id = match int_param(params, "trafficLightId") {
-        Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
-    };
-    let phase_id = match int_param(params, "phaseId") {
-        Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
-    };
-    // ③④⑤⑥ 交给内核 seam；拒因在这里装配成串
-    match sim.signals.apply_phase(id, phase_id) {
-        Ok(()) => "设置信号灯相位成功".to_string(),
-        // ⚠ **无冒号**：原版 `ChangeTrafficLightsState:25` 是 `"交叉口" + trafficLightId + "不存在"`，
-        // 而 setPhaseState 那条（`:49`）是 `"交叉口:" + …`。这条不对称是原版缺陷，必须逐字复刻。
-        Err(RejectReason::NoIntersection) => {
-            format!("设置信号灯相位失败：交叉口{id}不存在")
-        }
-        Err(RejectReason::NoPhase) => {
-            format!("设置信号灯相位失败：相位{phase_id}不存在")
-        }
-        // setCurrentPhaseId 不调 `setPhaseState` 的两条长度/字符校验，这两支不可达；
-        // 仍如实装配（不 panic），防止将来内核侧改动造成静默吞错。
-        Err(RejectReason::LengthMismatch) => {
-            "设置信号灯相位失败：相位状态长度不匹配".to_string()
-        }
-        Err(RejectReason::BadChar) => {
-            "设置信号灯相位失败：相位状态包含G、R、Y以外的字符".to_string()
-        }
-    }
-}
-
-/// `setPhaseState`：改写某相位的红绿灯字符串，**不立刻**改变车辆看到的灯。
-///
-/// 源码依据 `ClientRequest.setPhaseState:1121-1145`（参数解析 + 失败前缀 + 成功串）
-/// 与 `ChangeTrafficLightsState.setPhaseState:46-81`（校验顺序 + 重建映射，
-/// **不调** `connectionSignalChange`）。
-///
-/// 校验顺序**即语义**：
-/// ① `trafficLightId` 解析 → ② `phaseId` 解析 → ③ `state` 解析（**文本类**）
-///    → ④ 交叉口存在 ⇒ `…失败：交叉口:{id}不存在`（**有冒号**）
-///    → ⑤ 相位存在 ⇒ `…失败：相位{id}不存在`
-///    → ⑥ 长度相等 ⇒ `…失败：相位状态长度不匹配`
-///    → ⑦ 逐字符 ∈ `{G,R,Y}` ⇒ `…失败：相位状态包含G、R、Y以外的字符`
-///    → ⑧ 写 `phase.state` + 重建该相位映射 → ⑨ **不**刷 `now_light`。
-///
-/// ⑥ 必须在 ⑦ 之前（票面验收 2 的反例：长度错且字符也错时报告长度）。
-///
-/// 成功串 `设置信号灯相位状态成功`（实测 `set.state.RRR` / `set.state.GGG`）。
-fn set_phase_state(params: &Value, sim: &mut Simulator) -> String {
-    // ①② 数字类参数
-    let id = match int_param(params, "trafficLightId") {
-        Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
-    };
-    let phase_id = match int_param(params, "phaseId") {
-        Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
-    };
-    // ③ 文本类参数。
-    //
-    // **本实现自定口径，原版无串可抄**：原版 `ClientRequest:1124` 直接
-    // `clientRequestParameter.get("state").toString()`，缺键即 NPE **关闭 socket 连接**
-    //（`AGENTS.md` §6 已列为坑，故无法实测该错误响应）。本实现按用户裁决 D3 改为回错误串，
-    // 句式沿用数字类的 D3 风格：`请求失败：state不是字符串类型`。
-    // 非字符串形态（数字 / null / 数组 / 对象 / 布尔）一律同一串 —— 原版对非字符串会走
-    // `toString()` 得到 `"1"`/`"[a, b]"` 这类脏串再落到长度校验，本实现不复刻那条路径。
-    let state = match params.get("state") {
-        Some(Value::String(s)) => s.as_str(),
-        _ => return "请求失败：state不是字符串类型".to_string(),
-    };
-    // ④~⑨ 交给内核 seam
-    match sim.signals.apply_state(id, phase_id, state) {
-        Ok(()) => "设置信号灯相位状态成功".to_string(),
-        // ⚠ **有冒号**：原版 `ChangeTrafficLightsState:49` 是 `"交叉口:" + …`（与本文件
-        // `set_current_phase_id` 的无冒号版本**必须不同**，这是原版缺陷的逐字复刻）。
-        Err(RejectReason::NoIntersection) => {
-            format!("设置信号灯相位状态失败：交叉口:{id}不存在")
-        }
-        Err(RejectReason::NoPhase) => {
-            format!("设置信号灯相位状态失败：相位{phase_id}不存在")
-        }
-        Err(RejectReason::LengthMismatch) => {
-            "设置信号灯相位状态失败：相位状态长度不匹配".to_string()
-        }
-        Err(RejectReason::BadChar) => {
-            "设置信号灯相位状态失败：相位状态包含G、R、Y以外的字符".to_string()
-        }
-    }
-}
-
-/// `setPhaseDuration`：改某相位的绿灯时长，整个路口的周期表与当前时钟自动跟着调整。
-///
-/// 源码依据 `ClientRequest.setPhaseDuration:1147-1171`（参数解析 + 失败前缀 + 成功串）
-/// 与 `ChangeTrafficLightsState.setPhaseDuration:83-122`（校验顺序 + 环重走 + 时钟平移）。
-///
-/// 校验顺序**即语义**：
-/// ① `trafficLightId` 解析 → ② `phaseId` 解析 → ③ `duration` 解析（数字类）
-///    → ④ 交叉口存在 ⇒ `…失败：交叉口:{id}不存在`（**有冒号**）
-///    → ⑤ 相位存在 ⇒ `…失败：相位{id}不存在`
-///    → ⑥ `duration > 0` ⇒ `…失败：相位时间duration应该为正值`
-///    → ⑦ 环重走重建 `phase_time`/`cycle_time` + 平移时钟（**不**刷灯色）。
-///
-/// `duration` 用 `int_param` 解析：`30` 与 `30.0` 都接受（原版 `:1150` 同一
-/// `replaceAll("\\.0*$", "")` 表达式）；缺键 / 非数字 / 超 `i32` 范围 ⇒
-/// `请求失败：duration不是数字类型`（用户裁决 D4：缺键优先落到参数解析层，不断连接）。
-///
-/// 成功串 `设置信号灯相位持续时间成功`（实测 `probe-signals.json` 的 `set.dur.30`）。
-fn set_phase_duration(params: &Value, sim: &mut Simulator) -> String {
-    // ①②③ 参数解析**先于**一切形态校验（D4）
-    let id = match int_param(params, "trafficLightId") {
-        Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
-    };
-    let phase_id = match int_param(params, "phaseId") {
-        Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
-    };
-    let duration = match int_param(params, "duration") {
-        Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
-    };
-    // ④~⑦ 交给内核 seam
-    match sim.signals.apply_duration(id, phase_id, duration) {
-        Ok(()) => "设置信号灯相位持续时间成功".to_string(),
-        // ⚠ **有冒号**：原版 `ChangeTrafficLightsState:87` 是 `"交叉口:" + …`，与
-        // `set_current_phase_id` 的无冒号版本（`:25`）**相反**，与 `set_phase_state`（`:49`）同侧。
-        // 三条命令各自装配 —— 这是结构上防止冒号不对称被抹平的唯一办法。
-        Err(DurationError::NoIntersection) => {
-            format!("设置信号灯相位持续时间失败：交叉口:{id}不存在")
-        }
-        Err(DurationError::NoPhase) => {
-            format!("设置信号灯相位持续时间失败：相位{phase_id}不存在")
-        }
-        Err(DurationError::NonPositiveDuration) => {
-            "设置信号灯相位持续时间失败：相位时间duration应该为正值".to_string()
-        }
-        // **本实现自定，非源码事实**（用户裁决 D2）：原版此处无环守卫会挂死，无串可抄；
-        // 前缀逐字照抄（`ClientRequest:1156`），内层串自定义。
-        Err(DurationError::BrokenChain { phase_id }) => {
-            format!("设置信号灯相位持续时间失败：相位配置错误：相位{phase_id}的下一相位不存在")
-        }
-    }
-}
-
-/// `getTrafficLightIdList`：返回**所有 `num > 0` 节点**的 id 列表，Java `List.toString()` 形态。
-///
-/// 源码依据 `ClientRequest:1007-1020` + `TrafficLightsValueRetrieval`：id 集合来自
-/// `Director.getIntersectionDtoHashMap()` 的键集，即 `Init.initIntersectionDto:236-249`
-/// 按 `node.getNum() > 0` 建的全部节点（**`tl` 不参与任何判定**）。
-///
-/// 顺序：原版是 `HashMap.keySet()`，**不可依赖**；本实现取 `BTreeMap` 键序（升序，确定可复现），
-/// 对拍按集合比。空路网 ⇒ `[]`（在线未实测，按 Java 空 List 文本形态实现）。
-///
-/// 失败串前缀 `获取信号灯列表失败：` 存在（源码字面），但本命令无参数可校验，
-/// 正常路径不产生它 —— **仅源码字面，未实测**。
-fn get_traffic_light_id_list(sim: &Simulator) -> String {
-    let ids: Vec<String> = sim.signals.intersections().keys().map(|id| id.to_string()).collect();
-    format!("[{}]", ids.join(", "))
-}
-
