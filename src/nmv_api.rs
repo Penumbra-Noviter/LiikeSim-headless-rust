@@ -49,7 +49,7 @@ use crate::sim::Simulator;
 ///
 /// **T-801-09a 起改为 `pub use`**（原为 4 份逐字副本之一，TD-51 第二阶段收敛）：
 /// 常量本体在 [`crate::proto_util::REQUEST`]，本模块只做再导出 ⇒ 调用点
-/// `prefix::REQUEST` **一字未改**（本文件 10 处 `fail_with(prefix::REQUEST, ..)`）。
+/// `prefix::REQUEST` **一字未改**（本文件 7 处 `fail_with(prefix::REQUEST, ..)`）。
 mod prefix {
     pub use crate::proto_util::REQUEST;
 }
@@ -85,9 +85,8 @@ pub fn dispatch(func: &str, params: &Value, _sim: &mut Simulator) -> Option<Stri
 /// 四段逐级阻断：id 存在 → attributes 存在且是列表 → 元素全为字符串。末段（元素类型）在
 /// **取 runtime 之前**（`:33-35` 的 `allMatch`）⇒ 它在未绑定串之前（AC3 的④）。
 fn get_single_non_motor_info(params: &Value) -> String {
-    let id = first_present(params, "nonMotorId", "non_motor_id");
-    if let Err(inner) = string_value(id) {
-        return fail_with(prefix::REQUEST, inner);
+    if let Err(resp) = request_prefix(params, "nonMotorId", "non_motor_id") {
+        return resp;
     }
     let attributes = match list_value(params.get("attributes")) {
         Ok(items) => items,
@@ -103,9 +102,8 @@ fn get_single_non_motor_info(params: &Value) -> String {
 /// `nonMotorId → nonMotorTypeId → x → y → z → angle`。`nonMotorTypeId` 用 [`int_value`]
 /// （`Number.intValue()`：向零截断）而**不是** `proto_util::int_param`（后者拒 `7.5`）。
 fn add_non_motor_xy(params: &Value) -> String {
-    let id = first_present(params, "nonMotorId", "non_motor_id");
-    if let Err(inner) = string_value(id) {
-        return fail_with(prefix::REQUEST, inner);
+    if let Err(resp) = request_prefix(params, "nonMotorId", "non_motor_id") {
+        return resp;
     }
     let type_id = first_present(params, "nonMotorTypeId", "non_motor_type_id");
     if let Err(inner) = int_value(type_id) {
@@ -122,9 +120,8 @@ fn add_non_motor_xy(params: &Value) -> String {
 /// `moveSingleNonMotor`（`ClientRequest.java:1842-1851`）：五参顺序
 /// `nonMotorId → x → y → z → angle`（**没有** `nonMotorTypeId`）。
 fn move_single_non_motor(params: &Value) -> String {
-    let id = first_present(params, "nonMotorId", "non_motor_id");
-    if let Err(inner) = string_value(id) {
-        return fail_with(prefix::REQUEST, inner);
+    if let Err(resp) = request_prefix(params, "nonMotorId", "non_motor_id") {
+        return resp;
     }
     for key in ["x", "y", "z", "angle"] {
         if let Err(inner) = double_value(params.get(key), key) {
@@ -136,14 +133,13 @@ fn move_single_non_motor(params: &Value) -> String {
 
 /// `removeNonMotor`（`ClientRequest.java:1853-1862` 之后同款助手）：只有 `nonMotorId`。
 fn remove_non_motor(params: &Value) -> String {
-    let id = first_present(params, "nonMotorId", "non_motor_id");
-    if let Err(inner) = string_value(id) {
-        return fail_with(prefix::REQUEST, inner);
+    if let Err(resp) = request_prefix(params, "nonMotorId", "non_motor_id") {
+        return resp;
     }
     unbound()
 }
 
-// ---------------------------------------------------------------- 五个参数助手
+// ---------------------------------------------------------------- 六个参数助手
 // 语义逐条对应 `socket/ClientRequest.java:1808-1862`；**顺序语义**才是契约，返回值不是。
 
 /// `firstPresent(p, primary, fallback)`（`:1808-1811`）：**主键为 null 才回落**别名。
@@ -166,15 +162,50 @@ fn string_value(value: Option<&Value>) -> Result<(), &'static str> {
     }
 }
 
+/// 「取 id → 类型校验 → 渲染前缀」的**唯一实现**（TD-83）：四条命令的 id 面收敛于此。
+///
+/// ## 收敛掉的四段逐字同形副本
+///
+/// `getSingleNonMotorInfo` / `addNonMotorXY` / `moveSingleNonMotor` / `removeNonMotor`
+/// 原来各自写一遍这三行：
+///
+/// ```ignore
+/// let id = first_present(params, "nonMotorId", "non_motor_id");
+/// if let Err(inner) = string_value(id) {
+///     return fail_with(prefix::REQUEST, inner);
+/// }
+/// ```
+///
+/// 四份副本的风险不是行数而是**分叉**：任一处漏 `请求失败：` 前缀、或把 `null` 拆成一
+/// 独立分支走别的串，该命令就与其余三条不一致，而各命令的既有断言只钉自己那一串。
+/// 第五条消费 id 的命令落地时也不必再抄第五遍。
+/// `all_id_commands_share_one_missing_id_response` 把四条绑成一个断言。
+///
+/// ## 为什么返回 `Result<(), String>` 而不是 `Result<&Value, String>`
+///
+/// `id` 的值在本族**不参与任何行为**（见 [`string_value`]：原版取到 `String` 后只用于查一个
+/// 恒未绑定的 runtime）。四个调用点都没有 `id` 的消费者 ⇒ 回 `&Value` 只会让每处多一个
+/// 未使用绑定（`unused_variables` ⇒ 破 `^warning:` 门禁），且是对未来命令的**投机面**。
+/// 收 `()` 是本族当下的真实契约：本函数只判「id 合法与否」。
+///
+/// ## 错误侧已是成品响应
+///
+/// `Err` 里装的是**渲染完毕**的整条响应（`fail_with(prefix::REQUEST, …)`），调用点
+/// **不得**再包一层前缀 —— 那恰好是四段副本最容易写错的地方，现在只有这一个入口。
+fn request_prefix(params: &Value, primary: &str, fallback: &str) -> Result<(), String> {
+    string_value(first_present(params, primary, fallback))
+        .map_err(|inner| fail_with(prefix::REQUEST, inner))
+}
+
 /// `intValue(v)`（`:1831-1840`）：缺失 ⇒ `缺少整数参数`；`Number` ⇒ **向零截断 + 饱和**
 /// （Java `intValue()`）；非数字 ⇒ 本仓自定串 `nonMotorTypeId不是数字类型`（D3 面，原版该输入
 /// 抛 `NumberFormatException` ⇒ 关连接 ⇒ 协议面不可观测）。
 ///
 /// ## 只保留参数层语义，数值核心已收归 [`proto_util::java_int_value`]（TD-82）
 ///
-/// 本函数原是 `proto_util` 私有 `java_number_int_value` 的**逐行同形副本**
+/// 本函数原含一份与 `proto_util` **逐行同形**的算术副本
 /// （成因：T-602a 把 `proto_util` 定为只读 ⇒ 被迫复制，与 TD-64 同源）。
-/// TD-82 把数值核心升格为公开入口后，本函数只剩**两件自己的事**：
+/// TD-82 把数值核心升格为 [`proto_util::java_int_value`] 后，本函数只剩**两件自己的事**：
 ///
 /// 1. **缺失 / 显式 null ⇒ `缺少整数参数`**（原版该函数第一行就是 `if (value == null) throw`，
 ///    而实参是 `parameter.get(...)` ⇒ 缺键与显式 null 不可区分，必须同串）；
@@ -485,6 +516,66 @@ mod tests {
             "请求失败：缺少字符串参数",
             "既无主键也无可识别别名 ⇒ 必须报缺参数"
         );
+    }
+
+    /// 四条消费 `nonMotorId` 的命令在**同一坏 id**下必须回**同一串**（TD-83 的机制锁）。
+    ///
+    /// ## 为什么需要这条
+    ///
+    /// 本文件原有四段**逐字同形**的「取 id → 判字符串 → 拼前缀」块（`getSingleNonMotorInfo` /
+    /// `addNonMotorXY` / `moveSingleNonMotor` / `removeNonMotor` 各一份，第五条命令落地时必然
+    /// 再复制一段）。四份副本的问题是**行为可以悄悄分叉**：任一处漏掉 `请求失败：` 前缀、
+    /// 或把 `null` 单独拆一支走别的串，该命令的回答就与其余三条不一致，而单条命令的既有断言
+    /// 只钉自己那一串，**分叉本身没有断言**。本条把四条命令的 id 面绑成一个不可分的整体。
+    ///
+    /// ## 期望串的来源（源码事实，不由被测实现重算）
+    ///
+    /// `请求失败：缺少字符串参数`（逐字字面量）：
+    /// - 内层 `缺少字符串参数` = `socket/ClientRequest.java:1824-1829` 的 `stringValue` 抛出的串；
+    ///   其唯一入参来自 `:1808-1811` 的 `firstPresent`，而 Java `Map.get` 对**缺键**与
+    ///   **显式 null** 都返回 `null` ⇒ 两形态在源码里不可区分，必须同串；
+    /// - 前缀 `请求失败：` = D3 改写（`PROJECT_REFERENCE.md` §4 #22/#31）。
+    ///
+    /// ## 可失败性
+    ///
+    /// - 任一条命令的 id 块手写偏一格（漏前缀 / 换串）⇒ 该命令 ①② 红；
+    /// - `string_value` 不再拒 `null`（把 null 当合法值放行）⇒ ② 红（落成未绑定串）；
+    /// - `request_prefix` 不回落到 `non_motor_id`（回落链断）⇒ ④ 红。
+    #[test]
+    fn all_id_commands_share_one_missing_id_response() {
+        /// 坏 id 的唯一期望回答（四条命令必须一致）。
+        const EXPECT: &str = "请求失败：缺少字符串参数";
+        /// 四条消费 `nonMotorId` 的命令（`getNonMotorIdList` 零校验，不在本集合）。
+        const WITH_ID: [&str; 4] =
+            ["getSingleNonMotorInfo", "addNonMotorXY", "moveSingleNonMotor", "removeNonMotor"];
+
+        for func in WITH_ID {
+            // ① 缺键
+            assert_eq!(ask(func, json!({})), EXPECT, "{func} 缺 nonMotorId ⇒ 必须 {EXPECT:?}");
+            // ② 显式 null（源码里与缺键不可区分 ⇒ 必须**同一个**串，不是"各自碰巧同串"）
+            assert_eq!(
+                ask(func, json!({"nonMotorId": null})),
+                EXPECT,
+                "{func} nonMotorId=null ⇒ 与缺键同串"
+            );
+            // ③ 主键与别名都为 null ⇒ 回落到底仍是「缺」
+            assert_eq!(
+                ask(func, json!({"nonMotorId": null, "non_motor_id": null})),
+                EXPECT,
+                "{func} 主键与别名都 null ⇒ 仍是 {EXPECT:?}"
+            );
+            // ④ 回落链仍通：只给别名 ⇒ id 面**通过**，改由该命令自己的下游参数错拦下
+            //   （判据是"不是 id 那个串"，故不需要逐命令写下游串；四条命令的下游各不相同）
+            let alias_only = ask(func, json!({"non_motor_id": "1"}));
+            assert_ne!(
+                alias_only, EXPECT,
+                "{func} 只给 non_motor_id 时 id 面必须通过（回落链断了才会回 {EXPECT:?}）"
+            );
+            assert!(
+                alias_only.starts_with("请求失败："),
+                "{func} 仍必须是失败响应，实际 {alias_only:?}"
+            );
+        }
     }
 
     /// 验收 AC6：`getNonMotorIdList` **零参数校验** —— 坏参数也回未绑定串。
