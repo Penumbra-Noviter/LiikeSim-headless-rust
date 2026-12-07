@@ -104,7 +104,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/obstacle.rs` | 489 |
 | `src/obstacle_api.rs` | 1184 |
 | `src/people.rs` | 443 |
-| `src/people_api.rs` | 1595 |
+| `src/people_api.rs` | 1588 |
 | `src/proto_util.rs` | 966 |
 | `src/queue_stat.rs` | 398 |
 | `src/result.rs` | 602 |
@@ -115,7 +115,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/signal_api.rs` | 1617 |
 | `src/sim.rs` | 10603 |
 | `src/vehicle_api.rs` | 3579 |
-| **合计** | **36967** |
+| **合计** | **36960** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -133,7 +133,8 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `road_api.rs` | M3 路段族 4 条命令的参数解析与响应串、9 属性白名单、`dispatch`（族入口，表内 4 条） | 不改仿真语义（只调 `Simulator` 公有读方法与 `round4_f32`）；**不转发到 `lane_api`** |
 | `lane_api.rs` | M3 车道族 6 条命令（3 读 + 3 写）的参数解析与响应串、7 属性白名单、3 条写入 → `LaneOverlay`、`dispatch`（族入口，表内 6 条） | 不改仿真语义（只调 `Simulator` 公有方法与 `LaneOverlay` 写方法） |
 | `detector.rs` | 采集点表的**唯一存储**（`DetectorTable`：按 `(edge,lane)` 分桶 + 逐点按秒样本）与写入语义：`rebuild` / `sample`（半开区间、多命中）；读访问器 `id_list` / `point` / `is_empty` | 不做协议 I/O、不拼响应串、不做窗口聚合（窗口在协议层） |
-| `proto_util.rs` | 协议层共享的 Java 文本与参数解析 **10 个入口**：`java_list` / `fail_with` / `int_param` / `finite_f32_param` / `string_list` / `int_list` / `round_float` / `round_double` / **`java_float_text`** / **`java_double_text`**（后两个 = `Float.toString` / `Double.toString` 的文本语义，T-801-02 从 `road_api` / `vehicle_api` 的私有副本升格） | 不含任何命令语义；**4 个既有协议 module 仍持各自副本**（TD-51 第二阶段未结束，清单见 `TECH_DEBT.md`）；⚠ `round_float` ≠ `round_double` 且 `java_float_text` ≠ `java_double_text`（后者在 `|v| < 1e-4` / `>= 1e16` 出指数形态，见 §2.12 与已知差异 #47） |
+| `java_number.rs` | **Java 数值语义的唯一入口**（TD-53；收敛前这套语义在协议层散成 **6 份副本**）：`round_float`（`Utils.roundFloat`：**f32 算术** + `int` 饱和 `±2^31`）/ `round_double`（`Utils.roundDouble`：**f64 算术** + `long` 饱和 `±2^63`）/ `float_text`（`Float.toString` 文本）；`NaN` / `Infinity` 文本的唯一实现是 `pub(crate) special_text` | 不做参数解析、不读仿真状态、**不复刻 `Double.toString` 的常规量级形态**（那仍在 `proto_util::java_double_text`，两条差异见 §2.12 与已知差异 #47）；三套语义**不得互相替代**（`1e9` 上 `round_float` 给 `214748.36`、`round_double` 给 `1000000000.0`） |
+| `proto_util.rs` | 协议层共享的 Java 文本与参数解析 **13 个公开名 = 10 个定义在本模块 + 3 个再导出**：本模块定义的 `java_list` / `java_string_list` / `fail_with` / `REQUEST` / `int_param` / `finite_f32_param` / `string_list` / `int_list` / `java_int_value` / `java_double_text`，加上 **`round_float` / `round_double` / `java_float_text`**（TD-53 起是 `java_number.rs` 的同名 `pub use` 再导出，**定义只在 `java_number.rs`**；`java_double_text` 仍留此处 —— 它与 `float_text` 的极端量级差异是已登记的非零行为面，不属搬迁范围） | 不含任何命令语义；**只剩 `int_list` 有私副本**：`lane_api` / `road_api` / `signal_api` / `vehicle_api` 各 1 份（`git grep -c 'fn int_list' -- src` = 5 处定义 = 1 公共 + 4 私有），TD-104 按「三组语义」判**有意不合并** ⇒ 不是 TD-51 遗留；⚠ `round_float` ≠ `round_double` 且 `java_float_text` ≠ `java_double_text`（后者在 `|v| < 1e-4` / `>= 1e16` 出指数形态，见 §2.12 与已知差异 #47） |
 | `detector_api.rs` | M4 检测器族 4 条命令的参数解析与响应串、4 属性白名单、`interval` 窗口聚合、`dispatch`（族入口，表内 4 条） | 不改仿真语义（只调 `DetectorTable` 读访问器与 `proto_util` 纯函数） |
 | `obstacle.rs` | M5 障碍物状态的**唯一存储**（`ObstacleTable`：追加式列表 + 按 id 取值的视图）与落石形状生成（确定性 LCG，`1+n` 次抽样）；`push_rock` / `clear` / `len` / `view` / `iter` | 不做协议 I/O、不拼响应串、**不依赖内核任何类型**（`Simulator` 持它，反向不成立）；不在读侧重新生成形状 |
 | `obstacle_api.rs` | M5 障碍物族 2 条命令（1 写 + 1 读）的参数解析与响应串、3 属性白名单、`dispatch`（族入口，表内 2 条）；入口 `f32` 窄化、三属性回读 `round_double` | 不改仿真语义（只调 `Simulator::place_rock` 与 `ObstacleTable` 读访问器）；**不建模车辆受阻**（§2.10 末） |
@@ -141,6 +142,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `people_api.rs` | M6 行人族 5 条命令（3 写 + 2 读）的参数解析与响应串、四属性白名单、`dispatch`（族入口，表内 5 条）；`peopleId` 只收 JSON 字符串 + 早失败；入口 `f32` 窄化、四属性回读 `round_double` | 不改仿真语义（只调 `Simulator::people`（`PeopleTable`）的写/读方法与 `proto_util` 纯函数；内核**没有** `Simulator::place_person`，入队全在 `people_api` 私有 `place_person`）；**不做 vehicle 让行**（§2.11） |
 | `nmv_api.rs` | M6 非机动车族 5 条命令的**参数校验顺序**（零状态）+ `dispatch`（族入口，表内 5 条）：全部通过后一律 `请求失败：非机动车运行管理器尚未绑定` | 不实现 runtime / 状态机 / 几何 / 属性白名单；**不物化成功串**（原版不可达，无消费者的 `const` 会破 `^warning:` 门） |
 | `result.rs` | T-801 结果记账的**唯一存储**（`ResultRecorder`：`BTreeMap<车辆编号, 有序采样>` + 队列表）与两份 CSV 文本：`push_trajectory` / `push_queue_row` / `record_step` / `clear` / 两个 `*_csv_text`；口径细节见 §2.12 | 不做协议 I/O、**不写仿真器任何字段**（只借只读引用）、不参与任何排序键 / 随机源；不落盘（那是 `result_api`） |
+| `queue_stat.rs` | **队列聚合口径的唯一实现**（TD-91，从 `result.rs` 切走的一种变化原因）：哪些车参与（在路段相位 `on_road_phase()` + `speed < 0.1`）、车道范围（`node_id != 0`）、长度用**几何折线长** − 车里程、`floor()` 且起点 `0.0`；唯一公开入口 `record_queue` | **不碰任何文本拼装**（队列 CSV 的列序 / `CRLF` / 数值文本与轨迹 CSV 是**同一种**变化原因 ⇒ 留 `result.rs`）；不写 `Simulator` 任何字段（只读）；不排序行（最终序在 `queue_csv_text`） |
 | `result_api.rs` | T-801 结果族 1 条命令（`showSimulationResult`）：表头 + 行文本 → 两份文件（命名让位 / 各自独立容错 / 写失败仍回成功串）；`dispatch` 是族入口 | 不聚合（只问 `ResultRecorder` 要文本）；**不读客户端参数**（落盘根是构造期注入的 `C:\simfiles\`） |
 | `main.rs` | CLI 参数解析、起服务或跑诊断 | 不含业务逻辑 |
 
@@ -1488,32 +1490,32 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `push_move_pends_until_process_pending` | `src/people.rs:372` |
 | `removals_land_before_moves_so_moves_hit_the_survivor` | `src/people.rs:403` |
 | `adds_land_before_removals_in_same_window` | `src/people.rs:431` |
-| `add_people_xy_returns_success_and_pends` | `src/people_api.rs:546` |
-| `duplicate_after_landing_reports_exists` | `src/people_api.rs:567` |
-| `same_window_double_add_enqueues_both` | `src/people_api.rs:596` |
-| `outer_parse_errors_use_request_failed_prefix` | `src/people_api.rs:614` |
-| `people_type_id_rejects_double_to_string_scientific_notation` | `src/people_api.rs:685` |
-| `parse_order_is_id_then_type_then_coords` | `src/people_api.rs:730` |
-| `non_integer_people_id_is_early_failure` | `src/people_api.rs:781` |
-| `move_returns_success_and_applies_after_step` | `src/people_api.rs:818` |
-| `move_missing_person_reports_spaces_and_raw_id` | `src/people_api.rs:845` |
-| `remove_returns_success_and_string_dedupes` | `src/people_api.rs:882` |
-| `remove_missing_person_reports_cannot_remove` | `src/people_api.rs:921` |
-| `move_then_remove_in_same_window_moves_are_skipped` | `src/people_api.rs:945` |
-| `remove_then_add_in_same_window_add_reports_exists` | `src/people_api.rs:968` |
-| `add_then_move_in_same_window_move_reports_missing` | `src/people_api.rs:988` |
-| `move_sets_velocity_with_java_trig` | `src/people_api.rs:1013` |
-| `clear_clears_table_and_all_pending` | `src/people_api.rs:1060` |
-| `move_and_remove_parse_order` | `src/people_api.rs:1089` |
-| `dispatch_claims_all_three_people_write_commands` | `src/people_api.rs:1140` |
-| `get_people_id_list_returns_java_list_text` | `src/people_api.rs:1209` |
-| `pending_boundary_add_then_list` | `src/people_api.rs:1257` |
-| `four_attributes_use_round_double_and_f32_narrowing` | `src/people_api.rs:1296` |
-| `angle_is_recovered_by_atan2_and_wraps` | `src/people_api.rs:1365` |
-| `segment1_precedes_shape_checks` | `src/people_api.rs:1396` |
-| `attributes_shape_and_precheck` | `src/people_api.rs:1447` |
-| `unknown_attribute_reports_one_space_after_colon` | `src/people_api.rs:1503` |
-| `dispatch_claims_all_five_people_commands` | `src/people_api.rs:1542` |
+| `add_people_xy_returns_success_and_pends` | `src/people_api.rs:539` |
+| `duplicate_after_landing_reports_exists` | `src/people_api.rs:560` |
+| `same_window_double_add_enqueues_both` | `src/people_api.rs:589` |
+| `outer_parse_errors_use_request_failed_prefix` | `src/people_api.rs:607` |
+| `people_type_id_rejects_double_to_string_scientific_notation` | `src/people_api.rs:678` |
+| `parse_order_is_id_then_type_then_coords` | `src/people_api.rs:723` |
+| `non_integer_people_id_is_early_failure` | `src/people_api.rs:774` |
+| `move_returns_success_and_applies_after_step` | `src/people_api.rs:811` |
+| `move_missing_person_reports_spaces_and_raw_id` | `src/people_api.rs:838` |
+| `remove_returns_success_and_string_dedupes` | `src/people_api.rs:875` |
+| `remove_missing_person_reports_cannot_remove` | `src/people_api.rs:914` |
+| `move_then_remove_in_same_window_moves_are_skipped` | `src/people_api.rs:938` |
+| `remove_then_add_in_same_window_add_reports_exists` | `src/people_api.rs:961` |
+| `add_then_move_in_same_window_move_reports_missing` | `src/people_api.rs:981` |
+| `move_sets_velocity_with_java_trig` | `src/people_api.rs:1006` |
+| `clear_clears_table_and_all_pending` | `src/people_api.rs:1053` |
+| `move_and_remove_parse_order` | `src/people_api.rs:1082` |
+| `dispatch_claims_all_three_people_write_commands` | `src/people_api.rs:1133` |
+| `get_people_id_list_returns_java_list_text` | `src/people_api.rs:1202` |
+| `pending_boundary_add_then_list` | `src/people_api.rs:1250` |
+| `four_attributes_use_round_double_and_f32_narrowing` | `src/people_api.rs:1289` |
+| `angle_is_recovered_by_atan2_and_wraps` | `src/people_api.rs:1358` |
+| `segment1_precedes_shape_checks` | `src/people_api.rs:1389` |
+| `attributes_shape_and_precheck` | `src/people_api.rs:1440` |
+| `unknown_attribute_reports_one_space_after_colon` | `src/people_api.rs:1496` |
+| `dispatch_claims_all_five_people_commands` | `src/people_api.rs:1535` |
 | `java_list_matches_java_arraylist_to_string` | `src/proto_util.rs:482` |
 | `int_param_matches_java_parse_int_surface` | `src/proto_util.rs:523` |
 | `int_param_accepts_only_below_1e7_like_java_parse_int` | `src/proto_util.rs:566` |
