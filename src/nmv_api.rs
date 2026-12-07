@@ -42,7 +42,7 @@
 
 use serde_json::Value;
 
-use crate::proto_util::fail_with;
+use crate::proto_util::{fail_with, java_int_value};
 use crate::sim::Simulator;
 
 /// 失败串的唯一前缀（`请求失败：`，全角冒号；与 `server.rs` 兜底及各族 `prefix::REQUEST` 同前缀）。
@@ -169,17 +169,27 @@ fn string_value(value: Option<&Value>) -> Result<(), &'static str> {
 /// `intValue(v)`（`:1831-1840`）：缺失 ⇒ `缺少整数参数`；`Number` ⇒ **向零截断 + 饱和**
 /// （Java `intValue()`）；非数字 ⇒ 本仓自定串 `nonMotorTypeId不是数字类型`（D3 面，原版该输入
 /// 抛 `NumberFormatException` ⇒ 关连接 ⇒ 协议面不可观测）。
+///
+/// ## 只保留参数层语义，数值核心已收归 [`proto_util::java_int_value`]（TD-82）
+///
+/// 本函数原是 `proto_util` 私有 `java_number_int_value` 的**逐行同形副本**
+/// （成因：T-602a 把 `proto_util` 定为只读 ⇒ 被迫复制，与 TD-64 同源）。
+/// TD-82 把数值核心升格为公开入口后，本函数只剩**两件自己的事**：
+///
+/// 1. **缺失 / 显式 null ⇒ `缺少整数参数`**（原版该函数第一行就是 `if (value == null) throw`，
+///    而实参是 `parameter.get(...)` ⇒ 缺键与显式 null 不可区分，必须同串）；
+/// 2. **非 `Number` ⇒ 本仓自定串**（原版抛 `NumberFormatException` 逃出 ⇒ 关连接，无串可抄）。
+///
+/// 参数层语义**不得**下推到 `proto_util`：那两件事是 NMV 族的（串里带
+/// `nonMotorTypeId`、缺参串是 `缺少整数参数` 而非 `请求失败：…`），与
+/// `int_list` 的 `{key}中包含非数字类型` 不同族。收归的只有算术。
 fn int_value(value: Option<&Value>) -> Result<i32, String> {
     let Some(v) = value.filter(|v| !v.is_null()) else {
         return Err("缺少整数参数".to_string());
     };
-    if let Some(i) = v.as_i64() {
-        return Ok(i.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32);
-    }
-    match v.as_f64() {
-        // Java 的 `(int)` 窄化：NaN ⇒ 0，超界饱和到 Integer.MIN/MAX_VALUE
-        Some(f) if f.is_nan() => Ok(0),
-        Some(f) => Ok(f.trunc().clamp(f64::from(i32::MIN), f64::from(i32::MAX)) as i32),
+    match java_int_value(v) {
+        Some(i) => Ok(i),
+        // 非 `Number`（字符串 / 布尔 / 数组 / 对象）⇒ 原版 `ClassCastException`/NFE 的 D3 改写
         None => Err("nonMotorTypeId不是数字类型".to_string()),
     }
 }

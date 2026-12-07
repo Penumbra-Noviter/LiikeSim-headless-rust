@@ -14,6 +14,7 @@
 
 use serde_json::{json, Map, Value};
 
+use crate::proto_util::int_param;
 use crate::signal::{DurationError, Intersection, RejectReason};
 use crate::sim::Simulator;
 
@@ -1218,12 +1219,22 @@ mod tests {
         assert_eq!(after.cycle_time, before.cycle_time, "被拒不得改 cycle_time");
         assert_eq!(after.now_light, before.now_light, "被拒不得改灯");
 
-        // i32::MAX：接受但不得溢出 panic，时钟仍在合法区间
+        // `i32::MAX`：**T-801-09b（TD-79）起必须被拒** —— 它完全在 i32 范围内，但原版
+        // `Double.toString(2147483647.0)` = `"2.147483647E9"` ⇒ `parseInt` 抛
+        // （真 JRE 1.8.0_421 实测）。改前这条断言「极大值是合法正数，应被接受」与 Java 相反。
         assert_eq!(
             dispatch("setPhaseDuration",
                      &json!({"trafficLightId": 1, "phaseId": 1, "duration": i32::MAX}), &mut s),
+            Some("请求失败：duration不是数字类型".to_string()),
+            "i32::MAX 的 Java 文本是 2.147483647E9 ⇒ parseInt 抛 ⇒ 类型错误"
+        );
+        // **溢出防护的等价判据**（本测试的原始意图）改用收窄后仍合法的极大值：
+        // `9999999` 的文本是 "9999999.0" ⇒ 剥 .0 后 parseInt 通过 ⇒ 必须接受且不得溢出
+        assert_eq!(
+            dispatch("setPhaseDuration",
+                     &json!({"trafficLightId": 1, "phaseId": 1, "duration": 9_999_999}), &mut s),
             Some("设置信号灯相位持续时间成功".to_string()),
-            "极大值是合法正数，应被接受"
+            "9_999_999 是接受面内的极大值，应被接受"
         );
         let inter = s.signals.intersection(1).expect("交叉口");
         assert!(inter.cycle_time > 0, "cycle_time 不得溢出成负，实得 {}", inter.cycle_time);
@@ -1416,21 +1427,17 @@ fn get_single_traffic_light_info(params: &Value, sim: &Simulator) -> String {
 /// 整数参数（原版 `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))`）。
 ///
 /// `int` 与 `1.0` 都接受（原版吃掉 Gson 的 `.0` 尾巴）；缺键 / 非数字 / 非整数 /
-/// 超 `i32` 范围 ⇒ `Err`。**越界一律按类型错误**：Rust 的 `as` 会静默截断
-/// （`vehicle_api::int_param` 已为此加守卫，波末审核实测过 2³²+3 被截成 3 的 bug）。
-fn int_param(params: &Value, key: &str) -> Result<i32, String> {
-    let err = || format!("{key}不是数字类型");
-    let Some(v) = params.get(key) else { return Err(err()) };
-    if let Some(i) = v.as_i64() {
-        return i32::try_from(i).map_err(|_| err());
-    }
-    if let Some(f) = v.as_f64() {
-        if f.is_finite() && f.fract() == 0.0 && f.abs() <= i32::MAX as f64 {
-            return Ok(f as i32);
-        }
-    }
-    Err(err())
-}
+/// **`|v| >= 1e7`** ⇒ `Err`。
+///
+/// ## 上界是 `|v| < 1e7` 而不是 `i32::MAX`（T-801-09b / TD-79）
+///
+/// 原版文本由 `Double.toString` 决定（`TypeToken<Map<String,Object>>` ⇒ JSON 数字恒
+/// `Double`）：`2147483647.0 → "2.147483647E9"`、`10000000.0 → "1.0E7"`
+/// ⇒ `replaceAll("\\.0*$","")` 不动 ⇒ `parseInt` 抛（真 JRE 1.8.0_421 实测）。
+/// 故 `phaseId: 2147483647` 在本实现也是**类型错误**，不是「相位不存在」。
+///
+/// 越界**一律按类型错误**（不是静默截断）。**实现唯一**：语义本体在
+/// [`crate::proto_util::int_param`]（定义数用 TD-51 展开段末那条带左括号的判据命令复核）。
 
 /// `setCurrentPhaseId`：把某交叉口切到指定相位，**立刻**改变车辆看到的灯。
 ///
