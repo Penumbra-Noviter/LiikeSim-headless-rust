@@ -5,7 +5,8 @@
 ----
 把「车辆 / 信号 / 路段车道 / 检测器四族命令在真实 socket 上可用、且返回形态符合客户端契约」
 变成一条可 CI 化的命令（**112 条既有断言** = 车辆 / signal / road 三节；
-**T-417 新增 17 条** = detector 节（空表侧 4 + 带采集点侧 5 + 负例 7 + D3 续活 1）；
+**T-417 + 票 25 新增 21 条** = detector 节（空表侧 4 + 带采集点侧 5 + **活性端到端 4** + 负例 7
++ D3 续活 1）；
 运行结束时工具会打印「旧 + 新增 = 总」三个实数，故此处不把总数写死）：
 
 1. 自起 `target/release/liikesim-rs.exe serve --net <路网> --port <端口>`（独立端口，不碰 7000/7021）；
@@ -37,14 +38,18 @@ detector 节（T-417）与「两个服务实例」
 | 段 | 实例 | 路网 | 端口 | 断言 |
 |---|---|---|---|---|
 | 空采集点表侧 | 第一个（既有那个） | `--net`（默认训练程序路网，无 `<dataCapturePoints>`） | `--port`（7033） | `[]` / `{}` / `数据采集点7不存在` / `数据采集点[7, 8]不存在` 逐字 |
-| 带采集点侧 | 第二个（T-417 新增） | `--net-dcp`（默认 `tools/golden/m4_datacapture/m4_with_dcp.xml`，3 个采集点） | `--port-dcp`（默认 7036） | `start` 后 `[7, 8, 9]` 逐字、位置属性 JSON 键集合+值、`time=0` 统计属性错误串、`getAll` 恒 `{}`、`getMultiple([])` ⇒ `{}`、**7 条负例**逐字、D3 续活 |
+| 带采集点侧 | 第二个（T-417 新增） | `--net-dcp`（默认 `tools/golden/m4_datacapture/m4_with_dcp.xml`，3 个采集点） | `--port-dcp`（默认 7036） | `start` 后 `[7, 8, 9]` 逐字、位置属性 JSON 键集合+值、`time=0` 统计属性错误串、`getAll` 恒 `{}`、`getMultiple([])` ⇒ `{}`、**活性端到端 4 条**（定点投放 → `simulationStep` → 查 `vehicleNumber` ≥ 1）、**7 条负例**逐字、D3 续活 |
 
 **重启协议**（顺序即契约，不得并行两个服务）：既有三节跑完 → detector 空表侧（仍用第一实例）
 → `taskkill /F /T /PID` 停第一实例 → 复核 7033 本地列无 LISTENING → 换网起第二实例（独立端口
 7036，不受 7033 的 `TIME_WAIT` 影响）→ 重连 → detector 带采集点侧 → 收尾复核**两个**端口。
 `--keep-port` 只保留**最后**那个实例（中途停第一实例是协议的一部分，不可跳过）。
-detector 节**刻意不用**「缺 `interval`」做负例：原版那条输入直接关 socket、无串可抄
-（M4 交接 §2.7，与本文件既有的 D3 口径一致）。
+detector 节带采集点侧**新增活性端到端段**（票 25 / TD-67）：定点投放一辆车 → `simulationStep`
+→ 查统计属性。这一段是本文件对「采样真的落表」的**唯一** socket 侧判据（此前只由 `cargo test`
+直塞样本证明）。插入位置见 [`Smoke.run_detector_dcp`] 的顺序说明。
+`interval` 缺键 / 非数字的判据**不在这里**：原版那条输入直接关 socket、无串可抄
+（M4 交接 §2.7）；D3 改写后的 `请求失败：interval不是数字类型` 由
+`src/detector_api.rs::tests::ac1_validation_order_matches_source` 的段 0 承载。
 
 people 节与 nmv 节（T-601d2，顺带消费 TD-76）
 --------------------------------------------
@@ -196,6 +201,27 @@ DEFAULT_DCP_PORT = 7036
 
 #: 采集点族的全属性组（原版实测入参逐字，见 `orig_responses.json` 的 `params`）。
 DETECTOR_ALL_ATTRS: list[str] = ["edgeId", "laneId", "vehicleNumber", "vehicleAverageSpeed"]
+
+# ---------------------------------------------------------------- 票 25：detector 活性段入参
+#: 活性段定点投放的车（票 25 / TD-67）。`m4_with_dcp.xml` 的 `road1/lane1` 上
+#: `dcNo=7 @ loc 50.0`、`dcNo=8 @ loc 150.0` ⇒ `position = 110.0` 落在两点**之间**，
+#: 且车辆只向 `loc` 增大方向走 ⇒ 只会扫过 `dc8`，永远到不了 `dc7`。
+DETECTOR_LIVE_VEHICLE: str = "LIVE01"
+DETECTOR_LIVE_LANDING: dict[str, Any] = {
+    "vehicleId": DETECTOR_LIVE_VEHICLE,
+    "vehicleTypeId": 3,  # 家用小轿车：normSpeed=16.67 / desiredSpeed=13.9 / length=5.0
+    "edgeId": 1,
+    "laneId": 1,
+    "position": 110.0,
+}
+
+#: 活性段步进步数（票 25）。`dt` 默认 0.1 ⇒ 30 步 = 3 秒；车从 110.0 走到 150.0 是 40 m，
+#: 按 ≈1.4–1.7 m/步算在第 2 秒内完成 ⇒ 3 秒窗口必然覆盖那一秒（余量 ≈ 6–8 步）。
+#: 步进后**实测**整秒读数再定 `interval`（见 `_detector_live_sample`），不写死 3。
+DETECTOR_LIVE_STEPS = 30
+
+#: 活性段查询的采集点：`dcNo=8 @ road1/lane1/loc 150.0`（车辆落点 110.0 的正前方）。
+DETECTOR_LIVE_POINT = 8
 
 # ---------------------------------------------------------------- T-501d：obstacle 节入参
 #: 障碍物族的三个合法属性名（源码 `ObstacleValueRetrieval.java:41-63` 的 switch 三 case）。
@@ -1895,6 +1921,9 @@ class Smoke:
            有序 ⇒ 逐字可断；多于 3 个时应改集合比，见 `m2_parity_diff.py` 的白名单 `M4A`）、
            位置属性 JSON（键集合 + 值，**不比键序**）、`time=0` 取统计属性的错误串、
            `getAll` 恒 `{}`、`getMultiple([])` 的唯一成功路径 `{}`；
+        2b. **活性端到端 4 条**（票 25 / TD-67）：定点投放 → `simulationStep` ×30 → 查 `dc8`
+           的 `vehicleNumber` / `vehicleAverageSpeed`（见 [`Smoke._detector_live_sample`]）。
+           段末**再 `start` 一次**复位，使第 2 步里依赖 `time = 0` 的 `DC7` 逐字保持原期望；
         3. **7 条负例**逐字：其中 `getMultiple([7, 8])` 在**两个 id 都真实存在**的路网上仍报
            「不存在」—— 这是退化命令的契约（spec §6.3），只能在带采集点的路网上钉住；
            `dataCaptureId: 999` 配 `interval: -5` 仍先报「不存在」⇒ **存在性校验在前**；
@@ -1902,8 +1931,9 @@ class Smoke:
 
         期望值全部来自原版实测 `orig_responses.json` 的 `with_dcp` 相位（`calls` + `edge_cases`），
         入参也用证据里的原样（例如未知属性那条是 `["edgeId", "nope"]` —— 前面那个合法属性正是
-        「未知属性在遍历到它时才报」的证据）。**刻意不用**缺 `interval` 做负例：原版那条输入
-        直接关 socket、无串可抄（交接 §2.7）。
+        「未知属性在遍历到它时才报」的证据）。`interval` 缺键 / 非数字的判据**不在本节**：
+        原版那条输入直接关 socket、无串可抄（交接 §2.7），D3 改写后的串由
+        `src/detector_api.rs::tests::ac1_validation_order_matches_source` 的段 0 承载。
         """
         self.note("--- detector 节 · 带采集点侧（第二实例，m4_with_dcp.xml）---")
         self.fixture("F12", "start", {}, "开启仿真成功")
@@ -1913,6 +1943,22 @@ class Smoke:
                          {"dataCaptureId": 7, "interval": 1, "attributes": ["edgeId", "laneId"]},
                          {"edgeId": 1, "laneId": 1},
                          '{"edgeId":1,"laneId":1}（键集合 + 值，不比键序）')
+
+        # ---- 票 25 / TD-67：活性端到端（真 socket：定点投放 → 步进 → 查数）----
+        # 位置在 DC5/DC6 之后、DC7 之前：DC6 是位置属性（不随 `time` 变），DC7 是
+        # `time = 0` 的「数据尚未统计」分支 —— 步进会破坏后者的前提，故活性段结束
+        # 立刻 `start` 复位（见下面 F12b 的理由）。
+        self._detector_live_sample()
+
+        self.note("--- detector 节 · 活性段之后 start 复位（DC7 的 time=0 前提）---")
+        # 排法理由（票面 AC5）：活性段必须**步进**，而 DC7 钉的是 `interval=1 > time=0` 的
+        # 「数据尚未统计」分支 —— 步进后那条分支结构上不可达。两种排法里选了「段末复位
+        # `start`」而不是「把 DC7 的期望改成步进后的成功 JSON」：前者 DC7 的入参与期望
+        # **逐字不变**（段 5 的 e2e 判据一字不丢），后者会让本族在 socket 面少一条钉
+        # 「窗口没攒够」的断言。`start` 等价 `reset()`；后续 DC8/DC9 与 7 条负例都不依赖
+        # 活性段的残留状态（DC8 `{}`、DC9 `getMultiple([])` ⇒ `{}`）。
+        self.fixture("F12b", "start", {}, "开启仿真成功")
+
         self._exact("DC7", "getSingleDataCaptureInfo",
                     {"dataCaptureId": 7, "interval": 1, "attributes": list(DETECTOR_ALL_ATTRS)},
                     "获取数据采集点信息失败：时间间隔1大于当前仿真时间0，数据尚未统计")
@@ -1953,6 +1999,77 @@ class Smoke:
                     "获取数据采集点信息失败：时间间隔0非正整数")
 
         self._detector_connection_alive()
+
+    def _detector_live_sample(self) -> None:
+        """采样链路**活性端到端**：定点投放 → `simulationStep` → 查统计属性（票 25 / TD-67）。
+
+        ## 为什么必须有这一段
+
+        detector 节截至 T-417 的 17 条断言**全是** `time = 0` 的静态读与错误串：一条
+        `simulationStep` 都没有，统计属性的**数值**也一次没读过。于是「每步采样真的落进了
+        逐秒表」只由 `cargo test` 证明，而那些单测是**直塞样本**（`DetectorTable::sample`），
+        根本不经过 `Simulator::step` 的四个采样钩子。本段补的就是这段断面。
+
+        ## 构型与步数（数值出处）
+
+        `m4_with_dcp.xml`：`dc7 @ road1/lane1/loc 50.0`、`dc8 @ road1/lane1/loc 150.0`
+        （road1 长 209.24）。投放车 `vehicleTypeId=3`（`normSpeed=16.67`）落在
+        `position=110.0` —— 两点之间，且此后只向 `loc` 增大方向走 ⇒ 只会扫过 `dc8`。
+        `dt=0.1` ⇒ 每步 ≈1.4–3.3 m（`maxSpeed=33.33` 封顶）；40 m 间距约 12–29 步
+        ⇒ 落在**第 1–2 秒**内。本段推 `DETECTOR_LIVE_STEPS = 30` 步（3 秒），
+        `interval` 取**实测**整秒读数 ⇒ 窗口覆盖第 1–3 秒，结构上必含扫过那一秒。
+
+        ## 4 条断言的分工（后三条共用同一响应）
+
+        | 断言 | 判据 | 只被它抓住的破坏 |
+        |---|---|---|
+        | `DCV1` | `addVehicle` ⇒ 逐字 `添加车辆成功` | 定点车没落位（后面全绿也是假绿） |
+        | `DCV2` | `vehicleNumber >= 1` | 采样没落表 / 窗口没覆盖那一秒 |
+        | `DCV3` | 响应**不是**「数据尚未统计」串 | `interval > time`（时段没攒够） |
+        | `DCV4` | `vehicleAverageSpeed > 0` | 只写计数表、没写均速表（`record` 两张表分写） |
+
+        ## 灵敏度（改前红 / 改后绿）
+
+        单变量突变：删掉 `DetectorTable::sample` 里的 `point.record(...)`（采样链路被破坏）
+        ⇒ `vehicleNumber` 变 `0`、均速变 `-1.0` ⇒ `DCV2`/`DCV4` 当场红（`DCV1`/`DCV3` 仍绿，
+        因为它们各管别的破坏面）；复原即绿。证据见 `.scratch/td-burnout/evidence/25.md`。
+        """
+        self.note("--- detector 节 · 活性端到端（票 25：投放 → 步进 → 查数）---")
+        self._exact("DCV1", "addVehicle", dict(DETECTOR_LIVE_LANDING), "添加车辆成功")
+
+        for _ in range(DETECTOR_LIVE_STEPS):
+            self._send("simulationStep")
+
+        # 窗口上界取**实测**整秒读数：若步进因 `--dt` 变化而不满一秒，`interval` 就会
+        # `> time` ⇒ DCV3 当场红，而不是静默地少测一段（不写死 3 的理由）。
+        raw_time = self._send("getSimulationTime")
+        try:
+            whole_seconds = round(float(raw_time))  # `round` 单参返回 int（RUF046）
+        except ValueError:
+            whole_seconds = 0
+        self.note(f"[fixture] {DETECTOR_LIVE_STEPS} 步后 getSimulationTime -> {raw_time}"
+                  f"（整秒读数 {whole_seconds}）")
+
+        params = {
+            "dataCaptureId": DETECTOR_LIVE_POINT,
+            "interval": max(whole_seconds, 1),
+            "attributes": ["vehicleNumber", "vehicleAverageSpeed"],
+        }
+        resp = self._send("getSingleDataCaptureInfo", params)
+        parsed = _json_or_none(resp)
+        num = parsed.get("vehicleNumber") if isinstance(parsed, dict) else None
+        avg = parsed.get("vehicleAverageSpeed") if isinstance(parsed, dict) else None
+
+        self._assert("DCV2", "getSingleDataCaptureInfo",
+                     f"dc{DETECTOR_LIVE_POINT} 的 vehicleNumber >= 1"
+                     f"（采样落表；实得 {num!r}，入参 {params}）",
+                     resp, isinstance(num, int) and not isinstance(num, bool) and num >= 1)
+        self._assert("DCV3", "getSingleDataCaptureInfo",
+                     "响应不是「数据尚未统计」错误串（interval 必须 <= time 才进得了统计分支）",
+                     resp, "数据尚未统计" not in resp)
+        self._assert("DCV4", "getSingleDataCaptureInfo",
+                     f"vehicleAverageSpeed > 0（均速表也落了样本；实得 {avg!r}）",
+                     resp, isinstance(avg, float) and avg > 0.0)
 
     def _detector_connection_alive(self) -> None:
         """D3 续活：detector 7 条负例之后 `getSimulationTime` 仍返回可解析非负 Float 文本。
