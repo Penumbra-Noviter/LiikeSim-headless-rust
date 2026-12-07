@@ -180,11 +180,38 @@ fn get_single_data_capture_info(params: &Value, sim: &Simulator) -> String {
     }
 }
 
-/// `getSingleDataCaptureInfo` 的内层形态：从 `params` 取 id，再交给 [`single_info`]。
+/// 派发器**外层**对 `interval` 的前置解析（三条采集点命令各一次）。
+///
+/// 源码依据：`socket/ClientRequest.java:1431`（`getSingleDataCaptureInfo`）/
+/// `:1455`（`getMultipleDataCapturesInfo`）/ `:1478`（`getAllDataCapturesInfo`）三处都在
+/// **派发器外层、`FutureTask` 构造之前**无条件 `Integer.parseInt(p.get("interval")…)`。
+/// 因此缺键 / 非数字会直接抛 `NullPointerException` / `NumberFormatException`，逃出 Impl 内的
+/// `catch (IllegalArgumentException)` ⇒ 原版**关连接**；按 D3 裁决改写成
+/// `请求失败：interval不是数字类型`（由 [`InfoError::Param`] 渲染，不带族前缀）。
+///
+/// **位置先于一切形态校验**：`dataCaptureId` 之后（同 :1430-1431 的先后）、`attributes` 与
+/// `dataCaptureIdList` 的 `instanceof` 之前 —— 故 `attributes=["edgeId"]` 这种「根本用不到
+/// `interval`」的请求也照报（判据见 `ac1_validation_order_matches_source` 的段 0）。
+///
+/// **只解析、不校验取值**：`<= 0` 与 `> time` 仍只归 [`check_interval`]（段 4 / 段 5），
+/// 而 `getMultiple` / `getAll` **永不**做那两道 —— 否则 `getAll` 的 `interval=0` 会从 `{}`
+/// 变成错误串，与源码 `:149-156` 相反（`spec.md` §8.4 第 2 条理由）。
+fn precheck_interval(params: &Value) -> Result<(), InfoError> {
+    int_param(params, "interval")
+        .map(|_| ())
+        .map_err(InfoError::Param)
+}
+
+/// `getSingleDataCaptureInfo` 的内层形态：从 `params` 取 id 与 `interval`，再交给 [`single_info`]。
+///
+/// **外层两步解析的顺序即源码顺序**（`socket/ClientRequest.java:1430-1431`）：
+/// `dataCaptureId` 先、`interval` 后。两者都属 [`InfoError::Param`]（`请求失败：`，
+/// **不带**族前缀）—— 它们在原版是 `Integer` 形参、在 `FutureTask` 之前就 `parseInt`。
 ///
 /// 返回**未加前缀**的分类错误（见 [`InfoError`]）；前缀只由 [`InfoError::render`] 加一次。
 fn single_info_for_param(params: &Value, sim: &Simulator) -> Result<Value, InfoError> {
     let id = int_param(params, "dataCaptureId").map_err(InfoError::Param)?;
+    precheck_interval(params)?;
     single_info(id, params, sim)
 }
 
@@ -211,7 +238,9 @@ fn single_info(id: i32, params: &Value, sim: &Simulator) -> Result<Value, InfoEr
             "laneId" => {
                 result.insert("laneId".to_string(), json!(point.lane_no()));
             }
-            // 统计属性：各自查 interval（段 4 段 5 在这里才发生）
+            // 统计属性：各自查 interval 的**取值**（段 4 段 5 在这里才发生）。
+            // 键本身的解析已由入口 [`precheck_interval`] 做过（票 25）⇒ 这里的 `?` 结构上
+            // 不可达；保留它是为了不让「取值校验」与「键解析」在两处各写一份。
             "vehicleNumber" | "vehicleAverageSpeed" => {
                 let interval = int_param(params, "interval").map_err(InfoError::Param)?;
                 check_interval(interval, time).map_err(InfoError::Domain)?;
@@ -246,7 +275,9 @@ fn single_info(id: i32, params: &Value, sim: &Simulator) -> Result<Value, InfoEr
 /// **一个结构同时解释两种输出**（`spec.md` §8.4）：
 /// - `getMultiple` 逐 id 查本表（`:136`）⇒ 每个 id 都进 `fail` ⇒ 非空列表报
 ///   `数据采集点[7, 8]不存在`；空列表 ⇒ `fail` 空、`result` 空 ⇒ **`{}`**；
-/// - `getAll` 遍历本表的 `keySet`（`:151`）⇒ 恒空 ⇒ **`{}`**，且**循环前零校验**。
+/// - `getAll` 遍历本表的 `keySet`（`:151`）⇒ 恒空 ⇒ **`{}`**，且循环前不校验
+///   `attributes` 与 `interval` 的**取值**（`interval` 的**解析**仍在外层，见
+///   [`get_all_data_captures_info`]）。
 ///
 /// ⇒ **不得**写成「列表为空就返回 `{}`、否则报错」这种**二分支**：那样 AC1/AC2 仍全绿但结构已错
 ///（硬编码常量在结构上无法同时满足这两条 —— `spec.md` §8.4 第 1 条理由）。
@@ -270,7 +301,14 @@ fn speed_sample_table() -> &'static BTreeMap<i32, ()> {
 /// `fail` 非空才抛（`:143-145`）⇒ 空列表自然落到 `return result`（即 `{}`）。
 /// 「存活分支」（表里有该 id 才走 `getSingle`）保持存在但**结构上不可达**——这是忠实复刻，
 /// 不是死代码残留（变异实验 B 的结论就建立在这点上）。
+///
+/// **票 25 追加的入口解析**：`interval` 在派发器外层就被 `parseInt`（`:1455`），**先于**
+/// [`int_list`] 的 `instanceof List` / `allMatch(Number)`（那两道在 Impl 内、`:122-131`）。
+/// 故「缺 `interval` + `dataCaptureIdList` 形态也坏」时报 `请求失败：interval不是数字类型`。
 fn get_multiple_data_captures_info(params: &Value, sim: &Simulator) -> String {
+    if let Err(e) = precheck_interval(params) {
+        return e.render();
+    }
     let ids = match int_list(params, "dataCaptureIdList") {
         Ok(v) => v,
         // 族前缀，**不是** `请求失败：` —— `dataCaptureIdList` 在原版是 `Object` 形参，
@@ -304,10 +342,18 @@ fn get_multiple_data_captures_info(params: &Value, sim: &Simulator) -> String {
 
 /// `getAllDataCapturesInfo`（`DataCaptureRetrieval:149-156`）。
 ///
-/// **循环前零校验**：本函数从不读 `interval` / `attributes`（源码 `:150-155` 就是直接进循环）
-/// ⇒ `interval=0`、`attributes="edgeId"` 一律返回 `{}`。若复用 `getSingle` 的校验链，
-/// 这两条会与原版**相反**（`spec.md` §8.4 第 2 条理由）。
+/// **循环前零「取值」校验**：本函数从不读 `attributes`、也从不查 `interval` 的取值
+/// （源码 `:150-155` 就是直接进循环）⇒ `interval=0`、`interval=-5`、`attributes="edgeId"`
+/// 一律返回 `{}`。若复用 `getSingle` 的校验链，这几条会与原版**相反**（`spec.md` §8.4 第 2 条理由）。
+///
+/// **但 `interval` 的「解析」不在此列**（票 25）：派发器外层已在 `:1478` 对 `interval` 做
+/// `Integer.parseInt`，先于 `FutureTask` 里的一切 ⇒ 缺键 / 非数字仍报
+/// `请求失败：interval不是数字类型`。`ac7_get_all_has_zero_validation_before_the_loop`
+/// 钉住这条分界：**取值**零校验、**解析**不零校验。
 fn get_all_data_captures_info(params: &Value, sim: &Simulator) -> String {
+    if let Err(e) = precheck_interval(params) {
+        return e.render();
+    }
     let mut result = serde_json::Map::new();
     for &id in speed_sample_table().keys() {
         match single_info(id, params, sim) {
@@ -595,13 +641,55 @@ mod tests {
             .unwrap_or_else(|e| panic!("响应必须是合法 JSON，实得 {resp:?}（{e}）"))
     }
 
-    /// 验收 1（AC1 / SC1）：**5 段校验顺序**逐段锁定，顺序不可换。
+    /// 验收 1（AC1 / SC1）：**段 0（外层解析）+ 5 段校验**的顺序逐段锁定，顺序不可换。
     ///
     /// 每条断言都配了「若顺序反了会得到什么」的理由；③ 的判别对是本票命门。
+    ///
+    /// 段 0（票 25 新增）：派发器外层对 `interval` 的**前置解析**先于一切形态校验 ——
+    /// 这是三条命令共有的入口行为，故本测试同时覆盖 `getSingle` / `getMultiple` / `getAll`。
     #[test]
     fn ac1_validation_order_matches_source() {
         let pf = prefix::DC_INFO;
         let mut sim = sim_one_point();
+
+        // ⓪ 段 0：`interval` 的外层解析（`ClientRequest.java:1431` / `:1455` / `:1478`）
+        //    先于 Impl 内的一切形态校验 ⇒「缺键 / 非数字」时三条命令都报同一句，
+        //    与本请求本会触发的形态错误无关。
+        let mut sim40 = sim_one_point();
+        sim40.time = 40.0;
+        // 单点：属性全是位置属性（**用不到** interval）也照报 ⇒ 证明是入口解析而非惰性求值
+        assert_eq!(
+            single(&mut sim40, json!({"dataCaptureId": 7, "attributes": ["edgeId"]})),
+            "请求失败：interval不是数字类型",
+            "段 0 先于 attributes 形态与惰性求值；若返回 {{\"edgeId\":1}} 则红"
+        );
+        assert_eq!(
+            single(&mut sim40, json!({"dataCaptureId": 7, "interval": "abc", "attributes": ["edgeId"]})),
+            "请求失败：interval不是数字类型",
+            "非数字 interval 与缺键同一句（原版 parseInt 抛异常同源）"
+        );
+        // 批量：`dataCaptureIdList` 形态也坏时仍先报 interval（外层 :1455 先于 Impl 内 instanceof）
+        assert_eq!(
+            multiple(&mut sim40, json!({})),
+            "请求失败：interval不是数字类型",
+            "getMultiple 缺 interval ⇒ 段 0 先报；若报 `dataCaptureIdList不是列表类型` 则红"
+        );
+        assert_eq!(
+            multiple(&mut sim40, json!({"dataCaptureIdList": "7"})),
+            "请求失败：interval不是数字类型",
+            "两处都坏时仍先报 interval（外层解析先于 Impl 内形态校验）"
+        );
+        // 全量：`{}` 不再返回 `{}` —— 票面验收 1 的可判据
+        assert_eq!(
+            get_all(&mut sim40, json!({})),
+            "请求失败：interval不是数字类型",
+            "getAll 缺 interval ⇒ 段 0 先报；若返回 `{{}}` 则红"
+        );
+        assert_eq!(
+            get_all(&mut sim40, json!({"interval": "abc"})),
+            "请求失败：interval不是数字类型",
+            "getAll 非数字 interval ⇒ 段 0 先报"
+        );
 
         // ① 段1（id）先于段4（interval）：坏 id + 坏 interval ⇒ 报 id
         assert_eq!(
@@ -660,6 +748,27 @@ mod tests {
             single(&mut sim0, json!({"dataCaptureId": 7, "interval": 1, "attributes": ["vehicleNumber"]})),
             format!("{pf}时间间隔1大于当前仿真时间0，数据尚未统计"),
             "段5：窗口还没攒够"
+        );
+
+        // ⑥ 票 25：**未知属性 vs interval 取值**的先后（此前成立但零判据）。
+        //    判据由**遍历顺序**决定：未知属性排在统计属性之前 ⇒ 先报未知属性。
+        //    （段 0 已把「interval 缺键/非数字」提前，故这里用**可解析但取值非法**的 -5
+        //     才能观察到段 4 与未知属性谁先出。）
+        let mut sim1 = sim_one_point();
+        sim1.time = 1.0;
+        assert_eq!(
+            single(&mut sim1, json!({"dataCaptureId": 7, "interval": -5,
+                                     "attributes": ["nope", "vehicleNumber"]})),
+            format!("{pf}未知数据采集点参数请求: nope"),
+            "未知属性在统计属性之前 ⇒ 必须先报未知属性；若先报 `时间间隔-5非正整数` 则红"
+        );
+        // 反向对照：同一组属性换顺序（统计属性在前）⇒ 必须先报段 4。
+        // 缺这一条，上一条对「把所有未知属性检查提到遍历之前」的实现就是恒绿的。
+        assert_eq!(
+            single(&mut sim1, json!({"dataCaptureId": 7, "interval": -5,
+                                     "attributes": ["vehicleNumber", "nope"]})),
+            format!("{pf}时间间隔-5非正整数"),
+            "统计属性在前 ⇒ 先报段 4；若报未知属性，说明取值校验被挪到了遍历之后"
         );
     }
 
@@ -724,7 +833,8 @@ mod tests {
             "缺 dataCaptureId ⇒ D3 的 `请求失败：` 前缀"
         );
 
-        // ② getSingle 缺 interval（`int_param`，由统计属性惰性触发）
+        // ② getSingle 缺 interval（入口 `precheck_interval`，与 attributes 内容无关；
+        //    票 25 之前是「统计属性惰性求值时才解析」，同一句、同一前缀）
         assert_eq!(
             single(&mut sim, json!({"dataCaptureId": 7, "attributes": ["vehicleNumber"]})),
             "请求失败：interval不是数字类型",
@@ -771,19 +881,21 @@ mod tests {
             format!("{pf}未知数据采集点参数请求: nope"),
             "未知属性 ⇒ 族前缀"
         );
-        // getMultiple 的两类域内错误：`dataCaptureIdList` 形态、`fail` 非空 —— 都不动
+        // getMultiple 的两类域内错误：`dataCaptureIdList` 形态、`fail` 非空 —— 都不动。
+        // 入参必须带**合法** `interval`：票 25 起外层先解析它，缺键会先报 `请求失败：…`
+        // 而盖住这三条要断的域内错误（那不是本测试的题目，见 `c1_param_parse_errors_…`）。
         assert_eq!(
-            multiple(&mut sim, json!({})),
+            multiple(&mut sim, json!({"interval": 1})),
             format!("{pf}dataCaptureIdList不是列表类型"),
             "缺/非列表 dataCaptureIdList ⇒ 族前缀（原版 Object 形参，Impl 内 instanceof）"
         );
         assert_eq!(
-            multiple(&mut sim, json!({"dataCaptureIdList": "7"})),
+            multiple(&mut sim, json!({"dataCaptureIdList": "7", "interval": 1})),
             format!("{pf}dataCaptureIdList不是列表类型"),
             "非列表 dataCaptureIdList ⇒ 族前缀（同上）"
         );
         assert_eq!(
-            multiple(&mut sim, json!({"dataCaptureIdList": [7]})),
+            multiple(&mut sim, json!({"dataCaptureIdList": [7], "interval": 1})),
             format!("{pf}数据采集点[7]不存在"),
             "getMultiple 的「不存在」错误 ⇒ 族前缀"
         );
@@ -974,19 +1086,19 @@ mod tests {
 
         // AC1（MC1）
         assert_eq!(
-            multiple(&mut sim, json!({"dataCaptureIdList": [7, 8]})),
+            multiple(&mut sim, json!({"dataCaptureIdList": [7, 8], "interval": 1})),
             format!("{}数据采集点[7, 8]不存在", prefix::DC_INFO),
             "非空列表 ⇒ 全部报不存在（逗号 + 一个空格、无外层空格）"
         );
         // 单元素形态（证 `fail` 的 toString 不是特例拼出来的）
         assert_eq!(
-            multiple(&mut sim, json!({"dataCaptureIdList": [7]})),
+            multiple(&mut sim, json!({"dataCaptureIdList": [7], "interval": 1})),
             format!("{}数据采集点[7]不存在", prefix::DC_INFO)
         );
 
         // AC2（MC2）
         assert_eq!(
-            multiple(&mut sim, json!({"dataCaptureIdList": []})),
+            multiple(&mut sim, json!({"dataCaptureIdList": [], "interval": 1})),
             "{}",
             "空列表 ⇒ fail 为空 ⇒ 不抛 ⇒ 空对象"
         );
@@ -1003,7 +1115,7 @@ mod tests {
     fn mc3_multiple_rejects_non_list() {
         let mut sim = sim_sampled_points();
         assert_eq!(
-            multiple(&mut sim, json!({"dataCaptureIdList": "7"})),
+            multiple(&mut sim, json!({"dataCaptureIdList": "7", "interval": 1})),
             format!("{}dataCaptureIdList不是列表类型", prefix::DC_INFO)
         );
     }
@@ -1016,12 +1128,12 @@ mod tests {
     fn mc4_multiple_rejects_non_number_elements() {
         let mut sim = sim_sampled_points();
         assert_eq!(
-            multiple(&mut sim, json!({"dataCaptureIdList": ["a"]})),
+            multiple(&mut sim, json!({"dataCaptureIdList": ["a"], "interval": 1})),
             format!("{}dataCaptureIdList中包含非数字类型", prefix::DC_INFO)
         );
         // 尾部非数字同样被抓（全量预检，`:126` 的 allMatch 在遍历之前）
         assert_eq!(
-            multiple(&mut sim, json!({"dataCaptureIdList": [7, "8"]})),
+            multiple(&mut sim, json!({"dataCaptureIdList": [7, "8"], "interval": 1})),
             format!("{}dataCaptureIdList中包含非数字类型", prefix::DC_INFO)
         );
     }
@@ -1032,7 +1144,7 @@ mod tests {
     #[test]
     fn mc5_multiple_normalises_float_ids_to_int_text() {
         let mut sim = sim_sampled_points();
-        let float_form = multiple(&mut sim, json!({"dataCaptureIdList": [7.0, 8.0]}));
+        let float_form = multiple(&mut sim, json!({"dataCaptureIdList": [7.0, 8.0], "interval": 1}));
         assert_eq!(
             float_form,
             format!("{}数据采集点[7, 8]不存在", prefix::DC_INFO),
@@ -1040,7 +1152,10 @@ mod tests {
         );
         assert!(!float_form.contains("7.0"), "不得回显浮点字面量，实得 {float_form}");
         // 与整数形态逐字相同（同一路径）
-        assert_eq!(float_form, multiple(&mut sim, json!({"dataCaptureIdList": [7, 8]})));
+        assert_eq!(
+            float_form,
+            multiple(&mut sim, json!({"dataCaptureIdList": [7, 8], "interval": 1}))
+        );
     }
 
     /// 验收 6（AC1）：3 点、`time=40`、4 个属性全取 ⇒ **`{}`**（`getAll` 遍历恒空表）。
@@ -1059,21 +1174,57 @@ mod tests {
         );
     }
 
-    /// 验收 7（AC2 + AC3 · **0 段校验**）：`interval=0`、`attributes` 非列表、甚至两个都缺 ⇒ 一律 `{}`。
+    /// 验收 7（AC2 + AC3 · **「0 段校验」的边界**）：循环前**不查取值**，但**解析**照做。
     ///
-    /// 可失败性：复用 `getSingle` 的校验链（先校验 interval / attributes）⇒ 两条都红。
+    /// 票 25 前的旧版把口径写成「一律 `{}`」，那在票 25 之后**只对 `attributes` 形态与
+    /// 点存在性成立**，对 `interval` 不成立 —— 源码 `:1478` 在派发器外层就 `parseInt`，
+    /// 缺失/非数字在进入 `FutureTask` 之前就抛。故本条分三组：
+    ///
+    /// ① `attributes` 形态：仍 0 段（`:150-155` 从不读它）⇒ `interval` 合法时回 `{}`；
+    /// ② `interval` **取值**：仍 0 段（`getAll` 永不调 `check_interval`）⇒ `0` / `-5` 都回 `{}`；
+    /// ③ `interval` **解析**：**不再** 0 段 ⇒ 缺键 / 非数字报 `请求失败：interval不是数字类型`。
+    ///
+    /// 可失败性：把入口 [`precheck_interval`] 删掉 ⇒ ③ 的两条变回 `{}` ⇒ 红；
+    /// 反过来若把 `check_interval` 也接到 `getAll` 上 ⇒ ② 的两条变错误串 ⇒ 红。
     #[test]
     fn ac7_get_all_has_zero_validation_before_the_loop() {
         let mut sim = sim_sampled_points();
         sim.time = 40.0;
-        assert_eq!(get_all(&mut sim, json!({"interval": 0})), "{}", "interval=0 不得报错");
+
+        // ① `attributes` 形态：0 段校验（含点不存在，遍历恒空表根本到不了段 1）
         assert_eq!(
-            get_all(&mut sim, json!({"attributes": "edgeId"})),
+            get_all(&mut sim, json!({"interval": 1, "attributes": "edgeId"})),
             "{}",
             "attributes 非列表不得报错"
         );
-        assert_eq!(get_all(&mut sim, json!({})), "{}", "两个参数都缺也不得报错");
-        // 对照：同一组坏参数在 getSingle 上**必须**报错（证明本测试不是恒真）
+        assert_eq!(
+            get_all(&mut sim, json!({"interval": 1, "dataCaptureId": 999, "attributes": ["nope"]})),
+            "{}",
+            "点不存在 / 未知属性也不得报错（getAll 遍历恒空表）"
+        );
+
+        // ② `interval` **取值**：0 段校验 ⇒ 只解析不校验范围
+        assert_eq!(get_all(&mut sim, json!({"interval": 0})), "{}", "interval=0 不得报错");
+        assert_eq!(get_all(&mut sim, json!({"interval": -5})), "{}", "interval<0 不得报错");
+
+        // ③ `interval` **解析**：**不**是 0 段 —— 派发器外层先解析（票 25 的变化点）
+        assert_eq!(
+            get_all(&mut sim, json!({})),
+            "请求失败：interval不是数字类型",
+            "缺 interval ⇒ 外层解析先报；旧口径「两个参数都缺也不得报错」对 interval 已不成立"
+        );
+        assert_eq!(
+            get_all(&mut sim, json!({"interval": "abc"})),
+            "请求失败：interval不是数字类型",
+            "非数字 interval ⇒ 同句（原版 parseInt 抛异常，D3 改写）"
+        );
+        assert_eq!(
+            multiple(&mut sim, json!({})),
+            "请求失败：interval不是数字类型",
+            "对照：getMultiple 同样在 Impl 形态校验之前先解析 interval"
+        );
+
+        // 对照：同一组坏形态在 getSingle 上**必须**报域内错（证明本测试不是恒真）
         assert_eq!(
             single(&mut sim, json!({"dataCaptureId": 7, "interval": 1, "attributes": "edgeId"})),
             format!("{}attributes不是列表类型", prefix::DC_INFO),
