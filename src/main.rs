@@ -13,6 +13,10 @@ use std::path::Path;
 mod detector;
 mod detector_api;
 mod geom;
+// Java 数值语义（舍入两套 + float 文本）的唯一实现：**bin target 是独立编译单元**，
+// 必须在 lib 之外再声明一次（否则 `crate::java_number` 在本 target 里不存在）。
+// 判定见 `src/java_number.rs` 模块头；本行随 TD-53（T-801-11）新增。
+mod java_number;
 mod lane_api;
 // bin target 目前只经 `sim.lanes` 用到 `clear()`；读访问器（`speed_limit` /
 // `is_open` / `banned_types` / `is_empty`）的消费点是 T-306 的 `lane_open` /

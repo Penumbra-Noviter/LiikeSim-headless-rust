@@ -18,7 +18,8 @@
 use serde_json::{Map, Value};
 
 use crate::network::Road;
-use crate::proto_util::{int_param, java_float_text, java_list};
+use crate::java_number::{float_text, round_float};
+use crate::proto_util::{int_param, java_list};
 use crate::sim::{Simulator, Vehicle};
 
 /// 本模块认领的路段族命令（`spec.md` §5.1 前两类）。
@@ -348,94 +349,42 @@ fn speed_or_accel(
 
 /// 时间序列的 JSON 键：T-303 的 10 Hz 整数桶号 → `roundFloat(秒)` 的 Java `Float.toString()` 文本。
 ///
-/// 桶号 `i64` 先转回秒（`bucket / 10`，**按 f64 做除法**再折到 `f32`），再走
-/// [`round4_f32`]。例：桶 `90` ⇒ `9.0` ⇒ 键 `"9.0"`；桶 `112` ⇒ `11.2` ⇒ 键 `"11.2"`
+/// 桶号 `i64` 先转回秒（`bucket / 10`，**按 f64 做除法**），再走
+/// [`crate::java_number::round_float`]（内部先折到 `f32`）与 [`float_text`]。
+/// 例：桶 `90` ⇒ `9.0` ⇒ 键 `"9.0"`；桶 `112` ⇒ `11.2` ⇒ 键 `"11.2"`
 /// （与 `open_items.O2` 实测的 300 个键形态逐字一致）。
 ///
 /// **`roundFloat` 的 int 饱和**在这里是安全边界：桶号最大 `i64::MAX/10`（`time_bucket`
 /// 对 `f64::MAX` 饱和到 `i64::MAX`），转 `f32` 后远超 `2^31` ⇒ 键被折成
 /// `"214748.36"`，不会溢出、也不会 panic。
 fn bucket_key(bucket: i64) -> String {
-    java_float_text(round4_f32((bucket as f64 / 10.0) as f32))
+    float_text(round_float(bucket as f64 / 10.0, 4) as f32)
 }
 
 // ---------------------------------------------------------------- 舍入与数值格式
 
-/// 4 位四舍五入，复刻原版 `Utils.roundFloat(x, 4)`（**`int` 饱和**）。
+/// 协议侧的 `Float` 数值 → JSON 数字（`Utils.roundFloat(x, 4)` + Java `Float.toString()` 形态）。
 ///
-/// `Utils.java:7-13`：`(float)Math.round(v * 1e4f) / 1e4f`，而 `Math.round(float)` 返回 **`int`**
-/// ⇒ 饱和点 `2147483647`（`spec.md` §5.4 实测坐实）。**这不是** `vehicle_api::round4`
-/// 的 long 饱和（那是 `Math.round(double)`）；两者在 `1e9` 上差三个数量级：
-/// `round4_f32(1e9)` = `214748.359375`（原版输出串 `214748.36`），long 饱和给 `1e9`。
+/// 与 `vehicle_api` 的 double 口径**两处都不同**，缺一即偏：
+/// 1. **舍入**：`Math.round(float)` ⇒ **int 饱和**，`1e9 ⇒ 214748.36`；
+///    long 饱和（`round_double`）会把 `1e9` 原样返回（差 4 个数量级）。
+/// 2. **输出文本**：原版这些字段是 `Float`，Gson 用 `Float.toString` 打「能回读成同一
+///    float 的最短十进制」（`20.3`、`214748.36`）；若把 `f32` 拓宽成 `f64` 直接序列化
+///    会打成 `20.299999237060547`，与实测语料不符。
 ///
-/// ## 为什么这里没有显式的饱和分支
+/// 两套语义的唯一实现都在 [`crate::java_number`]（TD-53 收口）：
+/// [`crate::java_number::round_float`] 承担舍入（4 位四舍五入 + `NaN ⇒ 0` + `±∞` 饱和
+/// + f32 文本收敛），[`float_text`] 承担 `Float.toString` 形态。本文件的私有副本
+/// `round4_f32` 与更早的 `f32_text` 均已删除，**不许再写第 3 份**。
 ///
-/// Rust 的 `as i32` 强转对 `f32` **已经是饱和语义**（Rust 参考：float→int 转换
-/// 在越界时给目标类型的极值、`NaN` 给 0），与 Java `Math.round` 的规范**逐条等价**：
-///
-/// | 输入 | `Math.round(float)`（Java） | `(x + 0.5).floor() as i32`（Rust） |
-/// |---|---|---|
-/// | `NaN` | `0` | `0` |
-/// | `+∞` / 超出上界 | `Integer.MAX_VALUE` | `i32::MAX` |
-/// | `-∞` / 低于下界 | `Integer.MIN_VALUE` | `i32::MIN` |
-/// | 其余 | `floor(x + 0.5)` | `floor(x + 0.5) as i32` |
-///
-/// 本文件曾写过三条显式分支（`NaN` / `>= 2^31` / `<= i32::MIN`），突变实验证明
-/// 删掉它们**没有任何测试变红** ⇒ 那是死代码，已删除。饱和行为本身仍由
-/// `round4_f32_saturates_at_int_max_not_long_max`（int vs long 饱和点区分）
-/// 与 `round4_f32_matches_java_math_round_semantics`（NaN/±∞ 三条）锁定。
-/// ## 精确复刻 `Utils.roundFloat`（T-312 / TD-50）
-///
-/// 源码 `Utils.java:11-12`：
-/// ```java
-/// float scale = (float)Math.pow(10.0, decimalPlaces);            // 10000.0f
-/// return Float.valueOf((float)Math.round(value.floatValue() * scale) / scale);
-/// ```
-///
-/// 三处必须逐一对上，缺一即偏：
-///
-/// | 步骤 | Java 事实 | 易错实现 |
-/// |---|---|---|
-/// | **乘法** | `value.floatValue() * scale`，两侧都是 `float` ⇒ **f32 乘法**，结果舍入到 f32 | 在 f64 里乘（会保留 f32 无的精度 ⇒ `0.00045` 退化成 `0.0004`） |
-/// | **`+0.5`** | `Math.round(float)` 的规范等价式是 `(int)Math.floor(f + 0.5d)` —— **`0.5d` 是 double** | 在 f32 里 `+0.5f`（带内 ulp ≥ 1 时被吸收 ⇒ 少进 1） |
-/// | **除法** | `(float)int / scale`，两侧 `float` ⇒ **f32 除法** | 在 f64 里除 |
-///
-/// 旧实现把 `+0.5` 放在 f32：当 `scaled = x * 1e4f` 落在 `[2^23, 2^24)`
-/// （即 `x ∈ [838.8608, 1677.7216]`）时 f32 的 ulp 已 ≥ 1，`scaled + 0.5f`
-/// 被舍入到相邻偶数 ⇒ 少进 1（`838.8609` → `838.861`）。
-///
-/// 分歧实测（`.scratch/m3-roads/check_round4.py`）：带内 200k 点采样 **45.66%**；
-/// 真实值域：速度 0..40 为 0.885%、加速度 −5..5 为 0.109%、行程时间 0..400 为 8.198%。
-/// 原版 jar 实测 7 组输入与「f32 乘 + f64 加」版本**逐字相同**。
-///
-/// **时间桶键不受影响**：`bucket*1000` 是整数且在 2^24 内，`+0.5` 在 f32 里精确
-/// ⇒ 逐一遍历桶号 1..37000 两种加法分叉 **0 个**
-/// （由 `bucket_key_format_is_stable_across_precision_fix` 锁定）。
-fn round4_f32(x: f32) -> f32 {
-    const SCALE: f32 = 10_000.0;
-    // ① 乘法在 f32（Java `value.floatValue() * scale`，两侧 float）
-    let scaled = x * SCALE;
-    // ② `+0.5` 在 f64（`Math.round(float)` ≡ `(int)Math.floor(f + 0.5d)`）
-    let rounded = (f64::from(scaled) + 0.5).floor();
-    // ③ `as i32` 承担饱和与 NaN⇒0（Rust 的 float→int 强转即饱和语义，与 Java 规范逐条等价）
-    let as_int = rounded as i32;
-    // ④ 除法回 f32（Java `(float)int / scale`，两侧 float）
-    as_int as f32 / SCALE
-}
-
-/// 协议侧的 `Float` 数值 → JSON 数字（`roundFloat` + Java `Float.toString()` 形态）。
-///
-/// 与 `vehicle_api` 的 double 口径不同处在**输出文本**：原版这些字段是 `Float`，Gson 用
-/// `Float.toString` 打「能回读成同一 float 的最短十进制」（`20.3`、`214748.36`）；
-/// 若把 `f32` 拓宽成 `f64` 直接序列化会打成 `20.299999237060547`，与实测语料不符。
-///
-/// 文本形态的唯一实现在 [`java_float_text`]（T-801-02 升格为公共入口，本文件的私有副本
-/// `f32_text` 已删除；结果文件族同用那一份，不许再写第 3 份）。
+/// `round_float(..) as f32` 的 `as f32` 是**无损**的：`round_float` 的返回值是它那个
+/// `f32` 结果的最短往返十进制 ⇒ 舍回 `f32` 必得同一个 `f32`（Rust 的十进制解析与
+/// float 转换都是正确舍入）。
 fn float_attr(x: f32) -> Value {
-    let rounded = round4_f32(x);
-    // `round4_f32` 的输出恒为有限值（NaN / ±∞ 都在饱和分支被折成整数），
+    let rounded = round_float(f64::from(x), 4) as f32;
+    // `round_float` 的输出恒为有限值（`NaN` / `±∞` 都被折成饱和整数），
     // 故 `unwrap_or` 的 `null` 分支不可达。
-    serde_json::from_str(&java_float_text(rounded)).unwrap_or(Value::Null)
+    serde_json::from_str(&float_text(rounded)).unwrap_or(Value::Null)
 }
 
 // ---------------------------------------------------------------- 参数解析 / 文本形态
@@ -1777,26 +1726,39 @@ mod tests {
     /// `1e9_f32 * 1e4 = 9999999827968.0`（f32 乘积）⇒ `Math.round(float)` 饱和到
     /// `i32::MAX = 2147483647` ⇒ `/1e4 = 214748.359375` ⇒ `Float.toString` = `214748.36`。
     ///
-    /// **反例守卫**：若误用 `vehicle_api::round4`（long 饱和），`1e9` 会原样返回 ⇒ 红。
+    /// 语义本体已迁到 [`crate::java_number::round_float`]（TD-53），本测试锁的是
+    /// **本模块的出口** [`float_attr`]：JSON 数值必须逐字是 `214748.36`。
+    ///
+    /// **反例守卫**：若误用 long 饱和（`round_double`），`1e9` 会原样返回 ⇒ 红。
     #[test]
-    fn round4_f32_saturates_at_int_max_not_long_max() {
-        assert_eq!(round4_f32(1e9), 214_748.359_375, "int 饱和点（O4 实测）");
-        assert_eq!(round4_f32(-1e9), -214_748.359_375, "负侧同样 int 饱和");
+    fn float_attr_saturates_at_java_int_max_not_long_max() {
+        let saturated = round_float(1e9, 4) as f32;
+        assert_eq!(saturated, 214_748.359_375_f32, "int 饱和点（O4 实测）");
         assert_eq!(
-            java_float_text(round4_f32(1e9)),
+            round_float(-1e9, 4) as f32,
+            -214_748.359_375_f32,
+            "负侧同样 int 饱和"
+        );
+        assert_eq!(
+            float_text(saturated),
             "214748.36",
             "原版输出串（O4 实测 214748.36）"
+        );
+        assert_eq!(
+            float_attr(1e9).as_f64(),
+            Some(214_748.36_f64),
+            "float_attr 的 JSON 数值必须是 int 饱和值"
         );
         // 判别式：int 饱和必然**改变**量级（1e9 → 2.1e5）；long 饱和会原样返回 1e9。
         // 这条断言把「饱和」与「4 位舍入恰好等于原值」区分开，防止误用 long 饱和实现。
         assert!(
-            round4_f32(1e9) < ONE_GIGA_F32,
-            "int 饱和必须把 1e9 压到 2.1e5 量级，实得 {}",
-            round4_f32(1e9)
+            saturated < ONE_GIGA_F32,
+            "int 饱和必须把 1e9 压到 2.1e5 量级，实得 {saturated}"
         );
     }
 
-    /// `round4_f32` 复刻 Java `Math.round` 的**半值向 +∞**（不是 Rust `f32::round` 的远离零）。
+    /// [`crate::java_number::round_float`]（原 `round4_f32`）复刻 Java `Math.round` 的
+    /// **半值向 +∞**（不是 Rust `f32::round` 的远离零）。
     ///
     /// 期望值**独立来源**：numpy 按 IEEE-754 单精度逐位算出的 `Utils.java:12` 结果
     /// （`(float)Math.round(x * 1e4f) / 1e4f`，`Math.round(float)` 返回 `int`）。
@@ -1809,7 +1771,7 @@ mod tests {
     /// 乘 `1e4f` 得 `3.4999998`（不是 `3.5`）⇒ 舍入到 `0.0003`。这是 f32 表示误差，
     /// 不是「远离零」语义（本文件曾把这条写成 `0.0004`，被真实算术推翻）。
     #[test]
-    fn round4_f32_matches_java_math_round_semantics() {
+    fn float_round_matches_java_math_round_semantics() {
         for (raw, want) in [
             (0.0_f32, 0.0_f32),
             (5.0, 5.0),
@@ -1828,7 +1790,11 @@ mod tests {
             (f32::INFINITY, 214_748.359_38),
             (f32::NEG_INFINITY, -214_748.359_38),
         ] {
-            assert_eq!(round4_f32(raw), want, "round4_f32({raw})");
+            assert_eq!(
+                round_float(f64::from(raw), 4) as f32,
+                want,
+                "round_float({raw}, 4) as f32"
+            );
         }
     }
 
@@ -1854,7 +1820,7 @@ mod tests {
     /// **注意**：`bucket_key`（时间桶键）**不受影响** —— 逐一遍历桶号 1..37000，
     /// 两种加法分叉 **0 个**（`bucket*1000` 是整数且在 2^24 内，`+0.5` 精确）。
     #[test]
-    fn round4_f32_uses_f64_addition_in_precision_band() {
+    fn float_round_uses_f64_addition_in_precision_band() {
         for (raw, want) in [
             // 带内四点：旧 f32 加法给 838.861023 / 838.861572 / 900.000183 / 1024.003174
             (838.8609_f32, 838.8609_f32),
@@ -1868,13 +1834,21 @@ mod tests {
             (1666.6666, 1666.6666),
             (2000.0, 2000.0),
         ] {
-            assert_eq!(round4_f32(raw), want, "round4_f32({raw}) 必须等于原值（f64 加法）");
+            assert_eq!(
+                round_float(f64::from(raw), 4) as f32,
+                want,
+                "round_float({raw}, 4) as f32 必须等于原值（f64 加法）"
+            );
         }
         // 显式证明旧 f32 加法会给出不同答案（这是本测试的判别力）
         let scaled_f32 = 838.8609_f32 * 1e4_f32;
         let old_style = ((scaled_f32 + 0.5_f32).floor() as i32 as f32) / 1e4_f32;
         assert_ne!(old_style, 838.8609_f32, "旧 f32 加法确实分叉（否则本测试无判别力）");
-        assert_eq!(round4_f32(838.8609), 838.8609_f32, "新实现必须与原值一致");
+        assert_eq!(
+            round_float(838.8609, 4) as f32,
+            838.8609_f32,
+            "新实现必须与原值一致"
+        );
     }
 
     /// **T-312**：时间桶键必须是 10 Hz 分桶文本，且 1..37000 全域不受 f32/f64 分叉影响。
@@ -1895,7 +1869,7 @@ mod tests {
         }
         // 1..37000 抽样：键恒等于 `bucket/10` 的最短 f32 表示
         for bucket in (1..=37000_i64).step_by(37) {
-            let want = java_float_text((bucket as f64 / 10.0) as f32);
+            let want = float_text((bucket as f64 / 10.0) as f32);
             assert_eq!(
                 bucket_key(bucket),
                 want,
@@ -1905,5 +1879,6 @@ mod tests {
     }
 
     // T-801-02：原 `f32_text_keeps_java_float_to_string_shape` 随实现迁入
-    // `proto_util::tests::java_float_text_keeps_java_float_to_string_shape`（测试与实现同文件）。
+    // `proto_util`；TD-53 又随实现迁入 `java_number::tests::float_text_keeps_java_float_to_string_shape`
+    // （每轮都是「测试与实现同文件」）。
 }
