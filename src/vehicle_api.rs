@@ -1737,6 +1737,8 @@ mod tests {
                     acceleration: false,
                     solid_left: Vec::new(),
                     solid_right: Vec::new(),
+                    // 换道评估不读节点号。
+                    node_id: 0,
                 })
                 .collect(),
             speed_limit: 30.0,

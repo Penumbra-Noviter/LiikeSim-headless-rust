@@ -539,6 +539,8 @@ mod tests {
                     acceleration: false,
                     solid_left: Vec::new(),
                     solid_right: Vec::new(),
+                    // 协议面不读节点号（`getAllLanesInfo` 的 7 属性白名单里没有它）。
+                    node_id: 0,
                 })
                 .collect();
             net.roads.insert(

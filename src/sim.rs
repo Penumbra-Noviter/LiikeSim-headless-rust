@@ -5175,6 +5175,8 @@ mod tests {
             acceleration: false,
             solid_left: left.to_vec(),
             solid_right: right.to_vec(),
+            // 节点号不参与换道判定（本 helper 的用例只读实线区间与车道号）。
+            node_id: 0,
         }
     }
 
@@ -5963,9 +5965,9 @@ mod tests {
         for road in net.roads.values_mut() {
             road.lanes = vec![
                 LaneInfo { no: 1, width: 3.5, speed: 100.0, acceleration: false,
-                           solid_left: Vec::new(), solid_right: Vec::new() },
+                           solid_left: Vec::new(), solid_right: Vec::new(), node_id: 0 },
                 LaneInfo { no: 2, width: 3.5, speed: 100.0, acceleration: false,
-                           solid_left: Vec::new(), solid_right: Vec::new() },
+                           solid_left: Vec::new(), solid_right: Vec::new(), node_id: 0 },
             ];
         }
         let mut sim = Simulator::new(net, 0.1);
@@ -5996,9 +5998,9 @@ mod tests {
         for road in net.roads.values_mut() {
             road.lanes = vec![
                 LaneInfo { no: 1, width: 3.5, speed: 30.0, acceleration: false,
-                           solid_left: Vec::new(), solid_right: Vec::new() },
+                           solid_left: Vec::new(), solid_right: Vec::new(), node_id: 0 },
                 LaneInfo { no: 2, width: 3.5, speed: 30.0, acceleration: false,
-                           solid_left: Vec::new(), solid_right: Vec::new() },
+                           solid_left: Vec::new(), solid_right: Vec::new(), node_id: 0 },
             ];
         }
         let mut sim = Simulator::new(net, 0.1);
@@ -6028,9 +6030,9 @@ mod tests {
         for road in net.roads.values_mut() {
             road.lanes = vec![
                 LaneInfo { no: 1, width: 3.5, speed: 30.0, acceleration: false,
-                           solid_left: Vec::new(), solid_right: Vec::new() },
+                           solid_left: Vec::new(), solid_right: Vec::new(), node_id: 0 },
                 LaneInfo { no: 2, width: 3.5, speed: 30.0, acceleration: false,
-                           solid_left: Vec::new(), solid_right: Vec::new() },
+                           solid_left: Vec::new(), solid_right: Vec::new(), node_id: 0 },
             ];
         }
         let mut sim = Simulator::new(net, 0.1);
@@ -6068,9 +6070,9 @@ mod tests {
         for road in net.roads.values_mut() {
             road.lanes = vec![
                 LaneInfo { no: 1, width: 3.5, speed: 30.0, acceleration: false,
-                           solid_left: Vec::new(), solid_right: Vec::new() },
+                           solid_left: Vec::new(), solid_right: Vec::new(), node_id: 0 },
                 LaneInfo { no: 2, width: 3.5, speed: 30.0, acceleration: false,
-                           solid_left: Vec::new(), solid_right: Vec::new() },
+                           solid_left: Vec::new(), solid_right: Vec::new(), node_id: 0 },
             ];
         }
         let run = |limit: Option<f64>| -> f64 {
@@ -6113,6 +6115,8 @@ mod tests {
                 acceleration: false,
                 solid_left: Vec::new(),
                 solid_right: Vec::new(),
+                // 换道判定不读节点号（只读实线区间与车道号）。
+                node_id: 0,
             })
             .collect();
         r
