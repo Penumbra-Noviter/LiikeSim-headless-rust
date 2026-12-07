@@ -18,19 +18,29 @@
 //! 复核进度一律用 TD-51 展开段末列出的那六条**带左括号**的判据命令
 //! （此处不重复写出它们：注释里出现判据字面量会给命令本身制造假阳性）。
 //!
-//! **本模块现 12 个 `pub fn`，下表即全量清单**（`git grep -c '^pub fn ' -- src/proto_util.rs` ⇒ 12）；
+//! **T-801-11（TD-53）起舍入两套 + float 文本搬出本模块**：`round_float` / `round_double` /
+//! `java_float_text` 的**函数体逐字搬到 [`crate::java_number`]**，本模块保留三个**同名再导出**
+//! （`pub use`，不是副本）—— 本票文件范围不含 `detector_api` / `obstacle_api` / `people_api` /
+//! `result`，那些调用点因此零改动。**定义只有一份**；新调用一律直接
+//! `use crate::java_number::…`。
+//!
+//! **本模块现 9 个 `pub fn`（+ 3 个 `pub use` 再导出），下表即全量清单**
+//! （`git grep -c '^pub fn ' -- src/proto_util.rs` ⇒ 9）；
 //! 每个 helper 都与它的首个消费者同票落地（`spec.md` §8.5「每个 helper 与它的首个消费者同票落地」）：
 //!
 //! | helper | 首个消费者 | 落地票 |
 //! |---|---|---|
 //! | [`java_list`] | `detector_api::get_data_capture_id_list` | T-413 |
-//! | [`int_param`] / [`string_list`] / [`round_float`] / [`fail_with`] | `detector_api::get_single_data_capture_info` | T-414 |
+//! | [`int_param`] / [`string_list`] / [`fail_with`] | `detector_api::get_single_data_capture_info` | T-414 |
 //! | `int_list` | `detector_api` 的 `getMultipleDataCapturesInfo` | T-415 |
-//! | `round_double` | `obstacle_api::get_all_obstacles_info` 的三属性回读 | T-501b |
 //! | [`finite_f32_param`] | `people_api::add_people_xy` 的 `x`/`y`/`z`/`angle`（`obstacle_api::add_obstacle` 的私有副本同时迁入） | T-601b1 |
-//! | [`java_float_text`] / [`java_double_text`] | `road_api::float_attr`（原 `f32_text`）/ `vehicle_api::coord_error`（原 `java_double`），两份私有副本同票删除 | T-801-02 |
+//! | [`java_double_text`] | `vehicle_api::coord_error`（原 `java_double`，私有副本同票删除） | T-801-02 |
 //! | [`java_string_list`] | `lane_api::get_lane_id_list`（原 `java_list(&[String])`）/ `vehicle_api` 三条 id 列表，三份私有副本同票删除 | T-801-09a |
 //! | [`java_int_value`] | `proto_util::int_list` 的元素转换（原私有 `java_number_int_value`）；`nmv_api::int_value` 收成薄包装 | T-801-09b |
+//!
+//! 再导出（**不是** `pub fn`，不入上表计数，定义在 `java_number`）：
+//! `round_float`（原 T-414 落地）/ `round_double`（原 T-501b 落地）/
+//! `java_float_text`（原 T-801-02 落地）—— 三者随 TD-53 迁出。
 //!
 //! 另有 `pub const` [`REQUEST`]（`请求失败：`）—— **不是** `pub fn`，不入上表计数：
 //! T-801-09a 起四族 `mod prefix` 的 4 份副本改为 `pub use crate::proto_util::REQUEST`。
@@ -362,201 +372,37 @@ pub fn java_int_value(v: &Value) -> Option<i32> {
     None
 }
 
-/// Java `Integer.MAX_VALUE` 的 `f64` 值（`Math.round(float)` 的饱和上界）。
-const JAVA_INT_MAX_AS_F64: f64 = 2_147_483_647.0;
-/// Java `Integer.MIN_VALUE` 的 `f64` 值。
-const JAVA_INT_MIN_AS_F64: f64 = -2_147_483_648.0;
+// ---------------------------------------------------------------- Java 数值语义（TD-53 收口）
 
-/// 复刻 `Utils.roundFloat(value, decimalPlaces)`（`…/Interface/Utils.java:7-13`）：
-///
-/// ```java
-/// float scale = (float)Math.pow(10.0, decimalPlaces);
-/// return Float.valueOf((float)Math.round(value.floatValue() * scale) / scale);
-/// ```
-///
-/// 三个必须照抄的点（`spec.md` §5.4）：
-/// 1. **先转 `f32`**：`value.floatValue()` 之后算术都在 `float` 里；
-/// 2. **乘法也在 `f32`**：`(value as f32) * scale`，**不得**提到 `f64` 做
-///    （T-312 犯过这个错：`1e9f * 1e4f` 会先舍到 f32）；
-/// 3. **`Math.round(float)` 返回 `int`** ⇒ 饱和到 `±2^31`，不是 `long`。
-///
-/// 返回值另有一步**文本口径**：把 `f32` 结果按 Rust 的 `f32` 最短往返串
-/// （与 Java `Float.toString` 在常规量级一致）解析回 `f64`，于是 `serde_json` 的输出
-/// 与 Gson 逐字相同。理由：`29.1293f` 的二进制值是 `29.12929916…`，直接把 `f32` 宽化成
-/// `f64` 会让 `serde_json` 写出 17 位有效数字，而原版发的是 `29.1293`——**文本是契约**。
-/// 与 `lane_api::narrow_via_f32_text` 同一处分（TD-53 待统一）。
-///
-/// 只以 `decimalPlaces = 4` 调用；原版对 `decimalPlaces < 0` 抛
-/// `小数位数不能为负数`，本模块不暴露该路径（无调用方 ⇒ 不实现，避免投机面）。
-pub fn round_float(value: f64, decimal_places: i32) -> f64 {
-    let scale = 10f64.powi(decimal_places) as f32; // (float)Math.pow(10.0, dp)
-    let scaled = (value as f32) * scale; // f32 乘 f32 = f32
-    // `Math.round(float)`：`(int)Math.floor(a + 0.5f)`，NaN ⇒ 0，越界饱和到 int 极值
-    let rounded: f64 = if scaled.is_nan() {
-        0.0
-    } else {
-        (f64::from(scaled) + 0.5)
-            .floor()
-            .clamp(JAVA_INT_MIN_AS_F64, JAVA_INT_MAX_AS_F64)
-    };
-    let v = rounded as f32 / scale; // (float)rounded / scale == f32 除法
-    if !v.is_finite() {
-        return f64::from(v);
-    }
-    format!("{v}").parse::<f64>().unwrap_or(f64::from(v))
-}
-
-/// 复刻 `Utils.roundDouble(value, decimalPlaces)`（`…/Interface/Utils.java:15-21`）：
-///
-/// ```java
-/// double scale = Math.pow(10.0, decimalPlaces);
-/// return Double.valueOf(Math.round(value * scale) / scale);
-/// ```
-///
-/// ## ⚠ 它不是 [`round_float`]（本批第一号 Critical 风险）
-///
-/// 两者是**原版的两个不同函数**，不可互换：
-///
-/// | | 本函数 `round_double` | [`round_float`] |
-/// |---|---|---|
-/// | 原版 | `Utils.roundDouble`（`:15-21`） | `Utils.roundFloat`（`:7-13`） |
-/// | 算术精度 | 全程 `f64`（`double`） | 全程 `f32`（`float`） |
-/// | `Math.round` 返回 | `long`（饱和 `±2^63`） | `int`（饱和 `±2^31`） |
-/// | `1e9` 的结果 | **`1000000000.0`** | **`214748.36`**（差 4 个数量级） |
-///
-/// 实测分歧率（本仓 `cargo test` 内的 `round_double_is_not_round_float` 附带统计口径，
-/// 上半 `.scratch/m5-obstacles/_roundcheck.py` 的纯公式口径）：坐标 ∈ `[-1000,1000]`
-/// 时约 **13.8%~16.8%**（区间上界随是否计入 `round_float` 的 f32 文本收敛而略变）、
-/// `[-1e5,1e5]` 时 **87.35%**、`≥1e6` 时 **99.82%**。
-///
-/// **为什么必须写这条警告**：原版在线实测（P9）的 6 个坐标（`104.6015` / `200.0` /
-/// `205.0002` / `102.3191` …）恰好全部落在两函数的**无分歧带**里 ⇒ 照 P9 抄测试会
-/// 「全绿却抓不到错」。唯一一眼可辨的判别点是**大坐标**（`1e9`）。判别对由
-/// `round_double_is_not_round_float` 钉在测试里。
-///
-/// ## 三个必须照抄的语义点
-///
-/// 1. **乘法在 `f64`**：`value * scale`，不得降到 `f32`；
-/// 2. **`Math.round(double)` 返回 `long`** ⇒ 饱和到 `±2^63`（不是 `±2^31`）；
-///    `Math.round` 的规范值：`NaN ⇒ 0`、`+∞ ⇒ Long.MAX_VALUE`、`-∞ ⇒ Long.MIN_VALUE`；
-/// 3. **除法在 `f64`**：`rounded / scale`。
-///
-/// 返回值是 `f64` 数值：`serde_json` 对 4 位小数的文本在 `|v| ∈ [1e-3, 1e7)` 内与
-/// Gson `Double.toString` 逐字相同（`fmtprobe` 实跑验证）。该区间外的科学计数分叉
-/// 是**已登记的已知差异 ③**，本模块不修（`CONSENSUS.md` §3-h）。
-///
-/// 只以 `decimal_places = 4` 调用（本批唯一消费者是三属性回读）；不实现
-/// `decimal_places < 0` 的抛错路径（无调用方 ⇒ 不造投机面）。
-pub fn round_double(value: f64, decimal_places: i32) -> f64 {
-    // `double scale = Math.pow(10.0, decimalPlaces);` —— 全程 f64（**不得**降到 f32）
-    let scale = 10f64.powi(decimal_places);
-    // `Math.round(value * scale)`：返回 **long**。
-    // 规范值：NaN ⇒ 0、+∞ ⇒ Long.MAX_VALUE、-∞ ⇒ Long.MIN_VALUE；
-    // 其余等价于 `(long)Math.floor(x + 0.5)`，超 long 范围时饱和。
-    let scaled = value * scale;
-    let rounded: f64 = if scaled.is_nan() {
-        0.0
-    } else {
-        (scaled + 0.5)
-            .floor()
-            .clamp(JAVA_LONG_MIN_AS_F64, JAVA_LONG_MAX_AS_F64)
-    };
-    // `Math.round(..) / scale` —— long 转回 double 后再除，仍在 f64
-    rounded / scale
-}
-
-/// Java `Long.MAX_VALUE` 的 `f64` 值（`Math.round(double)` 的饱和上界）。
-///
-/// `2^63` 在 `f64` 里可精确表示（是 2 的幂）；`Long.MAX_VALUE = 2^63 - 1` 本身
-/// 不能精确表示，最接近的 `f64` 就是 `2^63` ⇒ 用该值表达上界。
-/// 与 [`round_float`] 用的 `JAVA_INT_MAX_AS_F64`（`2^31`）**差 32 个数量级**，
-/// 这是两个原版函数的根本区别。
-const JAVA_LONG_MAX_AS_F64: f64 = 9_223_372_036_854_775_808.0; // 2^63
-/// Java `Long.MIN_VALUE` 的 `f64` 值（`-2^63`，可精确表示）。
-const JAVA_LONG_MIN_AS_F64: f64 = -9_223_372_036_854_775_808.0;
+// 舍入两套的**唯一实现处是 [`crate::java_number`]**（TD-53）：
+// - [`crate::java_number::round_float`] = `Utils.roundFloat`（f32 算术 + **int** 饱和 +
+//   f32 文本收敛）—— 本模块原 `round_float` 的函数体**逐字搬迁**；
+// - [`crate::java_number::round_double`] = `Utils.roundDouble`（f64 算术 + **long** 饱和）
+//   —— 本模块原 `round_double` 的函数体**逐字搬迁**。
+//
+// 两者**不可互换**：`1e9` 上差 4 个数量级（`1000000000.0` vs `214748.36`），判别对见
+// `java_number::tests::round_double_is_not_round_float`。
+//
+// 下面三个 `pub use` 是**同名再导出**，不是副本：本票（TD-53）的文件范围不含
+// `detector_api` / `obstacle_api` / `people_api` / `result`，那些调用点原样不动。
+// **定义只有一份**，判据：`git grep -c '^pub fn round_float\|^pub fn round_double' -- src`
+// ⇒ 各 1（都在 `java_number.rs`）。新调用一律直接 `use crate::java_number::…`，
+// **不要在这里加第 4 个名字**。
+pub use crate::java_number::{round_double, round_float};
+/// `f32` 的 Java `Float.toString()` 文本（历史名；定义处 = [`crate::java_number::float_text`]）。
+pub use crate::java_number::float_text as java_float_text;
 
 // ---------------------------------------------------------------- Java 数值文本（T-801-02）
 
-/// 非有限值的 Java 文本（`NaN` / `Infinity` / `-Infinity`）；有限值 ⇒ `None`。
-///
-/// 两个入口共用这一份，避免「float 侧写 `Infinity`、double 侧写 `inf`」这类分叉。
-/// 形态来源：[`crate::geom::java_float`]（本仓已确立的非有限值先例）。
-/// 参数取 `f64` 是安全的：`f32` 的 `NaN` / `±∞` 拓宽成 `f64` 后分类不变。
-fn java_special_text(x: f64) -> Option<&'static str> {
-    if x.is_nan() {
-        return Some("NaN");
-    }
-    if x.is_infinite() {
-        return Some(if x > 0.0 { "Infinity" } else { "-Infinity" });
-    }
-    None
-}
-
-/// `f32` 的 Java `Float.toString()` 文本：最短可回读表示，**整数值必须带 `.0`**。
-///
-/// 本函数是**全库唯一的 float 文本入口**（T-801-02 升格）：原 `road_api::f32_text` 私有副本
-/// 已删除并改为调用本函数；结果文件（T-801-04/05 的 `simTime` / `speed` / `排队长度`）也走
-/// 这里，**不得**再写出第 3 份副本（TD-51/53/82 同族债）。
-///
-/// ## 语义
-///
-/// | 输入 | 本函数 | Java `Float.toString` |
-/// |---|---|---|
-/// | `11.0` | `11.0` | `11.0` |
-/// | `-1.0` | `-1.0` | `-1.0` |
-/// | `28.828125` | `28.828125` | `28.828125` |
-/// | `214748.359375` | `214748.36` | `214748.36` |
-/// | `0.00042` | `0.00042` | `4.2E-4` ⚠ |
-///
-/// ## 已知差异（**不复刻**：`spec.md` §4.5 / §6 第 8 条 / U6）
-///
-/// 1. **科学计数法阈值**：Java `Float.toString` 在 `|v| >= 1e7` 或 `|v| < 1e-3` 时切科学计数法
-///    （`1.0E20` / `4.2E-4`），本实现恒给定点形态（`100000000000000000000` / `0.00042`）。
-///    本仓全部调用点的值域都不进该区间：协议 float 属性 ≤ `214748.36`、时间桶键 `0.1`–`3700.0`，
-///    结果文件的 `simTime` ≤ 3700 / `speed` ≤ 车型上限 / 排队长度是整数。
-/// 2. **不做 `replaceAll`**：原版整数参数路径是
-///    `Integer.parseInt(x.toString().replaceAll("\\.0*$", ""))`（见 [`int_param`]），
-///    即**主**动剥掉 `.0` 尾巴。本入口的契约正相反 —— `.0` 是**必须保留**的文本形态，
-///    调用方不得对它再跑 `replaceAll`。
-/// 3. **算法版本未实测**：JDK 19 起 `Float/Double.toString` 换成了严格最短表示算法，
-///    更早的 JDK 不保证输出最短串。本仓对拍语料的观测值（`28.828125` / `20.3` / `-1.0`）
-///    在两侧一致，但不是全域实测 ⇒ 若将来发现某值分叉，按 §6 登记为已知差异。
-///
-/// ## 非有限值
-///
-/// `NaN` / `Infinity` / `-Infinity`（与 [`crate::geom::java_float`] 的非有限值形态一致），
-/// 且**不带** `.0` 尾巴 —— 不得输出 `NaN.0`，也不得输出 Rust 专有的 `inf`。
-///
-/// **可达性按调用点分别登记**（T-801-11 订正：旧版一句「当前调用点不可达（float 值面经
-/// `round4_f32` 饱和成有限值）」只对协议面成立，对结果文件面**是错的**）：
-/// 1. **协议面** —— `road_api::float_attr` 与 `road_api::bucket_key` 都先过
-///    `round4_f32`，它把 `NaN ⇒ 0`、`±∞ ⇒ ±214748.359375` 饱和成有限值
-///    （`road_api.rs` 的 `round4_f32_matches_java_math_round_semantics` 逐条锁着）
-///    ⇒ 该路径不可达。
-/// 2. **结果文件面** —— `crate::result::trajectory_csv_text` 送进来的 `sim_time` / `speed`
-///    与 `queue_csv_text` 送进来的 `sim_time` / `queue_length` 来自 `Simulator` 的 f32 状态，
-///    **不经过** `round4_f32` ⇒ 本入口在结果文件面上是**真实出口**，不是「防畸形输出」的
-///    死分支。非有限值到底会不会出现取决于仿真的数值域 —— 本注释**不**声称它不会发生
-///    （要这么声称得先有实测，T-801-11 没做这个实验）。
-///
-/// ## 为什么 `geom::java_float` 不并入本入口
-///
-/// [`crate::geom::java_float`] 收 `f64`，是「**4 位四舍五入 + 文本**」的复合函数（舍入语义写在
-/// 它的名字与表头上）；本入口只管文本。合并需要跨浮点全域证明「舍入 ⊕ 文本」等价，
-/// 而收益只是少一层调用 ⇒ 不在 T-801-02 范围（票面 §文件范围已裁决）。
-/// 两者共享的只有**文本**口径，那份口径在本函数里只有一份实现。
-pub fn java_float_text(x: f32) -> String {
-    if let Some(special) = java_special_text(f64::from(x)) {
-        return special.to_string();
-    }
-    let mut text = format!("{x}");
-    // Rust 的 `Display` 对 `f32` 恒为定点、恒最短往返；`e`/`E` 判据是从原私有副本
-    // **逐字搬来**的防御（`Display` 不可能产出指数形态），故行为与原实现完全一致。
-    if !text.contains(['.', 'e', 'E']) {
-        text.push_str(".0");
-    }
-    text
-}
+// 非有限值文本（`NaN` / `Infinity` / `-Infinity`）的唯一实现是
+// [`crate::java_number::special_text`]（TD-53 迁出）：本模块原 `java_special_text` 已删除，
+// 下面的 [`java_double_text`] 直接调那一份 —— **不得**再写第 2 份
+// （「float 侧写 `Infinity`、double 侧写 `inf`」这类分叉正是它防的东西）。
+//
+// `f32` 的 `Float.toString` 入口（`java_float_text`）同样已随 TD-53 迁入
+// [`crate::java_number::float_text`]（本模块保留同名再导出，见上）：语义表、
+// 已知差异（`|v| >= 1e7` 或 `|v| < 1e-3` 起 Java 切科学计数法、本仓恒定点）与
+// 非有限值的**可达性登记**都记在那一处的表头上，此处不复制。
 
 /// `f64` 的 Java `Double.toString()` 文本（**常规量级**）：最短可回读表示，整数值带 `.0`。
 ///
@@ -611,11 +457,12 @@ pub fn java_float_text(x: f32) -> String {
 /// 2. **结果文件面** —— `crate::result::trajectory_csv_text` 的 `x` / `y` / `z` / `radian`
 ///    来自 `Vehicle::x_y()`（路网几何插值 / 后退外推）与
 ///    `geom::segment_longitudinal_radian`，既**不是** JSON 参数、也**不**经过
-///    `round4_f32` ⇒ 本入口在这条路径上是**真实出口**，不再是「防畸形输出」的死分支。
+///    [`crate::java_number::round_float`] ⇒ 本入口在这条路径上是**真实出口**，
+///    不再是「防畸形输出」的死分支。
 ///    非有限值到底会不会出现取决于路网几何与仿真的数值域 —— 本注释**不**声称它不会发生
 ///    （要这么声称得先有实测，T-801-11 没做这个实验）。
 pub fn java_double_text(x: f64) -> String {
-    if let Some(special) = java_special_text(x) {
+    if let Some(special) = crate::java_number::special_text(x) {
         return special.to_string();
     }
     // `Debug` 与 Java 一致的两点：最短往返、整数值带 `.0`（`Display` 会丢掉 `.0`）。
@@ -667,49 +514,8 @@ mod tests {
         );
     }
 
-    /// 验收 3 的序列化前提（T-414）：`round_float` 的**文本**必须与 Java
-    /// `Float.toString` 一致 —— `-1.0` 带 `.0`，其余按 f32 最短往返串。
-    ///
-    /// 可失败性：
-    /// - 直接把 `f32` 结果宽化成 `f64`（不做文本收敛）⇒ `29.12931234` 会得到
-    ///   `29.12929916381836` ⇒ 红；
-    /// - 把乘法提到 `f64`（T-312 的错误）⇒ `1e9` 用例的饱和路径不再一致；
-    /// - 返回整数（`-1`）⇒ 红。
-    #[test]
-    fn round_float_uses_f32_arithmetic_and_f32_text() {
-        // -1.0 的哨兵：数值是 -1.0，`serde_json` 必须写成 `-1.0`（含 `.0`）
-        assert_eq!(round_float(-1.0, 4), -1.0, "-1.0 原样");
-        assert_eq!(
-            serde_json::to_string(&round_float(-1.0, 4)).expect("序列化"),
-            "-1.0",
-            "哨兵必须序列化成 -1.0（不是 -1）"
-        );
-
-        // f32 最短往返文本：29.12931234 → 29.1293（f32 乘 → round → f32 除）
-        assert_eq!(
-            serde_json::to_string(&round_float(29.12931234, 4)).expect("序列化"),
-            "29.1293",
-            "必须与 Java Float.toString(29.1293f) 逐字一致（宽化 f64 会给 29.12929916381836）"
-        );
-
-        // 常规量级：整数结果仍带 `.0`
-        assert_eq!(serde_json::to_string(&round_float(25.0, 4)).expect("序列化"), "25.0");
-        assert_eq!(serde_json::to_string(&round_float(24.0, 4)).expect("序列化"), "24.0");
-
-        // int 饱和：`Math.round(float)` 返回 int ⇒ 上界 2147483647 / 10000 = 214748.359375，
-        // 其 Java 文本是 214748.36（golden O4 同一现象，`lane_api::round4_f32` 有同款断言）
-        assert_eq!(
-            serde_json::to_string(&round_float(1e9, 4)).expect("序列化"),
-            "214748.36",
-            "int 饱和（long 饱和会得到 1000000000.0）"
-        );
-
-        // NaN ⇒ Math.round 规范值 0 ⇒ 0.0；不会产出非法 JSON
-        assert_eq!(round_float(f64::NAN, 4), 0.0, "NaN ⇒ 0.0（Math.round 规范值）");
-        // ±∞ ⇒ 饱和到 int 极值
-        assert_eq!(round_float(f64::INFINITY, 4), 214_748.36, "+∞ 饱和到 i32::MAX/1e4");
-        assert_eq!(round_float(f64::NEG_INFINITY, 4), -214_748.36, "-∞ 饱和到 i32::MIN/1e4");
-    }
+    // `round_float` 的两条断言已随实现**迁入** `crate::java_number`（TD-53：副本删除，
+    // 断言随实现走，测试与实现同文件）。本模块只保留「协议面怎么用这些入口」的断言。
 
     /// `int_param` 的取值面（T-414 的新消费者用它取 `dataCaptureId` / `interval`）。
     ///
@@ -946,153 +752,9 @@ mod tests {
         );
     }
 
-    // ============ T-501b：round_double（`Utils.roundDouble` 语义） ============
-    //
-    // 期望值来源：`…/Interface/Utils.java:15-21` 的逐行字面 + **独立 Python 复算**
-    //（`.scratch/m5-obstacles/_roundcheck.py`，与 Rust 实现无共享代码）。
-    // 全部是**写死的十进制字面量**，不由实现表达式重算。
-
-    /// 验收 1（AC1）：`round_double(1e9, 4)` == **`1000000000.0`**（f64 + **long** 饱和）。
-    ///
-    /// 这是本批第一号 Critical 风险（R1）的**正面判据**：`1e9 * 1e4 = 1e13` 已超 `i32`
-    /// 范围（`2.1e9`），故 `Math.round(float)` 的 int 饱和会把它压到 `214748.36`
-    /// （差 4 个数量级）；`Math.round(double)` 返回 `long`（`±9.2e18`）⇒ 原样保留。
-    ///
-    /// 可失败性：实现误用 `round_float`（f32 + int 饱和）⇒ 得 `214748.36` ⇒ 红。
-    #[test]
-    fn round_double_matches_java_math_round_long_saturation() {
-        assert_eq!(
-            round_double(1e9, 4),
-            1_000_000_000.0,
-            "1e9 必须原样保留（long 饱和）；int 饱和会给 214748.36"
-        );
-        // 文本层复核（AC1 的报串形态：整数补 `.0`）
-        assert_eq!(
-            serde_json::to_string(&round_double(1e9, 4)).expect("序列化"),
-            "1000000000.0",
-            "序列化文本必须是 1000000000.0（不是 214748.36）"
-        );
-
-        // 常规量级：4 位小数的舍入必须精确（期望值手算：104.6015 * 1e4 = 1046015 整）
-        assert_eq!(round_double(104.6015, 4), 104.6015, "已在 4 位内的值原样");
-        assert_eq!(round_double(205.0002, 4), 205.0002, "P9 的另一实测值");
-        assert_eq!(round_double(100.0, 4), 100.0, "整数原样");
-        assert_eq!(round_double(-12.5, 4), -12.5, "负坐标原样");
-
-        // 真的在舍入（不是恒等函数）：第 5 位起进位/截断
-        assert_eq!(round_double(1.234_54, 4), 1.2345, "第 5 位 4 ⇒ 舍");
-        assert_eq!(round_double(1.234_56, 4), 1.2346, "第 5 位 6 ⇒ 进");
-
-        // Java `Math.round` 的规范值：NaN ⇒ 0、±∞ ⇒ long 极值再除
-        assert_eq!(round_double(f64::NAN, 4), 0.0, "NaN ⇒ Math.round 规范值 0");
-        assert_eq!(
-            round_double(f64::INFINITY, 4),
-            9_223_372_036_854_775_808.0 / 10_000.0,
-            "+∞ ⇒ 饱和到 Long.MAX_VALUE 再除 1e4"
-        );
-        assert_eq!(
-            round_double(f64::NEG_INFINITY, 4),
-            -9_223_372_036_854_775_808.0 / 10_000.0,
-            "-∞ ⇒ 饱和到 Long.MIN_VALUE 再除 1e4"
-        );
-    }
-
-    /// 验收 1 补（M5 期末评审 M3，**变异存活修复**）：`Math.round` 的半值方向是
-    /// **向 +∞**（`floor(x+0.5)`），不是 Rust `f64::round()` 的「远离零」。
-    /// 两者**只在负数精确 `.5` 上分叉**，而既有断言全落在正数/零/整数/非半值上
-    /// ⇒ 评审实测把 `:230` 的 `.floor()` 换成 `.round()` 后 **529 全绿（变异存活）**。
-    ///
-    /// 本测试专锁该分支。期望值来自**独立 oracle**（`.scratch/m5-obstacles/oracle_round.py`，
-    /// 按 Java 规范 `(long)Math.floor(s+0.5)` 手写，与 Rust 实现无共享代码），
-    /// 全部是**写死的十进制字面量**，不由实现表达式重算。
-    ///
-    /// 可达路径（评审实测过的端到端形态）：`addObstacle{x:-0.03125}` ⇒ `scaled=-312.5`
-    /// 是 **f64 精确值** ⇒ 正确 `-0.0312`、`.round()` 给 `-0.0313`。
-    ///
-    /// 可失败性：`.floor()` → `.round()` ⇒ 本测试红（5 条断言里至少 4 条炸）；还原后绿。
-    #[test]
-    fn round_double_half_values_go_toward_positive_infinity() {
-        // ① `-0.03125 * 1e4 = -312.5`（精确）⇒ Java 给 `-312` ⇒ `-0.0312`
-        //    （`.round()` 走「远离零」⇒ `-313` ⇒ `-0.0313`）
-        assert_eq!(
-            round_double(-0.03125, 4),
-            -0.0312,
-            "负数精确半值必须向 +∞：Java floor(-312.5+0.5) = -312 ⇒ -0.0312（.round() 会给 -0.0313）"
-        );
-        // ② 同族另两个 f64 精确半值（`-2.5` / `-3.5`）
-        assert_eq!(
-            round_double(-0.00025, 4),
-            -0.0002,
-            "scaled=-2.5 ⇒ floor(-2.0) = -2 ⇒ -0.0002（.round() 会给 -0.0003）"
-        );
-        assert_eq!(
-            round_double(-0.00035, 4),
-            -0.0003,
-            "scaled=-3.5 ⇒ floor(-3.0) = -3 ⇒ -0.0003（.round() 会给 -0.0004）"
-        );
-        // ③ `decimal_places = 0` 的最直白形态：`-1.5 → -1`、`-2.5 → -2`、`-3.5 → -3`
-        //    （Java `Math.round(-1.5) == -1`；Rust `(-1.5f64).round() == -2.0`）
-        assert_eq!(round_double(-1.5, 0), -1.0, "Java Math.round(-1.5) = -1（不是 -2）");
-        assert_eq!(round_double(-2.5, 0), -2.0, "Java Math.round(-2.5) = -2（不是 -3）");
-        assert_eq!(round_double(-3.5, 0), -3.0, "Java Math.round(-3.5) = -3（不是 -4）");
-        // ④ 对照组（两函数同值，证明上面对比的是同一个半值方向问题）：
-        //    正数半值 `+2.5 ⇒ +3` —— 这条**不**区分 `.floor()` 与 `.round()`
-        //    （两者都给 3），写出来是为了钉住「向 +∞ 在正数上表现为进位」这一半语义
-        assert_eq!(round_double(2.5, 0), 3.0, "正数半值向 +∞ ⇒ 3（两种实现同值，无判别力）");
-        // ⑤ 序列化形态复核：`-0.0312` 的四位小数文本（不是整数、不带多余位数）
-        assert_eq!(
-            serde_json::to_string(&round_double(-0.03125, 4)).expect("序列化"),
-            "-0.0312",
-            "文本必须是 -0.0312（-0.0313 是 .round() 的错值）"
-        );
-    }
-
-    /// 验收 2（AC2，**判别对**）：`round_double` 与既有 `round_float` 在 `1e9` 上**不等**，
-    /// 且后者的值是写死的 `214748.36`。
-    ///
-    /// 这条把「原版 `roundDouble` 与 `roundFloat` 是两个不同函数」这个**事实**钉在测试里，
-    /// 而不只是写在文档注释里 —— 把 `round_double` 实现成 `round_float` 的别名或复制
-    /// ⇒ 第一条断言红（本票 TDD 第一轮就是这么演示的，见证据 §1 A 行）。
-    ///
-    /// `214748.36` 的来源：`Math.round(float)` 返回 `int` ⇒ `1e9*1e4` 溢出饱和到
-    /// `Integer.MAX_VALUE = 2147483647`，再 `/1e4` 得 `214748.3647`，f32 除法舍到最近的
-    /// f32（二进制值 `214748.359375`），`round_float` 末尾的 f32 文本收敛把它写回
-    /// `214748.36`（同一函数对 `+∞` 也返回该值）。
-    #[test]
-    fn round_double_is_not_round_float() {
-        let d = round_double(1e9, 4);
-        let f = round_float(1e9, 4);
-        assert_ne!(
-            d, f,
-            "两个原版函数在 1e9 上必须不等（round_double={d}, round_float={f}）\
-             —— 若相等说明 round_double 被实现成了 round_float 的别名"
-        );
-        assert_eq!(d, 1_000_000_000.0, "正确的一侧：round_double 保留原值");
-        assert_eq!(f, 214_748.36, "错误的一侧：round_float 的 int 饱和值（写死字面量）");
-        assert_eq!(
-            serde_json::to_string(&f).expect("序列化"),
-            "214748.36",
-            "round_float 的文本形态（与 1000000000.0 差 4 个数量级）"
-        );
-
-        // **无分歧带确实存在**：P9 实测的 6 个坐标全是 f32-精确数或低精度可容 ⇒ 两侧相同。
-        // 这正是「照 P9 抄测试会全绿却抓不到错」的成因，写出来防将来有人以为可以互换。
-        for same in [100.0, 200.0, -12.5, 34.25, 104.6015, 205.0002, 102.3191] {
-            assert_eq!(
-                round_double(same, 4),
-                round_float(same, 4),
-                "{same} 落在两函数的无分歧带 ⇒ 对它零判别力（R1 的成因）"
-            );
-        }
-        // 反向：一旦离开无分歧带就立刻分叉 —— 中量级 `301.868946`（f32 精度不足以保住
-        // 第 4 位小数）：正确的 4 位结果是 `301.8689`，f32 路径给 `301.869`（少一位）。
-        assert_ne!(
-            round_double(301.868_946, 4),
-            round_float(301.868_946, 4),
-            "中量级坐标上两函数已分叉（f32 保不住第 4 位小数）"
-        );
-        assert_eq!(round_double(301.868_946, 4), 301.8689, "正确侧：4 位小数");
-    }
+    // T-501b 的三条 `round_double` 断言（long 饱和 / 半值向 +∞ / **不是** `round_float`）
+    // 已随实现**迁入** `crate::java_number`（TD-53）。其中 `round_double_is_not_round_float`
+    // 是「三套语义不许合并」的第一道闸：原样搬走，语义一字未改。
 
     // ============ T-601b1：finite_f32_param（`Float.parseFloat` 的 f32 窄化面） ============
 
@@ -1175,36 +837,9 @@ mod tests {
 
     // ============ T-801-02：Java 数值文本双入口（float / double 不可互换） ============
 
-    /// AC2/AC4：`java_float_text` 是 Java `Float.toString()` 形态 —— 整数值必须带 `.0`，
-    /// 其余按 `f32` 最短往返串。
-    ///
-    /// 本测试自 `road_api::f32_text_keeps_java_float_to_string_shape` **迁入**（那份私有副本
-    /// 已删除，测试随实现走）。期望值全是**写死的字面量**，来源两路：
-    /// ① 既有协议语料（`vehicleAverageSpeed:-1.0`、时间键 `"9.0"`、`20.3`、O4 实测的
-    /// `214748.36`）；② T-801 原版在线探针（`CONSENSUS.md` F2 的轨迹首行：
-    /// `simTime=11.0`、`speed=28.828125`）。
-    ///
-    /// 可失败性（突变 ①）：删掉「整值补 `.0`」⇒ `11.0` / `9.0` / `-1.0` 三条必红。
-    #[test]
-    fn java_float_text_keeps_java_float_to_string_shape() {
-        for (raw, want) in [
-            // 整值必须带 `.0`（Java 与 Rust `Display` 的**唯一**分歧点）
-            (-1.0_f32, "-1.0"),
-            (9.0, "9.0"),
-            (0.0, "0.0"),
-            (11.0, "11.0"),
-            // 非整值：f32 最短往返串原样
-            (11.2, "11.2"),
-            (20.3, "20.3"),
-            (28.57, "28.57"),
-            // F2 实测的轨迹 `speed` 列（f32 精确数：28 + 53/64）
-            (28.828125, "28.828125"),
-            // O4 实测：int 饱和后的 f32 值 214748.359375 的 toString
-            (214_748.359_375, "214748.36"),
-        ] {
-            assert_eq!(java_float_text(raw), want, "java_float_text({raw})");
-        }
-    }
+    // `java_float_text_keeps_java_float_to_string_shape` 已随实现迁入
+    // `crate::java_number`（TD-53）。下面两条是**双入口对照**（float vs double），
+    // 仍属本模块协议面（`java_float_text` 是再导出名）的契约。
 
     /// AC3/AC4：`java_double_text` 是 Java `Double.toString()` 的**常规量级**形态 ——
     /// 最短可回读表示，整数值带 `.0`（`format!("{x:?}")` 的既有口径，逐字搬迁）。
@@ -1276,12 +911,13 @@ mod tests {
     /// 形态与 `geom::java_float` 的非有限值分支一致（本仓已确立的先例）。
     ///
     /// **可达性（诚实注记，T-801-11 订正）**：不可达的结论**只对协议面成立** ——
-    /// float 侧协议路径的值面经 `round4_f32` 饱和（`NaN ⇒ 0`、`±∞ ⇒ 214748.359375`），
+    /// float 侧协议路径的值面经 [`crate::java_number::round_float`] 饱和
+    /// （`NaN ⇒ 0`、`±∞ ⇒ 214748.359375`），
     /// double 侧协议路径的值来自 JSON 参数，而 `serde_json::Number` 无法表示非有限值
     /// （`1e400` 在反序列化层即报 `number out of range`，见
     /// `finite_f32_param_narrows_at_1e6` 的同类注记）。**结果文件面不成立**：
     /// `crate::result` 的 `x`/`y`/`z`/`radian` 来自几何计算、`sim_time`/`speed`/`queue_length`
-    /// 来自 f32 状态，都不经 `round4_f32`，也都不是 JSON 参数 ⇒ 那两个入口在结果文件侧是
+    /// 来自 f32 状态，都不经 `round_float`，也都不是 JSON 参数 ⇒ 那两个入口在结果文件侧是
     /// 真实出口。给出可读串是**行为**（原版 `Double.toString` 同形），不是死分支。
     ///
     /// 可失败性：删掉任一入口的非有限分支 ⇒ `format!` 给 `inf` ⇒ 第 2 组断言红。

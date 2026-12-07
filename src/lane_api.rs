@@ -34,11 +34,12 @@
 //! `Utils.roundDouble` 走 `Math.round(double)`（返回 `long`，饱和到 2^63-1）。两者的差别
 //! **不是精度而是饱和宽度**，所以：
 //!
-//! - `speedLimit` / `vehicleAverageSpeed` → [`round4_f32`]（int 饱和，先转 f32）；
-//! - `laneLength` → [`round4_f64`]（long 饱和）。
+//! - `speedLimit` / `vehicleAverageSpeed` → [`crate::java_number::round_float`]（int 饱和，先转 f32）；
+//! - `laneLength` → [`crate::java_number::round_double`]（long 饱和）。
 //!
-//! ⇒ **不得**复用 `vehicle_api::round4`（那是 long 饱和）：`1e9` 在那边出来是
-//! `1000000000.0`，而在原版 `speedLimit` 上是 `214748.36`。
+//! ⇒ **不得**把两者互换：`1e9` 在 long 饱和下出来是 `1000000000.0`，
+//! 而在原版 `speedLimit` 上是 `214748.36`。语义本体唯一实现在 `java_number`
+//! （TD-53：本模块原三份私有副本已删）。
 //!
 //! ## 与 `road_api` 的关系
 //!
@@ -137,84 +138,17 @@ mod prefix {
 /// `use` 导入。TD-51 展开段记载的「四份函数体逐 token 完全相同（372 字符全等）」
 /// 到此收敛为 1 份 —— 定义数用 TD-51 展开段末那条带左括号的判据命令复核。
 
-/// Java `Integer.MAX_VALUE` 的 `f64` 值（`Math.round(float)` 的饱和点）。
-const JAVA_INT_MAX_AS_F64: f64 = 2_147_483_647.0;
-/// Java `Long.MAX_VALUE` 的 `f64` 值（`2^63`；`Long.MAX_VALUE` 本身不能精确表示）。
-const JAVA_LONG_MAX_AS_F64: f64 = 9_223_372_036_854_775_808.0;
+// ---------------------------------------------------------------- 舍入两套（已收敛）
 
-/// **int 饱和**的 4 位舍入：复刻 `Utils.roundFloat(x, 4)`
-/// （`…/Interface/Utils.java:7-13`）。
-///
-/// ```java
-/// float scale = (float)Math.pow(10.0, 4);            // = 10000.0f
-/// return (float)Math.round(value.floatValue() * scale) / scale;
-/// ```
-///
-/// 三个必须照抄的点（`spec.md` §5.4）：
-/// 1. **先转 f32**：`value.floatValue()` 之后所有算术都在 `float` 里做；
-/// 2. **乘也在 f32 里**：`1e9f * 1e4f` 先舍到 f32 得 `9999999827968.0`（不是 `1e13`）；
-/// 3. **`Math.round(float)` 返回 `int`** ⇒ 饱和到 **2147483647**，不是 `long`。
-///
-/// 因此 `round4_f32(1e9) == 214748.359375`（golden O4 的回读 `214748.36` 就是这个
-/// `float` 的 `Float.toString` 文本）。**不得**用 `vehicle_api::round4`（long 饱和）替代：
-/// 那里 `1e9` 出来是 `1000000000.0`。
-///
-/// `NaN` ⇒ `Math.round` 规范值 `0` ⇒ `0.0`；`±∞` ⇒ 饱和到 `i32::MAX/MIN`。
-fn round4_f32(x: f64) -> f64 {
-    const SCALE: f32 = 10_000.0;
-    let v = x as f32;
-    let scaled = v * SCALE; // f32 乘 f32 = f32
-    // `Math.round(float)` 的 Java 规范：`(int)Math.floor(a + 0.5f)`，NaN ⇒ 0，越界饱和
-    let rounded: f64 = if scaled.is_nan() {
-        0.0
-    } else {
-        let r = (scaled as f64 + 0.5).floor();
-        r.clamp(-JAVA_INT_MAX_AS_F64 - 1.0, JAVA_INT_MAX_AS_F64)
-    };
-    (rounded as f32 / SCALE) as f64
-}
-
-/// float 口径的 JSON 数值：把 [`round4_f32`] 的结果按 Java `Float.toString` 的
-/// **最短往返表示**写回 `f64`，于是 `serde_json` 输出与 Gson 逐字相同。
-///
-/// 为什么需要这一步：`214748.359375f` 的 `Float.toString` 是 `"214748.36"`（13 位有效数字
-/// 不是 float 的最短往返），而 `serde_json` 对 `f64 214748.359375` 会写 `"214748.359375"`。
-/// 两者在协议上是**同一个数**（Java 侧同样是先取 float 再交给 Gson），
-/// 但文本不同 —— 而文本是契约（`tools/golden/m3_roads.json` 的 `raw` 逐字比对）。
-///
-/// 做法：`format!("{}", v as f32)` 得 Rust 的 f32 最短往返串（与 Java `Float.toString`
-/// 在常规量级上一致），再解析回 `f64`。数值与文本因此同时正确。
-fn narrow_via_f32_text(x: f64) -> f64 {
-    let v = x as f32;
-    if !v.is_finite() {
-        // Gson 对 NaN/±∞ 的 Float 会抛；本实现已在 `round4_f32` 里把 NaN 归零、
-        // ±∞ 饱和到 i32 极值 ⇒ 理论上不可达，这里兜一个有限值以免产出非法 JSON。
-        return f64::from(round4_f32(x));
-    }
-    format!("{v}").parse::<f64>().unwrap_or(v as f64)
-}
-
-/// **long 饱和**的 4 位舍入：复刻 `Utils.roundDouble(x, 4)`
-/// （`…/Interface/Utils.java:15-21`）。
-///
-/// `Math.round(double)` 返回 `long` ⇒ 饱和到 `2^63`，与 [`round4_f32`] 的 `int` 饱和不同。
-/// 只用于 `laneLength`（`roundDouble(laneDto.getRoad().getLength(), 4)`）。
-///
-/// 语义与 `vehicle_api::round4` 一致（同一条 Java 函数），本模块各留一份：
-/// 跨族共享会扩两族的协议面，且本模块只用它算几何长，耦合收益为零。
-fn round4_f64(x: f64) -> f64 {
-    let scaled = x * 1e4;
-    if scaled.is_nan() {
-        return 0.0;
-    }
-    if scaled >= JAVA_LONG_MAX_AS_F64 {
-        return JAVA_LONG_MAX_AS_F64 / 1e4;
-    }
-    if scaled <= -JAVA_LONG_MAX_AS_F64 {
-        return -JAVA_LONG_MAX_AS_F64 / 1e4;
-    }
-    (scaled + 0.5).floor() / 1e4
-}
+// 舍入语义**唯一的实现处是 [`crate::java_number`]**（TD-53）：
+// - `speedLimit` / `vehicleAverageSpeed` → [`crate::java_number::round_float`]
+//   （f32 算术 + **int 饱和** + f32 文本收敛）；
+// - `laneLength` → [`crate::java_number::round_double`]（f64 算术 + **long 饱和**）。
+//
+// 两套**不是同一个函数**（`spec.md` §5.4）：`1e9` 在 int 饱和下是 `214748.36`、
+// 在 long 饱和下是 `1000000000.0`，**差 4 个数量级**；合并任何一套都是造错。
+// 本模块原有的三份私有副本随本票（TD-53）全部删除，副本名见 `TECH_DEBT.md` 的 TD-53 条目
+// （**此处不写副本名**：判据命令按名字 grep，注释里出现副本名会给命令本身制造假阳性）。
 
 /// 车道的**几何折线长**（米）：**委托** [`crate::geom::lane_polyline_len`]（全库唯一实现）。
 ///
@@ -243,7 +177,8 @@ fn lane_polyline_len(road: &crate::network::Road) -> f64 {
 /// —— 车速先当 `f32` 再**加宽**成 `f64` 与字面量 `0.1` 比较（严格小于）。
 ///
 /// 速度**累计也用 f32**：原版是 `float speed = 0.0f; speed += …`，用 `f64` 累计会让
-/// 多车均值在末位与原版分家（本函数把它交给 [`round4_f32`] 之前就已经是 float 值）。
+/// 多车均值在末位与原版分家（本函数把它交给 [`crate::java_number::round_float`] 之前
+/// 就已经是 float 值）。
 fn lane_vehicle_stats(sim: &Simulator, edge: i32, lane: i32) -> (u32, u32, f32) {
     let mut number = 0u32;
     let mut halting = 0u32;
@@ -308,17 +243,20 @@ fn lane_attr_value(
             let (number, _, sum) = lane_vehicle_stats(sim, edge, lane);
             if number == 0 {
                 // 原版 `roundFloat(-1.0f, 4)` ⇒ `-1.0`（不是 0，见 `getLaneVehicleAverageSpeed`）
-                return Ok(Value::from(narrow_via_f32_text(round4_f32(-1.0))));
+                return Ok(Value::from(crate::java_number::round_float(-1.0, 4)));
             }
             let mean = sum / number as f32; // 除法也在 float 里做（原版 `speed / (float)num`）
-            Ok(Value::from(narrow_via_f32_text(round4_f32(f64::from(mean)))))
+            Ok(Value::from(crate::java_number::round_float(f64::from(mean), 4)))
         }
-        "laneLength" => Ok(Value::from(round4_f64(lane_polyline_len(road)))),
+        "laneLength" => Ok(Value::from(crate::java_number::round_double(
+            lane_polyline_len(road),
+            4,
+        ))),
         "speedLimit" => {
             // 覆盖层优先；无记录 ⇒ XML 车道限速（`laneDto.getLane().getSpeed()`）
             let default = road.lane(lane).map(|l| l.speed).unwrap_or(road.speed_limit);
             let v = sim.lanes.speed_limit(edge, lane, default);
-            Ok(Value::from(narrow_via_f32_text(round4_f32(v))))
+            Ok(Value::from(crate::java_number::round_float(v, 4)))
         }
         _ => Err(format!("未知车道参数请求: {key}")),
     }
@@ -771,38 +709,39 @@ mod tests {
         assert_eq!(net.roads.len(), 5, "本路网共 5 个路段");
     }
 
-    // ============ 舍入两套（spec §5.4）：各自一条锁死 ============
+    // ============ 舍入两套（spec §5.4）：本模块只管「用哪一套」，语义锁在 java_number ============
+    //
+    // int 饱和那一套（`speedLimit` / `vehicleAverageSpeed`）的断言已随实现**迁入**
+    // `src/java_number.rs` 的 `round_float_saturates_at_java_int_max`（TD-53：副本删除，
+    // 断言随实现走）；本模块留下的是它的**端到端**形态
+    // `speed_limit_one_billion_reads_back_as_214748_36`（走 `dispatch` 回读逐字 `214748.36`）。
 
-    /// `round4_f32` 的 **int 饱和**：`1e9 ⇒ 214748.359375`。
+    /// `laneLength` 走 **long 饱和**：极大值不落到 `214748` 那一档。
     ///
-    /// 期望值来源是**独立复算**（不是拿实现反推）：`f32(1e9) * f32(1e4) = 9999999827968.0`
-    /// → `Math.round` → 饱和 i32 `2147483647` → `/10000f` = `214748.359375`。
-    /// golden O4 的回读 `214748.36` 就是这个 float 的 `Float.toString`。
-    ///
-    /// 判据可失败性：若换成 `vehicle_api::round4`（long 饱和）会得 `1000000000.0` ⇒ 红。
+    /// 与 int 饱和的对照仍在：`1e9` 在这里是 `1000000000.0`（long 不饱和），
+    /// 而 `speedLimit` 的同一输入是 `214748.36` —— 两套语义确实不同。
     #[test]
-    fn round4_f32_saturates_at_java_int_max() {
-        assert_eq!(round4_f32(1e9), 214_748.359_375, "int 饱和（O4 实测）");
-        assert_eq!(round4_f32(-1.0), -1.0, "负值原样");
-        assert_eq!(round4_f32(0.0), 0.0, "0 原样");
-        assert_eq!(round4_f32(22.5), 22.5, "常规值原样");
-        assert_eq!(round4_f32(30.0), 30.0, "XML 默认限速原样");
-        // float 精度损失的必然结果：28.57 存不进 f32 ⇒ 28.56999969482422
-        // （独立复算：Python `struct` 强制 f32 + `floor(x+0.5)` 复刻 Java `Math.round`）
-        assert_eq!(round4_f32(28.57), 28.569_999_694_824_22, "f32 精度（对照 golden 28.57）");
-        // 打印到文本时回到 "28.57"（与 golden 的 raw 逐字相同）
-        assert_eq!(format!("{}", narrow_via_f32_text(round4_f32(28.57))), "28.57");
-    }
-
-    /// `round4_f64` 的 **long 饱和**：极大值不落到 `214748` 那一档。
-    ///
-    /// 与上一条对照：`1e9` 在这里是 `1000000000.0`（long 不饱和），证明两套舍入确实不同。
-    #[test]
-    fn round4_f64_saturates_at_java_long_max() {
-        assert_eq!(round4_f64(1e9), 1_000_000_000.0, "long 不饱和（与 round4_f32 的分水岭）");
-        assert_eq!(round4_f64(209.232535), 209.2325, "road 1 几何长");
-        assert_eq!(round4_f64(150.003601), 150.0036, "road 5 几何长");
-        assert_eq!(round4_f64(f64::NAN), 0.0, "NaN ⇒ 0（Math.round 规范）");
+    fn lane_length_rounding_uses_long_saturation() {
+        assert_eq!(
+            crate::java_number::round_double(1e9, 4),
+            1_000_000_000.0,
+            "long 不饱和（与 int 饱和的分水岭）"
+        );
+        assert_eq!(
+            crate::java_number::round_double(209.232535, 4),
+            209.2325,
+            "road 1 几何长"
+        );
+        assert_eq!(
+            crate::java_number::round_double(150.003601, 4),
+            150.0036,
+            "road 5 几何长"
+        );
+        assert_eq!(
+            crate::java_number::round_double(f64::NAN, 4),
+            0.0,
+            "NaN ⇒ 0（Math.round 规范）"
+        );
     }
 
     /// `getSingleLaneInfo` 的 `speedLimit` 走 **f32 文本**：`1e9` 回读逐字 `214748.36`。
