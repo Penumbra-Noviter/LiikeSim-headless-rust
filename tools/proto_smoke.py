@@ -77,16 +77,13 @@ result 节（T-801-06）
 | 断言块 | 判据 |
 |---|---|
 | 响应串 + 存活 | `显示仿真结果成功` 逐字；紧随的 `getSimulationTime` 回 `K*dt` 的四小数文本 |
-| 文件集合差分 | 调用前后对 `C:\\simfiles\\` 做「文件名 → 字节数」差分：**恰 2 个**新名字、形态 `^\\d{13}-sim(Queue\\|Trajectory)\\.csv$`、既有文件一个不动 |
+| 文件集合差分 | 调用前后对结果文件落盘根做「文件名 → 字节数」差分：**恰 2 个**新名字、形态 `^\\d{13}-sim(Queue\\|Trajectory)\\.csv$`、既有文件一个不动 |
 | 队列内容 | 表头逐字；行数 == `1 + K × 信控车道数`（车道数**从路网 XML 解析**，不写死 9）；每步的 `(路段, 车道)` 序列 == 路网信控车道升序；时刻列 == `0.1 … K*dt`；排队长度是 `N.0` 形态 |
 | 轨迹内容 | 表头逐字；每行 7 列；`z` 恒 `0.0`；**两辆**自造车各恰 `K` 行且时刻逐行递增；分组连续、首现序 == 字节序升序（不是时间序）、组数 ≥ 2 |
 | 重复调用 | 第二次又是 2 个**新**名字（4 个互不相同），第一次的两份字节数不变（永不覆盖） |
 | 空场景 | 末尾 `start` 后不步进直接调用 ⇒ 只新增 **1** 个队列文件（字节 == 表头 + CRLF），**没有** `-simTrajectory.csv`（「不复刻 `clear()` 泄漏」的可断言项） |
 
-**环境前置不静默**（票面 AC6）：`C:\\simfiles\\` 不可创建/不可写 ⇒ 退出码 **2** 并写明原因
-（[`_probe_result_dir`] 同时用在 `main()` 的预检与本节开工处，两条路径都不许「少掉断言还绿」）。
-本节会往真实目录写文件，收尾**只删本节自己记下的名字**（[`Smoke.result_files`]）——
-目录里还有用户的原版探针产物，删整目录是破坏性行为。
+**环境前置不静默**（票面 AC6）：结果文件落盘根（默认 `C:\\simfiles\\`，即 `spec.md` §4.6 的生产路径；TD-96 起可用 `--result-dir` 注入，同时注入服务端 ⇒ 多个冒烟进程可并发跑、互不看见对方的结果文件）不可创建/不可写 ⇒ 退出码 **2** 并写明原因（[`_probe_result_dir`] 同时用在 `main()` 的预检与本节开工处，两条路径都不许「少掉断言还绿」）。本节收尾**只删自己记下的名字**（[`Smoke.result_files`]）—— 目录里可能还有用户自己的产物。
 
 报告尾行（TD-76）
 -----------------
@@ -100,13 +97,15 @@ result 节（T-801-06）
     python tools/proto_smoke.py --net "<其它路网.xml>" --port 7033
     python tools/proto_smoke.py --net-dcp tools/golden/m4_datacapture/m4_with_dcp.xml --port-dcp 7036
     python tools/proto_smoke.py --keep-port          # 调试用：不杀**最后**那个服务，打印 PID
+    python tools/proto_smoke.py --port 7041 --port-dcp 7042 \\
+        --result-dir runs/smoke_a/result             # 并发跑两份：各用各的端口与结果目录
 
 退出码
 ------
 0  全部断言通过（结尾打印 `ALL GREEN`）
 1  存在断言失败（结尾打印 `FAILED k`，逐条打印「命令 / 期望 / 实际」）
 2  环境/启动失败（exe 不在、端口被占、服务未就绪、连接断开、前置命令不符、
-   `--net-dcp` 缺文件 —— 后者**不得**静默跳过 detector 节；`C:\\simfiles\\` 不可创建/不可写
+   `--net-dcp` 缺文件 —— 后者**不得**静默跳过 detector 节；结果文件落盘根不可创建/不可写
    —— **不得**静默跳过 result 节）
 
 日志：`runs/m1_smoke.log`（`runs/` 在 `.gitignore`，不入库），可用 `--log` 改路径；
@@ -257,10 +256,11 @@ PEOPLE_BIG_Y: float = 1e9
 NMV_UNBOUND: str = "请求失败：非机动车运行管理器尚未绑定"
 
 # ---------------------------------------------------------------- T-801-06：result 节
-#: 结果文件的落盘根目录（**硬编码**，`spec.md` §4.6：不做环境变量覆盖 —— 命令即触发面；
+#: 结果文件的落盘根目录**默认值**（`spec.md` §4.6：生产路径不设环境变量 —— 命令即触发面；
 #: 与 `src/result_api.rs::DEFAULT_RESULT_DIR` 同一路径，但这里是**独立写一遍字面量**：
 #: 断言要能抓到「实现把路径改到别处」，所以不能 import 被测常量）。
-RESULT_DIR: Path = Path(r"C:\simfiles")
+#: TD-96（票 26）：实际落盘根见 [`Smoke.result_dir`]（`--result-dir` 注入）。
+DEFAULT_RESULT_DIR: Path = Path(r"C:\simfiles")
 
 #: 两份结果文件的表头（逐字来源：原版 jar 在线实测 `evidence/orig_show_result_probe.json`
 #: 的 `head_text[0]`，以及本实现 `src/result.rs` 的 `QUEUE_HEADER` / `TRAJECTORY_HEADER`）。
@@ -612,9 +612,15 @@ def _server_log_path(log_path: Path) -> Path:
     return log_path.with_name(f"{log_path.stem}_server{log_path.suffix}")
 
 
-def _start_server(exe: Path, net: Path, port: int, dt: float, sink: TextIO) -> subprocess.Popen[str]:
-    """起 `liikesim-rs serve`，输出写到 `sink`（文件句柄），便于日志留证。"""
+def _start_server(exe: Path, net: Path, port: int, dt: float, sink: TextIO,
+                  result_dir: Path | None = None) -> subprocess.Popen[str]:
+    """起 `liikesim-rs serve`，输出写到 `sink`（文件句柄），便于日志留证。
+
+    `result_dir` 非空时追加 `--result-dir <dir>`，把服务端落盘根注入成与本节断言同一目录（TD-96）；`None` ⇒ 不传 ⇒ 服务端用默认值（默认行为不变）。
+    """
     cmd = [str(exe), "serve", "--net", str(net), "--dt", str(dt), "--port", str(port)]
+    if result_dir is not None:
+        cmd += ["--result-dir", str(result_dir)]
     return subprocess.Popen(
         cmd,
         stdout=sink,
@@ -740,14 +746,16 @@ def _probe_result_dir(path: Path) -> str | None:
     return None
 
 
-def _simfiles_snapshot() -> dict[str, int]:
+def _simfiles_snapshot(result_dir: Path) -> dict[str, int]:
     """结果目录的「文件名 → 字节数」快照（只数普通文件，目录/链接不计）。
 
     目录不存在或读不了时回空字典：**不是**静默通过 —— 判据在 [`_probe_result_dir`]，
     这里只负责「差分」这一件事。
+
+    `result_dir` 是**入参**而不是模块常量（TD-96 / 票 26）：并发跑多个冒烟进程时各自差分自己的目录，看不见对方的新文件。
     """
     try:
-        return {p.name: p.stat().st_size for p in RESULT_DIR.iterdir() if p.is_file()}
+        return {p.name: p.stat().st_size for p in result_dir.iterdir() if p.is_file()}
     except OSError:
         return {}
 
@@ -798,9 +806,12 @@ def _result_name_kind(name: str) -> str:
 class Smoke:
     """23 条命令 + 5 条负例的执行器：发请求、断契约、记账。"""
 
-    def __init__(self, client: ProtoSocket, log_path: Path) -> None:
+    def __init__(self, client: ProtoSocket, log_path: Path,
+                 result_dir: Path | None = None) -> None:
         self._c = client
         self.log_path = log_path
+        #: 本实例的结果文件落盘根（TD-96 / 票 26）：`--result-dir` 注入，缺省取 [`DEFAULT_RESULT_DIR`]。构造期决定 ⇒ 客户端参数改不了它（R3 不变），但并发两个冒烟进程可各用各的目录；服务端侧由 `_start_server` 注入同一个值（不一致即断言红）。
+        self.result_dir: Path = result_dir if result_dir is not None else DEFAULT_RESULT_DIR
         self.checks: list[Check] = []
         self.lines: list[str] = []
         #: 既有三节（车辆 / signal / road）的断言条数，由 [`Smoke.mark_legacy_boundary`] 记下；
@@ -2553,7 +2564,7 @@ class Smoke:
         """
         self.note("--- result 节：showSimulationResult + 落盘副作用"
                   "（第二实例，真进程 / 真 socket / 真磁盘）---")
-        problem = _probe_result_dir(RESULT_DIR)
+        problem = _probe_result_dir(self.result_dir)
         if problem:
             # AC6：环境前置不静默。这里抛 RuntimeError ⇒ `main` 的 except ⇒ 退出码 2，
             # 绝不「少掉整节还 exit 0」。
@@ -2568,8 +2579,8 @@ class Smoke:
         self.note(f"[fixture] 路网信控车道 {len(lanes)} 条：{lanes}"
                   f"（队列期望 {expect_queue_rows} 行 = 表头 1 + {RESULT_STEPS} 步 × {len(lanes)}）")
 
-        before = _simfiles_snapshot()
-        self.note(f"[fixture] {RESULT_DIR} 调用前有 {len(before)} 个文件（差分基线）")
+        before = _simfiles_snapshot(self.result_dir)
+        self.note(f"[fixture] {self.result_dir} 调用前有 {len(before)} 个文件（差分基线）")
 
         # ---- 场景：start（清空记账表）→ 定点投放**两辆**自造车 → 推 K 步（每步入账）
         # 两辆的理由见 `RESULT_VEHICLE_PEER` 的说明：分组/连续性断言需要 ≥2 组才可观测。
@@ -2592,9 +2603,9 @@ class Smoke:
                      f"`{expect_time}`：调用后连接仍活，且命令不动仿真时刻",
                      alive, alive == expect_time)
 
-        after_first = _simfiles_snapshot()
+        after_first = _simfiles_snapshot(self.result_dir)
         first_new = sorted(set(after_first) - set(before))
-        self.result_files.extend(RESULT_DIR / name for name in first_new)
+        self.result_files.extend(self.result_dir / name for name in first_new)
 
         # ---- RS3–RS6：文件集合差分（AC2）
         self._assert("RS3", "showSimulationResult(文件差分)",
@@ -2670,9 +2681,9 @@ class Smoke:
 
         # ---- RS19–RS21：重复调用（AC4）
         self._exact("RS19", "showSimulationResult", {}, "显示仿真结果成功")
-        after_second = _simfiles_snapshot()
+        after_second = _simfiles_snapshot(self.result_dir)
         second_new = sorted(set(after_second) - set(after_first))
-        self.result_files.extend(RESULT_DIR / name for name in second_new)
+        self.result_files.extend(self.result_dir / name for name in second_new)
         self._assert("RS20", "showSimulationResult(第二次)",
                      "又是 2 个新名字，且两次共 4 个名字互不相同（永不覆盖）",
                      f"second_new={second_new} distinct={len(set(first_new + second_new))}",
@@ -2685,9 +2696,9 @@ class Smoke:
         # ---- RS22–RS24：空场景（AC5，`start` 后不步进 ⇒ 只有队列表头）
         self.fixture("F21", "start", {}, "开启仿真成功")
         self._exact("RS22", "showSimulationResult", {}, "显示仿真结果成功")
-        after_empty = _simfiles_snapshot()
+        after_empty = _simfiles_snapshot(self.result_dir)
         empty_new = sorted(set(after_empty) - set(after_second))
-        self.result_files.extend(RESULT_DIR / name for name in empty_new)
+        self.result_files.extend(self.result_dir / name for name in empty_new)
         empty_queue = next((n for n in empty_new if _result_name_kind(n) == "Queue"), "")
         self._assert("RS23", "showSimulationResult(空场景文件)",
                      "只新增 1 个文件，且是队列文件（**没有** -simTrajectory.csv：不复刻 clear() 泄漏）",
@@ -2706,7 +2717,7 @@ class Smoke:
         if not name:
             return None
         try:
-            return (RESULT_DIR / name).read_bytes()
+            return (self.result_dir / name).read_bytes()
         except OSError:
             return None
 
@@ -2850,6 +2861,8 @@ class Smoke:
         为什么不删整个目录：`C:\\simfiles\\` 里还有 6 个原版探针产物（用户证据）。
         为什么在这里而不是节内：节内异常（环境前置失败）时也要清理，所以由 `main` 的
         `finally` 无条件调用一次。
+
+        删除范围按**名字**精确限定在 [`Smoke.result_files`]（本节自产的那些）⇒ 换成 `--result-dir` 注入的目录后依然不会删到用户在该目录里的既有产物（票 26 AC5）。
         """
         removed: list[str] = []
         failed: list[str] = []
@@ -2867,9 +2880,9 @@ class Smoke:
         self.lines.append(line)
         for item in failed:
             print(f"          {item}")
-        left = len(_simfiles_snapshot())
-        line2 = (f"[cleanup] result 节：{RESULT_DIR} 现存 {left} 个文件"
-                 f"（原版探针产物不在本节删除范围内）")
+        left = len(_simfiles_snapshot(self.result_dir))
+        line2 = (f"[cleanup] result 节：{self.result_dir} 现存 {left} 个文件"
+                 f"（其它产物不在本节删除范围内）")
         print(line2)
         self.lines.append(line2)
 
@@ -2979,6 +2992,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     ap.add_argument("--exe", default="",
                     help="服务端可执行文件（默认 <repo>/target/release/liikesim-rs.exe）")
     ap.add_argument("--log", default="", help="日志路径（默认 <repo>/runs/m1_smoke.log）")
+    ap.add_argument(
+        "--result-dir", default="",
+        help=f"结果文件落盘根（默认 {DEFAULT_RESULT_DIR}，spec §4.6 的生产路径）；传了就同时注入服务端的 `serve --result-dir` 并让 result 节读该目录 —— 并发跑多个冒烟进程时各用各的目录；该目录不可创建/不可写即 exit 2",
+    )
     ap.add_argument("--keep-port", action="store_true",
                     help="调试用：结束时**不**杀服务进程（打印 PID）；默认必杀并复核端口释放")
     return ap.parse_args(argv)
@@ -3035,6 +3052,8 @@ def main(argv: list[str] | None = None) -> int:
     net = Path(args.net)
     net_dcp = Path(args.net_dcp) if args.net_dcp else root / DEFAULT_DCP_NET
     log_path = Path(args.log) if args.log else root / "runs" / "m1_smoke.log"
+    # 结果文件落盘根（TD-96 / 票 26）：`--result-dir` 缺省 = 生产默认值。**一个值喂三处**（Smoke 断言、两个服务端的 `--result-dir`、收尾清理）⇒ 不可能出现「服务端写 A、断言读 B」的半途不一致。
+    result_dir = Path(args.result_dir) if args.result_dir else DEFAULT_RESULT_DIR
     server_log = _server_log_path(log_path)
     # 第二实例的服务端输出另起一份：两个实例的启停日志必须各自可读（证据要求留两份尾部）。
     server_log_dcp = server_log.with_name(f"{server_log.stem}_dcp{server_log.suffix}")
@@ -3057,12 +3076,13 @@ def main(argv: list[str] | None = None) -> int:
         # 两个实例串行起停，但第二实例**必须**有自己的端口：否则第一实例的拆链残留会卡住重连。
         print(f"[env] --port 与 --port-dcp 必须是两个不同端口（当前都是 {args.port}）", file=sys.stderr)
         return EXIT_ENV
-    problem = _probe_result_dir(RESULT_DIR)
+    problem = _probe_result_dir(result_dir)
     if problem:
         # AC6：result 节的环境前置**不静默**。放在最前面判，是为了不白跑一遍两个服务实例；
         # 判据本身与节内开工处共用同一个 `_probe_result_dir`（一处实现，两条路径都拦）。
         print(f"[env] result 节的环境前置不满足：{problem}\n"
-              f"      （{RESULT_DIR} 是 spec §4.6 硬编码的落盘根，命令即触发面；"
+              f"      （{result_dir} 是本次运行的结果文件落盘根：缺省为 spec §4.6 的"
+              f" {DEFAULT_RESULT_DIR}，可用 --result-dir 覆盖；"
               f"修好后重跑 —— 不得带着少掉的断言通过）", file=sys.stderr)
         return EXIT_ENV
     for port, flag in ((args.port, "--port"), (args.port_dcp, "--port-dcp")):
@@ -3086,12 +3106,14 @@ def main(argv: list[str] | None = None) -> int:
     print("          + T-601d2 people 节：行人族 5 条（pending 四步 / 四属性数值 / 段序 / D3 续活）")
     print("          + T-601d2 nmv 节：非机动车族 5 条退化应答 + 6 种参数错 + 逐条 D3 续活")
     print("          + T-801-06 result 节：showSimulationResult 响应串 + 连接存活"
-          " + C:\\simfiles 文件副作用（真进程 / 真磁盘）")
+          " + 结果目录文件副作用（真进程 / 真磁盘）")
     print(f"exe={exe}")
     print(f"net={net}")
     print(f"port={args.port}  dt={args.dt}  log={log_path}")
     print(f"net-dcp={net_dcp}")
     print(f"port-dcp={args.port_dcp}  log-dcp={server_log_dcp.name}")
+    print(f"result-dir={result_dir}"
+          f"{'（默认值，未传 --result-dir）' if not args.result_dir else '（--result-dir 注入）'}")
     print("=" * 78)
     dropped = sorted(k for k in os.environ if k.startswith("LS_"))
     if dropped:
@@ -3100,7 +3122,8 @@ def main(argv: list[str] | None = None) -> int:
     server_log.parent.mkdir(parents=True, exist_ok=True)
     sink = open(server_log, "w", encoding="utf-8")  # noqa: SIM115 - 需跨越整个 run 生命周期
     sink_dcp = open(server_log_dcp, "w", encoding="utf-8")  # noqa: SIM115 - 同上（第二实例）
-    proc: subprocess.Popen[str] | None = _start_server(exe, net, args.port, args.dt, sink)
+    proc: subprocess.Popen[str] | None = _start_server(exe, net, args.port, args.dt, sink,
+                                                      result_dir)
     proc_dcp: subprocess.Popen[str] | None = None
     client: ProtoSocket | None = None
     client_dcp: ProtoSocket | None = None
@@ -3108,7 +3131,7 @@ def main(argv: list[str] | None = None) -> int:
     exit_code = EXIT_ENV
     try:
         client = _connect(args.port)
-        smoke = Smoke(client, log_path)
+        smoke = Smoke(client, log_path, result_dir)
         # 分节统计（TD-76）：每组起点在这里登记，项数在 report() 里由 len(checks) 之差算出。
         smoke.begin_section("车辆族 T-109（命令 + 后置断言 + 负例）")
         fx = smoke.prepare()
@@ -3141,7 +3164,7 @@ def main(argv: list[str] | None = None) -> int:
         if not released1:
             smoke.note(f"[restart] 警告：{args.port} 未在等待窗口内释放 —— 收尾会再判一次（AC7）")
 
-        proc_dcp = _start_server(exe, net_dcp, args.port_dcp, args.dt, sink_dcp)
+        proc_dcp = _start_server(exe, net_dcp, args.port_dcp, args.dt, sink_dcp, result_dir)
         client_dcp = _connect(args.port_dcp)
         smoke.use_client(client_dcp,
                          f"第二实例（pid={proc_dcp.pid}，端口 {args.port_dcp}，net={net_dcp.name}）")

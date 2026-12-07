@@ -82,20 +82,29 @@ fn log_req(req: &str, resp: &str) {
     }
 }
 
+/// 解析本次进程的**结果文件落盘根**：CLI 覆盖优先，否则生产默认值。
+///
+/// `None` ⇒ [`result_api::DEFAULT_RESULT_DIR`]（`spec.md` §4.6）。`Some(dir)` ⇒ 逐字采用 —— 给第三方断言工具（`tools/proto_smoke.py`）的注入口：它得真读回落盘文件，而并发跑多个工具会互相看见对方的新文件 ⇒ 假红（TD-96）。走 CLI 而非 `LS_*`：落盘根是**进程实例**属性，且 `LS_*` 是硬常量 25。R3 不变 —— 本函数只在启动时调用一次，之后 `result_dir` 是 [`ServerState`] 的构造期字段，客户端参数碰不到。
+pub fn resolve_result_dir(override_dir: Option<&Path>) -> PathBuf {
+    match override_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => PathBuf::from(result_api::DEFAULT_RESULT_DIR),
+    }
+}
+
 /// 启动 socket 服务并阻塞（单客户端）。net_path 为路网 XML，dt 为仿真步长。
 ///
-/// 结果文件的落盘目录在这里**一次性**定为 [`result_api::DEFAULT_RESULT_DIR`]
-/// （生产路径只有这一个来源；测试走 [`ServerState::new`] 的构造期参数）。
+/// 落盘目录由 `result_dir` 决定：`None` ⇒ 生产默认值，`Some` ⇒ 该目录（CLI `--result-dir`）。
 ///
 /// **非法步长在此拒绝**（[`sim::validate_dt`]）：这是库级 choke point，`main.rs` 的 CLI
 /// 校验只是让用户早点看到提示；直接调用本函数的库/测试代码同样走这一道，
 /// 因此 `dt = NaN` 一类值无法绕过入口溜进仿真内核（波次 B 审核 F2）。
-pub fn serve(net_path: &Path, dt: f64, port: u16) -> Result<(), String> {
+pub fn serve(net_path: &Path, dt: f64, port: u16, result_dir: Option<&Path>) -> Result<(), String> {
     crate::sim::validate_dt(dt)?;
     let net = load_network(net_path)?;
     let state = Arc::new(ServerState::new(
         Simulator::new(net, dt),
-        result_api::DEFAULT_RESULT_DIR,
+        resolve_result_dir(result_dir),
     ));
     let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind {port}: {e}"))?;
     println!("[liikesim-rs] listening on 127.0.0.1:{port}");
@@ -2413,6 +2422,22 @@ mod tests {
         assert_eq!(ask(&state, "getSimulationTime", "{}"), "0.1000");
     }
 
+    /// TD-96（票 26 AC1/AC3）：落盘根的两路来源 —— 无覆盖取生产常量，有覆盖逐字采用。期望值来自**独立**事实：`None` 支取 `spec.md` §4.6 的路径字面量（**不**引用 `DEFAULT_RESULT_DIR`，用常量算期望会掩盖「常量本身被改」的变异）；`Some` 支取本测试自建的临时目录 —— 它不等于 `C:\simfiles\`，故忽略入参就必然红。
+    #[test]
+    fn serve_result_dir_uses_override_or_production_default() {
+        assert_eq!(
+            resolve_result_dir(None),
+            PathBuf::from(r"C:\simfiles\"),
+            "无 CLI 覆盖时必须落生产常量（不传参的启动行为与今天完全一致）"
+        );
+        let tmp = TempDir::new("serve_result_dir");
+        assert_eq!(
+            resolve_result_dir(Some(tmp.path())),
+            tmp.path(),
+            "CLI 覆盖必须逐字采用（第三方断言层的并发隔离靠这一支）"
+        );
+    }
+
     /// 波次 B 审核 F2：`serve` 是**库级**的 choke point —— 非法步长必须在
     /// 「读路网 / 绑端口」之前就返回 `Err`，不能先起服务再让矛盾读数暴露给客户端。
     ///
@@ -2423,7 +2448,7 @@ mod tests {
     fn inc_serve_rejects_invalid_dt_before_touching_the_network() {
         let missing = Path::new("no-such-network-file.xml");
         for dt in [f64::NAN, f64::INFINITY, -0.1, 0.0] {
-            let got = serve(missing, dt, 0);
+            let got = serve(missing, dt, 0, None);
             let msg = got.expect_err("非法 dt 必须让 serve 返回 Err（不得起服务）");
             assert!(
                 msg.contains("dt") && msg.contains(&dt.to_string()),
