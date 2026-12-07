@@ -10112,13 +10112,8 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         net.edge_order = vec![1];
         net.capture_points = points
             .iter()
-            .map(|&(dc_no, road_no, lane_no, location)| crate::network::CapturePointSpec {
-                dc_no,
-                dc_name: format!("cp{dc_no}"),
-                location,
-                node_id: 1,
-                road_no,
-                lane_no,
+            .map(|&(dc_no, road_no, lane_no, location)| {
+                crate::network::capture_point(dc_no, road_no, lane_no, location)
             })
             .collect();
         net
@@ -10338,23 +10333,11 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
     #[test]
     fn ac5_crossing_node_samples_up_to_road_end_only() {
         let mut net = mandatory_net();
+        // 点 A `@ 999.0`（路 1 车道 1）、点 B `@ 5.0`（路 2 车道 1）；名称由
+        // `capture_point` 按 `dc_no` 派生（票 21 收敛，`dc_name` 不参与采样判定）。
         net.capture_points = vec![
-            crate::network::CapturePointSpec {
-                dc_no: 7,
-                dc_name: "A".to_string(),
-                location: 999.0,
-                node_id: 1,
-                road_no: 1,
-                lane_no: 1,
-            },
-            crate::network::CapturePointSpec {
-                dc_no: 8,
-                dc_name: "B".to_string(),
-                location: 5.0,
-                node_id: 1,
-                road_no: 2,
-                lane_no: 1,
-            },
+            crate::network::capture_point(7, 1, 1, 999.0),
+            crate::network::capture_point(8, 2, 1, 5.0),
         ];
         let mut sim = Simulator::new(net, 0.1);
         put_car(&mut sim, "C1", 1, 1, 995.0);
@@ -10450,23 +10433,11 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
     #[test]
     fn ac4_landing_step_samples_overflow_on_downstream_edge() {
         let mut net = mandatory_net();
+        // 点 A `@ 999.0`（路 1 车道 1）、点 B `@ 5.0`（路 2 车道 1）；名称由
+        // `capture_point` 按 `dc_no` 派生（票 21 收敛，`dc_name` 不参与采样判定）。
         net.capture_points = vec![
-            crate::network::CapturePointSpec {
-                dc_no: 7,
-                dc_name: "A".to_string(),
-                location: 999.0,
-                node_id: 1,
-                road_no: 1,
-                lane_no: 1,
-            },
-            crate::network::CapturePointSpec {
-                dc_no: 8,
-                dc_name: "B".to_string(),
-                location: 5.0,
-                node_id: 1,
-                road_no: 2,
-                lane_no: 1,
-            },
+            crate::network::capture_point(7, 1, 1, 999.0),
+            crate::network::capture_point(8, 2, 1, 5.0),
         ];
         let mut sim = Simulator::new(net, 1.0);
         put_car(&mut sim, "C1", 1, 1, 995.0);

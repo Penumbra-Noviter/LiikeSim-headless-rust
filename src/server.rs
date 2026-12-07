@@ -925,13 +925,8 @@ mod tests {
         let mut net = Network::default();
         net.capture_points = [(7, 1, 1, 50.0), (8, 1, 1, 150.0), (9, 1, 2, 100.0)]
             .into_iter()
-            .map(|(dc_no, road_no, lane_no, location)| crate::network::CapturePointSpec {
-                dc_no,
-                dc_name: format!("cp{dc_no}"),
-                location,
-                node_id: 1,
-                road_no,
-                lane_no,
+            .map(|(dc_no, road_no, lane_no, location)| {
+                crate::network::capture_point(dc_no, road_no, lane_no, location)
             })
             .collect();
         let (state, _tmp) = state_and_dir_with(net);
