@@ -226,6 +226,52 @@ fn frame_response(resp: &str) -> Vec<u8> {
 
 // ============ 命令族规范表（TD-84 / T-801-01）============
 
+/// 8 个**同形**实体族臂的唯一展开点：加锁 → 调该族入口（TD-93 / 票 24）。
+///
+/// 存在理由：8 个实体族的臂除模块名外**逐行相同**（锁 `state.sim` → 调 `<族>_api::dispatch`），
+/// 加一族要复制 8 行样板；宏化后「加一族」= 枚举加一个变体 + 本宏调用里加一行声明。
+///
+/// # 分界（这条宏管到哪里为止）
+///
+/// **实体族（持有同一把仿真锁）用宏；非仿真锁族手写。** 第 9 族（结果族）锁的是
+/// `state.recorder`，且入口签名多一个落盘目录参数（实体族是
+/// `fn(&str, &Value, &mut Simulator)`，结果族是 `fn(&str, &Value, &mut ResultRecorder, &Path)`）
+/// —— 锁与签名**都**不同，把它的臂也塞进宏就得给宏加一个形态完全不同的参数分支，
+/// 恰好把这个结构性差异藏进参数里。故结果族的臂以 `$special` **原样写在调用点**。
+///
+/// # 调用形态
+///
+/// ```text
+/// family_dispatch!(self, func, params, state;
+///     Vehicle => vehicle_api,
+///     …（8 个实体族，一行一族）…;
+///     Result => { …结果族手写臂… })
+/// ```
+///
+/// 展开与逐臂手写**语义逐字等价**：同样的 `match self`、同样的加锁先后、同样的 `dispatch`
+/// 调用参数顺序。两条结构不变量由编译器兜住，不靠测试数一遍：
+/// 缺任一族 ⇒ 展开的 `match` 不穷尽 ⇒ **编译期**失败；同一族写两遍 ⇒ `unreachable_patterns`
+/// 告警（本仓 `^warning:` 硬门会红）。
+///
+/// 本宏只在 `Family::entry` 内使用，模块内可见，**不导出**。
+macro_rules! family_dispatch {
+    (
+        $slf:expr, $func:ident, $params:ident, $state:ident;
+        $($family:ident => $module:ident),+ $(,)?;
+        $special:ident => $special_body:block
+    ) => {
+        match $slf {
+            $(
+                Family::$family => {
+                    let mut sim = $state.sim.lock().unwrap();
+                    crate::$module::dispatch($func, $params, &mut sim)
+                }
+            )+
+            Family::$special => $special_body,
+        }
+    };
+}
+
 /// 一条 socket 命令所属的**命令族**。
 ///
 /// 9 个族各有一个自有协议入口（8 个实体族的签名是
@@ -257,52 +303,31 @@ enum Family {
 impl Family {
     /// 调本族的协议入口：认领 `func` ⇒ `Some(响应文本)`；不认领 ⇒ `None`。
     ///
-    /// 每个实体族入口在**本文件**的字面命中数必须恰好为 1（既有 T-413 / T-501a / T-601b1 /
-    /// T-602a 四条 `*_family_entry_appears_exactly_once*` 测试的直接对象，结果族同口径）——
-    /// 谁为了「确保生效」再补一个钩子，那五条测试就会红。
+    /// 接线**只有这一处**：8 个实体族的「族 → 模块」声明全部写在下面 `family_dispatch!` 的
+    /// 调用里，结果族手写（分界理由见 `family_dispatch!` 的文档）。既有 5 条
+    /// `*_family_entry_appears_exactly_once*` 测试直接扫本函数：4 个实体族断言「宏内声明恰好
+    /// 1 处 + 宏外直调 0 处」（票 24 起，判据见 `assert_family_wired_once`），结果族仍按字面
+    /// 直调计数（它没被宏化 ⇒ 其入口调用在本文件仍恰好 1 处，见
+    /// `result_family_entry_appears_exactly_once_this_file`）。
     ///
     /// 锁的边界也在这里：实体族锁 `sim`，结果族锁 `recorder`（它只读记账、不读仿真状态
     /// ⇒ 两个文件写出期间**不占用**仿真锁，长写盘不会卡住 `simulationStep`）。
     /// 顶层 `dispatch` 因此**不**预取任何锁，避免「同线程二次加锁」死锁。
     fn entry(self, func: &str, params: &serde_json::Value, state: &ServerState) -> Option<String> {
-        match self {
-            Family::Vehicle => {
-                let mut sim = state.sim.lock().unwrap();
-                crate::vehicle_api::dispatch(func, params, &mut sim)
-            }
-            Family::Signal => {
-                let mut sim = state.sim.lock().unwrap();
-                crate::signal_api::dispatch(func, params, &mut sim)
-            }
-            Family::Road => {
-                let mut sim = state.sim.lock().unwrap();
-                crate::road_api::dispatch(func, params, &mut sim)
-            }
-            Family::Lane => {
-                let mut sim = state.sim.lock().unwrap();
-                crate::lane_api::dispatch(func, params, &mut sim)
-            }
-            Family::Detector => {
-                let mut sim = state.sim.lock().unwrap();
-                crate::detector_api::dispatch(func, params, &mut sim)
-            }
-            Family::Obstacle => {
-                let mut sim = state.sim.lock().unwrap();
-                crate::obstacle_api::dispatch(func, params, &mut sim)
-            }
-            Family::People => {
-                let mut sim = state.sim.lock().unwrap();
-                crate::people_api::dispatch(func, params, &mut sim)
-            }
-            Family::Nmv => {
-                let mut sim = state.sim.lock().unwrap();
-                crate::nmv_api::dispatch(func, params, &mut sim)
-            }
-            Family::Result => {
+        family_dispatch!(self, func, params, state;
+            Vehicle => vehicle_api,
+            Signal => signal_api,
+            Road => road_api,
+            Lane => lane_api,
+            Detector => detector_api,
+            Obstacle => obstacle_api,
+            People => people_api,
+            Nmv => nmv_api;
+            Result => {
                 let mut recorder = state.recorder.lock().unwrap();
                 crate::result_api::dispatch(func, params, &mut recorder, &state.result_dir)
             }
-        }
+        )
     }
 }
 
@@ -939,22 +964,96 @@ mod tests {
         assert_eq!(resp, "[7, 8, 9]", "必须路由到检测器族并返回采集点 id 列表");
     }
 
-    /// T-413 验收 7（AC7）第 2 条：本文件对检测器族入口的**字面命中数必须恰好为 1**。
+    // ============ 票 24（TD-93）：族臂宏化后的接线判据 ============
+    //
+    // 8 个实体族臂收进 `family_dispatch!` 之后，「本文件对某族入口的字面命中数」这一判据
+    // **必然恒 0**：模块名与 `::dispatch` 在源码里不再相邻（拼接发生在宏展开期）。
+    // 判据因此改扫**声明层**，并把断言拆成两向（见 `assert_family_wired_once`）：
+    // ① 宏外直调必须为 0（唯一接线途径是宏调用里的声明）；② 宏内对本族的声明恰好 1 处且
+    // 指向对的模块。合起来比旧判据更严（旧判据容忍「1 处直调」，新判据要求「0 处直调」）。
+    // 结果族（第 9 族）没被宏化 ⇒ 它的旧判据原样保留（结果族入口的直调仍恰好 1 处）。
+
+    /// 从 `Family::entry` 的**源码**里抽出 `family_dispatch!` 调用声明的「族 → 模块」接线对。
     ///
-    /// 口径同 M2 T-204（「本文件对信号族入口的字面命中数必须恰好为 1」）：
-    /// 防有人为了「确保生效」再补一个钩子/分支，导致同族入口两处并存。
+    /// 扫描口径（两条，目的是宁可漏报也不误报）：
+    /// 1. 只扫 `fn entry(self` 起、到该函数体那个四空格缩进的 `}` 之间的行 —— 接线声明只可能
+    ///    在这一处（顶层 `dispatch` 不直接调族入口）；
+    /// 2. 只认「`族名 => 模块名`」形状且**模块名以 `_api` 结尾**的行 —— 结果族那一行是
+    ///    `Result => {`（右值是块而不是模块名）⇒ 跳过它，这正是「非仿真锁族手写」的形态。
     ///
-    /// needle 用 `concat!` 在编译期拼出来 ⇒ 源码里**不出现**该完整字面量，
-    /// 否则本测试会把**自己**数成第 2 处（假命中）。
+    /// 返回顺序 = 调用点顺序，**不去重**（同族写两遍由 `assert_family_wired_once` 的
+    /// 「恰好 1 处」断言红，且 `unreachable_patterns` 会同时抬高 `^warning:` 计数）。
+    fn family_dispatch_wiring() -> Vec<(&'static str, &'static str)> {
+        let src = include_str!("server.rs");
+        let head = src.find("fn entry(self").expect("本文件里必须有一个 fn entry(self 定义");
+        let body = &src[head..];
+        let end = body
+            .find("\n}")
+            .expect("entry 之后必须有 impl 块的顶格收尾 }（用它当扫描边界）");
+        let body = &body[..end];
+        assert!(
+            body.contains("family_dispatch!("),
+            "entry 必须经 family_dispatch! 接线（8 个实体族臂已宏化；把臂抄回去 = 回退成 8 行样板）"
+        );
+        let mut wiring: Vec<(&'static str, &'static str)> = Vec::new();
+        for line in body.lines() {
+            let line = line.trim();
+            let Some((family, module)) = line.split_once(" => ") else {
+                continue;
+            };
+            if !matches!(family.chars().next(), Some(c) if c.is_ascii_uppercase()) {
+                continue;
+            }
+            let module = module.trim_end_matches(|c| c == ',' || c == ';').trim();
+            if !module.ends_with("_api") {
+                continue;
+            }
+            wiring.push((family, module));
+        }
+        wiring
+    }
+
+    /// 单族接线点的**双向**判据（票 24 起取代旧的「字面命中数 == 1」）。
+    ///
+    /// ① 本文件对该族入口的**直调**必须恰好 0 处 —— 8 个实体族的唯一接线途径是宏调用里的
+    ///    声明；出现直调 = 绕开宏的第二条接线路径，正是旧测试要防的「同族入口两处并存」；
+    /// ② 宏调用里对该族的声明必须**恰好 1 处**，且模块名逐字等于 `module` —— 接错模块会让
+    ///    该族全部命令落兜底串（行为侧另由 `every_table_command_is_claimed_by_exactly_one_family`
+    ///    与 `every_table_command_is_dispatchable_and_unknown_commands_fall_back` 独立兜住）。
+    ///
+    /// needle 用 `format!` 在**运行期**拼出 ⇒ 源码里不出现 `<module>::dispatch` 全字面量，
+    /// 本测试不会把自己数进去（旧版用 `concat!` 是同一目的）。
+    fn assert_family_wired_once(family: &str, module: &str) {
+        let src = include_str!("server.rs");
+        let direct = format!("{module}::dispatch");
+        assert_eq!(
+            src.matches(direct.as_str()).count(),
+            0,
+            "{module} 入口在本文件里不得再有直调：实体族的接线只经 family_dispatch! 声明一处"
+        );
+        let hits: Vec<&str> = family_dispatch_wiring()
+            .into_iter()
+            .filter(|(f, _)| *f == family)
+            .map(|(_, m)| m)
+            .collect();
+        assert_eq!(
+            hits,
+            [module],
+            "{family} 族在本文件的接线声明必须恰好 1 处且指向 {module}，实际 {hits:?}"
+        );
+    }
+
+    /// T-413 验收 7（AC7）第 2 条：本文件对检测器族入口的接线点**恰好 1 处**。
+    ///
+    /// 口径同 M2 T-204（「本文件对信号族入口的字面命中数必须恰好为 1」）：防有人为了
+    /// 「确保生效」再补一个钩子/分支，导致同族入口两处并存。
+    ///
+    /// **票 24 判据变更**：族臂宏化后模块名与 `::dispatch` 不再相邻，字面计数恒 0 ⇒ 判据改扫
+    /// 声明层（宏外直调 0 处 + 宏内声明恰好 1 处），详见 `assert_family_wired_once`。
+    /// 判据未被削弱：旧判据容忍 1 处直调，新判据要求 0 处直调 + 1 处声明。
     #[test]
     fn detector_family_entry_appears_exactly_once_in_this_file() {
-        let needle = concat!("detector_api", "::dispatch");
-        let src = include_str!("server.rs");
-        assert_eq!(
-            src.matches(needle).count(),
-            1,
-            "本文件对检测器族入口的字面命中数必须恰好为 1（M2 T-204 同口径）"
-        );
+        assert_family_wired_once("Detector", "detector_api");
     }
 
     // ============ T-501a：第 6 个钩子（障碍物族）============
@@ -1044,19 +1143,13 @@ mod tests {
         );
     }
 
-    /// T-501a 验收 1（AC1）第 2 条：本文件对障碍物族入口的**字面命中数必须恰好为 1**。
+    /// T-501a 验收 1（AC1）第 2 条：本文件对障碍物族入口的接线点**恰好 1 处**。
     ///
-    /// 同 `detector_family_entry_appears_exactly_once_in_this_file` 口径；
-    /// needle 同样用 `concat!` 拼，否则本测试会匹配到自己（自数 ⇒ 假红）。
+    /// 同 `detector_family_entry_appears_exactly_once_in_this_file` 口径（票 24 起改扫声明层：
+    /// 宏外直调 0 处 + 宏内声明 1 处，理由见 `assert_family_wired_once`）。
     #[test]
     fn obstacle_family_entry_appears_exactly_once_in_this_file() {
-        let needle = concat!("obstacle_api", "::dispatch");
-        let src = include_str!("server.rs");
-        assert_eq!(
-            src.matches(needle).count(),
-            1,
-            "本文件对障碍物族入口的字面命中数必须恰好为 1（与检测器族同口径）"
-        );
+        assert_family_wired_once("Obstacle", "obstacle_api");
     }
 
     // ============ T-601b1：第 7 个钩子（行人族）============
@@ -1103,20 +1196,14 @@ mod tests {
         assert_eq!(ask(&state, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
     }
 
-    /// T-601b1 验收 8（AC8）第 2 条：本文件对行人族入口的**字面命中数必须恰好为 1**。
+    /// T-601b1 验收 8（AC8）第 2 条：本文件对行人族入口的接线点**恰好 1 处**。
     ///
     /// 同检测器族/障碍物族口径（M2 T-204 起）：防有人为了「确保生效」再补一个钩子，
-    /// 导致同族入口两处并存。needle 用 `concat!` 在编译期拼出来 ⇒ 源码里**不出现**
-    /// 该完整字面量，否则本测试会把自己数成第 2 处（假命中）。
+    /// 导致同族入口两处并存。票 24 起改扫声明层（宏外直调 0 处 + 宏内声明 1 处，理由见
+    /// `assert_family_wired_once`）。
     #[test]
     fn people_family_entry_appears_exactly_once_this_file() {
-        let needle = concat!("people_api", "::dispatch");
-        let src = include_str!("server.rs");
-        assert_eq!(
-            src.matches(needle).count(),
-            1,
-            "本文件对行人族入口的字面命中数必须恰好为 1（与检测器族/障碍物族同口径）"
-        );
+        assert_family_wired_once("People", "people_api");
     }
 
     /// T-601b1 验收 8（AC8）第 3 条 / 用户裁决 Q4-A：`start` 臂经 `reset()` **同时**清
@@ -1278,19 +1365,13 @@ mod tests {
         assert_eq!(ask(&state, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
     }
 
-    /// 验收 AC1（T-602a）第 4 条：本文件对非机动车族入口的**字面命中数必须恰好为 1**。
+    /// 验收 AC1（T-602a）第 4 条：本文件对非机动车族入口的接线点**恰好 1 处**。
     ///
-    /// 同前七族口径；needle 用 `concat!` 在编译期拼出来 ⇒ 源码里**不出现**该完整字面量，
-    /// 否则本测试会把自己数成第 2 处（假命中）。
+    /// 同前七族口径；票 24 起改扫声明层（宏外直调 0 处 + 宏内声明 1 处，理由见
+    /// `assert_family_wired_once`）。
     #[test]
     fn nmv_family_entry_appears_exactly_once_this_file() {
-        let needle = concat!("nmv_api", "::dispatch");
-        let src = include_str!("server.rs");
-        assert_eq!(
-            src.matches(needle).count(),
-            1,
-            "本文件对非机动车族入口的字面命中数必须恰好为 1（与前七族同口径）"
-        );
+        assert_family_wired_once("Nmv", "nmv_api");
     }
 
     // ============ T-801-01：命令族规范表（TD-84）============
