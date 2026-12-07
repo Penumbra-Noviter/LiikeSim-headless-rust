@@ -36,7 +36,7 @@
 //! | [`finite_f32_param`] | `people_api::add_people_xy` 的 `x`/`y`/`z`/`angle`（`obstacle_api::add_obstacle` 的私有副本同时迁入） | T-601b1 |
 //! | [`java_double_text`] | `vehicle_api::coord_error`（原 `java_double`，私有副本同票删除） | T-801-02 |
 //! | [`java_string_list`] | `lane_api::get_lane_id_list`（原 `java_list(&[String])`）/ `vehicle_api` 三条 id 列表，三份私有副本同票删除 | T-801-09a |
-//! | [`java_int_value`] | `proto_util::int_list` 的元素转换（原私有 `java_number_int_value`）；`nmv_api::int_value` 收成薄包装 | T-801-09b |
+//! | [`java_int_value`] | `proto_util::int_list` 的元素转换 + `nmv_api::int_value` 的算术核心（后者的**唯一**实现，自身不再含算术） | T-801-09b / T-801-12 |
 //!
 //! 再导出（**不是** `pub fn`，不入上表计数，定义在 `java_number`）：
 //! `round_float`（原 T-414 落地）/ `round_double`（原 T-501b 落地）/
@@ -635,7 +635,7 @@ mod tests {
     /// 不饱和（改成 `try_from(x).ok()`，即 road/signal 的拒绝面）⇒ `1e300` / `1e20` 例红；
     /// 把 `i64` 分支改成 `i32::try_from(i).ok()` ⇒ `9999999999` 例红。
     #[test]
-    fn java_int_value_truncates_and_saturates_like_java_number_int_value() {
+    fn java_int_value_truncates_and_saturates_like_java() {
         // ① 向零截断（四个方向各取一例：正超、负超、正整、负小数）
         for (input, want) in [(7.5_f64, 7), (-7.9, -7), (7.0, 7), (-0.9, 0)] {
             assert_eq!(
