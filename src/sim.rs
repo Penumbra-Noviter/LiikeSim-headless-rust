@@ -1674,6 +1674,24 @@ pub fn parse_dt_arg(raw: &str) -> Result<f64, String> {
     Ok(dt)
 }
 
+/// 命令行端口实参 → 已解析的 `u16`。失败即返回人可读的错误串（TD-107）。
+///
+/// **照 [`parse_dt_arg`] 的形状：不猜用户想要什么。** 修前的写法是
+/// `args[i + 1].parse().unwrap_or(7000)`：`--port 99999`（`u16` 溢出）、`--port abc`
+/// （非数字）、`--port -1`（负号）三类输入全部**静默落回 7000** —— 用户以为自己在 99999
+/// 上起了服务，实际监听 7000，客户端连哪个端口都是猜的。同一个 hunk 里紧邻的 `--dt`
+/// 早已是「错误串 + 非零退出」，两个参数规则不一致本身就是缺陷（期末四轴 Standards 条 2）。
+///
+/// **`0` 有意放行**：`u16` 可解析，且「端口 0 ⇒ 由 OS 从临时端口范围里挑一个」是
+/// `TcpListener::bind` 的标准合法用法（`src/server.rs` 的测试就靠它拿随机端口）。
+/// 所以这里**不**按「更严更好」把 0 也拦掉 —— 拦了会把一个正当用法变成错误。
+/// 这是有意为之，不是遗漏；上界 `65535` 同样放行（`u16` 上界本身即端口定义域上界）。
+pub fn parse_port_arg(raw: &str) -> Result<u16, String> {
+    raw.parse::<u16>().map_err(|e| {
+        format!("端口无法解析为 0-65535 的整数，收到 {raw:?}：{e}")
+    })
+}
+
 impl Simulator {
     /// 生产入口：读进程环境变量（`SimConfig::from_env`）后构造。
     ///
@@ -10599,5 +10617,40 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         // 合法值必须**原样**通过（不是退化成某个默认值）。
         assert_eq!(parse_dt_arg("0.1").expect("0.1 合法"), 0.1);
         assert_eq!(parse_dt_arg("0.05").expect("0.05 合法"), 0.05);
+    }
+
+    /// TD-107：`--port` 的失败必须与紧邻的 `--dt` 同规则 —— **报错而不是猜默认值**。
+    ///
+    /// 修前实测（`src/main.rs` 旧写法 `args[i+1].parse().unwrap_or(7000)`）：
+    /// `--port 99999`（`u16` 溢出）与 `--port abc` 都**静默落回 7000** ⇒ 用户以为起了 99999，
+    /// 实际监听 7000，而同一 hunk 里 `--dt abc` 早已是「错误串 + 非零退出」。
+    ///
+    /// 期望值全部来自票面判据（D03 §验收标准 1–2）：三种非法值必须 `Err`，且错误串须含
+    /// 「端口」与收到的原文；`0` 与 `65535` 必须 `Ok`（0 = 让 OS 分配端口，是**有意放行**的
+    /// 合法用法，票面显式要求不拦）。**不由被测实现反算**。
+    #[test]
+    fn inc_port_arg_rejects_unparseable_and_out_of_range_values() {
+        for bad in ["99999", "65536", "abc", "-1", "", "7 000", "0x10"] {
+            let got = parse_port_arg(bad);
+            assert!(
+                got.is_err(),
+                "命令行端口 {bad:?} 必须被拒绝（不得静默退化成默认值 7000），实际 {got:?}"
+            );
+            let msg = got.unwrap_err();
+            // 错误串必须点出「是端口」+「收到的是什么」，否则 CLI 用户看不出哪里错了。
+            assert!(
+                msg.contains("端口"),
+                "错误串须含「端口」（与 `parse_dt_arg` 的「步长 dt」同形），实际：{msg}"
+            );
+            assert!(
+                msg.contains(&format!("{bad:?}")),
+                "错误串须回显收到的原文 {bad:?}，实际：{msg}"
+            );
+        }
+
+        // 合法值必须**原样**通过 —— 含两端：0（让 OS 分配）与 u16 上界。
+        assert_eq!(parse_port_arg("0").expect("0 合法：让 OS 分配端口"), 0);
+        assert_eq!(parse_port_arg("7000").expect("7000 合法"), 7000);
+        assert_eq!(parse_port_arg("65535").expect("65535 合法"), 65535);
     }
 }
