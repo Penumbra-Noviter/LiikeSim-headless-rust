@@ -1390,6 +1390,120 @@ struct LcIntent {
     willing: bool,
 }
 
+/// **目标车道选择的只读快照**（TD-54 seam 的入参）。
+///
+/// 全部是**值**：不含 `Simulator`、不含 `LaneIndex`、不含 `SimStats`。调用点负责把仿真状态
+/// 翻译成这些值（含两处需要在索引里查的布尔量：`gain_ok_*` 的限行闸门、`safe_*` 的安全性），
+/// 决策本身由纯函数 [`lc_pick_decide`] 完成，记账由 [`Simulator::account_lc_no_target`] 完成。
+#[derive(Debug, Clone, Copy)]
+struct LcPickInput {
+    /// 本车当前车道号
+    lane: i32,
+    /// 强制分支用的方向可用性（源码 `getTargetLane:338-345` 只判方向、**不查限行**）
+    left_ok: bool,
+    right_ok: bool,
+    /// 增益分支用的方向可用性（已并入限行闸门，T-311/TD-49）
+    gain_ok_left: bool,
+    gain_ok_right: bool,
+    /// 增益分支用的安全性（左侧/右侧是否安全可换）
+    safe_left: bool,
+    safe_right: bool,
+    left_benefit: f64,
+    right_benefit: f64,
+    /// 是否强制换道意图
+    mandatory: bool,
+    /// 钩子指定的强制目标（`Target` / `Blocked` / `None` = 走通用强制选道）
+    forced: Option<ForcedLc>,
+    /// 逃逸方向（`Some(±1)` 时走逃逸规则；`None` 时走增益比较）
+    escape_side: Option<i32>,
+    /// 强制分支的候选信息：左右邻车道是否能直达下一路段、以及车道上的车辆数
+    reaches_left: bool,
+    reaches_right: bool,
+    count_left: usize,
+    count_right: usize,
+}
+
+/// **目标车道选择的结论**（TD-54 seam 的返回值）。
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum LcPickDecision {
+    /// 选定了车道（`from_escape` 决定 `lc_esc_*` 的归因）
+    Target { lane: i32, from_escape: bool },
+    /// 本步无目标，附**唯一原因**（记账由调用点按此值记，见 `account_lc_no_target`）
+    NoTarget(LcNoTarget),
+}
+
+/// **目标选择决策本体（纯函数）**——TD-54 的 seam。
+///
+/// 只读 [`LcPickInput`]，不碰任何仿真状态、不记账、不调 `self`。
+/// 三段与源码一一对应：
+/// * 强制分支（`getTargetLane:338-345`）：钩子接管 → 通用强制选道（按「车道车辆数更少」打破平手）；
+///   选不出时唯一原因是「两侧方向都不可用」（选目标层**不做**安全过滤，T-001c）。
+/// * 逃逸分支（`getTargetLane:564-574`）：只判「逃往那一侧方向可用」，**不做安全判定**。
+/// * 增益分支（`getTargetLane:584-619`）：委托 [`classify_gain_target`]，其输入已含限行与安全性。
+fn lc_pick_decide(inp: &LcPickInput) -> LcPickDecision {
+    if inp.mandatory {
+        let picked = match inp.forced {
+            Some(ForcedLc::Target(t)) => Some(t),
+            Some(ForcedLc::Blocked) => None,
+            // `Arrived` 与「无钩子目标」同路：走通用强制选道（原实现用 `_` 兜住这两种）
+            Some(ForcedLc::Arrived) | None => {
+                // 候选枚举与 `preferred_change_lane` 共用 `first_seen_candidates`（TD-37）：
+                // 唯一差异是本分支多带车辆数 ⇒ 传 `Some(..)` 走 `FewerVehicles` 比较。
+                let cands = first_seen_candidates(
+                    inp.lane,
+                    inp.left_ok,
+                    inp.right_ok,
+                    |cand| {
+                        if cand == inp.lane - 1 {
+                            inp.reaches_left
+                        } else {
+                            inp.reaches_right
+                        }
+                    },
+                    |cand| {
+                        Some(if cand == inp.lane - 1 {
+                            inp.count_left
+                        } else {
+                            inp.count_right
+                        })
+                    },
+                );
+                pick_lane_candidate(&cands, LaneTieBreak::FewerVehicles)
+            }
+        };
+        return match picked {
+            Some(lane) => LcPickDecision::Target { lane, from_escape: false },
+            None => LcPickDecision::NoTarget(LcNoTarget::MandatoryDirBlocked),
+        };
+    }
+    match inp.escape_side {
+        Some(side) => {
+            let dir_ok = if side < 0 { inp.left_ok } else { inp.right_ok };
+            if dir_ok {
+                LcPickDecision::Target { lane: inp.lane + side, from_escape: true }
+            } else {
+                LcPickDecision::NoTarget(LcNoTarget::EscapeDirNotAllowed)
+            }
+        }
+        None => match classify_gain_target(GainInputs {
+            left_ok: inp.gain_ok_left,
+            right_ok: inp.gain_ok_right,
+            left_safe: inp.safe_left,
+            right_safe: inp.safe_right,
+            left_benefit: inp.left_benefit,
+            right_benefit: inp.right_benefit,
+        }) {
+            GainChoice::Side(offset) => {
+                LcPickDecision::Target { lane: inp.lane + offset, from_escape: false }
+            }
+            GainChoice::NoTarget(reason) => LcPickDecision::NoTarget(match reason {
+                GainNoTargetReason::BothBlocked => LcNoTarget::GainBothBlocked,
+                GainNoTargetReason::DirNotAllowed => LcNoTarget::GainDirNotAllowed,
+            }),
+        },
+    }
+}
+
 /// `lc_pick_target` 的本步结论——目标车道与它的来源归因。
 #[derive(Debug, Clone, Copy)]
 struct LcTarget {
@@ -4413,56 +4527,53 @@ impl Simulator {
         // 于是「候选不安全」不再被错记为「无目标」，而是落到下方安全性段的
         // `lc_left_unsafe` / `lc_right_unsafe`。
         // 逃逸规则选定的目标车道标记：下方执行闸门与发起处据此归因 `lc_esc_*`。
-        let mut from_escape = false;
-        let target: Option<i32> = if mandatory {
+        // --- 目标车道选择（源码两段式的第一段：只回答「想去哪」）---
+        // **TD-54 seam**：决策本体已抽成纯函数 [`lc_pick_decide`]（入参是只读快照
+        // [`LcPickInput`]），本函数只做两件事——① 把仿真状态翻译成快照里的值
+        // （两处需要查索引的布尔量在此算）；② 按决策结论记账。
+        //
+        // 记账口径：`lc_try_*` 是「进入目标选择」的车辆步数，`lc_nt_*` 是其中「无目标」的步数；
+        // `lc_no_target`（= 两类之和）由调用方 `lane_change_decisions` 按原口径累加。
+        // **T-001c**：选目标层**不做**安全过滤——源码 `getTargetLane` 返回车道后才由
+        // `changeLane:87` 一票否决，故「候选不安全」记在 `lc_left_unsafe`/`lc_right_unsafe`。
+        if mandatory {
             stats_delta.lc_try_mand += 1;
-            let picked = match forced {
-                // 钩子接管目标选择：`Target` 就是本步唯一候选（逐条邻车道）；
-                // `Blocked` = 目标方向不可用 ⇒ 本步无目标（**不得**回落到通用强制选道，
-                // 否则会朝反方向换道）。`None` = 该车没有目标车道字段 ⇒ 走既有逻辑。
-                Some(ForcedLc::Target(t)) => Some(t),
-                Some(ForcedLc::Blocked) => None,
-                _ => self.pick_mandatory_target(v, left_ok, right_ok, index),
-            };
-            if picked.is_none() {
-                // 选目标层已无安全过滤（T-001c），故 None 只剩「两侧方向都不可用」一种原因。
-                Self::account_lc_no_target(stats_delta, LcNoTarget::MandatoryDirBlocked);
-            }
-            picked
         } else {
             stats_delta.lc_try_gain += 1;
-            match escape_side {
-                // 源码 `getTargetLane:564-574`：逃逸分支位于「受阻/加速车道」之后、
-                // 增益比较之前。条件里只保留「逃往的那一侧方向可用」
-                // （源码 `isAllow*LaneChange && !is*LaneObstructed && isVehicleTypeAllowed* && is*LaneRight`；
-                // 后三项中 `!is*LaneObstructed` 在原版**恒 true** —— 数据链双向断链，
-                // 见 `pick_mandatory_target` 的文档与 `PROJECT_REFERENCE.md` §4 #34 —— 限行为空时
-                // `isVehicleTypeAllowed*` 亦恒 true，故整体退化为 S3 给出的方向可用性），**不做安全判定**。
-                Some(side) => {
-                    let dir_ok = if side < 0 { left_ok } else { right_ok };
-                    if dir_ok {
-                        from_escape = true;
-                        Some(v.lane + side)
-                    } else {
-                        // 与增益分支同样记账，保持公开恒等式 `lc_no_target == lc_nt_mand + lc_nt_gain`：
-                        // 「逃往的那一侧方向不可用」归 `DirNotAllowed`（本路网不可达，见 DEV_LOG）。
-                        Self::account_lc_no_target(stats_delta, LcNoTarget::EscapeDirNotAllowed);
-                        None
-                    }
-                }
-                None => match self.pick_gain_target(v, left_ok, right_ok, left_benefit, right_benefit, index) {
-                    GainChoice::Side(offset) => Some(v.lane + offset),
-                    GainChoice::NoTarget(reason) => {
-                        Self::account_lc_no_target(stats_delta, match reason {
-                            GainNoTargetReason::BothBlocked => LcNoTarget::GainBothBlocked,
-                            GainNoTargetReason::DirNotAllowed => LcNoTarget::GainDirNotAllowed,
-                        });
-                        None
-                    }
-                },
-            }
+        }
+        // 增益分支的方向可用性要并入限行闸门（`getTargetLane:584-585`，T-311/TD-49）；
+        // 强制分支只判方向、不查限行（`:338-345`）——两种语义不同，故快照里分开存。
+        let gain_ok_left = left_ok && self.change_target_admissible(v.edge, v.lane - 1, v.params.type_id);
+        let gain_ok_right = right_ok && self.change_target_admissible(v.edge, v.lane + 1, v.params.type_id);
+        let next_edge = v.route.first().copied();
+        let reaches = |cand: i32| next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true);
+        let inp = LcPickInput {
+            lane: v.lane,
+            left_ok,
+            right_ok,
+            gain_ok_left,
+            gain_ok_right,
+            safe_left: gain_ok_left && self.is_safe_to_change(v, v.edge, v.lane - 1, index),
+            safe_right: gain_ok_right && self.is_safe_to_change(v, v.edge, v.lane + 1, index),
+            left_benefit,
+            right_benefit,
+            mandatory,
+            forced,
+            escape_side,
+            reaches_left: reaches(v.lane - 1),
+            reaches_right: reaches(v.lane + 1),
+            count_left: self.count_lane(v.edge, v.lane - 1, index),
+            count_right: self.count_lane(v.edge, v.lane + 1, index),
         };
-        target.map(|target| LcTarget { target, from_escape })
+        match lc_pick_decide(&inp) {
+            LcPickDecision::Target { lane, from_escape } => {
+                Some(LcTarget { target: lane, from_escape })
+            }
+            LcPickDecision::NoTarget(reason) => {
+                Self::account_lc_no_target(stats_delta, reason);
+                None
+            }
+        }
     }
 
     /// **「无目标」的唯一记账点**（TD-54）。
@@ -4560,83 +4671,6 @@ impl Simulator {
             stats_delta.lc_esc_start += 1;
         }
     }
-
-    /// 强制换道**想去哪**：方向可用的相邻车道里，委托纯函数 `pick_lane_candidate`
-    /// 按「能直达下一路段优先、同优先级取车辆数少者」的字典序选一条。
-    ///
-    /// **本源码两段式**（`LC2013ModelImpl`）：本函数只对应第一段——
-    /// `getTargetLane:389-393` 只要 `!isLeftLaneObstructed` 就返回 `leftLane`，
-    /// **不查目标车道间隙**；间隙不够由第二段 `changeLane:87` 的
-    /// `isSafeToChangeLane` 一票否决（否决点见 `lane_change_decisions` 的安全性段）。
-    ///
-    /// ⚠ **`!isLeftLaneObstructed` 在原版恒 `true`，且这是契约不是巧合**：车辆受阻
-    /// 机制（`isVehicleObstructed`，`LC2013ModelImpl:245-274`）的数据链是**双向断链**的 ——
-    /// ① 事件调度表 `EmergencyEventManager.scheduledEvents` 全仓无写入方；
-    /// ② 调度函数 `update()` 零调用点；③ 车辆侧受阻标志 `haveObstacle` 零写入点。
-    /// 三条任一成立都使该谓词恒真 ⇒ **不要来「修好」它**（补一套完整的阻挡机理只会造出
-    /// 原版没有的可观测差异）。详见 `PROJECT_REFERENCE.md` §4 #34 与 `TECH_DEBT.md` TD-58。
-    ///
-    /// 因此这里**不做安全过滤**：做了会把「不安全」错记成「无目标」（T-001c 修的记账谎言），
-    /// 也让 `lc_left_unsafe` / `lc_right_unsafe` 收不到强制分支的安全拒绝。
-    fn pick_mandatory_target(
-        &self,
-        v: &Vehicle,
-        left_ok: bool,
-        right_ok: bool,
-        index: &LaneIndex,
-    ) -> Option<i32> {
-        let next_edge = v.route.first().copied();
-        // 候选枚举与 `preferred_change_lane` 共用 `first_seen_candidates`（TD-37）：
-        // 唯一差异是本分支多带车辆数 ⇒ 传 `Some(..)` 走 `FewerVehicles` 比较。
-        let cands = first_seen_candidates(v.lane, left_ok, right_ok, |cand| {
-            next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true)
-        }, |cand| Some(self.count_lane(v.edge, cand, index)));
-        pick_lane_candidate(&cands, LaneTieBreak::FewerVehicles)
-    }
-
-    /// 增益换道目标（`getTargetLane` 非强制分支）——**委托给纯函数 `classify_gain_target`**，
-    /// 本函数只负责把仿真状态翻译成分类器输入，判定逻辑不在本处复写。
-    fn pick_gain_target(
-        &self,
-        v: &Vehicle,
-        left_ok: bool,
-        right_ok: bool,
-        left_benefit: f64,
-        right_benefit: f64,
-        index: &LaneIndex,
-    ) -> GainChoice {
-        // **T-311 / TD-49**：限行并入方向可用性（源码 `getTargetLane:584-585`）。
-        //
-        // ```java
-        // boolean left  = isLeftLaneRight  && isAllowLeftLaneChange  && !isLeftLaneObstructed  && isVehicleTypeAllowedInLeftLane;
-        // boolean right = isRightLaneRight && isAllowRightLaneChange && !isRightLaneObstructed && isVehicleTypeAllowedInRightLane;
-        // ```
-        //
-        // 限行在这里是**硬门控**（`left`/`right` 布尔量的一部分），之后 `:586-619`
-        // 整个增益级联都基于它 ⇒ 被限行的一侧**没有任何回退机会**。
-        // 这与强制分支（`:338-345` 只判方向、不查限行）是**不同的**语义，不可混用。
-        //
-        // `change_target_admissible` 内部先调 `lane_exists`，越界（如 `v.lane - 1 == 0`）
-        // 返回 `false` —— 与「方向本来就不可用」等价，故 `&&` 不会引入额外语义。
-        // 默认路径 `banned` 为空 ⇒ 两者恒 `true` ⇒ `left_ok && true == left_ok`，G1 不变。
-        //
-        // **上面的 `!isLeftLaneObstructed` / `!isRightLaneObstructed` 两项本实现不建模**：
-        // 原版里它们恒 `true`（数据链双向断链 ⇒ 恒 false 是契约，见 `PROJECT_REFERENCE.md` §4 #34），
-        // 故本实现的 `left_ok` / `right_ok` 只承载「方向可用 + 限行」两条 —— 逐字等价。
-        let left_ok = left_ok && self.change_target_admissible(v.edge, v.lane - 1, v.params.type_id);
-        let right_ok = right_ok && self.change_target_admissible(v.edge, v.lane + 1, v.params.type_id);
-        let left_safe = left_ok && self.is_safe_to_change(v, v.edge, v.lane - 1, index);
-        let right_safe = right_ok && self.is_safe_to_change(v, v.edge, v.lane + 1, index);
-        classify_gain_target(GainInputs {
-            left_ok,
-            right_ok,
-            left_safe,
-            right_safe,
-            left_benefit,
-            right_benefit,
-        })
-    }
-
     /// 换道概率的**源码字面**版本（`LC2013ModelImpl.calculateLaneChangeProbability:771-801`）。
     ///
     /// 源码（`isMandatoryLaneChange()` 已在调用点短路为 1.0）：
@@ -6660,6 +6694,84 @@ mod tests {
                 1,
                 "{reason:?}: 破坏公开恒等式 lc_nt_mand + lc_nt_gain == lc_no_target"
             );
+        }
+    }
+
+    /// **测试适配器：把「仿真状态 → 快照 → 纯决策」这一跳走一遍**（TD-54）。
+    ///
+    /// 为什么需要它：`lc_pick_decide` 的入参是只读快照，而测试手里只有 `Simulator` + `LaneIndex`。
+    /// 这个适配器**逐字复刻生产调用点的翻译**（`gain_ok = ok && change_target_admissible`、
+    /// `safe = gain_ok && is_safe_to_change`），因此测试仍然打在**生产用的决策函数**上，
+    /// 而不是打在某个只给测试用的包装器上（本仓教训：〈测试直调内部函数替代被测路径等于没测〉）。
+    fn decide_gain_for_test(
+        sim: &Simulator,
+        v: &Vehicle,
+        left_ok: bool,
+        right_ok: bool,
+        left_benefit: f64,
+        right_benefit: f64,
+        index: &LaneIndex,
+    ) -> GainChoice {
+        let gain_ok_left = left_ok && sim.change_target_admissible(v.edge, v.lane - 1, v.params.type_id);
+        let gain_ok_right = right_ok && sim.change_target_admissible(v.edge, v.lane + 1, v.params.type_id);
+        let inp = LcPickInput {
+            lane: v.lane,
+            left_ok,
+            right_ok,
+            gain_ok_left,
+            gain_ok_right,
+            safe_left: gain_ok_left && sim.is_safe_to_change(v, v.edge, v.lane - 1, index),
+            safe_right: gain_ok_right && sim.is_safe_to_change(v, v.edge, v.lane + 1, index),
+            left_benefit,
+            right_benefit,
+            mandatory: false,
+            forced: None,
+            escape_side: None,
+            reaches_left: false,
+            reaches_right: false,
+            count_left: 0,
+            count_right: 0,
+        };
+        match lc_pick_decide(&inp) {
+            LcPickDecision::Target { lane, .. } => GainChoice::Side(lane - v.lane),
+            LcPickDecision::NoTarget(LcNoTarget::GainBothBlocked) => {
+                GainChoice::NoTarget(GainNoTargetReason::BothBlocked)
+            }
+            LcPickDecision::NoTarget(_) => GainChoice::NoTarget(GainNoTargetReason::DirNotAllowed),
+        }
+    }
+
+    /// 测试适配器（强制分支）：同 [`decide_gain_for_test`]，走生产用的 `lc_pick_decide`。
+    fn decide_mandatory_for_test(
+        sim: &Simulator,
+        v: &Vehicle,
+        left_ok: bool,
+        right_ok: bool,
+        index: &LaneIndex,
+    ) -> Option<i32> {
+        let next_edge = v.route.first().copied();
+        let reaches = |cand: i32| next_edge.map(|ne| sim.lane_reaches(v.edge, cand, ne)).unwrap_or(true);
+        let inp = LcPickInput {
+            lane: v.lane,
+            left_ok,
+            right_ok,
+            gain_ok_left: false,
+            gain_ok_right: false,
+            safe_left: false,
+            safe_right: false,
+            left_benefit: 0.0,
+            right_benefit: 0.0,
+            mandatory: true,
+            forced: None,
+            escape_side: None,
+            reaches_left: reaches(v.lane - 1),
+            reaches_right: reaches(v.lane + 1),
+            count_left: sim.count_lane(v.edge, v.lane - 1, index),
+            count_right: sim.count_lane(v.edge, v.lane + 1, index),
+        };
+        match lc_pick_decide(&inp) {
+            LcPickDecision::Target { lane, .. } => Some(lane),
+            LcPickDecision::NoTarget(_) => None,
         }
     }
 
@@ -10294,7 +10406,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         let mut sim = build();
         let car = v(&sim);
         let idx = index(&mut sim);
-        let choice = sim.pick_gain_target(&car, true, false, 10.0, 0.0, &idx);
+        let choice = decide_gain_for_test(&sim, &car, true, false, 10.0, 0.0, &idx);
         assert_eq!(
             choice,
             GainChoice::Side(-1),
@@ -10306,7 +10418,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         sim.lanes.set_banned_types(1, 1, vec![type_id]);
         let car = v(&sim);
         let idx = index(&mut sim);
-        let choice = sim.pick_gain_target(&car, true, false, 10.0, 0.0, &idx);
+        let choice = decide_gain_for_test(&sim, &car, true, false, 10.0, 0.0, &idx);
         assert_ne!(
             choice,
             GainChoice::Side(-1),
@@ -10325,7 +10437,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         sim.lanes.set_banned_types(1, 1, vec![type_id]);
         let car = v(&sim);
         let idx = index(&mut sim);
-        let choice = sim.pick_gain_target(&car, true, true, 10.0, 10.0, &idx);
+        let choice = decide_gain_for_test(&sim, &car, true, true, 10.0, 10.0, &idx);
         assert_eq!(
             choice,
             GainChoice::Side(1),
@@ -10338,7 +10450,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         sim.lanes.set_banned_types(1, 1, vec![type_id]);
         let car = v(&sim);
         let idx = index(&mut sim);
-        let choice = sim.pick_gain_target(&car, true, true, 10.0, 0.0, &idx);
+        let choice = decide_gain_for_test(&sim, &car, true, true, 10.0, 0.0, &idx);
         assert_ne!(choice, GainChoice::Side(-1), "限行左侧后不得选左");
         assert_eq!(
             choice,
@@ -10352,7 +10464,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         let car = v(&sim);
         let idx = index(&mut sim);
         assert_eq!(
-            sim.pick_gain_target(&car, true, false, 10.0, 0.0, &idx),
+            decide_gain_for_test(&sim, &car, true, false, 10.0, 0.0, &idx),
             GainChoice::Side(-1),
             "只限行车型 7 时车型 3 仍可换入 lane1"
         );
@@ -10373,7 +10485,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         // 强制分支：left_ok/right_ok 由方向可用性给出，不看限行
         let car = sim.vehicles.get("v").expect("车在网").clone();
         let idx = sim.build_lane_index();
-        let picked = sim.pick_mandatory_target(&car, true, false, &idx);
+        let picked = decide_mandatory_for_test(&sim, &car, true, false, &idx);
         assert_eq!(
             picked,
             Some(1),
@@ -10413,7 +10525,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         let car = sim.vehicles.get("me").expect("本车在网").clone();
         let idx = sim.build_lane_index();
         assert_eq!(
-            sim.pick_mandatory_target(&car, true, true, &idx),
+            decide_mandatory_for_test(&sim, &car, true, true, &idx),
             Some(3),
             "lane3 只有 1 辆、lane1 有 5 辆 ⇒ 必须选 lane3；\
              把闭包改成 `|_| None` 后两候选同分、退化成取首个候选 lane1 ⇒ 此处必红"
@@ -10429,7 +10541,7 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         let car = sim.vehicles.get("me").expect("本车在网").clone();
         let idx = sim.build_lane_index();
         assert_eq!(
-            sim.pick_mandatory_target(&car, true, true, &idx),
+            decide_mandatory_for_test(&sim, &car, true, true, &idx),
             Some(1),
             "对调后 lane1 只有 1 辆 ⇒ 必须选 lane1"
         );
