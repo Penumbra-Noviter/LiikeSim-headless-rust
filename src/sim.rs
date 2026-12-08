@@ -6331,6 +6331,84 @@ mod tests {
         sim.vehicles.insert(id.to_string(), v);
     }
 
+    /// **TD-117 基线锁**：`safe_init_speed` 必须与**原版公式的独立移植**逐点一致。
+    ///
+    /// 为什么需要这条锁：T-002 用轨迹反推「同 (前车距, 前车速度) 下本实现初速低约 0.74 m/s」，
+    /// 但反推用的是**上一采样点**的前车位置/速度（≈0.1 s 前），存在「输入状态重建误差」，
+    /// 无法判断残差是出在公式还是出在输入。这里把输入**精确设定**（前车位置/速度直接摆），
+    /// 再与 `calculateSafeInitSpeed` 的独立移植对拍，把两者彻底分开。
+    ///
+    /// 期望值来自 `.scratch/td117/java_init_ref.py`（逐行对应
+    /// `VehicleManagement.calculateSafeInitSpeed:341-381` + `CalculateSpeed.followSpeed:114-117`
+    /// + `KraussModelImpl.maximumSafeFollowSpeed:100-114` / `CalculateSpeed` 的 `min(..., desSpeed)`
+    /// + `CarFollowingImpl.maximumSafeStopSpeed:31-49`），常量取 XML 家用小轿车
+    /// （maxAccel 7.0 / maxDecel 9.0 / emergencyDecel 8.0 / maxSpeed 33.33 / normSpeed 16.67 /
+    /// length 5.0 / minGap 2.5 / tau 2.0），dt 0.1，`desSpeed` = 车道限速 30。
+    ///
+    /// **公差 1e-6**：两侧都是「二分 50 次 + 0.05 收敛阈」的 f64 运算，实现逐位同构时应远小于此值；
+    /// 若公式有实质差异（如漏 `brakeGap` 项、`minGap` 取错、`tau` 用错），偏差在 0.1 量级以上。
+    #[test]
+    fn safe_init_speed_matches_java_reference_pointwise() {
+        // (前车车心位置 m, 前车速度 m/s, 原版公式期望初速 m/s)
+        const CASES: [(f64, f64, f64); 8] = [
+            (15.0, 7.0, 4.5996_09375),
+            (15.0, 8.0, 4.9511_71875),
+            (16.0, 8.0, 5.3613_28125),
+            (18.0, 7.0, 5.8007_8125),
+            (19.0, 8.0, 6.5039_0625),
+            (20.0, 7.0, 6.5625),
+            (22.0, 8.0, 7.5878_90625),
+            (30.0, 7.0, 10.0488_28125),
+        ];
+        let mut net = Network::default();
+        net.roads.insert(1, straight_road_t102(1, 300.0, 1));
+        net.edge_order = vec![1];
+        let params = VehicleParams::default();
+        for (pos, lead_v, want) in CASES {
+            let mut sim = Simulator::new(net.clone(), 0.1);
+            put_car(&mut sim, "lead", 1, 1, pos);
+            sim.vehicles.get_mut("lead").unwrap().speed = lead_v;
+            let got = sim.safe_init_speed(1, 1, &params);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "前车 pos={pos} v={lead_v}：safe_init_speed={got} 与原版公式 {want} 不一致（差 {}）",
+                got - want
+            );
+        }
+    }
+
+    /// TD-117 基线锁的**方向性守卫**：初速必须随前车距单调增、随前车速单调增。
+    ///
+    /// 上一条只验「数值相等」，若两侧移植抄了同一个符号错误仍会一起绿；
+    /// 这条用纯定性单调性把「符号/方向抄反」单独锁住（不依赖任何参考值）。
+    #[test]
+    fn safe_init_speed_is_monotone_in_gap_and_leader_speed() {
+        let mut net = Network::default();
+        net.roads.insert(1, straight_road_t102(1, 300.0, 1));
+        net.edge_order = vec![1];
+        let params = VehicleParams::default();
+        let probe = |pos: f64, lead_v: f64| {
+            let mut sim = Simulator::new(net.clone(), 0.1);
+            put_car(&mut sim, "lead", 1, 1, pos);
+            sim.vehicles.get_mut("lead").unwrap().speed = lead_v;
+            sim.safe_init_speed(1, 1, &params)
+        };
+        // 前车距越大 ⇒ 初速越高
+        let mut last = f64::NEG_INFINITY;
+        for pos in [15.0, 16.0, 18.0, 20.0, 22.0, 26.0] {
+            let v = probe(pos, 8.0);
+            assert!(v > last, "前车距 {pos}：初速 {v} 未高于前一点 {last}");
+            last = v;
+        }
+        // 前车速越大 ⇒ 初速越高（前车距固定）
+        let mut last = f64::NEG_INFINITY;
+        for lead_v in [3.0, 5.0, 7.0, 9.0, 12.0] {
+            let v = probe(20.0, lead_v);
+            assert!(v > last, "前车速 {lead_v}：初速 {v} 未高于前一点 {last}");
+            last = v;
+        }
+    }
+
     /// 三车道直路网（无连接器、无需求源）：车的 `route` 为空 ⇒ 没有「强制换出」背景，
     /// 换道只可能来自目标车道钩子。
     fn three_lane_net() -> Network {
