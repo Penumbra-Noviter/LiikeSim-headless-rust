@@ -106,7 +106,8 @@ const GREEN_LOOKAHEAD_SECONDS: i32 = 3;
 const INJECT_SPAWN_HOLD_STEPS: u8 = 4;
 /// zipper merge 的额外间距（`zipperMergeVehicles` 里 `gap - 5.0`）
 /// zipper merge 的额外间距（`zipperMergeVehicles` 里 `gap - 5.0`）。
-/// **默认值 = 源码字面 5 m**；`LS_ZIP_GAP=<m>` 可覆盖（标定扫描用，见 README）。
+/// **默认值 = 源码字面 5 m**；`LS_ZIP_GAP=<m>` 可覆盖（标定扫描用，见 `CODE_WIKI.md` §6.2 的
+/// `LS_ZIP_GAP` 条目）。
 const ZIP_EXTRA_GAP: f64 = 5.0;
 
 /// zipper merge 作用区半径（米），**以合流点（连接器末端）为原点**
@@ -120,9 +121,9 @@ const ZIP_ZONE: f64 = 30.0;
 /// 等价于**进口车道上的车永远不进队列**，只有已经驶入连接器的车参与排序。实测把这条
 /// 照抄下来后（`LS_ZIP_APPROACH=0`）：停车事件 277→112、RSU 停车 0.027→0.001、
 /// merge 速度 11.95→12.07、端到端 `mean_reward` −1.928→−0.923 —— **比原版更顺畅**，
-/// 说明原版的排队不是 zipper 造成的（原版 `adjustSpeed` 是死代码，其停车全部发生在
-/// 连接器上，见 README「LC2013 换道期时序」）。因此默认保留旧的 30 m 进口区间作为
-/// 标定补偿，源码字面行为由 `LS_ZIP_APPROACH=0` 打开。
+/// 说明原版的排队不是 zipper 造成的（原版 `adjustSpeed` 是死代码，其停车全部发生在连接器上，
+/// 见 `DEV_LOG.md` §4.1「`adjustSpeed` 在原版里是**死代码**」与 §4.2「原版的停车到底在哪」）。
+/// 因此默认保留旧的 30 m 进口区间作为标定补偿，源码字面行为由 `LS_ZIP_APPROACH=0` 打开。
 const ZIP_APPROACH_ZONE: f64 = 30.0;
 
 /// **连接器入口准入阈值（米）**，`LS_CONN_GAP` 可覆盖。
@@ -150,7 +151,7 @@ const DEFAULT_ENTRY_ZONE_M: f64 = 15.0;
 /// `isAvailableDepartureForVehicle` 的 15 m 门槛）里的车都还在排队起步，给它一个更小的余量
 /// 相当于让入口段比干线更早放出间距。
 ///
-/// **实测（2026-11-25 第 5 轮扫描，见 README「入口区余量与注入率」）**：
+/// **实测（2026-11-25 第 5 轮扫描，扫描表见 `PROJECT_REFERENCE.md` §3.2「`entry_gap_extra = 2.0 m`」）**：
 /// 入口余量 5.0（= 与干线一致，即旧行为）→ 在网 42.67 / 停车 340 / 注入 0.617；
 /// 2.0 → 在网 44.00 / 停车 384 / 注入 0.622 / merge 11.27 / ramp 9.47（8 项验收过 5 项）；
 /// 1.5 → ramp 8.85 破护栏；1.0 → merge 10.58 破护栏；2.5 → 停车 361 仍达标但 lane_changes 出界。
@@ -236,6 +237,29 @@ impl Landing {
     }
 
     /// 连接器上的落位（`progress` 是沿走廊的里程，夹在 `[0, conn.length]`）。
+    ///
+    /// **实际值域：`conn.is_some() ⇒ pos ∈ [-conn.length, 0.0]`** —— 上界是 `0.0`，**不是**
+    /// 严格负。`progress >= conn.length` 时 `progress.min(conn.length) - conn.length == 0.0`，
+    /// 而 `conn` 仍是 `Some` ⇒ **端点与下游车道起点重合**。也就是说本函数**不满足**
+    /// 「`conn.is_some() ⇒ pos < 0`」这条 `sim` 的隐含不变量（[`Vehicle::on_road_phase`] 里
+    /// 按该不变量论证过「合取 ≡ `pos >= 0.0`」，那段论证只在 `pos < 0` 那一侧成立）。
+    /// 这是**已知的端点重合**、不是笔误：由
+    /// `tests::landing_on_connector_endpoint_overlaps_conn_length` 锁成事实。**不要**顺手把
+    /// 它改成严格负 —— 台账 TD-101 已判定这条路径在本路网不可达（见下段），改了不改变任何
+    /// 可见行为，却会引入「改过但无法验证」的假安全感；真要改，先证明默认路径逐字节不变（G1）。
+    ///
+    /// **本路网为何走不到**：唯一生产调用方是 `landing_at_xy`（`vehicle_api.rs`），它**先试
+    /// 车道**（`geom::project_to_lane`）、未命中才试连接器（`geom::project_to_connector`，反解
+    /// 时已把 `progress` 夹到 `[0, length]`）。能落进夹紧区的位置带宽度 = 走廊几何长 − 声明
+    /// `length`。实测本路网 9 条连接器只有 2 条为正：**`2/2→3/2` +0.000454 m**（最大）、
+    /// **`3/2→4/2` +0.000173 m**（次大），其余 7 条为负（−0.001073 … −1.040456 m）。
+    /// 0.000454 m ≪ 车道半宽 **1.75 m** ⇒ 那 0.000454 m 走廊尾巴整段落在**下游车道带内**
+    /// ⇒ 车道分支先命中 ⇒ 「`pos = 0.0` 且 `conn = Some`」在本路网不可达。
+    ///
+    /// **什么时候会被触发（换路网前必须复核本条）**：`network.rs` 的 `connector` /
+    /// `rdConnector` 分支对缺 `length` 属性落 `0.0`（`attr_f64(&attrs, "length").unwrap_or(0.0)`）
+    /// ⇒ `progress.min(0.0) - 0.0 == 0.0`，此时任何 `progress >= 0.0` 的落位直接进端点重合。
+    /// 上面两条余量是按**当前** `runs/highM_decoded.xml` 复算的，换路网须重算。
     pub fn on_connector(conn: &Connector, progress: f64) -> Self {
         Self {
             edge: conn.to_edge,
@@ -1490,7 +1514,9 @@ pub struct SimConfig {
     /// 连接器驻留实验（`LS_CONN_HOLD`，默认 0 = 关）。
     /// `LS_CONN_HOLD=<s>`：车辆进连接器后的头 `hold` 秒内，若到下游车道头车的总距离小于
     /// `conn_hold_gap`，则速度置 0。**仅用于量化「复刻原版连接器入口 1 s 驻留」对宏观指标的
-    /// 影响，默认关闭**——该现象的机理未解出，不能当源码事实使用（详见 README「第 5 轮」5.3）。
+    /// 影响，默认关闭**——该现象的机理在当时未解出，不能当源码事实使用（排除记录见
+    /// `DEV_LOG.md` §5.3「原版那 1 s 停车的机理：当时的排除记录」，§5.9 已结案为
+    /// `zipperMergeVehicles`；复刻实验本身的形状不对，见 §5.6）。
     pub conn_hold: f64,
     /// 驻留实验的间距阈值（`LS_CONN_HOLD_GAP`，默认 45 m）。见 `conn_hold`。
     pub conn_hold_gap: f64,
@@ -1498,7 +1524,7 @@ pub struct SimConfig {
     /// 单位米，用于合流（zipper）队列里跟车时。**默认 `None` = 沿用位置相关余量**（入口区
     /// `entry_gap_extra`、其余 `min_gap_extra`），与旧行为逐位一致。
     ///
-    /// 2026-11-25 已证实原版连接器停车全部来自 `zipperMergeVehicles`（见 README「第 5 轮」5.9）：
+    /// 2026-11-25 已证实原版连接器停车全部来自 `zipperMergeVehicles`（见 `DEV_LOG.md` §5.9）：
     /// 它调 `followSpeed(gap − 5.0)`，而 Krauss 内部只减 XML `minGap(2.5)`，所以原版 zipper 的
     /// 实际要求是「半车长 5 + zipper 的 5 + minGap 2.5」。本实现在这之上又叠加了
     /// `min_gap_extra`（5 m）→ 比原版严 5 m。设 `=0` 可让 zipper 口径与原版逐项对齐
@@ -1526,7 +1552,8 @@ pub struct SimConfig {
     /// `max(0.5, (1−f)·exp(gap_follower − v_follower) + f·gap_leader/gap2pred)`，
     /// 其中 `f = factorDrivingStyle = 0.8`（源码常量，见 `LC_FACTOR_DRIVING_STYLE`）。
     /// 两者形状完全不同：原版在「目标车道后有紧贴的后车」时把概率抬高（该后车已让出空间），
-    /// 在本实现里没有任何对应项。这是 README「下一步」① 的候选之一。
+    /// 在本实现里没有任何对应项。这是 `DEV_LOG.md` §7.3「源码缺口②：换道概率公式」那条候选
+    /// （已按源码实现并实测判负：`LS_LC_PROB=1` 默认关且不建议开，见 §7.8 否证清单）。
     pub lc_prob_source: bool,
     /// `LS_LC_RESET_GAIN`（默认关）：=1 换道完成时归零四个增益累积器。
     /// 原版 `initAllParameter`（`LS_LC_RESET_GAIN=1` 打开）。默认关：本实现此前从不重置，
@@ -2436,7 +2463,8 @@ impl Simulator {
     /// `is_transfer=1` 表示车辆已在下游连接器上（`position` 为 connector 相对里程 0–40 m），
     /// 属于「正在离开该路段」。因此本函数对**所有**车道内车辆一视同仁。
     /// （早期曾误把连接器里程当入口里程，据此加过 `entry_free_s` 豁免窗口，
-    /// 实测会导致同车道重叠投放并打死系统——见 README「入口门控」的负结论。）
+    /// 实测会导致同车道重叠投放并打死系统——负结论见 `DEV_LOG.md` §4.6 的
+    /// 「⚠ 被证伪的推断（勿重犯）」。）
     fn entry_clear(&self, edge: i32, lane: i32) -> bool {
         let new_len = 5.0;
         !self.vehicles.values().any(|v| {
@@ -2938,7 +2966,7 @@ impl Simulator {
     /// 的安全距离只减 `VehicleType.getMinGap()`（XML 2.5 m），不含本项目为标定
     /// 跟驰平衡间距而引入的 `min_gap_extra`。若不隔离，标定余量会连带压低
     /// 投放初速（实测 p50 由 7.1 掉到 4.6 m/s），入口清空变慢 25%，
-    /// 进而压低注入率与在网车辆数（详见 README「入口门控」）。
+    /// 进而压低注入率与在网车辆数（注入率对间距常数不敏感的扫描见 `DEV_LOG.md` §4.6）。
     fn follow_speed_with_extra(&self, ego: f64, gap: f64, pred: f64, pred_max_decel: f64,
                                params: &VehicleParams, gap_extra: f64) -> f64 {
         let vsafe = self.maximum_safe_follow_speed(gap, ego, pred, pred_max_decel, params, gap_extra);
@@ -3274,7 +3302,8 @@ impl Simulator {
             }
             // 连接器驻留实验（默认关）：量化「复刻原版 1 s 入口驻留」对宏观指标的影响。
             // 原版实测：停驶恰 1.00 s、起点 transferPos 3.4–5.5 m、且 96% 的停车对应的
-            // 目标车道头车总距 < 50 m（详见 README「第 5 轮」5.3）。机理未解出，故仅做实验开关。
+            // 目标车道头车总距 < 50 m（测量与排除记录见 `DEV_LOG.md` §5.3，机理已由 §5.9 结案）。
+            // 复刻实验本身的形状不对（§5.6），故仅做实验开关。
             if self.cfg.conn_hold > 0.0 {
                 if let Some(c) = v.conn {
                     let progress = Self::conn_progress(v.pos, c.len);
@@ -3660,7 +3689,20 @@ impl Simulator {
         self.vehicles.get(lid)
     }
 
-    /// 跨连接器前车：目标车道里 pos > -conn_len 的最近车辆
+    /// 跨连接器前车：目标车道里 `pos > -conn_len` 的最近车辆（返回 `(gap, speed, decel)`）。
+    ///
+    /// **与「唯一读出点」的关系（票 17 措辞的边界，勿误读）**：本函数按**数值符号**
+    /// （`*pos < 0.0`）过滤连接器上的车 —— 这与 `LaneIndex` 里 `pos < 0` 表示「在连接器上」
+    /// 是**同一符号约定的两个使用点**，不是两套约定。而 [`Vehicle::on_road_phase`] 里
+    /// 「里程为负 ⇒ 车在连接器相位」的「唯一**读出点**」指的是**相位构造**只有那一个具名入口
+    /// （统计口径一律调它，别再各自写 `v.pos < 0.0` 重推相位），**不覆盖**本函数这种
+    /// 「拿同一个符号做区间过滤」的用法 —— 两句话范围不同，不矛盾。
+    ///
+    /// 另两处按数值读 `pos` 的地方同理（都不是「第二套约定」）：[`Self::x_y`] 要负值的**大小**
+    /// 做向后外推（除了相位还要位移量），`pos_within_road`（`road_length` 边界的区间校验）
+    /// 只判「在不在 `[0, length]`」。台账 TD-102 记的就是这条：本函数读的是 `LaneIndex` 里
+    /// **别的车**在**目标车道**上的进度，与相位谓词回答的「**本车**在不在路段相位」不同源，
+    /// 故这几处**有意不收敛**到 `on_road_phase`；改动本函数的符号判据必须重跑 G1。
     fn lookahead_leader(
         &self,
         index: &LaneIndex,
@@ -4559,7 +4601,8 @@ impl Simulator {
     ///
     /// 本实现此前只把换道车当**幽灵占位**（`build_lane_index` 双占位、参与安全判定），
     /// 却从未让目标车道后车为它降速——这是第 5 轮隔离出的「合流走廊通行能力」缺陷的候选之一
-    /// （README「下一步」第 2 条 ①）。返回 `后车 id -> 速度上限`，同一后车被多辆换道车约束时取最小。
+    /// （复刻见 `DEV_LOG.md` §6.1，绑定率实测与判负见 §6.2：只压制 1.9% 的换道步）。
+    /// 返回 `后车 id -> 速度上限`，同一后车被多辆换道车约束时取最小。
     fn lane_change_yield_caps(&self, index: &LaneIndex) -> HashMap<String, f64> {
         let mut caps: HashMap<String, f64> = HashMap::new();
         for (id, v) in &self.vehicles {
@@ -4810,6 +4853,50 @@ mod tests {
         assert!((x - (3110.63 - 27.3)).abs() < 1e-6, "x={x}");
         // 车道 2 相对中心线偏移 +1.75 m（与 interpolate 同口径）
         assert!((y - (1980.58 + 1.75)).abs() < 1e-6, "y={y}");
+    }
+
+    /// D07 / TD-101：`progress >= conn.length` 时 `Landing::on_connector` 给 `pos = 0.0` **且**
+    /// `conn = Some`（**端点与下游车道起点重合**）⇒ **不满足**「`conn.is_some() ⇒ pos < 0`」。
+    ///
+    /// **本用例记录现状、不是期望值**：断言只能 `== 0.0`，写成 `pos < 0.0` 会**恒红**（实现就给
+    /// 0.0）。台账 TD-101 已判定「改成 `pos < 0` 不改变任何可见行为」⇒ 不改实现；真要改，先证明
+    /// 默认路径逐字节不变（G1）。
+    ///
+    /// 触发条件是「声明 `length` < 走廊几何长」的退化：`network.rs` 对缺 `length` 属性的
+    /// `<connector>`/`<rdConnector>` 落 `0.0`。本路网余量最大仅 +0.000454 m 且被下游车道带
+    /// 覆盖 ⇒ 生产路径不可达，但**换路网必须复核**（推导见 [`Landing::on_connector`]）。
+    ///
+    /// 可失败性（实测）：把实现改成 `… - conn.length - 1.0` ⇒ 本用例红。
+    #[test]
+    fn landing_on_connector_endpoint_overlaps_conn_length() {
+        let conn = Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 2,
+            to_lane: 1,
+            node_id: 1,
+            speed: 20.0,
+            length: 0.0,
+            link_index: 0,
+            kind: ConnKind::Connection,
+        };
+        let landing = Landing::on_connector(&conn, 5.0);
+        assert!(
+            landing.conn.is_some(),
+            "前提：落位仍是连接器相位（`conn = Some`），端点重合只发生在 `Some` 分支里"
+        );
+        assert_eq!(
+            landing.pos, 0.0,
+            "`progress.min(0.0) - 0.0 == 0.0`：端点与下游车道起点**重合**，不是负值。\
+             本用例锁定的是**已知异常**——期望值来自实现现状与台账 TD-101，不得改成 `pos < 0.0`"
+        );
+        assert_eq!(landing.edge, 2, "落位的边取连接器下游侧（`conn.to_edge`）");
+        assert_eq!(landing.lane, 1, "落位的车道取连接器下游侧（`conn.to_lane`）");
+        assert_eq!(
+            landing.conn.expect("上行已断言 `Some`").len,
+            0.0,
+            "`Conn::len` 原样带过声明长度 0.0 ⇒ 这正是让 `pos` 撞到 0.0 的那个退化值"
+        );
     }
 
     #[test]
