@@ -98,7 +98,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/lane_api.rs` | 1510 |
 | `src/lane_state.rs` | 348 |
 | `src/lib.rs` | 24 |
-| `src/main.rs` | 336 |
+| `src/main.rs` | 488 |
 | `src/network.rs` | 1426 |
 | `src/nmv_api.rs` | 757 |
 | `src/obstacle.rs` | 489 |
@@ -115,7 +115,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/signal_api.rs` | 1669 |
 | `src/sim.rs` | 10957 |
 | `src/vehicle_api.rs` | 3579 |
-| **合计** | **37719** |
+| **合计** | **37871** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -1399,10 +1399,13 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `clear_restores_all_three_fields` | `src/lane_state.rs:290` |
 | `partial_write_keeps_other_fields_on_caller_defaults` | `src/lane_state.rs:313` |
 | `hostile_keys_do_not_collide` | `src/lane_state.rs:332` |
-| `serve_args_missing_value_is_rejected_for_every_valued_flag` | `src/main.rs:250` |
-| `serve_usage_text_is_the_documented_one` | `src/main.rs:284` |
-| `serve_args_rejects_invalid_port_values` | `src/main.rs:298` |
-| `serve_args_keeps_defaults_and_accepts_port_zero` | `src/main.rs:314` |
+| `serve_args_missing_value_is_rejected_for_every_valued_flag` | `src/main.rs:311` |
+| `serve_usage_text_is_the_documented_one` | `src/main.rs:345` |
+| `serve_args_rejects_invalid_port_values` | `src/main.rs:359` |
+| `serve_args_rejects_equals_form_for_every_valued_flag` | `src/main.rs:383` |
+| `serve_args_rejects_flag_like_values_for_every_valued_flag` | `src/main.rs:411` |
+| `serve_args_keeps_single_dash_values_and_equals_inside_values` | `src/main.rs:438` |
+| `serve_args_keeps_defaults_and_accepts_port_zero` | `src/main.rs:466` |
 | `decodes_base64_and_parses_roads` | `src/network.rs:823` |
 | `route_name_attribute_is_preserved_per_road` | `src/network.rs:834` |
 | `route_name_defaults_to_empty_when_attribute_absent` | `src/network.rs:851` |
@@ -1967,7 +1970,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3527` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3547` |
 
-共 **671** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **674** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
