@@ -118,9 +118,28 @@ const SERVE_USAGE: &str =
 /// `_ => i += 1`，用户以为设了、实际用的是默认值。**守卫本身**就是缺陷成因，
 /// 所以这里不允许把「有没有下一个 token」写成 match 守卫。
 ///
-/// 未知 token 仍按旧行为忽略（`_ => i += 1`）—— 本票只收紧「带值参数给不出值」这一类。
-/// **已知残余**：`--port=8000` 这种等号形式算未知 token ⇒ 静默沿用默认 7000，属同一
-/// 「以为设了其实没设」缺陷族但不在本票 AC 内（票面 6 条只覆盖非法值/缺 token/空串）。
+/// 两类「以为设了其实没设」的输入被**显式拒绝**（TD-110 + TD-111，同一函数同一形态）：
+///
+/// 1. **带值参数的值不得以 `--` 开头**：`--result-dir --dt 0.5` 旧行为把 `--dt` 吃成落盘根、
+///    `0.5` 当未知 token 丢掉 ⇒ 服务照起、`dt` 静默留 0.1。校验落在 `next_value` 这个
+///    **统一入口**里（一处改，`--net` / `--dt` / `--port` / `--result-dir` 全覆盖）——
+///    加在任一分支里都会漏掉其余三个。
+/// 2. **等号形式 `--name=value` 显式报错**：旧行为把它当未知 token ⇒ 静默沿用默认值
+///    （`--port=8000` 实际监听 7000）。为什么不支持等号形式：本仓原则是「不猜用户想要什么」
+///    —— 要么按写的形式生效、要么明确报错，**不允许静默用另一个值**。支持 `=` 等于新增一条
+///    解析面（要与 `--k v` 共存、还要处理空值 `--k=`），收益只是省一个空格，而**报错**已经
+///    完全消除「静默用错值」这个真实危害（Ponytail 阶梯：YAGNI）。
+///
+/// 判据用**双**横线（`--`）而不是 `starts_with('-')`：`--result-dir -out` 与 `--net -x.xml`
+/// 是合法用法，单横线判值会误伤。等号识别锚在 `^--[A-Za-z0-9_-]+=` 上（见
+/// [`split_equals_form`]），而不是「含 `=` 就拒」——后者会把 `--result-dir a=b` 这种合法
+/// 路径误伤。
+///
+/// 未知 token 的其余部分仍按旧行为忽略（`_ => i += 1`，例如 `-h` 或孤立的 `--`）。
+/// **已知残余**：**拼错的 flag 名**（如 `--prot 8000`）仍被静默忽略 —— 它与旧行为一致，
+/// 本票只收紧「带值参数给不出合法值」与「等号形式」两类。若将来要治，形态是「白名单校验
+/// 未知 `--xxx` token」，但那会把第三方脚本里可能存在的无害附加 token 也变成硬错误，
+/// 需要先确认没有这样的调用方。
 fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
     let mut parsed = ServeArgs {
         net: String::new(),
@@ -131,8 +150,18 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
     let mut i = 0;
     while i < args.len() {
         // 分支内取下一个 token 的统一入口：缺了就返回该参数专属的错误串。
+        //
+        // TD-111：**值不能是另一个参数**（`--result-dir --dt 0.5` 旧行为把 `--dt` 当成落盘根）。
+        // 判据是双横线前缀而不是 `starts_with('-')`：`-out` / `-x.xml` 是合法值，单横线判会误伤。
+        // 放在这里（而非任一分支内）是票面 AC2 的要害 —— `--net --dt` 只有在统一入口才拦得住。
         let next_value = |flag: &str| -> Result<&String, String> {
-            args.get(i + 1).ok_or_else(|| format!("{flag} 缺少参数值"))
+            let raw = args.get(i + 1).ok_or_else(|| format!("{flag} 缺少参数值"))?;
+            if raw.starts_with("--") {
+                return Err(format!(
+                    "{flag} 的值不能是另一个参数（以 -- 开头）：{raw:?}（是否漏了值？）"
+                ));
+            }
+            Ok(raw)
         };
         match args[i].as_str() {
             "--net" => {
@@ -158,10 +187,42 @@ fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
                 parsed.result_dir = Some(raw.clone());
                 i += 2;
             }
-            _ => i += 1,
+            // TD-110：等号形式（`--port=8000`）显式拒绝，**不**静默当未知 token 忽略。
+            // 其余未知 token（拼错的 flag 名、`-h`、孤立的 `--`）保持旧行为 `i += 1`。
+            _ => {
+                if let Some((name, value)) = split_equals_form(&args[i]) {
+                    let spaced = if value.is_empty() {
+                        format!("{name} <值>")
+                    } else {
+                        format!("{name} {value}")
+                    };
+                    return Err(format!(
+                        "不支持 {} 这种等号形式，请用空格分隔参数与值，写成 {spaced}",
+                        args[i]
+                    ));
+                }
+                i += 1;
+            }
         }
     }
     Ok(parsed)
+}
+
+/// 识别 `--<name>=<value>` 等号形式（对应票面的 `^--[A-Za-z0-9_-]+=`），返回
+/// `(参数名, 值原文)`；不是等号形式返回 `None`。
+///
+/// 不用正则库（零新增依赖硬门），逐字节判 ASCII 标识符字符。**锚点必须包含
+/// `--` 与 `=`**：用「含 `=` 就拒」会把 `--result-dir a=b` 这种合法路径误伤；
+/// 只认 `--` 前缀则保证孤立 token `--`（无参数名）仍按旧行为忽略。
+fn split_equals_form(token: &str) -> Option<(&str, &str)> {
+    let rest = token.strip_prefix("--")?;
+    let (name, value) = rest.split_once('=')?;
+    let is_flag_name = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
+    // `name` 已确认全为 ASCII ⇒ `2 + name.len()` 落在字符边界上，切片安全。
+    is_flag_name.then(|| (&token[..2 + name.len()], value))
 }
 
 fn main() {
@@ -308,6 +369,97 @@ mod tests {
                 "`--port {bad}` 的错误串须含「端口」与原文，实际：{msg}"
             );
         }
+    }
+
+    /// TD-110：`--port=8000` 这类**等号形式**必须显式拒绝，不得静默落回默认值。
+    ///
+    /// 修前实测（`target\release\liikesim-rs.exe serve --net nope.xml --port=8000`）：
+    /// `--port=8000` 是**一个**未知 token ⇒ 落 `_ => i += 1` 被忽略 ⇒ 解析层放行，
+    /// 输出是 `启动失败: 读取路网失败 …` 且 **exit 1**（不是 `参数错误` / exit 2）；
+    /// 换成真实路网就会在 **7000** 上起服务、exit 0 —— 用户以为改了端口。
+    ///
+    /// 四个带值参数同构（错误串形态来自票面 P01 §修法 2 的示例，期望值是字面量、
+    /// 不由实现反算）：错误串必须同时含「等号」「空格」两个提示词与**收到的原文**。
+    #[test]
+    fn serve_args_rejects_equals_form_for_every_valued_flag() {
+        for raw in ["--port=8000", "--dt=0.5", "--result-dir=out", "--net=x.xml"] {
+            let a = argv(&["--net", "x.xml", raw]);
+            let msg = parse_serve_args(&a).expect_err(&format!(
+                "`{raw}` 必须以非零码拒绝（不得静默沿用默认值）"
+            ));
+            assert!(
+                msg.contains("等号") && msg.contains("空格") && msg.contains(raw),
+                "`{raw}` 的错误串须含「等号」「空格」与原文 {raw:?}，实际：{msg}"
+            );
+            // 指引里要给出空格分隔后的写法：`--port=8000` ⇒ `--port 8000`。
+            let (name, value) = raw.split_once('=').expect("样本自带 =");
+            assert!(
+                msg.contains(&format!("{name} {value}")),
+                "`{raw}` 的错误串须给出 `{name} {value}` 这种空格写法，实际：{msg}"
+            );
+        }
+    }
+
+    /// TD-111：带值参数的**值不得以 `--` 开头**（否则下一个 flag 被当成值）。
+    ///
+    /// 修前实测（`serve --net nope.xml --result-dir --dt 0.5`）：`result_dir = "--dt"`、
+    /// `0.5` 成未知 token ⇒ 解析层放行 ⇒ **exit 1**（而非 exit 2）。`--port` / `--dt`
+    /// 之所以没暴露只是因为它们各自的解析器会先失败，`--result-dir` 接受任意串才漏过。
+    ///
+    /// 校验必须加在 `next_value` 这个**统一入口**上：若只加在 `--result-dir` 分支里，
+    /// 本测试里 `--net --dt` 那一条就会漏（票面〈可失败性说明〉第一条）。
+    #[test]
+    fn serve_args_rejects_flag_like_values_for_every_valued_flag() {
+        // (flag, 后随的 flag 型「值」)——四个带值参数全覆盖。
+        for (flag, bad_value) in [
+            ("--net", "--dt"),
+            ("--dt", "--port"),
+            ("--port", "--result-dir"),
+            ("--result-dir", "--dt"),
+        ] {
+            // 尾随再给一个合法 token，模拟真实命令行（`--result-dir --dt 0.5`）：
+            // 若实现把 `--dt` 吃成值，`0.5` 就成未知 token ⇒ 静默忽略 ⇒ 假绿。
+            let a = argv(&["--net", "x.xml", flag, bad_value, "0.5"]);
+            let msg = parse_serve_args(&a).expect_err(&format!(
+                "`{flag} {bad_value}`：值以 -- 开头时必须报错"
+            ));
+            assert!(
+                msg.contains("值不能是另一个参数") && msg.contains(bad_value),
+                "`{flag} {bad_value}` 的错误串须指明「值不能是另一个参数」并含原文，实际：{msg}"
+            );
+        }
+    }
+
+    /// 收紧不得误伤：**单**横线开头的值与值里含 `=` 的路径都必须照旧放行。
+    ///
+    /// 票面〈可失败性说明〉点名的两种易错写法：① 用 `starts_with('-')`（单横线）判值
+    /// ⇒ `-out` 这种合法相对路径被误伤；② 用「含 `=` 就拒」判等号 ⇒ `a=b` 这种合法
+    /// 路径被误伤。等号检查必须锚在 `^--name=` 上。
+    #[test]
+    fn serve_args_keeps_single_dash_values_and_equals_inside_values() {
+        // ② 值里含 `=`：合法路径，不得被判成等号形式。
+        let a = parse_serve_args(&argv(&["--net", "x.xml", "--result-dir", "a=b"]))
+            .expect("值里的 = 不是等号形式（锚点必须是 ^--name=）");
+        assert_eq!(a.result_dir.as_deref(), Some("a=b"));
+
+        // ① 值以**单**横线开头：合法（负 dt 交给 `parse_dt_arg` 报错、`-out` 是合法相对路径）。
+        let a = parse_serve_args(&argv(&["--net", "x.xml", "--result-dir", "-out"]))
+            .expect("单横线开头的值不得被当成参数（只拦双横线）");
+        assert_eq!(a.result_dir.as_deref(), Some("-out"));
+
+        let a = parse_serve_args(&argv(&["--net", "-x.xml"]))
+            .expect("`--net` 的值可以以单横线开头");
+        assert_eq!(a.net, "-x.xml");
+
+        // `--dt` 的负值仍走既有的定义域校验（错误串来自 `validate_dt`，不是本票的新错误串）。
+        let msg = parse_serve_args(&argv(&["--net", "x.xml", "--dt", "-1"]))
+            .expect_err("负 dt 仍必须报错");
+        assert!(msg.contains("步长 dt"), "负 dt 的错误串应来自 validate_dt，实际：{msg}");
+
+        // `--` 恰好是两个横线（无参数名）：不是 `^--name=` ⇒ 仍按旧行为忽略。
+        let a = parse_serve_args(&argv(&["--net", "x.xml", "--", "junk"]))
+            .expect("`--` 本身既不是等号形式也不是带值参数");
+        assert_eq!(a.net, "x.xml");
     }
 
     /// 合法用法必须**原样**通过：默认值不变、`--port 0` 有意放行、路径原样保留。

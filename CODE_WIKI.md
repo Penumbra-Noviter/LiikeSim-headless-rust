@@ -98,7 +98,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/lane_api.rs` | 1510 |
 | `src/lane_state.rs` | 348 |
 | `src/lib.rs` | 24 |
-| `src/main.rs` | 336 |
+| `src/main.rs` | 488 |
 | `src/network.rs` | 1426 |
 | `src/nmv_api.rs` | 757 |
 | `src/obstacle.rs` | 489 |
@@ -108,14 +108,14 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/proto_util.rs` | 966 |
 | `src/queue_stat.rs` | 398 |
 | `src/result.rs` | 602 |
-| `src/result_api.rs` | 1194 |
+| `src/result_api.rs` | 1288 |
 | `src/road_api.rs` | 1962 |
 | `src/server.rs` | 2459 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1669 |
 | `src/sim.rs` | 10957 |
 | `src/vehicle_api.rs` | 3579 |
-| **合计** | **37719** |
+| **合计** | **37965** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -1179,7 +1179,7 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 
 | 工具 | 用途 |
 |---|---|
-| `tools/gate.py` | **一键门禁（T-004）**：把 `AGENTS.md` §4 的 8 条出口门收成两条命令，**硬常量全部写死在脚本顶部常量里**（不从文档读数字 —— 否则文档漂移时判据跟着漂，等于没判据）。`--fast`（提交前，≈ 30 s）= `cargo build --release` + `^warning:` 计数 + `cargo test --release --lib` + `doc_sync --check` 四段；`--full`（收尾，≈ 10 min）= `--fast` 全部 + G1 轨迹指纹 + `proto_smoke.py` + 5 份语料对拍 + `LS_*` 计数 + `Cargo.toml`/`Cargo.lock` 零 diff + §4 第 8 条变更量核算（含 1000 行硬上限与 1.5× 超预估判定）。**`--fast` 明确不含变更量核算**：那一段读 `git show --numstat HEAD`，而 `--fast` 是提交前跑的 —— 那时该 commit 还不存在（`--help` 里写了这句理由）。**三值退出码契约**：`0` 全 PASS / `1` 有 FAIL（逐段打印 Expected/Actual）/ `2` **无法判定**（缺 `target/release` 产物、缺 `runs/highM_decoded.xml`、缺语料、git 不可用，**以及任一「部分」段**——见下）—— 两值分不开「判过了且不合格」与「压根没判成」，后者是最危险的假绿。**`部分`（PARTIAL）段一律折成 exit 2，不折 0**：`部分` 的定义就是「该段没有完整判成」，折 0 会让「判定从未执行」冒充 PASS。**由此 `--full` 必须带 `--estimate-added <a> --estimate-deleted <b>`**（`a/b` = 票面〈预估变更量〉），否则 `churn` 段的 §4 第 8 条 1.5× 判定无从执行、脚本必然给 exit 2 —— **这是正确行为，不是脚本坏了**（脚本不读文档里的数字，这一档只能由调用方给）。G1 产物（约 84 MB）与冒烟日志/结果目录全写**系统临时目录**、`finally` 删净，脚本**不写 `runs/`**。`--self-test` 用**手写字面量期望值**锁住每个判据的两侧（该红的红、该绿的绿）；可失败性注入点 `--expect-g1` / `--expect-g1-bytes` / `--root` / `--only` 不改变聚合语义 |
+| `tools/gate.py` | **一键门禁（T-004）**：把 `AGENTS.md` §4 的 8 条出口门收成两条命令，**硬常量全部写死在脚本顶部常量里**（不从文档读数字 —— 否则文档漂移时判据跟着漂，等于没判据）。`--fast`（提交前，≈ 30 s）= `cargo build --release` + `^warning:` 计数 + `cargo test --release --lib` + `doc_sync --check` 四段；`--full`（收尾，≈ 10 min）= `--fast` 全部 + G1 轨迹指纹 + `proto_smoke.py` + 5 份语料对拍 + `LS_*` 计数 + `Cargo.toml`/`Cargo.lock` 零 diff + §4 第 8 条变更量核算（含 1000 行硬上限与 1.5× 超预估判定）。**`--fast` 明确不含变更量核算**：那一段读 `git show --numstat HEAD`，而 `--fast` 是提交前跑的 —— 那时该 commit 还不存在（`--help` 里写了这句理由）。**三值退出码契约**：`0` 全 PASS / `1` 有 FAIL（逐段打印 Expected/Actual）/ `2` **无法判定**（缺 `target/release` 产物、缺 `runs/highM_decoded.xml`、缺语料、git 不可用，**以及任一「部分」段**——见下）—— 两值分不开「判过了且不合格」与「压根没判成」，后者是最危险的假绿。**`部分`（PARTIAL）段一律折成 exit 2，不折 0**：`部分` 的定义就是「该段没有完整判成」，折 0 会让「判定从未执行」冒充 PASS。**由此 `--full` 必须带 `--estimate-added <a> --estimate-deleted <b>`**（`a/b` = 票面〈预估变更量〉），否则 `churn` 段的 §4 第 8 条 1.5× 判定无从执行、脚本必然给 exit 2 —— **这是正确行为，不是脚本坏了**（脚本不读文档里的数字，这一档只能由调用方给）。G1 产物（约 84 MB）与冒烟日志/结果目录全写**系统临时目录**、`finally` 删净，脚本**不写 `runs/`**。`--self-test` 用**手写字面量期望值**锁住每个判据的两侧（该红的红、该绿的绿）；它沿用同一套三值退出码，但 `2` 有**两种成因**：① **无法判定**；② **样本过期** —— `SELF_CASES` 每条可选第 4 项 `assumes`（`{常量名: 该样本按哪个值写的}`）里声明的常量当前值已变（如 `TEST_MIN_PASSED` 667→1338、`WARNING_MAX` 18→20），此时样本与常量对不上、判据两侧**根本没被对照**，属「没判成」⇒ exit `2` 并打印 `样本过期：常量 X 已从 a 改为 b，请同步样本字面量（**不是判据失效**）`；`1` 仍是真判据失效（保留原文「判据已不灵敏」），两者同现时 `1` 优先；`assumes` 拼错常量名属**脚本自身有错**，另打 `[BROKEN]` 并 exit `1`（不冒充样本过期，否则会把真失效盖住）。分这两类的理由：TD-112 实测过一次**合法**的常量收紧被自检误报成「判据已不灵敏」，下一个人会照着错诊断去改好好的判据。**新增常量化判据时必须补 `assumes`**（漏声明 ⇒ 该常量下次变更退回误诊）；可失败性注入点 `--expect-g1` / `--expect-g1-bytes` / `--root` / `--only` 不改变聚合语义 |
 
 <!-- doc_sync:begin tools_count -->
 `tools/` 下脚本共 **41** 个，本文件 §7 登记 **41** 个。
@@ -1399,10 +1399,13 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `clear_restores_all_three_fields` | `src/lane_state.rs:290` |
 | `partial_write_keeps_other_fields_on_caller_defaults` | `src/lane_state.rs:313` |
 | `hostile_keys_do_not_collide` | `src/lane_state.rs:332` |
-| `serve_args_missing_value_is_rejected_for_every_valued_flag` | `src/main.rs:250` |
-| `serve_usage_text_is_the_documented_one` | `src/main.rs:284` |
-| `serve_args_rejects_invalid_port_values` | `src/main.rs:298` |
-| `serve_args_keeps_defaults_and_accepts_port_zero` | `src/main.rs:314` |
+| `serve_args_missing_value_is_rejected_for_every_valued_flag` | `src/main.rs:311` |
+| `serve_usage_text_is_the_documented_one` | `src/main.rs:345` |
+| `serve_args_rejects_invalid_port_values` | `src/main.rs:359` |
+| `serve_args_rejects_equals_form_for_every_valued_flag` | `src/main.rs:383` |
+| `serve_args_rejects_flag_like_values_for_every_valued_flag` | `src/main.rs:411` |
+| `serve_args_keeps_single_dash_values_and_equals_inside_values` | `src/main.rs:438` |
+| `serve_args_keeps_defaults_and_accepts_port_zero` | `src/main.rs:466` |
 | `decodes_base64_and_parses_roads` | `src/network.rs:823` |
 | `route_name_attribute_is_preserved_per_road` | `src/network.rs:834` |
 | `route_name_defaults_to_empty_when_attribute_absent` | `src/network.rs:851` |
@@ -1555,20 +1558,20 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `record_step_row_columns_follow_the_probed_semantics` | `src/result.rs:534` |
 | `record_step_without_vehicles_produces_no_samples` | `src/result.rs:559` |
 | `record_step_survives_missing_road_and_non_finite_position` | `src/result.rs:576` |
-| `one_call_creates_exactly_two_correctly_named_non_empty_files` | `src/result_api.rs:445` |
-| `on_disk_bytes_are_header_plus_crlf_for_both_files` | `src/result_api.rs:499` |
-| `two_calls_produce_four_distinct_names_and_never_overwrite` | `src/result_api.rs:546` |
-| `client_params_never_change_where_files_land` | `src/result_api.rs:589` |
-| `unwritable_target_still_returns_success_and_recovers_afterwards` | `src/result_api.rs:635` |
-| `create_failure_still_returns_success_and_writes_no_queue_file` | `src/result_api.rs:703` |
-| `write_failure_still_returns_success_and_leaves_an_empty_file` | `src/result_api.rs:834` |
-| `write_path_contains_no_panicking_error_handling` | `src/result_api.rs:970` |
-| `temp_dir_drop_reports_cleanup_failure` | `src/result_api.rs:1010` |
-| `family_claims_exactly_show_simulation_result` | `src/result_api.rs:1060` |
-| `no_samples_means_no_trajectory_file_but_queue_is_always_written` | `src/result_api.rs:1083` |
-| `should_write_gates_queue_always_and_trajectory_by_rows` | `src/result_api.rs:1120` |
-| `name_collision_bumps_the_millisecond_until_free` | `src/result_api.rs:1153` |
-| `default_result_dir_is_the_hardcoded_windows_path` | `src/result_api.rs:1188` |
+| `one_call_creates_exactly_two_correctly_named_non_empty_files` | `src/result_api.rs:473` |
+| `on_disk_bytes_are_header_plus_crlf_for_both_files` | `src/result_api.rs:527` |
+| `two_calls_produce_four_distinct_names_and_never_overwrite` | `src/result_api.rs:574` |
+| `client_params_never_change_where_files_land` | `src/result_api.rs:617` |
+| `unwritable_target_still_returns_success_and_recovers_afterwards` | `src/result_api.rs:663` |
+| `create_failure_still_returns_success_and_writes_no_queue_file` | `src/result_api.rs:747` |
+| `write_failure_still_returns_success_and_leaves_an_empty_file` | `src/result_api.rs:908` |
+| `write_path_contains_no_panicking_error_handling` | `src/result_api.rs:1064` |
+| `temp_dir_drop_reports_cleanup_failure` | `src/result_api.rs:1104` |
+| `family_claims_exactly_show_simulation_result` | `src/result_api.rs:1154` |
+| `no_samples_means_no_trajectory_file_but_queue_is_always_written` | `src/result_api.rs:1177` |
+| `should_write_gates_queue_always_and_trajectory_by_rows` | `src/result_api.rs:1214` |
+| `name_collision_bumps_the_millisecond_until_free` | `src/result_api.rs:1247` |
+| `default_result_dir_is_the_hardcoded_windows_path` | `src/result_api.rs:1282` |
 | `edge_id_list_is_java_list_text_verbatim` | `src/road_api.rs:573` |
 | `edge_id_list_empty_network_is_exactly_empty_brackets` | `src/road_api.rs:584` |
 | `edge_id_list_is_sorted_ascending_regardless_of_insertion_order` | `src/road_api.rs:593` |
@@ -1967,7 +1970,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3527` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3547` |
 
-共 **671** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **674** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——

@@ -14,6 +14,10 @@
 产物、缺 `runs/highM_decoded.xml`、缺语料、git 不可用）。两值分不开「判过了且不合格」与「压根没判成」，
 而后者是最危险的假绿（本仓知识库〈防漏项门禁的假绿比不设门禁更危险〉）；`1` 优先于 `2`（红已确定）。
 
+`--self-test` 沿用同一套三值契约，但 `2` 有两种成因：①**无法判定**；②**样本过期**（`SELF_CASES` 的
+`assumes` 声明值 ≠ 常量当前值 ⇒ 样本与常量对不上、判据根本没被对照）。后者独立成 `2` 是为了把
+「常量变了」与「判据坏了」分开（TD-112：旧实现把前者误报成「判据已不灵敏」，下一个人照着错诊断去改判据）。
+
 G1 轨迹（约 84 MB）与冒烟日志/结果目录全写**系统临时目录**、`finally` 删净；脚本**不写 `runs/`**
 （基准数据目录，`AGENTS.md` §6）。注入点 `--expect-g1` / `--expect-g1-bytes` / `--root` / `--only`
 只换输入、不改聚合语义；`--self-test` 用手写字面量锁住判据两侧，删掉任一判据体它立刻报红。
@@ -483,25 +487,36 @@ def _churn(root: Path, verbose: bool, estimate: tuple[int, int] | None) -> Verdi
 
 # ---------------------------------------------------------------- 自检
 
-#: 判据自检用例 `[(描述, 实跑结论, 手写期望状态)]`。期望值是**字面量**、不由实现反算，每条判据都成对
-#: 出现（该红的 + 该绿的）：只有「会红」的样本时，一个恒返回 FAIL 的实现也能通过自检。
+#: 判据自检用例 `[(描述, 实跑结论, 手写期望状态, 可选 assumes)]`。期望值是**字面量**、不由实现反算，
+#: 每条判据都成对出现（该红的 + 该绿的）：只有「会红」的样本时，一个恒返回 FAIL 的实现也能通过自检。
+#:
+#: **可选第 4 项 `assumes`**（`dict[常量名, 该样本按哪个值写的]`，TD-112）：常量与样本字面量是同一件
+#: 事的两份副本 —— 维护者合法地调常量（如 `TEST_MIN_PASSED` 667→1338、`WARNING_MAX` 18→20）会让
+#: 按旧值写的样本失败，而旧实现把这种失败一律报成「判据已不灵敏」，下一个人于是照着错诊断去改判据。
+#: 声明 `assumes` 后，[`_self_check`] 能把「样本过期」（exit 2）与「判据失效」（exit 1）分开。
+#:
+#: **新增常量化判据时必须补 `assumes`**：漏声明 ⇒ 该常量下一次变更会退回误诊。
+#: `assumes` 的值类型用 `float`（`ESTIMATE_RATIO` 是 1.5）；整数常量照写整数即可。
+#: 判据是「与**声明值**比」，不是与当前常量比（后者恒等 ⇒ 永不触发，票面〈可失败性说明〉第一条）。
 SELF_CASES = [
-    ("warning 16 ≤ 18", judge_warnings(16), PASS),
-    ("warning 19 超限", judge_warnings(19), FAIL),
-    ("tests 667 全绿（单 target）", judge_tests(0, "test result: ok. 667 passed; 0 failed;"), FAIL),
-    ("tests 666 降一条", judge_tests(0, "test result: ok. 666 passed; 0 failed;"), FAIL),
+    ("warning 16 ≤ 18", judge_warnings(16), PASS, {"WARNING_MAX": 18}),
+    ("warning 19 超限", judge_warnings(19), FAIL, {"WARNING_MAX": 18}),
+    ("tests 667 全绿（单 target）", judge_tests(0, "test result: ok. 667 passed; 0 failed;"), FAIL,
+     {"TEST_MIN_PASSED": 1338}),
+    ("tests 666 降一条", judge_tests(0, "test result: ok. 666 passed; 0 failed;"), FAIL,
+     {"TEST_MIN_PASSED": 1338}),
     # **地板与累加同口径的判别力样本**（复审 N-2 的补丁）：下面两条必须一绿一红 ——
     # 它们的**第一行都是 667**，只差第二行（bin 目标）。旧实现只读第一行 ⇒ 两条都 PASS；
     # 地板按单目标 667 写 ⇒ 同样两条都 PASS。这一对同时钉住「累加」与「地板单位」两件事。
     ("tests 累加达地板（lib 667 + bin 671）", judge_tests(
         0, "test result: ok. 667 passed; 0 failed;\n"
-           "test result: ok. 671 passed; 0 failed;\n"), PASS),
+           "test result: ok. 671 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 1338}),
     ("tests 只剩 lib（bin 目标全消失）必须红", judge_tests(
-        0, "test result: ok. 667 passed; 0 failed;\n"), FAIL),
+        0, "test result: ok. 667 passed; 0 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1338}),
     # rc=0 但第二行有 failed：证明 failed 也是全行累加，不只读第一行
     ("tests 第二行有 failed（rc=0）必须红", judge_tests(
         0, "test result: ok. 667 passed; 0 failed;\n"
-           "test result: ok. 670 passed; 1 failed;\n"), FAIL),
+           "test result: ok. 670 passed; 1 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1338}),
     ("tests 任一 target 红", judge_tests(
         101, "test result: ok. 667 passed; 0 failed;\n"
              "test result: FAILED. 670 passed; 1 failed;\n"), FAIL),
@@ -511,24 +526,34 @@ SELF_CASES = [
     ("g1 一致（大小写不敏感）", judge_g1(G1_SHA256.lower(), G1_BYTES, G1_SHA256, G1_BYTES), PASS),
     ("g1 哈希错", judge_g1("00" * 32, G1_BYTES, G1_SHA256, G1_BYTES), FAIL),
     ("g1 字节数错", judge_g1(G1_SHA256, G1_BYTES + 1, G1_SHA256, G1_BYTES), FAIL),
-    ("smoke 211 一致", judge_smoke(0, "通过 211/211\n分节之和 211 == 总 211：一致"), PASS),
-    ("smoke 少一项", judge_smoke(0, "通过 210/210\n分节之和 210 == 总 210：一致"), FAIL),
-    ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL),
+    ("smoke 211 一致", judge_smoke(0, "通过 211/211\n分节之和 211 == 总 211：一致"), PASS,
+     {"PROTO_SMOKE_ASSERTS": 211}),
+    ("smoke 少一项", judge_smoke(0, "通过 210/210\n分节之和 210 == 总 210：一致"), FAIL,
+     {"PROTO_SMOKE_ASSERTS": 211}),
+    ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL,
+     {"PROTO_SMOKE_ASSERTS": 211}),
     ("smoke 无汇总行", judge_smoke(2, "环境失败"), UNDETERMINED),
-    ("switches 25", judge_switches({f"LS_{i}" for i in range(25)}), PASS),
-    ("switches 26", judge_switches({f"LS_{i}" for i in range(26)}), FAIL),
+    ("switches 25", judge_switches({f"LS_{i}" for i in range(25)}), PASS,
+     {"LS_SWITCH_COUNT": 25}),
+    ("switches 26", judge_switches({f"LS_{i}" for i in range(26)}), FAIL,
+     {"LS_SWITCH_COUNT": 25}),
     ("deps 空 diff", judge_deps("", DEP_BASE_COMMIT), PASS),
     ("deps 有 diff", judge_deps("diff --git a/Cargo.toml", DEP_BASE_COMMIT), FAIL),
     ("deps git 不可用", judge_deps(None, DEP_BASE_COMMIT), UNDETERMINED),
-    ("churn 1001 行超限", judge_churn(1001, 0, 0, 0, None), FAIL),
-    ("churn 机械行不进分母", judge_churn(1200, 0, 1200, 0, None), PARTIAL),
-    ("churn 超预估", judge_churn(496, 0, 0, 0, (330, 5)), FAIL),
-    ("churn 恰 1.5× 边界", judge_churn(495, 0, 0, 0, (330, 5)), PASS),
+    ("churn 1001 行超限", judge_churn(1001, 0, 0, 0, None), FAIL, {"HUMAN_LINE_MAX": 1000}),
+    ("churn 机械行不进分母", judge_churn(1200, 0, 1200, 0, None), PARTIAL,
+     {"HUMAN_LINE_MAX": 1000}),
+    ("churn 超预估", judge_churn(496, 0, 0, 0, (330, 5)), FAIL,
+     {"ESTIMATE_RATIO": 1.5}),
+    ("churn 恰 1.5× 边界", judge_churn(495, 0, 0, 0, (330, 5)), PASS,
+     {"ESTIMATE_RATIO": 1.5, "HUMAN_LINE_MAX": 1000}),
     # ---- `td-cleanup` D01-fix：机械行**两侧各自**扣除，1.5× 判在扣除后的人写侧。
     # 上一对用的是真实事故数据（D06：`CODE_WIKI.md` 的 `test_list` 随 `sim.rs` 位移，
     # 标记块内 169 增/168 删全属机械行）：不拆侧就报「新增 +216 > 1.5×38」假红，拆侧后应 PASS。
-    ("churn 标记块机械行不触发假超预估", judge_churn(216, 168, 169, 168, (38, 2)), PASS),
-    ("churn 同一份改动若不计机械行就该红", judge_churn(216, 168, 0, 0, (38, 2)), FAIL),
+    ("churn 标记块机械行不触发假超预估", judge_churn(216, 168, 169, 168, (38, 2)), PASS,
+     {"ESTIMATE_RATIO": 1.5}),
+    ("churn 同一份改动若不计机械行就该红", judge_churn(216, 168, 0, 0, (38, 2)), FAIL,
+     {"ESTIMATE_RATIO": 1.5}),
     ("numstat 二进制列按 0 计", parse_numstat("7\t0\tCODE_WIKI.md\n-\t-\tbin.dat\n"),
      [(7, 0, "CODE_WIKI.md"), (0, 0, "bin.dat")]),
     # `部分` 必须折 2：它是「该段没完整判成」（如 churn 未给预估 ⇒ §4 第 8 条从未执行）。
@@ -541,25 +566,74 @@ SELF_CASES = [
 
 
 def _self_check() -> int:
-    """跑判据自检；返回 0 = 判据仍灵敏，1 = 有判据失效（此时不给任何「通过」结论）。
+    """跑判据自检；返回 0 = 判据仍灵敏，1 = 有判据失效，2 = **样本过期**（样本与常量不一致）。
+
+    三值契约（TD-112：`2` 的第二种成因）：
+
+    | 码 | 含义 | 判据 |
+    |---|---|---|
+    | `0` | 全部样本与期望一致 ⇒ 判据仍灵敏 | — |
+    | `1` | 某样本失败，且其 `assumes` 全部相符（或未声明）⇒ **判据失效** | 保留原文「判据已不灵敏」 |
+    | `2` | 某样本失败，且 `assumes` 里某常量的**当前值 ≠ 声明值** ⇒ **样本过期** | 打印「样本过期：常量 X 已从 a 改为 b，请同步样本」并**显式说明不是判据失效** |
+
+    **样本过期为什么是 2 而不是 0**：那一刻自检**根本没有验证任何判据** —— 样本按旧常量写、
+    判据按新常量算，两侧根本没被对照过，属「没判成」⇒ 必须非零、不能冒充通过。但它也不是
+    「判了且不合格」⇒ 用 1 会把维护者引去「修判据」，那正是 TD-112 要治的误诊
+    （F-07 实测：合法地把 `TEST_MIN_PASSED` 收紧，自检却报「判据已不灵敏」）。
+    两类**同现**时 `1` 优先（红已确定，与 [`aggregate`] 的优先级同构）。
+
+    `assumes` 的键必须是本模块的顶层常量名：写成不存在的名字属**脚本 bug**（不是样本过期，
+    也不是判据失效）⇒ 打 `[BROKEN]` 并返回 1，且用**独立**的汇总句，否则拼错名字会永远被判成
+    「样本过期」而把真失效盖住。
 
     另锁三条**结构性**事实（不是判据，是脚本的存在理由）：`--fast` 恰好四段、`--full` = `--fast` + 追加
     段（⇒ 变更量核算不在 `--fast` 里）、语料常量份数与 [`CORPUS_COUNT`] 一致（§4 第 6 条「清单一处」）。
     """
     bad = 0
-    for label, got, want in SELF_CASES:
-        if (got.status if isinstance(got, Verdict) else got) != want:
-            print(f"[FAIL] {label}: 实得 {got}，期望 {want}", file=sys.stderr)
-            bad += 1
+    broken = 0
+    stale_cases = 0
+    for case in SELF_CASES:
+        label, got, want = case[0], case[1], case[2]
+        assumes: dict[str, float] = case[3] if len(case) > 3 else {}
+        if (got.status if isinstance(got, Verdict) else got) == want:
+            continue
+        unknown = sorted(name for name in assumes if name not in globals())
+        if unknown:
+            # 「自检脚本写错了」既不是样本过期也不是判据失效：必须自成一类，
+            # 否则拼错常量名会永远被判成「样本过期」而把真失效盖住。
+            print(f"[BROKEN] {label}: assumes 里写了不存在的常量名 {unknown}"
+                  f"（拼错常量名 ≠ 样本过期，也不是判据失效）", file=sys.stderr)
+            broken += 1
+            continue
+        # 与**声明值**比，不是与当前常量比（后者恒等 ⇒ 永不触发）。
+        changed = [(name, was, globals()[name]) for name, was in assumes.items()
+                   if globals()[name] != was]
+        if changed:
+            stale_cases += 1
+            for name, was, now in changed:
+                print(f"[STALE] {label}: 样本过期：常量 {name} 已从 {was} 改为 {now}，"
+                      f"请同步样本字面量（**不是判据失效**）", file=sys.stderr)
+            continue
+        print(f"[FAIL] {label}: 实得 {got}，期望 {want}", file=sys.stderr)
+        bad += 1
     if SEGMENTS_FAST != ("build", "warnings", "tests", "doc_sync") \
             or set(SEGMENTS_FULL) != set(SEGMENTS_FAST) | set(SEGMENTS_EXTRA) \
             or len(CORPORA) != CORPUS_COUNT:
-        print(f"[FAIL] 段清单/语料常量被改动：--fast {SEGMENTS_FAST} / --full {SEGMENTS_FULL} / "
+        print(f"[BROKEN] 段清单/语料常量被改动：--fast {SEGMENTS_FAST} / --full {SEGMENTS_FULL} / "
               f"语料 {len(CORPORA)} 份", file=sys.stderr)
-        bad += 1
+        broken += 1
     if bad:
         print(f"自检失败 {bad} 项：判据已不灵敏，停止（不给出任何「通过」结论）", file=sys.stderr)
+    if broken:
+        print(f"自检脚本自身有错 {broken} 项：先修脚本，别去改判据（判据此刻一个都没判成）",
+              file=sys.stderr)
+    if bad or broken:
         return 1
+    if stale_cases:
+        print(f"自检未完成 {stale_cases} 项：样本过期（常量已变、样本字面量还是旧值）——"
+              f"**不是判据失效**，判据本身没被验证过。请按上方 [STALE] 把样本字面量同步到"
+              f"当前常量值后重跑；在此之前不给任何「通过」结论。", file=sys.stderr)
+        return 2
     print(f"[OK] 自检通过：--fast {len(SEGMENTS_FAST)} 段 / --full {len(SEGMENTS_FULL)} 段 / "
           f"语料 {CORPUS_COUNT} 份 / 硬常量 G1 {G1_SHA256[:8]}… {G1_BYTES} B、warning ≤ "
           f"{WARNING_MAX}、LS_* {LS_SWITCH_COUNT}、测试 ≥ {TEST_MIN_PASSED}、"
@@ -587,7 +661,10 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--estimate-added", type=int, default=None, help="票面预估 +a（§4 第 8 条）")
     ap.add_argument("--estimate-deleted", type=int, default=None, help="票面预估 −b（§4 第 8 条）")
     ap.add_argument("--verbose", action="store_true", help="打印每条实际执行的命令")
-    ap.add_argument("--self-test", action="store_true", help="只跑判据自检（不碰被测仓库）")
+    ap.add_argument("--self-test", action="store_true",
+                    help="只跑判据自检（不碰被测仓库）；退出码 0 判据灵敏 / "
+                         "1 判据失效 / 2 未判成（无法判定，或样本过期：样本的 assumes 声明值"
+                         " ≠ 常量当前值 —— 那不是判据失效，同步样本字面量即可）")
     args = ap.parse_args(argv)
 
     if args.self_test:
