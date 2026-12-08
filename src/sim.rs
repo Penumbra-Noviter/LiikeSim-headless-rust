@@ -9918,6 +9918,60 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         );
     }
 
+    /// TD-99：`FewerVehicles` 的**判别用例** —— 两个候选都直达下一路段、车辆数不同时，
+    /// 强制换道必须选**车少**的那侧。
+    ///
+    /// **为什么走 `pick_mandatory_target` 而不是直调 `pick_lane_candidate`**：后者是纯函数层，
+    /// 已有 5 条 `pick_lane_candidate_*` 用例覆盖。真正的缺口在「真实路径有没有把车辆数交进去」——
+    /// 本函数的 `first_seen_candidates` 闭包一旦退化成 `|_| None`，
+    /// `pick_lane_candidate` 会把 `None` 按「最多」处理（`LaneTieBreak::FewerVehicles` 的
+    /// `vehicle_count.unwrap_or(usize::MAX)`）⇒ 两个候选全同分 ⇒ `min_by_key` 取首个。
+    /// 纯函数层测试全绿，只有经过本函数才暴露。
+    ///
+    /// **稀疏侧必须摆在右（lane3）才是判别配置**：`first_seen_candidates` 的候选顺序是
+    /// `[左邻, 右邻]`，`min_by_key` 遇等值取首个 ⇒ 若稀疏侧在左，正确结果 `Some(1)` 与
+    /// 变异后的 `Some(1)` 撞在一起，用例恒绿（这正是 TD-99 记的两种常见写错法之一）。
+    /// 所以下面**先**摆 5 辆在 lane1、1 辆在 lane3 并断言 `Some(3)`；再用镜像配置做对照，
+    /// 防止把判据写成「恒取右」。
+    ///
+    /// **可达性前提**：`put_car` 造的车 `route` 为空 ⇒ `next_edge = None` ⇒ 两候选的
+    /// `reaches_next` 都取 `true`（闭包里的 `unwrap_or(true)`）⇒ 优先级同分，
+    /// 只剩车辆数这一层次级键在起作用。
+    #[test]
+    fn mandatory_target_prefers_the_less_crowded_side() {
+        // 判别配置：lane1 挤（5 辆）、lane3 空（1 辆）⇒ 期望 Some(3)
+        let mut sim = Simulator::new(three_lane_net(), 0.1);
+        put_car(&mut sim, "me", 1, 2, 100.0);
+        for pos in [50.0, 80.0, 110.0, 140.0, 170.0] {
+            put_car(&mut sim, &format!("l1_{pos}"), 1, 1, pos);
+        }
+        put_car(&mut sim, "l3_50", 1, 3, 50.0);
+
+        let car = sim.vehicles.get("me").expect("本车在网").clone();
+        let idx = sim.build_lane_index();
+        assert_eq!(
+            sim.pick_mandatory_target(&car, true, true, &idx),
+            Some(3),
+            "lane3 只有 1 辆、lane1 有 5 辆 ⇒ 必须选 lane3；\
+             把闭包改成 `|_| None` 后两候选同分、退化成取首个候选 lane1 ⇒ 此处必红"
+        );
+
+        // 镜像对照：车辆数对调 ⇒ 必须选 lane1（防止判据被写成「恒取右」）
+        let mut sim = Simulator::new(three_lane_net(), 0.1);
+        put_car(&mut sim, "me", 1, 2, 100.0);
+        put_car(&mut sim, "l1_50", 1, 1, 50.0);
+        for pos in [50.0, 80.0, 110.0, 140.0, 170.0] {
+            put_car(&mut sim, &format!("l3_{pos}"), 1, 3, pos);
+        }
+        let car = sim.vehicles.get("me").expect("本车在网").clone();
+        let idx = sim.build_lane_index();
+        assert_eq!(
+            sim.pick_mandatory_target(&car, true, true, &idx),
+            Some(1),
+            "对调后 lane1 只有 1 辆 ⇒ 必须选 lane1"
+        );
+    }
+
     /// 验收 3 第 4 条（AC3-4）消费点 ④：关闭目标车道后 `next_conn` 不再返回通向它的连接器。
     ///
     /// 判据取自源码两处：`Init.java:212`（关闭车道从连接表剔除）+

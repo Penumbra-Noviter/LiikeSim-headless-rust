@@ -113,9 +113,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/server.rs` | 2459 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1669 |
-| `src/sim.rs` | 10724 |
+| `src/sim.rs` | 10778 |
 | `src/vehicle_api.rs` | 3579 |
-| **合计** | **37373** |
+| **合计** | **37427** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -1880,28 +1880,29 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `closed_target_lane_still_accepts_a_lane_change` | `src/sim.rs:9772` |
 | `banned_lane_is_not_a_gain_change_target` | `src/sim.rs:9817` |
 | `banned_lane_is_still_a_mandatory_change_target` | `src/sim.rs:9903` |
-| `closed_lane_is_not_a_next_hop` | `src/sim.rs:9929` |
-| `empty_overlay_leaves_every_predicate_true_on_every_lane` | `src/sim.rs:9995` |
-| `falsify_all_lanes_closed_spawns_nothing_without_hanging` | `src/sim.rs:10022` |
-| `falsify_non_positive_lane_numbers_are_rejected` | `src/sim.rs:10044` |
-| `lane_existence_follows_xml_lane_numbers_not_the_interval` | `src/sim.rs:10065` |
-| `falsify_unknown_edge_is_rejected_by_all_predicates` | `src/sim.rs:10082` |
-| `falsify_banned_types_with_duplicates_and_extremes_are_deterministic` | `src/sim.rs:10096` |
-| `closing_a_lane_does_not_evict_its_vehicles` | `src/sim.rs:10119` |
-| `ac1_passing_vehicle_is_counted_at_the_capture_point` | `src/sim.rs:10193` |
-| `c4_same_second_average_uses_this_step_speed_per_vehicle` | `src/sim.rs:10241` |
-| `ac2_reset_zeroes_samples_but_keeps_current_points` | `src/sim.rs:10278` |
-| `ac3_one_step_across_two_points_records_both` | `src/sim.rs:10308` |
-| `ac4_step_below_guard_produces_no_sample` | `src/sim.rs:10340` |
-| `ac5_crossing_node_samples_up_to_road_end_only` | `src/sim.rs:10377` |
-| `ac3_exit_step_samples_up_to_road_end` | `src/sim.rs:10439` |
-| `ac4_landing_step_samples_overflow_on_downstream_edge` | `src/sim.rs:10477` |
-| `ac6_reset_equals_freshly_constructed_simulator` | `src/sim.rs:10520` |
-| `ac7_network_without_points_keeps_table_empty_throughout` | `src/sim.rs:10559` |
-| `inc_dt_must_be_a_positive_finite_number` | `src/sim.rs:10590` |
-| `inc_dt_upper_bound_is_strictly_below_one_second` | `src/sim.rs:10639` |
-| `inc_dt_arg_is_parsed_and_validated_in_one_step` | `src/sim.rs:10676` |
-| `inc_port_arg_rejects_unparseable_and_out_of_range_values` | `src/sim.rs:10699` |
+| `mandatory_target_prefers_the_less_crowded_side` | `src/sim.rs:9940` |
+| `closed_lane_is_not_a_next_hop` | `src/sim.rs:9983` |
+| `empty_overlay_leaves_every_predicate_true_on_every_lane` | `src/sim.rs:10049` |
+| `falsify_all_lanes_closed_spawns_nothing_without_hanging` | `src/sim.rs:10076` |
+| `falsify_non_positive_lane_numbers_are_rejected` | `src/sim.rs:10098` |
+| `lane_existence_follows_xml_lane_numbers_not_the_interval` | `src/sim.rs:10119` |
+| `falsify_unknown_edge_is_rejected_by_all_predicates` | `src/sim.rs:10136` |
+| `falsify_banned_types_with_duplicates_and_extremes_are_deterministic` | `src/sim.rs:10150` |
+| `closing_a_lane_does_not_evict_its_vehicles` | `src/sim.rs:10173` |
+| `ac1_passing_vehicle_is_counted_at_the_capture_point` | `src/sim.rs:10247` |
+| `c4_same_second_average_uses_this_step_speed_per_vehicle` | `src/sim.rs:10295` |
+| `ac2_reset_zeroes_samples_but_keeps_current_points` | `src/sim.rs:10332` |
+| `ac3_one_step_across_two_points_records_both` | `src/sim.rs:10362` |
+| `ac4_step_below_guard_produces_no_sample` | `src/sim.rs:10394` |
+| `ac5_crossing_node_samples_up_to_road_end_only` | `src/sim.rs:10431` |
+| `ac3_exit_step_samples_up_to_road_end` | `src/sim.rs:10493` |
+| `ac4_landing_step_samples_overflow_on_downstream_edge` | `src/sim.rs:10531` |
+| `ac6_reset_equals_freshly_constructed_simulator` | `src/sim.rs:10574` |
+| `ac7_network_without_points_keeps_table_empty_throughout` | `src/sim.rs:10613` |
+| `inc_dt_must_be_a_positive_finite_number` | `src/sim.rs:10644` |
+| `inc_dt_upper_bound_is_strictly_below_one_second` | `src/sim.rs:10693` |
+| `inc_dt_arg_is_parsed_and_validated_in_one_step` | `src/sim.rs:10730` |
+| `inc_port_arg_rejects_unparseable_and_out_of_range_values` | `src/sim.rs:10753` |
 | `all_22_attributes_present` | `src/vehicle_api.rs:1338` |
 | `is_transfer_is_integer` | `src/vehicle_api.rs:1353` |
 | `transfer_edge_is_upstream` | `src/vehicle_api.rs:1368` |
@@ -1963,7 +1964,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3527` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3547` |
 
-共 **667** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **668** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
