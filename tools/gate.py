@@ -70,8 +70,10 @@ WARNING_MAX = 18
 #: `SWITCH_RE`**（动态加载），不在本文件写第二份正则 —— 两处分叉时「开关数」会出现两个数，而本仓已为
 #: 「第 N 份副本」付过三次账（TD-51/53/82）。
 LS_SWITCH_COUNT = 25
-#: `cargo test --release --lib` 的 passed 下限（当前实测 658，取「不降」语义）。
-TEST_MIN_PASSED = 658
+#: `cargo test --release`（**全部 target 累加**）的 passed 下限（当前实测 lib 667 + bin 671 = 1338，
+#: 但 `--lib` 与 `--bin` 会各跑一份 `sim` 的用例 ⇒ 这里取「lib 目标单独跑时的 667」为地板。
+#: 口径见 `judge_tests`：`--fast` 跑 `cargo test --release`，累加所有 target 的 passed。
+TEST_MIN_PASSED = 667
 #: `proto_smoke.py` 断言项数 + 对拍语料份数（§4 第 6 条：不得带着少掉的断言通过；清单加一行 + 份数同步
 #: 改，两者必须是同一份清单）。
 PROTO_SMOKE_ASSERTS, CORPUS_COUNT = 211, 5
@@ -136,19 +138,25 @@ def judge_warnings(count: int) -> Verdict:
 
 
 def judge_tests(returncode: int, output: str) -> Verdict:
-    """exit 0 且 `passed ≥ TEST_MIN_PASSED` 且 `failed == 0`；找不到汇总行 ⇒ 无法判定。
+    """exit 0 且**全部目标的** `passed ≥ TEST_MIN_PASSED` 且 `failed == 0`；找不到汇总行 ⇒ 无法判定。
+
+    **按全部目标累加**（`td-cleanup` 修复轮）：`cargo test --release` 会为每个 target 各打一行
+    `test result:`（lib 与 bin 各有自己的用例）。旧实现只读**第一行**，于是 `src/main.rs` 里的
+    4 条 `serve_args_*` 从未被任何门禁覆盖 —— D03 新增的 CLI 校验测试就长在那个文件里。
+    现在 `passed` / `failed` 按所有汇总行求和。
 
     找不到 `test result:` 行不是 PASS：那说明测试压根没跑起来（编译失败、参数错），与「跑了全绿」是两件
     事 —— 「没判成」与「判了且合格」必须分开。
     """
-    m = _TEST_RESULT.search(output)
-    if m is None:
+    matches = list(_TEST_RESULT.finditer(output))
+    if not matches:
         return Verdict("tests", UNDETERMINED, f"exit 0 且 passed ≥ {TEST_MIN_PASSED}",
                        f"exit {returncode}，输出里找不到 `test result:` 行",
                        "测试没跑起来 ≠ 测试全绿（编译失败/参数错都落到这里）")
-    passed, failed = int(m.group(1)), int(m.group(2))
+    passed = sum(int(m.group(1)) for m in matches)
+    failed = sum(int(m.group(2)) for m in matches)
     return _v("tests", returncode == 0 and failed == 0 and passed >= TEST_MIN_PASSED,
-              f"exit 0 / passed ≥ {TEST_MIN_PASSED} / failed 0",
+              f"exit 0 / passed ≥ {TEST_MIN_PASSED} / failed 0（{len(matches)} 个 target 累加）",
               f"exit {returncode} / passed {passed} / failed {failed}",
               "测试红或数降 ⇒ 修到全绿；测试数怎么变以 CODE_WIKI.md §9 的机械标记为准")
 
@@ -269,13 +277,16 @@ def judge_churn(added: int, deleted: int, mech_added: int, mech_deleted: int,
 
 
 def aggregate(verdicts: Sequence[Verdict]) -> int:
-    """折成三值退出码：有 FAIL ⇒ 1；否则有「无法判定」⇒ 2；否则 0。
+    """折成三值退出码：有 FAIL ⇒ 1；否则有「无法判定」**或「部分」**⇒ 2；否则 0。
 
-    `部分` 不影响退出码（既不是完整 PASS 也不能冒充 FAIL），由 [`render`] 单独计数打印。
+    **`部分` 必须折成 2，不能折成 0**（`td-cleanup` 修复轮 F-01）：`部分` 的定义是
+    「该段没有完整判成」（例如 `churn` 未给预估参数 ⇒ §4 第 8 条的 1.5× 判定根本没执行）。
+    若让它落进 0，`--full` 裸跑就会在「第 8 条从未执行」的情况下报 PASS 且 exit 0 ——
+    这正是全局 `AGENTS.md` §4 第 7 条与知识库〈防漏项门禁的假绿比不设门禁更危险〉要防的形态。
     """
     if any(v.status == FAIL for v in verdicts):
         return 1
-    return 2 if any(v.status == UNDETERMINED for v in verdicts) else 0
+    return 2 if any(v.status in (UNDETERMINED, PARTIAL) for v in verdicts) else 0
 
 
 def render(verdicts: Sequence[Verdict]) -> None:
@@ -295,15 +306,24 @@ def render(verdicts: Sequence[Verdict]) -> None:
 
 
 def _run(cmd: Sequence[str], cwd: Path, verbose: bool) -> tuple[int, str]:
-    """执行命令，返回 `(exit code, stdout+stderr 合并文本)`；不抛异常、不 `check=`。
+    """执行命令，返回 `(exit code, stdout+stderr 合并文本)`；**不抛异常**、不 `check=`。
 
     **退出码本身就是被判的实际值**：抛异常会把「命令失败」变成「脚本崩了」—— 前者 FAIL、后者无法判定。
+
+    **二进制不存在时必须返回 `(127, …)` 而不是抛**（`td-cleanup` 期末四轴 F-06）：
+    未捕获的 `FileNotFoundError` 会让解释器以 **exit 1** 结束，与 `aggregate` 的「有 FAIL」同码，
+    「git 不在 PATH」于是被伪装成「判过了且不合格」。而 `judge_deps(None, …)` 的「git 不可用 ⇒
+    无法判定」分支正是靠 `_run` 能返回非零才可达（旧实现里那条分支**不可达**）。
+    `127` 沿用 shell 的 command-not-found 约定，各 `judge_*` 会据此走 UNDETERMINED/FAIL。
     """
     if verbose:
         print(f"       $ {' '.join(cmd)}")
-    proc = subprocess.run(list(cmd), cwd=str(cwd), stdout=subprocess.PIPE,
-                          stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                          errors="replace", **no_window())
+    try:
+        proc = subprocess.run(list(cmd), cwd=str(cwd), stdout=subprocess.PIPE,
+                              stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                              errors="replace", **no_window())
+    except OSError as exc:  # 二进制缺失 / cwd 不存在 / 权限不足
+        return 127, f"无法执行 {cmd[0]!r}：{exc}"
     return proc.returncode, proc.stdout or ""
 
 
@@ -435,12 +455,19 @@ def _churn(root: Path, verbose: bool, estimate: tuple[int, int] | None) -> Verdi
     mech_deleted = sum(d for a, d, p in rows if any(p.startswith(x) for x in MECHANICAL_ROOTS))
     for rel in MARKER_FILES:
         rc_old, old = _run(["git", "show", f"HEAD^:{rel}"], root, verbose)
-        if rc_old != 0 or not (root / rel).exists():
-            print(f"       （警告：{rel} 的历史取不到 ⇒ 标记块内的改动行未按机械行扣除）")
-            break
+        # **两侧都必须取 git 对象**（`td-cleanup` 修复轮 F-02）：numstat 量的是 `HEAD` vs `HEAD^`，
+        # 若新侧读工作树，则「HEAD 的标记块」与「工作树的标记块」被混在一份 diff 里 ⇒
+        # 工作区的未提交标记改写会被当成机械行扣掉，而它并不在 numstat 里 ⇒ **判据被单向放松**
+        #（实测：干净树 exit 1，只多加一段未提交的标记块改写就变 exit 0）。
+        rc_new, new = _run(["git", "show", f"HEAD:{rel}"], root, verbose)
+        if rc_old != 0 or rc_new != 0:
+            # 取不到任一侧 ⇒ 不静默降级成「少扣机械行」：直接判无法判定，
+            # 否则「机械行扣多了」会让超预估漏判（下界方向才是安全的方向）。
+            return Verdict("churn", UNDETERMINED, f"人写逻辑行 ≤ {HUMAN_LINE_MAX}",
+                           f"{rel} 的 HEAD/HEAD^ 版本取不到",
+                           "机械行无法从同一对 git 对象里算出 ⇒ 判据不可信")
         delta = [ln for ln in difflib.unified_diff(
-            _regions(old).splitlines(),
-            _regions((root / rel).read_text(encoding="utf-8")).splitlines(), n=0)
+            _regions(old).splitlines(), _regions(new).splitlines(), n=0)
             if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
         # 标记块内的重算行**按两侧分别**计入机械（`td-cleanup` D01-fix）：
         # `test_list` 会随 `src/*.rs` 行号整体位移 ⇒ 一次「删 N 加 N」，不拆侧会让两侧都虚高。
@@ -457,8 +484,16 @@ def _churn(root: Path, verbose: bool, estimate: tuple[int, int] | None) -> Verdi
 SELF_CASES = [
     ("warning 16 ≤ 18", judge_warnings(16), PASS),
     ("warning 19 超限", judge_warnings(19), FAIL),
-    ("tests 658 全绿", judge_tests(0, "test result: ok. 658 passed; 0 failed;"), PASS),
-    ("tests 657 降一条", judge_tests(0, "test result: ok. 657 passed; 0 failed;"), FAIL),
+    ("tests 667 全绿（单 target）", judge_tests(0, "test result: ok. 667 passed; 0 failed;"), PASS),
+    ("tests 666 降一条", judge_tests(0, "test result: ok. 666 passed; 0 failed;"), FAIL),
+    # 多 target 累加：lib 667 + bin 671 两行都要算进来（只读第一行会让 671 那侧的用例隐形）
+    ("tests 多 target 累加", judge_tests(
+        0, "test result: ok. 667 passed; 0 failed;\n"
+           "test result: ok. 671 passed; 0 failed;\n"
+           "test result: ok. 0 passed; 0 failed;\n"), PASS),
+    ("tests 任一 target 红", judge_tests(
+        101, "test result: ok. 667 passed; 0 failed;\n"
+             "test result: FAILED. 670 passed; 1 failed;\n"), FAIL),
     ("tests 无汇总行", judge_tests(101, "error[E0308]: mismatched types"), UNDETERMINED),
     ("exit 0", judge_exit("build", "x", 0, ""), PASS),
     ("exit 101", judge_exit("build", "x", 101, "error: could not compile"), FAIL),
@@ -485,8 +520,12 @@ SELF_CASES = [
     ("churn 同一份改动若不计机械行就该红", judge_churn(216, 168, 0, 0, (38, 2)), FAIL),
     ("numstat 二进制列按 0 计", parse_numstat("7\t0\tCODE_WIKI.md\n-\t-\tbin.dat\n"),
      [(7, 0, "CODE_WIKI.md"), (0, 0, "bin.dat")]),
-    ("聚合 全 PASS / 含 FAIL / 含无法判定 / 部分不算失败",
-     [aggregate([Verdict("a", s, "", "")]) for s in (PASS, FAIL, UNDETERMINED, PARTIAL)], [0, 1, 2, 0]),
+    # `部分` 必须折 2：它是「该段没完整判成」（如 churn 未给预估 ⇒ §4 第 8 条从未执行）。
+    # 旧期望是 0，那让 `--full` 裸跑在 §4.8 未执行时也报 PASS/exit 0（`td-cleanup` 修复轮 F-01）。
+    ("聚合 全 PASS / 含 FAIL / 含无法判定 / 部分必须折 2（不得冒充 0）",
+     [aggregate([Verdict("a", s, "", "")]) for s in (PASS, FAIL, UNDETERMINED, PARTIAL)], [0, 1, 2, 2]),
+    ("聚合 FAIL 优先于无法判定", aggregate([Verdict("a", UNDETERMINED, "", ""),
+                                            Verdict("b", FAIL, "", "")]), 1),
 ]
 
 
@@ -525,7 +564,7 @@ def main(argv: list[str] | None = None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--fast", action="store_true",
-                      help="提交前：build + warning 计数 + cargo test --lib + doc_sync --check")
+                      help="提交前：build + warning 计数 + cargo test（全 target）+ doc_sync --check")
     mode.add_argument("--full", action="store_true",
                       help="收尾：--fast 全部 + G1 + proto_smoke + 5 份语料 + 变更量核算")
     ap.add_argument("--only", action="append", default=[], metavar="NAME",
@@ -558,7 +597,9 @@ def main(argv: list[str] | None = None) -> int:
     tmp = Path(tempfile.mkdtemp(prefix="liikesim-gate-"))
     # 段名 → 执行函数；`build` / `warnings` 共用一次 `cargo build`（见下方 `built`）。
     steps: dict[str, Callable[[], Verdict]] = {
-        "tests": lambda: judge_tests(*_run(["cargo", "test", "--release", "--lib"],
+        # **全部 target**（不加 `--lib`）：`src/main.rs` 的 `serve_args_*` 只在 bin target 里，
+        # 加 `--lib` 会把它们静默排除在门禁之外（`td-cleanup` 修复轮实测：4 条从未被跑过）。
+        "tests": lambda: judge_tests(*_run(["cargo", "test", "--release"],
                                            root, args.verbose)),
         "doc_sync": lambda: judge_exit("doc_sync", "exit 0（机械标记与文件引用一致）", *_run(
             [sys.executable, str(root / "scripts" / "doc_sync.py"), "--check"], root, args.verbose)),
