@@ -1622,11 +1622,27 @@ const MIN_MOVE_FOR_SAMPLE: f64 = 0.01;
 /// 「守卫判的位移量」与「实际采样区间宽」这两个不同的量（TD-71）。
 ///
 /// 负值（倒车/数值噪声）与 `0.0` 都判「没动」。
+///
+/// **`NaN` 上两者不等价，且方向相反（TD-100）**：
+///
+/// | 输入 | 旧守卫 `step_len <= 0.01` | 本谓词 `has_moved` | 后果 |
+/// |---|---|---|---|
+/// | `NaN` | `false` ⇒ **不**早退 | `false` ⇒ **早退** | 旧 = 产样本，新 = 不产样本 |
+///
+/// 两个比较式对 `NaN` 都为假，但**判语相反**：旧式是「没动就早退」的守卫（假 ⇒ 继续采），
+/// 本谓词是「动了才采」的许可（假 ⇒ 跳过）。所以 `NaN` 的采样行为在这里分家 ——
+/// 断言 `has_moved(NaN) == false` 锁的是**新语义**，不能当成「与旧行为一致」。
+///
+/// **当前为何不可达**：[`validate_dt`] 已把非有限 `dt` 堵在入口（波次 B 审核 F2），
+/// `step_len = next_speed × dt` 不会再是 `NaN`。唯一剩余来源是**进程内构造**
+/// （例如直接写 `Vehicle.speed` 为非有限值，绕过 `dt` 校验）。
+/// 若将来出现别的 `NaN` 来源，这里「旧式仍会采、新式静默跳过」的口径不一致就会暴露 ——
+/// 届时要先判定「`NaN` 位移该不该产样本」，而不是照抄旧行为把它改回去。
 fn has_moved(step_len: f64) -> bool {
     step_len > MIN_MOVE_FOR_SAMPLE
 }
 
-/// 仿真步长 `dt` 的定义域校验：**必须是正的有限数**，否则返回人可读的错误串。
+/// 仿真步长 `dt` 的定义域校验：**必须是正的有限数、且严格小于 1.0 秒**，否则返回人可读的错误串。
 ///
 /// 为什么必须有这一层（波次 B 审核 F2，实测）：`dt` 一旦取到 `NaN`，`d = speed × dt`
 /// 即 `NaN` ⇒ `d <= remaining` 为假 ⇒ 走跨节点支 ⇒ `progress < conn_len` 为假 ⇒ 落地支
@@ -1640,6 +1656,24 @@ fn has_moved(step_len: f64) -> bool {
 /// **堵在入口而非改判据**：票 17 的例外声明说的是「NaN 只有进程内构造才碰得到」，
 /// 该主张的可达性来自 CLI 不校验 `dt`。校验放进定义域后，socket 侧与非 socket 侧
 /// （`serve` / 库调用方）走同一个 choke point，例外重新变为不可达。
+///
+/// **上界 `dt < 1.0` 的依据是代码事实，不是估值（TD-103）**。台账明确禁止「随手取 `1.0`」，
+/// 所以这里把判据的来源写清：
+///
+/// 1. [`Simulator::step`] 用 `self.time_step += self.dt` 累加，命中
+///    `time_step >= 1.0 - 1e-9` 才清零并置 `whole_second`，随后执行
+///    `activate_vehicles()` + `signals.phase_change()` —— 即**整秒边界是每秒一次的事件源**。
+///    `dt >= 1.0` ⇒ 累加量本身已够跨过阈值 ⇒ **每一步都触发该边界**，车辆激活与信号相位推进
+///    从「每秒一次」变成「每步一次」。这是**语义变更**（事件源节拍被放大 10 倍以上），
+///    不是「数值不好看」。
+/// 2. 独立佐证：[`Simulator::current_time`] 用 `(time_step / dt).round()` 反算步数，
+///    `dt > 1.0` 时该反算的分辨率劣于 1 步/秒。
+///
+/// 两条合起来说明 `dt < 1.0` 是「整秒边界仍至多每秒一次」的**充要条件**，所以界限取
+/// **严格小于**（`dt == 1.0` 也已每步跨界，等号必须落在 `Err` 侧）。
+///
+/// **只收紧输入定义域，不改任何默认路径**：`dt` 默认 `0.1`、既有端到端脚本用 `0.1`，
+/// 都远在界内 ⇒ 默认轨迹逐字节不变（G1 不动）。登记见 `PROJECT_REFERENCE.md` §4。
 pub fn validate_dt(dt: f64) -> Result<(), String> {
     if !dt.is_finite() {
         return Err(format!(
@@ -1651,6 +1685,14 @@ pub fn validate_dt(dt: f64) -> Result<(), String> {
         return Err(format!(
             "步长 dt 必须是正的有限数，收到 {dt}（非正值使时间不前进：\
              整秒边界永不触发，车辆一动也不动）"
+        ));
+    }
+    if dt >= 1.0 {
+        return Err(format!(
+            "步长 dt 必须小于 1.0 秒，收到 {dt}（Simulator::step 用 time_step 累加到 \
+             >= 1.0 - 1e-9 判定整秒边界，dt >= 1.0 会让该边界每一步都触发，\
+             车辆激活与信号相位推进从每秒一次变成每步一次；current_time 用 time_step / dt \
+             反算步数，dt > 1.0 时分辨率也劣于 1 步/秒）"
         ));
     }
     Ok(())
@@ -9892,6 +9934,60 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         );
     }
 
+    /// TD-99：`FewerVehicles` 的**判别用例** —— 两个候选都直达下一路段、车辆数不同时，
+    /// 强制换道必须选**车少**的那侧。
+    ///
+    /// **为什么走 `pick_mandatory_target` 而不是直调 `pick_lane_candidate`**：后者是纯函数层，
+    /// 已有 5 条 `pick_lane_candidate_*` 用例覆盖。真正的缺口在「真实路径有没有把车辆数交进去」——
+    /// 本函数的 `first_seen_candidates` 闭包一旦退化成 `|_| None`，
+    /// `pick_lane_candidate` 会把 `None` 按「最多」处理（`LaneTieBreak::FewerVehicles` 的
+    /// `vehicle_count.unwrap_or(usize::MAX)`）⇒ 两个候选全同分 ⇒ `min_by_key` 取首个。
+    /// 纯函数层测试全绿，只有经过本函数才暴露。
+    ///
+    /// **稀疏侧必须摆在右（lane3）才是判别配置**：`first_seen_candidates` 的候选顺序是
+    /// `[左邻, 右邻]`，`min_by_key` 遇等值取首个 ⇒ 若稀疏侧在左，正确结果 `Some(1)` 与
+    /// 变异后的 `Some(1)` 撞在一起，用例恒绿（这正是 TD-99 记的两种常见写错法之一）。
+    /// 所以下面**先**摆 5 辆在 lane1、1 辆在 lane3 并断言 `Some(3)`；再用镜像配置做对照，
+    /// 防止把判据写成「恒取右」。
+    ///
+    /// **可达性前提**：`put_car` 造的车 `route` 为空 ⇒ `next_edge = None` ⇒ 两候选的
+    /// `reaches_next` 都取 `true`（闭包里的 `unwrap_or(true)`）⇒ 优先级同分，
+    /// 只剩车辆数这一层次级键在起作用。
+    #[test]
+    fn mandatory_target_prefers_the_less_crowded_side() {
+        // 判别配置：lane1 挤（5 辆）、lane3 空（1 辆）⇒ 期望 Some(3)
+        let mut sim = Simulator::new(three_lane_net(), 0.1);
+        put_car(&mut sim, "me", 1, 2, 100.0);
+        for pos in [50.0, 80.0, 110.0, 140.0, 170.0] {
+            put_car(&mut sim, &format!("l1_{pos}"), 1, 1, pos);
+        }
+        put_car(&mut sim, "l3_50", 1, 3, 50.0);
+
+        let car = sim.vehicles.get("me").expect("本车在网").clone();
+        let idx = sim.build_lane_index();
+        assert_eq!(
+            sim.pick_mandatory_target(&car, true, true, &idx),
+            Some(3),
+            "lane3 只有 1 辆、lane1 有 5 辆 ⇒ 必须选 lane3；\
+             把闭包改成 `|_| None` 后两候选同分、退化成取首个候选 lane1 ⇒ 此处必红"
+        );
+
+        // 镜像对照：车辆数对调 ⇒ 必须选 lane1（防止判据被写成「恒取右」）
+        let mut sim = Simulator::new(three_lane_net(), 0.1);
+        put_car(&mut sim, "me", 1, 2, 100.0);
+        put_car(&mut sim, "l1_50", 1, 1, 50.0);
+        for pos in [50.0, 80.0, 110.0, 140.0, 170.0] {
+            put_car(&mut sim, &format!("l3_{pos}"), 1, 3, pos);
+        }
+        let car = sim.vehicles.get("me").expect("本车在网").clone();
+        let idx = sim.build_lane_index();
+        assert_eq!(
+            sim.pick_mandatory_target(&car, true, true, &idx),
+            Some(1),
+            "对调后 lane1 只有 1 辆 ⇒ 必须选 lane1"
+        );
+    }
+
     /// 验收 3 第 4 条（AC3-4）消费点 ④：关闭目标车道后 `next_conn` 不再返回通向它的连接器。
     ///
     /// 判据取自源码两处：`Init.java:212`（关闭车道从连接表剔除）+
@@ -10305,6 +10401,37 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         assert_eq!(a.avg_at(1), b.avg_at(1), "同一步两点均速必须相等");
     }
 
+    /// TD-100：`has_moved` 的 `NaN` 口径 —— **锁的是新语义，不是旧守卫的语义**。
+    ///
+    /// 旧守卫 `step_len <= 0.01` 在 `NaN` 上为假 ⇒ **不**早退 ⇒ 仍产样本；
+    /// 本谓词 `has_moved(NaN)` 为假 ⇒ **早退** ⇒ 不产样本。方向相反，所以这条断言
+    /// 不能当成「与旧行为一致」的回归锁 —— 它是**新**口径的显式声明。
+    ///
+    /// 期望值来源：`NaN` 与任何数做 `<` / `<=` / `>` / `>=` 都为假，是 IEEE-754 的定义，
+    /// 不由被测实现反算 ⇒ `has_moved(NaN)` 必为 `false`。
+    ///
+    /// 附带锁「严格大于」：`MIN_MOVE_FOR_SAMPLE` 的语义是**超过它**才算动，
+    /// 把实现改成 `>=` 时第二条断言会红（这是本票唯一可测的行为边界 ——
+    /// 票面〈可失败性说明〉明确本票行为零改动、判据力来自这里的等值点）。
+    #[test]
+    fn has_moved_reports_nan_as_not_moved() {
+        assert!(
+            !has_moved(f64::NAN),
+            "NaN 与任何数比较都为假 ⇒ 判「没动」（新语义 = 早退不产样本；旧守卫在 NaN 上是不早退）"
+        );
+        // 等值点不算动：`>` 改成 `>=` 时此处必红
+        assert!(
+            !has_moved(MIN_MOVE_FOR_SAMPLE),
+            "恰等于 MIN_MOVE_FOR_SAMPLE（0.01）不算移动（语义是严格大于）"
+        );
+        assert!(
+            has_moved(MIN_MOVE_FOR_SAMPLE + 1e-12),
+            "略超 MIN_MOVE_FOR_SAMPLE 就算移动"
+        );
+        // 负位移（倒车/数值噪声）同样判没动
+        assert!(!has_moved(-1.0), "负位移判没动");
+    }
+
     /// 验收 4（AC4）：`has_moved` 守卫（`step_len > MIN_MOVE_FOR_SAMPLE` = `0.01`）
     /// —— `d = 0.005 m` 的一步**不产生任何样本**。
     ///
@@ -10588,12 +10715,54 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         }
 
         // 合法：票面要求实测确认「既有合法用法不被改变」。
-        for dt in [0.1, 1.0, 0.05, 0.5] {
+        // 注意 `1.0` 已由 D04（TD-103）移出本清单 —— 它是**上界**的等号点，见
+        // `inc_dt_upper_bound_is_strictly_below_one_second`。
+        for dt in [0.1, 0.05, 0.5, 0.999] {
             assert!(
                 validate_dt(dt).is_ok(),
                 "合法步长 dt = {dt} 不得被拒绝（协议面行为须保持不变）"
             );
         }
+    }
+
+    /// TD-103：`--dt` 的**上界**是严格小于 `1.0` —— 三个边界点逐点锁定。
+    ///
+    /// 判据来源是代码事实（见 [`validate_dt`] 的 docstring）：`Simulator::step` 判整秒边界的
+    /// 阈值是 `time_step >= 1.0 - 1e-9`，`dt >= 1.0` 时该边界**每一步**都触发，
+    /// 车辆激活与信号相位推进从「每秒一次」变成「每步一次」。所以上界是充要条件，不是估值。
+    ///
+    /// **为什么必须测等号点 `1.0`**：上界若写成 `dt > 1.0 ⇒ Err`（漏了等号），`dt == 1.0`
+    /// 会放行，而它同样每步跨整秒。单测一侧判不出「严格小于」这件事，必须靠
+    /// `1.0 ⇒ Err` 与 `0.999 ⇒ Ok` 一对断言同时锁住。
+    ///
+    /// 期望值来自票面判据的三点（`1.0` 拒 / `0.999` 收 / `0.1` 既有脚本用值收），
+    /// 不由被测实现反算。
+    #[test]
+    fn inc_dt_upper_bound_is_strictly_below_one_second() {
+        // ① 等号点必须被拒（上界写成 `>` 而非 `>=` 时此处必红）
+        let err = validate_dt(1.0).expect_err("dt = 1.0 已每步跨整秒，必须拒绝");
+        // 错误串必须含**依据**：只写「太大」时下一个人无法判断 1.0 这个数从哪来，
+        // 只能再随手猜一个。三段词分别锁「收到的值」「阈值性质」「语义后果」。
+        for token in ["1", "整秒", "每秒一次"] {
+            assert!(
+                err.contains(token),
+                "错误串须含依据片段 {token:?}（收到的值 / 阈值性质 / 语义后果），实际：{err}"
+            );
+        }
+        // ② 界内最近的一点放行：`0.999 < 1.0`，整秒边界仍至多每秒一次
+        assert!(validate_dt(0.999).is_ok(), "0.999 < 1.0 必须放行");
+        // ③ 既有端到端脚本用值不受影响
+        assert!(validate_dt(0.1).is_ok(), "默认/脚本用值 0.1 必须放行");
+        // ④ Falsify：极大有限值走的是**同一条上界分支**（不是另一条 NaN/inf 分支）
+        assert!(
+            validate_dt(1e308).is_err(),
+            "1e308 是有限正数，只有上界分支能拦下它"
+        );
+        // ⑤ CLI 路径同一条判据（`parse_dt_arg` 只是「解析 + 校验」，不得绕过上界）
+        assert!(
+            parse_dt_arg("1.0").is_err(),
+            "命令行 --dt 1.0 必须被拒绝"
+        );
     }
 
     /// 波次 B 审核 F2 的**真正病灶**：`main.rs` 旧写法 `args[i+1].parse().unwrap_or(0.1)`
