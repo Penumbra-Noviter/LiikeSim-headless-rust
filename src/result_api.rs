@@ -315,6 +315,8 @@ pub(crate) mod test_support {
     use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicU64, Ordering};
 
+    use super::now_millis;
+
     /// 进程内自增序号：多用例、多线程同时建目录也不会撞名。
     static SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -389,11 +391,37 @@ pub(crate) mod test_support {
             None => false,
         }
     }
+
+    /// 量一次「建 `window` 个占位条目」的耗时（毫秒），**就在 `dir` 里量**（TD-113，方案 A）。
+    ///
+    /// 存在理由：两条概率性用例（`create_failure_...` / `write_failure_...`）原先用硬编码
+    /// `LEAD = 1500 ms` 等「将来窗口」到位。那个数字是按**本机** `%TEMP%`（`D:\tmp`）建 1701 个
+    /// 目录实测 **322 ms** 反推的 ×4.6；换到慢介质（机械盘 / 杀软扫描 / CI 容器）上就不够，
+    /// 于是重试 3 次耗尽 ⇒ 假红。本函数把「这台机器建一个窗口要多久」变成运行期实测值，
+    /// 让常量退化为**下限**而不是绝对值。
+    ///
+    /// 为什么必须在**同一个 `dir`** 里量（票面〈可失败性说明〉第一条）：建目录的开销取决于
+    /// **该目录所在的文件系统与卷**（杀软会按路径策略扫描）。在 `temp_dir()` 根下另建一处测出来的
+    /// 数字与占位窗口不可比。
+    ///
+    /// 探针目录量完立刻删掉：占位窗口的守恒断言用的是**调用前后快照**（对目录数绝对值不敏感），
+    /// 探针残留不会让它假红，但会在 `%TEMP%` 里多出千余条目、拖慢 `Drop` 的递归清理。
+    pub(crate) fn measure_dir_setup_ms(dir: &Path, window: u128, tag: &str) -> u128 {
+        let start = now_millis();
+        for index in 0..window {
+            let _ = std::fs::create_dir(dir.join(format!("probe-{tag}-{index}")));
+        }
+        let elapsed = now_millis().saturating_sub(start);
+        for index in 0..window {
+            let _ = std::fs::remove_dir(dir.join(format!("probe-{tag}-{index}")));
+        }
+        elapsed
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::test_support::{is_millis_name, TempDir};
+    use super::test_support::{is_millis_name, measure_dir_setup_ms, TempDir};
     use super::*;
     use crate::result::{ResultRecorder, TrajectorySample, CRLF, QUEUE_HEADER, TRAJECTORY_HEADER};
     use serde_json::json;
@@ -681,7 +709,23 @@ mod tests {
     /// ⇒ 窗口右端要多让出 `SLACK` 毫秒的候选名。
     ///
     /// 时序：候选起点来自 `now_millis()`（真实时钟，无法注入），故窗口开在**将来**的
-    /// `base = now + LEAD`，建完占位目录后自旋等到 `now >= base` 再调用；`LEAD` 不够就放大重试。
+    /// `base = now + lead`，建完占位目录后自旋等到 `now >= base` 再调用；`lead` 不够就放大重试。
+    ///
+    /// # 动态 `lead`（TD-113 方案 A）
+    /// 首轮 `lead` **不再是硬编码绝对值**，而是进入循环前实测「在本用例的 `tmp` 目录里建
+    /// `placeholders` 个目录要多久」，取 `max(LEAD_BASE, 实测 × 4)` 并打进日志。理由见
+    /// `evidence/TD-113`：绝对值的 4.6× 余量只在**本机** `%TEMP%`（`D:\tmp`，322 ms）上成立，
+    /// 慢介质（机械盘 / 杀软 / CI 容器）上重试 3 次仍可能耗尽 ⇒ 概率性假红。
+    /// **上限刻意不设**：某次异常慢的建目录只会把 `lead` 推大（用例多等几百毫秒），
+    /// 而「等得久」只会**多等**、不会让失败分支假绿（窗口盖不住时是 `continue` 重试，不是放行）。
+    ///
+    /// # Probabilistic（TD-113，**不得据此宣称「已修复」**）
+    /// 本用例靠**真实时钟**对齐占位窗口（`now_millis()` 无法注入），是概率性判据：
+    /// 40 次连续全绿只说明「本机在本轮没有撞见假红」，**不构成「宿主依赖已消除」的证明** ——
+    /// 慢介质（机械盘 / 杀软扫描 / CI 容器）上的行为只能在那些机器上验证。
+    /// 动态 `lead` 能做的是两件事：① 把常量退化成**下限**，慢机上自动放大；
+    /// ② 万一重试耗尽，断言会写明「**环境太慢**（实测 X ms、已放大到 Y ms 仍不够）」，
+    /// 而不是让人在判据里找 bug（TD-112 同族的误诊）。
     ///
     /// # 判据口径（TD-105 订正，本用例原先量错了对象）
     /// 旧写法在**自旋之前**判 `now > base + SLACK`，量的是「**窗口建立完成时**是否还在窗口内」；
@@ -708,21 +752,27 @@ mod tests {
         /// `write_failure_...` 同为 700：旧值 64 是**偏紧**的，它当时被当成「建窗口耗时」的
         /// 容忍度，而这里要覆盖「自旋退出 → `fresh_file_path` 取 `now_millis()`」的一次长调度。
         const SLACK: u128 = 700;
-        /// 首轮提前量（毫秒）：须大于「建 `MAX_NAME_BUMP + SLACK + 1` 个占位目录」的耗时
-        /// —— 本机实测 **322 ms / 1701 个**，取 1.5 s 留 4.6× 余量（机器再慢由下面的判据
-        /// 放大 `LEAD` 重试）。
-        const LEAD: u128 = 1_500;
+        /// 首轮提前量**下限**（毫秒）：须大于「建 `MAX_NAME_BUMP + SLACK + 1` 个占位目录」的耗时
+        /// —— 本机实测 **322 ms / 1701 个**，取 1.5 s 留 4.6× 余量。**它只是下限**（TD-113 方案 A）：
+        /// 运行期还会用本机实测耗时 ×4 与它取 `max`，慢机上 `lead` 会自动变大。
+        const LEAD_BASE: u128 = 1_500;
 
         let tmp = TempDir::new("create-fail");
         // 不放轨迹采样 ⇒ 一次调用只尝试写**队列**这一份，失败分支单一。
         let mut rec = ResultRecorder::default();
 
-        let mut lead = LEAD;
+        let placeholders = MAX_NAME_BUMP + SLACK + 1;
+        // 动态 lead（TD-113 方案 A）：先在本用例的 `tmp` 里量一次「建 placeholders 个目录」的耗时。
+        let setup_ms = measure_dir_setup_ms(tmp.path(), placeholders, "create-fail");
+        let mut lead = LEAD_BASE.max(setup_ms * 4);
+        eprintln!(
+            "[result_api] create 分支：实测建 {placeholders} 个目录 {setup_ms} ms ⇒ \
+             首轮 LEAD {lead} ms（下限 {LEAD_BASE}，上限不设：等不到窗口只会重试，不会假绿）"
+        );
         let mut attempt = 0u8;
         loop {
             attempt += 1;
             let base = now_millis() + lead;
-            let placeholders = MAX_NAME_BUMP + SLACK + 1;
             for bump in 0..placeholders {
                 // 重试时可能撞上上一轮已建的窗口 ⇒ `AlreadyExists` 是预期结果，忽略。
                 let _ = std::fs::create_dir(
@@ -735,7 +785,14 @@ mod tests {
             // 注意这条只管「窗口还盖不盖得住候选名」，判不了「调用起点」—— 后者由下面
             // `after_command` 的判据负责（TD-105：两条判据分别管「建立完成时」与「调用时」）。
             if now_millis() > base + SLACK {
-                assert!(attempt < 4, "占位窗口连续 3 次没赶上（%TEMP% 建目录异常慢？）");
+                // TD-113：耗尽时的断言必须如实指向**环境**，否则下一个人会在判据里找 bug。
+                assert!(
+                    attempt < 4,
+                    "环境太慢（不是判据失效，也不是 create 分支没被走到）：占位窗口连续 3 次没赶上 —— \
+                     本机实测建 {placeholders} 个目录 {setup_ms} ms，LEAD 已放大到 {lead} ms 仍不够，\
+                     第 {attempt} 次窗口在 {base}..{} 已过期 %TEMP% 建目录异常慢？",
+                    base + SLACK
+                );
                 lead *= 4;
                 continue;
             }
@@ -774,7 +831,13 @@ mod tests {
             // 调用起点滑出窗口 ⇒ 本轮结论不可信（窗口盖不住候选名 ⇒ 写入本会成功）
             // ⇒ 放大 LEAD 重试，**不**让断言假红。这是本用例唯一的重试原因。
             if after_command > base + SLACK {
-                assert!(attempt < 4, "create 调用起点连续 3 次滑出占位窗口（%TEMP% 异常慢？）");
+                assert!(
+                    attempt < 4,
+                    "环境太慢（不是判据失效，也不是 create 分支没被走到）：create 调用起点连续 3 次\
+                     滑出占位窗口 —— 本机实测建 {placeholders} 个目录 {setup_ms} ms，LEAD 已放大到 \
+                     {lead} ms，第 {attempt} 次调用返回于 base+{} ms（窗口 base..base+{SLACK}）",
+                    after_command.saturating_sub(base)
+                );
                 lead *= 4;
                 continue;
             }
@@ -822,6 +885,10 @@ mod tests {
     /// **前置自检**（防「测错分支」）：先在同一个锁下用 std 复演 `create` + `write_all`，
     /// 断言 create 成功、write 失败 —— 平台行为若变，红点落在机制上而不是生产分支上。
     ///
+    /// # Probabilistic（TD-113，**不得据此宣称「已修复」**）
+    /// 与兄弟用例同构：真实时钟对齐占位窗口 ⇒ 概率性判据。40 次连续全绿只说明「本机没撞见
+    /// 假红」，**不构成「宿主依赖已消除」的证明**；重试耗尽时断言会写明「**环境太慢**」。
+    ///
     /// # 断言
     /// ① `write_result_file` 回 `None` —— **只有** `Err` 分支会这样返回（把分支改成
     ///    `let _ = file.write_all(...)` 就变 `Some(..)` ⇒ 红；改成 `unwrap()` ⇒ panic ⇒ 红）；
@@ -831,26 +898,38 @@ mod tests {
     ///
     /// 时序纪律：任何一次「窗口已滑出」都走 `continue` 重试（放大 `LEAD`），**不**让断言假红；
     /// 相反，若让位真的写出文件，`dirty` 断言会红 —— 失败方向是「红」，不是「假绿」。
+    ///
+    /// # 动态 `lead`（TD-113 方案 A）
+    /// 与兄弟用例 `create_failure_...` 同构：进入循环前在本用例的 `tmp` 里实测「建
+    /// `window` 个占位条目」的耗时，取 `max(LEAD_BASE, 实测 × 4)`。这里量的是**建目录**（与票面
+    /// 方案 A 同一手法）—— 它是「同一卷上的目录项操作有多贵」的代理指标；本用例**自己**的
+    /// 建链耗时另外由下面的 `[result_api] 占位窗口：… 建链耗时 X ms` 日志打出，两者都可查。
+    /// 上限刻意不设：等不到窗口只会重试，不会假绿。
     #[test]
     fn write_failure_still_returns_success_and_leaves_an_empty_file() {
         /// 余量（毫秒）：覆盖「自旋退出 → 最后一次生产调用」的全部耗时（含 2 次千名扫描；
         /// 实测本机单次 `fresh_file_path` 千名 `exists()` ≈ 100–150 ms）。
         const SLACK: u128 = 700;
-        /// 首轮窗口起点相对现在的提前量（毫秒）：须大于「建 2 个锚 + 千余硬链接」耗时
-        /// （实测约 550 ms）。
-        const LEAD: u128 = 1_500;
+        /// 首轮窗口起点相对现在的提前量**下限**（毫秒）：须大于「建 2 个锚 + 千余硬链接」耗时
+        /// （实测约 550 ms）。**它只是下限**（TD-113 方案 A）：运行期用本机实测耗时 ×4 与它取 `max`。
+        const LEAD_BASE: u128 = 1_500;
         /// 每个锚文件挂多少个占位名（NTFS 硬链接上限 1024，留余量）。
         const CHUNK: u128 = 1_000;
 
         let tmp = TempDir::new("write-fail");
         let mut rec = ResultRecorder::default();
 
-        let mut lead = LEAD;
+        let window = SLACK + MAX_NAME_BUMP + 1;
+        let setup_ms = measure_dir_setup_ms(tmp.path(), window, "write-fail");
+        let mut lead = LEAD_BASE.max(setup_ms * 4);
+        eprintln!(
+            "[result_api] write 分支：实测建 {window} 个目录 {setup_ms} ms ⇒ \
+             首轮 LEAD {lead} ms（下限 {LEAD_BASE}，上限不设：等不到窗口只会重试，不会假绿）"
+        );
         let mut attempt = 0u8;
         loop {
             attempt += 1;
             let base = now_millis() + lead;
-            let window = SLACK + MAX_NAME_BUMP + 1;
             // ① 被锁的空文件（占位名的硬链接目标；每 1000 个名字一个锚）。
             // 锚名带 `attempt`：重试必须换新锚，否则同一文件再挂 1000 个链接会超 NTFS 上限
             // （os error 1142 ERROR_TOO_MANY_LINKS）。
@@ -893,7 +972,15 @@ mod tests {
 
             // 建链接太慢（窗口起点已过期）⇒ 放大 LEAD 重试，而不是让断言假红。
             if now_millis() > base + SLACK {
-                assert!(attempt < 4, "占位窗口连续 3 次没赶上（%TEMP% 建硬链接异常慢？）");
+                // TD-113：耗尽时的断言必须如实指向**环境**（宿主/介质慢），
+                // 不得说成「判据失效」或「write 分支没被走到」。
+                assert!(
+                    attempt < 4,
+                    "环境太慢（不是判据失效，也不是 write 分支没被走到）：占位窗口连续 3 次没赶上 —— \
+                     实测建 {window} 个条目 {setup_ms} ms，LEAD 已放大到 {lead} ms 仍不够，\
+                     第 {attempt} 次窗口在 {base}..{} 已过期（%TEMP% 建硬链接异常慢？）",
+                    base + SLACK
+                );
                 lead *= 4;
                 continue;
             }
@@ -918,7 +1005,14 @@ mod tests {
 
             // 两次调用都必须落在覆盖窗口内；否则本轮结论不可信 ⇒ 重试（不假红、更不假绿）。
             if after_direct > base + SLACK || after_command > base + SLACK {
-                assert!(attempt < 4, "两轮落盘调用超出占位窗口（%TEMP% 异常慢？）");
+                assert!(
+                    attempt < 4,
+                    "环境太慢（不是判据失效，也不是 write 分支没被走到）：两轮落盘调用超出占位窗口 —— \
+                     实测建 {window} 个条目 {setup_ms} ms，LEAD 已放大到 {lead} ms，第 {attempt} 次\
+                     返回于 base+{} / base+{} ms（窗口 base..base+{SLACK}）",
+                    after_direct.saturating_sub(base),
+                    after_command.saturating_sub(base)
+                );
                 lead *= 4;
                 continue;
             }
