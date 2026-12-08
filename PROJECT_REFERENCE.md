@@ -678,6 +678,29 @@ TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与�
     一行一条采集点、前缀统一、**非致命**（不改加载成败与返回的错误面）。默认路网无
     `<dataCapturePoints>` 段 ⇒ 默认输出逐字不变（G1 护栏）。代码侧双向登记见 `src/network.rs` 的
     `capture_point_attr_diag` 文档注释与 `capturePoint` 分支的标定项注释。
+51. **`setLaneVehicleTypeRestriction` 的元素是「零转换」而不是 `intValue()` —— 契约差异，不朝 Java 改（D02 / TD-104）**。
+    **原版站点**：`StateChanging/Impl/ChangeEdgeState.java:62-63` —— `vehicleTypeRestriction`
+    经 `allMatch(Number.class::isInstance)` 校验后**原样存进 `ArrayList`，零转换**（不像饱和组那三处
+    走 `((Number) x).intValue()`）。
+    **本实现行为**：`src/lane_api.rs::int_list` 只接受**整值浮点**（`1.0` 过、`1.5` 拒，
+    回 `vehicleTypeRestriction中包含非数字类型`）。
+    **本实现为何必须这样**：原版那个 `ArrayList` 存的是 Gson 的 `Double`，而消费侧拿它比
+    `Integer` 车型 id ⇒ 非整数值在原版里**永远匹配不上、等于白写**（行为是死代码）；本实现的
+    覆盖层类型是 `Vec<i32>`，若照 `intValue()` 截断就会把 `[1.5]` 变成「限行车型 1」——
+    那是原版**没有**的可观测行为 ⇒ 只能取「拒绝」这一侧。**不加 `LS_*` 开关**（只在命令被调用时
+    分叉，默认路径零影响）。防腐断言见 `src/road_api.rs::tests::lane_and_vehicle_int_list_still_reject_fractional_values`
+    （写在该文件是因为本票把 `lane_api.rs` 锁成零 diff）。
+52. **`setMultipleVehiclesTargetLane` 的元素是「恒 CCE」而不是可用的转换 —— 有意偏离，不朝 Java 改（D02 / TD-104）**。
+    **原版站点**：`StateChanging/Impl/ChangeVehicleState.java:661` —— `(Integer) targetLanes.get(i)`
+    **强转** Gson 的 `Double`，该强转在 `try` 之外 ⇒ **任何 ≥1 个数字元素的请求都抛
+    `ClassCastException`**（单元素也抛），空列表才成功。
+    **本实现行为**：`src/vehicle_api.rs::int_list` 只接受**整值浮点**，`7.5` 回
+    `targetLaneList中包含非数字类型`；合法请求正常写入 `final_target_lane` 并返回成功
+    （按意图实现，见上文 **#17**）。
+    **本实现为何必须这样**：原版此处**没有任何可用的转换语义可继承**（它恒崩），复刻一个功能性为 0
+    的崩溃既无收益也无客户端依赖 ⇒ 按意图实现；而一旦要选「截断 `7.5 ⇒ 7`」就等于**发明**
+    原版不存在的车道目标，故对非整数取拒绝而不是截断。**不加 `LS_*` 开关**（理由同 #17）。
+    防腐断言与 #51 同一条用例。
 
 > **M4 的 7 条已知差异逐条处置**（`CONSENSUS.md` §7 的 G1–G7；T-418 AC5）。**逐条给判定**，
 > 可观测的登记、不可观测的写明理由；本节不重复 `CODE_WIKI.md` 的数字。

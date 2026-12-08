@@ -19,7 +19,7 @@ use serde_json::{Map, Value};
 
 use crate::network::Road;
 use crate::java_number::{float_text, round_float};
-use crate::proto_util::{int_param, java_list};
+use crate::proto_util::{int_param, java_int_value, java_list};
 use crate::sim::{Simulator, Vehicle};
 
 /// 本模块认领的路段族命令（`spec.md` §5.1 前两类）。
@@ -117,7 +117,9 @@ fn get_single_edge_info(params: &Value, sim: &Simulator) -> String {
 ///
 /// 三段校验 + 「不做部分成功」（`EdgeValueRetrieval.java:244-270`）：
 /// ① `edgeIdList` 是列表 ⇒ 否则 `edgeIdList不是列表类型`；
-/// ② 元素全是数字 ⇒ 否则 `edgeIdList中包含非数字类型`；
+/// ② 元素全是 `Number` ⇒ 否则 `edgeIdList中包含非数字类型`；`Number` 元素按原版
+///    `((Number) edgeId).intValue()` **向零截断 + 超界饱和**（`1e300 ⇒ i32::MAX`），
+///    见 [`int_list`]；
 /// ③ 逐个 id：不存在 ⇒ 收入 `missing`；存在 ⇒ **就地装配**（原版就是循环里调
 ///    `getSingleEdgeInfo`，因此坏 `attributes` 会在循环内先于「路段[x]不存在」报出来 ——
 ///    `tools/golden/m3_roads.json` 的 `extra_probes.multiple_edges_both_missing` 实测坐实）；
@@ -407,36 +409,34 @@ fn float_attr(x: f32) -> Value {
 
 /// 整数列表参数：列表类型 → 元素类型两段校验（`edgeIdList` 用）。
 ///
-/// 元素走 [`number_as_i32`]（原版 `((Number) edgeId).intValue()`）。
+/// 元素走 [`crate::proto_util::java_int_value`] —— **与 `proto_util::int_list` 同一实现**，
+/// 原版站点 `EdgeValueRetrieval.java:254` 的 `((Number) edgeId).intValue()`：
+/// 向零截断（`7.5 ⇒ 7`）+ 超界饱和（`1e300 ⇒ i32::MAX`），非 `Number`（字符串 / 布尔 /
+/// null / 数组 / 对象）才是 `None`。
 ///
-/// **T-801-09a 不动本函数**（`int_list` 一族 4 份不在 09a 范围：`proto_util` 版走饱和面、
-/// 本模块走拒绝面 ⇒ 合并即改协议接受面，须由 09b 先裁决目标语义）。
-/// 同票删掉的是它上方的私有 `java_list(&[i32])` 副本，调用点改
-/// `proto_util::java_list`（逐字同实现）。
+/// ## TD-104 收敛历史（本票 D02）
+///
+/// 旧实现走本地 `number_as_i32`：越界**按类型错误**处理、小数也走 `f as i32`。
+/// 那与源码不符 —— 原版 `intValue()` 对超范围值**饱和**而不是抛异常
+///（JLS §5.1.3 的 `double → int` 窄化），故 `edgeIdList: [1e300]` 在原版成功、
+/// 在本实现曾报 `edgeIdList中包含非数字类型`。本票把该偏离收敛到唯一实现。
+///
+/// **`int_param`（单值 `edgeId`）保持拒绝面不变**：它的原版入口是
+/// `Integer.parseInt(x.toString().replaceAll("\\.0*$",""))`，与列表元素的原版写法本来就不同
+/// ⇒ 两条路径**不许**「统一简化」成一者（判别对见
+/// `proto_util::tests::java_int_value_truncates_and_saturates_like_java` 的 ④ 段）。
 fn int_list(params: &Value, key: &str) -> Result<Vec<i32>, String> {
     let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
         return Err(format!("{key}不是列表类型"));
     };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        match number_as_i32(item) {
+        match java_int_value(item) {
             Some(i) => out.push(i),
             None => return Err(format!("{key}中包含非数字类型")),
         }
     }
     Ok(out)
-}
-
-/// `Number.intValue()` 的复刻：有限数字 ⇒ 向零截断到 `i32`；其余 ⇒ `None`。
-///
-/// 一处**有意不与 Java 一致**（票面语义要点 5 明令）：越 `i32` 范围按**类型错误**处理，
-/// 而不是 Java 的静默饱和。`1.5` 保留原版语义（`intValue()` 向零截断成 `1`）。
-fn number_as_i32(v: &Value) -> Option<i32> {
-    if let Some(i) = v.as_i64() {
-        return i32::try_from(i).ok();
-    }
-    let f = v.as_f64().filter(|x| x.is_finite())?;
-    (f >= i32::MIN as f64 && f <= i32::MAX as f64).then(|| f as i32)
 }
 
 /// 失败串的唯一构造点：`获取路段信息失败：` + 内层串。
@@ -1305,6 +1305,9 @@ mod tests {
     /// `edgeIdList` 的两条类型错误串（`negatives.multiple_edges_string_list` 实测）。
     ///
     /// 非列表 ⇒ `edgeIdList不是列表类型`；含非数字 ⇒ `edgeIdList中包含非数字类型`。
+    ///
+    /// **`Number` 但越界的元素不属这两条**：原版 `((Number) x).intValue()` 饱和，见
+    /// [`Self::multiple_edges_saturates_huge_edge_id_like_java`]（D02 / TD-104 收敛点）。
     #[test]
     fn multiple_edges_rejects_bad_edge_id_list() {
         let mut sim = sim_with(net_with(vec![road(1, 2)]));
@@ -1338,11 +1341,9 @@ mod tests {
                 json!({"edgeIdList": [true], "attributes": []}),
                 "获取路段信息失败：edgeIdList中包含非数字类型",
             ),
-            (
-                // 票面语义要点 5：越 i32 范围 ⇒ 按类型错误（不是 Java 的静默饱和）
-                json!({"edgeIdList": [3_000_000_000_i64], "attributes": []}),
-                "获取路段信息失败：edgeIdList中包含非数字类型",
-            ),
+            // 越 `i32` 范围**不在此列**：原版 `intValue()` 饱和而不是抛
+            //（JLS §5.1.3）。饱和面由
+            // `multiple_edges_saturates_huge_edge_id_like_java` 锁死（D02 / TD-104）。
         ] {
             assert_eq!(
                 ask("getMultipleEdgesInfo", &params, &mut sim),
@@ -1368,6 +1369,81 @@ mod tests {
             ),
             r#"{"1":{"laneNumber":2}}"#,
             "`1.0` 与 `1.5` 都落到边 1（`intValue()` 向零截断）"
+        );
+    }
+
+    /// **饱和组判别用例（D02 验收 2 第 1 条）**：`edgeIdList: [1e300]` ⇒ **成功**且 id = `i32::MAX`。
+    ///
+    /// 期望值来源（不重算实现表达式）：`F:\rs\decompiled` 的
+    /// `ValueRetrieval/Impl/EdgeValueRetrieval.java:254` 是 `((Number) edgeId).intValue()`，
+    /// 而 JLS §5.1.3 规定 `double → int` 窄化对超范围值**饱和**到 `Integer.MAX_VALUE`
+    /// （不是抛异常、不是截成某个「就近」值）。
+    ///
+    /// 为什么 fixture 里真放一条 `edge = i32::MAX` 的路段：只有该 id 在表内时响应才是
+    /// **成功**形态（`{id: {attrs}}`）并逐字回显那个 id；否则只能靠错误串里的数字间接判读，
+    /// 「转换对了」与「转换错了」会共用同一个错误串外壳。本用例因此同时锁两件事：
+    /// 转换结果 = `2147483647`，且这条路径**成功**而不是报类型错。
+    ///
+    /// 改前必须红：旧实现走 `number_as_i32`，`1e300` 有限但超 `i32` 范围 ⇒ `None`
+    /// ⇒ `获取路段信息失败：edgeIdList中包含非数字类型`（拒绝面）。
+    #[test]
+    fn multiple_edges_saturates_huge_edge_id_like_java() {
+        let mut sim = sim_with(net_with(vec![road(i32::MAX, 2)]));
+        assert_eq!(
+            ask(
+                "getMultipleEdgesInfo",
+                &json!({"edgeIdList": [1e300], "attributes": ["laneNumber"]}),
+                &mut sim
+            ),
+            r#"{"2147483647":{"laneNumber":2}}"#,
+            "`((Number) 1e300).intValue()` = Integer.MAX_VALUE ⇒ 命中 edge 2147483647"
+        );
+    }
+
+    /// **契约差异组防腐用例（D02 验收 2 第 3 条）**：`lane_api` / `vehicle_api` 的
+    /// `int_list` 对 `7.5` **仍报错**。
+    ///
+    /// ## 这不是「行为变更证据」，是防腐用例
+    ///
+    /// 两侧**改动前后都绿**（`lane_api` / `vehicle_api` 本来就不接受 `7.5`），
+    /// 本票也**有意不改**它们（`CONSENSUS.md` §3.3 的「有意偏离组」）。它唯一的作用是
+    /// **防止后来者顺手把 5 份 `int_list` 统一成 1 份**：一旦有人「统一简化」，本用例立刻变红，
+    /// 并把下面两条源码依据顶到脸上。
+    ///
+    /// 源码依据（两处不同不是笔误，原版本来就分叉）：
+    /// - `StateChanging/Impl/ChangeEdgeState.java:62-63`：`vehicleTypeRestriction` 被**原样**存进
+    ///   `ArrayList`，**零转换**；消费侧拿 `Double` 比 `Integer` 车型 id ⇒ 非整数值在原版里
+    ///   永远匹配不上、等于「白写」。Rust 侧覆盖层是 `Vec<i32>`，必须在这里转 ⇒ 截断会造出
+    ///   原版**没有**的限行行为（`[7.5]` 变成「限行车型 7」）⇒ 取拒绝侧。
+    /// - `StateChanging/Impl/ChangeVehicleState.java:661`：`(Integer) targetLanes.get(i)` 强转
+    ///   Gson 的 `Double` ⇒ 原版**恒 `ClassCastException`**（`spike-orig-online.md` §Q4(f) 实测）；
+    ///   本实现按意图实现，对非整数取拒绝而不是替原版补一个截断语义。
+    ///
+    /// 为什么这条用例写在 `road_api.rs`：本票文件范围把 `lane_api.rs` / `vehicle_api.rs`
+    /// 锁成**零 diff**（验收 4），防腐断言只能挂在同票可写的文件上。
+    #[test]
+    fn lane_and_vehicle_int_list_still_reject_fractional_values() {
+        // lane_api：覆盖层是 Vec<i32>，截断会造出原版没有的「限行车型 7」
+        let mut lane_sim = sim_with(net_with(vec![road(3, 1)]));
+        assert_eq!(
+            crate::lane_api::dispatch(
+                "setLaneVehicleTypeRestriction",
+                &json!({"edgeId": 3, "laneId": 1, "vehicleTypeRestriction": [7.5]}),
+                &mut lane_sim
+            ),
+            Some("设置车道限行类型失败：vehicleTypeRestriction中包含非数字类型".to_string()),
+            "lane_api 必须继续拒绝 7.5（零转换语义在 Rust 侧的落法）"
+        );
+        // vehicle_api：原版此命令恒 CCE，本实现按意图实现并拒绝非整数
+        let mut veh_sim = sim_with(net_with(vec![road(1, 3)]));
+        assert_eq!(
+            crate::vehicle_api::dispatch(
+                "setMultipleVehiclesTargetLane",
+                &json!({"vehicleIdList": ["a"], "laneIdList": [7.5]}),
+                &mut veh_sim
+            ),
+            Some("设置车辆目标车道失败：targetLaneList中包含非数字类型".to_string()),
+            "vehicle_api 必须继续拒绝 7.5（恒 CCE 组在 Rust 侧的落法）"
         );
     }
 

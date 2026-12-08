@@ -14,7 +14,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::proto_util::int_param;
+use crate::proto_util::{int_param, java_int_value};
 use crate::signal::{DurationError, Intersection, RejectReason};
 use crate::sim::Simulator;
 
@@ -41,8 +41,9 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
 /// 1. **不存在的 id 静默跳过**（部分成功）：请求 `[1,99]` 得 `{"1":{…}}`，不报错。
 ///    原版只往 stdout 打一行 `交叉口[…]不存在`；我们**不打 stdout**（避免污染服务日志），
 ///    行为面等价（共识 §3.1 #3）。
-/// 2. `trafficLightIdList` 必须**是列表且元素全为数字**：
-///    `trafficLightIdList不是列表类型` / `trafficLightIdList中包含非数字类型`。
+/// 2. `trafficLightIdList` 必须**是列表且元素全是 `Number`**：
+///    `trafficLightIdList不是列表类型` / `trafficLightIdList中包含非数字类型`
+///    （`Number` 元素按原版 `((Number) x).intValue()` 截断 / 饱和，见 [`int_list`]）。
 /// 3. `attributes` 类错误由装配处抛出并**冒泡 ⇒ 整条命令失败**（不做「每个 id 各自成败」）。
 ///
 /// 重复 id：后写覆盖（同 id 只出现一次），无实测，按「map 语义」实现。
@@ -93,17 +94,24 @@ fn get_all_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
 
 /// 整数列表参数；`display` 是错误串里用的名字（原版变量名即 `trafficLightIdList`）。
 ///
-/// 元素必须能转整数：`1` / `1.0` 都行；`"a"` / `null` / `true` / `[]` / `{}` /
-/// 超 `i32` 范围 ⇒ 一律 `{display}中包含非数字类型`（**越界不静默截断**）。
+/// 元素走 [`crate::proto_util::java_int_value`] —— **与 `proto_util::int_list` 同一实现**，
+/// 原版站点 `TrafficLightsValueRetrieval.java:132` 的 `((Number) trafficLightId).intValue()`：
+/// 向零截断（`7.5 ⇒ 7`）+ 超界饱和（`1e300 ⇒ i32::MAX`）；`"a"` / `null` / `true` /
+/// `[]` / `{}` 这类**非 `Number`** 才是 `{display}中包含非数字类型`。
+///
+/// ## TD-104 收敛历史（本票 D02）
+///
+/// 旧实现是内联判据 `x.is_finite() && x.fract() == 0.0 && x.abs() <= i32::MAX as f64`：
+/// 小数与越界都被判成类型错误，与原版 `intValue()` 不符（后者截断 / 饱和，不抛）。
+/// 本票把它收敛到唯一实现；内联判据随之删除。
 fn int_list(params: &Value, key: &str, display: &str) -> Result<Vec<i32>, String> {
     let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
         return Err(format!("{display}不是列表类型"));
     };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        let f = item.as_i64().map(|i| i as f64).or_else(|| item.as_f64());
-        match f.filter(|x| x.is_finite() && x.fract() == 0.0 && x.abs() <= i32::MAX as f64) {
-            Some(x) => out.push(x as i32),
+        match java_int_value(item) {
+            Some(i) => out.push(i),
             None => return Err(format!("{display}中包含非数字类型")),
         }
     }
@@ -797,6 +805,37 @@ mod tests {
         }
     }
 
+    /// **饱和组判别用例（D02 验收 2 第 2 条）**：`trafficLightIdList: [7.5]` ⇒ **成功**且 id = `7`。
+    ///
+    /// 期望值来源（不重算实现表达式）：`F:\rs\decompiled` 的
+    /// `ValueRetrieval/Impl/TrafficLightsValueRetrieval.java:132` 是
+    /// `((Number) trafficLightId).intValue()`，而 JLS §5.1.3 的 `double → int` 窄化
+    /// 对范围内的小数**向零截断** ⇒ `7.5 ⇒ 7`（不是拒绝、不是四舍五入成 8）。
+    ///
+    /// 为什么 fixture 里真放一个 `node = 7`：`getMultipleTrafficLightsInfo` 对不存在的 id
+    /// **静默跳过**（见 [`Self::multiple_info_skips_missing_ids`]），若只断言「不报错」，
+    /// 截断成 8 也会得到空对象 `{}` 而同样「不报错」⇒ 用例零判据力。必须是
+    /// `{"7":{"currentPhaseId":1}}` 才同时锁住「截断到 7」与「这条路径成功」。
+    ///
+    /// 改前必须红：旧实现的内联判据 `x.fract() == 0.0` 把 `7.5` 判成非整数
+    /// ⇒ `获取信号灯信息失败：trafficLightIdList中包含非数字类型`。
+    #[test]
+    fn multiple_info_truncates_fractional_traffic_light_id_like_java() {
+        let mut net = signal_net();
+        net.nodes.insert(7, Node { num: 7, tl: 0, node_type: "priority".into() });
+        net.signal_phases.push(SignalPhase {
+            node_id: 7, phase_no: 1, phase_name: "东西".into(),
+            phase_state: "GGG".into(), next_phase: 1, duration: 20, offset: 0,
+        });
+        let mut s = sim_with(net);
+        assert_eq!(
+            dispatch("getMultipleTrafficLightsInfo",
+                     &json!({"trafficLightIdList": [7.5], "attributes": ["currentPhaseId"]}), &mut s),
+            Some(r#"{"7":{"currentPhaseId":1}}"#.to_string()),
+            "`((Number) 7.5).intValue()` = 7 ⇒ 命中 node 7"
+        );
+    }
+
     /// 验收 2（**本票最容易写成「整条失败」的一处**）：不存在的 id **静默跳过**，
     /// 只返回存在的那几个，不报错、不含错误串。
     #[test]
@@ -818,6 +857,11 @@ mod tests {
     }
 
     /// 验收 3：`trafficLightIdList` 不是列表 / 含非数字元素 ⇒ 逐字错误串（含冒号）。
+    ///
+    /// **「`Number` 但越界 / 带小数」不在此列**：原版 `((Number) x).intValue()` 对它们
+    /// 截断 / 饱和而不是抛（JLS §5.1.3），故 `[1.5]` 解成 id 1、`[4294967299]` 解成
+    /// `i32::MAX` 后按「不存在则静默跳过」处理。饱和面的判据在
+    /// [`Self::multiple_info_truncates_fractional_traffic_light_id_like_java`]（D02 / TD-104）。
     #[test]
     fn multiple_info_rejects_non_list_and_non_numeric() {
         let mut s = sim_with(signal_net());
@@ -829,8 +873,7 @@ mod tests {
                 "bad={bad}（probe: err.multi_str）"
             );
         }
-        for bad in [json!("a"), json!(null), json!(true), json!([]), json!({}), json!(1.5),
-                    json!(4294967299i64)] {
+        for bad in [json!("a"), json!(null), json!(true), json!([]), json!({})] {
             assert_eq!(
                 dispatch("getMultipleTrafficLightsInfo",
                          &json!({"trafficLightIdList": [bad], "attributes": ["currentPhaseId"]}), &mut s),
@@ -838,6 +881,15 @@ mod tests {
                 "bad={bad}（probe: err.multi_nonnum）"
             );
         }
+        // 越界 `Number` 的**新**语义：饱和成 `i32::MAX` ⇒ 该 id 不存在 ⇒ 静默跳过 ⇒ `{}`。
+        // 断言 `{}` 而不是错误串，是为了让「饱和了」与「还当成类型错误」在响应上可区分。
+        assert_eq!(
+            dispatch("getMultipleTrafficLightsInfo",
+                     &json!({"trafficLightIdList": [4294967299i64], "attributes": ["currentPhaseId"]}),
+                     &mut s),
+            Some("{}".to_string()),
+            "越界 Number 饱和成 i32::MAX（不存在 ⇒ 静默跳过），不是类型错误"
+        );
     }
 
     /// 验收 4：id 合法但 `attributes` 坏 ⇒ **整条命令失败**，不返回部分结果。
