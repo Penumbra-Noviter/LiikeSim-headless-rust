@@ -106,7 +106,8 @@ const GREEN_LOOKAHEAD_SECONDS: i32 = 3;
 const INJECT_SPAWN_HOLD_STEPS: u8 = 4;
 /// zipper merge 的额外间距（`zipperMergeVehicles` 里 `gap - 5.0`）
 /// zipper merge 的额外间距（`zipperMergeVehicles` 里 `gap - 5.0`）。
-/// **默认值 = 源码字面 5 m**；`LS_ZIP_GAP=<m>` 可覆盖（标定扫描用，见 README）。
+/// **默认值 = 源码字面 5 m**；`LS_ZIP_GAP=<m>` 可覆盖（标定扫描用，见 `CODE_WIKI.md` §6.2 的
+/// `LS_ZIP_GAP` 条目）。
 const ZIP_EXTRA_GAP: f64 = 5.0;
 
 /// zipper merge 作用区半径（米），**以合流点（连接器末端）为原点**
@@ -120,9 +121,9 @@ const ZIP_ZONE: f64 = 30.0;
 /// 等价于**进口车道上的车永远不进队列**，只有已经驶入连接器的车参与排序。实测把这条
 /// 照抄下来后（`LS_ZIP_APPROACH=0`）：停车事件 277→112、RSU 停车 0.027→0.001、
 /// merge 速度 11.95→12.07、端到端 `mean_reward` −1.928→−0.923 —— **比原版更顺畅**，
-/// 说明原版的排队不是 zipper 造成的（原版 `adjustSpeed` 是死代码，其停车全部发生在
-/// 连接器上，见 README「LC2013 换道期时序」）。因此默认保留旧的 30 m 进口区间作为
-/// 标定补偿，源码字面行为由 `LS_ZIP_APPROACH=0` 打开。
+/// 说明原版的排队不是 zipper 造成的（原版 `adjustSpeed` 是死代码，其停车全部发生在连接器上，
+/// 见 `DEV_LOG.md` §4.1「`adjustSpeed` 在原版里是**死代码**」与 §4.2「原版的停车到底在哪」）。
+/// 因此默认保留旧的 30 m 进口区间作为标定补偿，源码字面行为由 `LS_ZIP_APPROACH=0` 打开。
 const ZIP_APPROACH_ZONE: f64 = 30.0;
 
 /// **连接器入口准入阈值（米）**，`LS_CONN_GAP` 可覆盖。
@@ -150,7 +151,7 @@ const DEFAULT_ENTRY_ZONE_M: f64 = 15.0;
 /// `isAvailableDepartureForVehicle` 的 15 m 门槛）里的车都还在排队起步，给它一个更小的余量
 /// 相当于让入口段比干线更早放出间距。
 ///
-/// **实测（2026-11-25 第 5 轮扫描，见 README「入口区余量与注入率」）**：
+/// **实测（2026-11-25 第 5 轮扫描，扫描表见 `PROJECT_REFERENCE.md` §3.2「`entry_gap_extra = 2.0 m`」）**：
 /// 入口余量 5.0（= 与干线一致，即旧行为）→ 在网 42.67 / 停车 340 / 注入 0.617；
 /// 2.0 → 在网 44.00 / 停车 384 / 注入 0.622 / merge 11.27 / ramp 9.47（8 项验收过 5 项）；
 /// 1.5 → ramp 8.85 破护栏；1.0 → merge 10.58 破护栏；2.5 → 停车 361 仍达标但 lane_changes 出界。
@@ -1513,7 +1514,9 @@ pub struct SimConfig {
     /// 连接器驻留实验（`LS_CONN_HOLD`，默认 0 = 关）。
     /// `LS_CONN_HOLD=<s>`：车辆进连接器后的头 `hold` 秒内，若到下游车道头车的总距离小于
     /// `conn_hold_gap`，则速度置 0。**仅用于量化「复刻原版连接器入口 1 s 驻留」对宏观指标的
-    /// 影响，默认关闭**——该现象的机理未解出，不能当源码事实使用（详见 README「第 5 轮」5.3）。
+    /// 影响，默认关闭**——该现象的机理在当时未解出，不能当源码事实使用（排除记录见
+    /// `DEV_LOG.md` §5.3「原版那 1 s 停车的机理：当时的排除记录」，§5.9 已结案为
+    /// `zipperMergeVehicles`；复刻实验本身的形状不对，见 §5.6）。
     pub conn_hold: f64,
     /// 驻留实验的间距阈值（`LS_CONN_HOLD_GAP`，默认 45 m）。见 `conn_hold`。
     pub conn_hold_gap: f64,
@@ -1521,7 +1524,7 @@ pub struct SimConfig {
     /// 单位米，用于合流（zipper）队列里跟车时。**默认 `None` = 沿用位置相关余量**（入口区
     /// `entry_gap_extra`、其余 `min_gap_extra`），与旧行为逐位一致。
     ///
-    /// 2026-11-25 已证实原版连接器停车全部来自 `zipperMergeVehicles`（见 README「第 5 轮」5.9）：
+    /// 2026-11-25 已证实原版连接器停车全部来自 `zipperMergeVehicles`（见 `DEV_LOG.md` §5.9）：
     /// 它调 `followSpeed(gap − 5.0)`，而 Krauss 内部只减 XML `minGap(2.5)`，所以原版 zipper 的
     /// 实际要求是「半车长 5 + zipper 的 5 + minGap 2.5」。本实现在这之上又叠加了
     /// `min_gap_extra`（5 m）→ 比原版严 5 m。设 `=0` 可让 zipper 口径与原版逐项对齐
@@ -1549,7 +1552,8 @@ pub struct SimConfig {
     /// `max(0.5, (1−f)·exp(gap_follower − v_follower) + f·gap_leader/gap2pred)`，
     /// 其中 `f = factorDrivingStyle = 0.8`（源码常量，见 `LC_FACTOR_DRIVING_STYLE`）。
     /// 两者形状完全不同：原版在「目标车道后有紧贴的后车」时把概率抬高（该后车已让出空间），
-    /// 在本实现里没有任何对应项。这是 README「下一步」① 的候选之一。
+    /// 在本实现里没有任何对应项。这是 `DEV_LOG.md` §7.3「源码缺口②：换道概率公式」那条候选
+    /// （已按源码实现并实测判负：`LS_LC_PROB=1` 默认关且不建议开，见 §7.8 否证清单）。
     pub lc_prob_source: bool,
     /// `LS_LC_RESET_GAIN`（默认关）：=1 换道完成时归零四个增益累积器。
     /// 原版 `initAllParameter`（`LS_LC_RESET_GAIN=1` 打开）。默认关：本实现此前从不重置，
@@ -2459,7 +2463,8 @@ impl Simulator {
     /// `is_transfer=1` 表示车辆已在下游连接器上（`position` 为 connector 相对里程 0–40 m），
     /// 属于「正在离开该路段」。因此本函数对**所有**车道内车辆一视同仁。
     /// （早期曾误把连接器里程当入口里程，据此加过 `entry_free_s` 豁免窗口，
-    /// 实测会导致同车道重叠投放并打死系统——见 README「入口门控」的负结论。）
+    /// 实测会导致同车道重叠投放并打死系统——负结论见 `DEV_LOG.md` §4.6 的
+    /// 「⚠ 被证伪的推断（勿重犯）」。）
     fn entry_clear(&self, edge: i32, lane: i32) -> bool {
         let new_len = 5.0;
         !self.vehicles.values().any(|v| {
@@ -2961,7 +2966,7 @@ impl Simulator {
     /// 的安全距离只减 `VehicleType.getMinGap()`（XML 2.5 m），不含本项目为标定
     /// 跟驰平衡间距而引入的 `min_gap_extra`。若不隔离，标定余量会连带压低
     /// 投放初速（实测 p50 由 7.1 掉到 4.6 m/s），入口清空变慢 25%，
-    /// 进而压低注入率与在网车辆数（详见 README「入口门控」）。
+    /// 进而压低注入率与在网车辆数（注入率对间距常数不敏感的扫描见 `DEV_LOG.md` §4.6）。
     fn follow_speed_with_extra(&self, ego: f64, gap: f64, pred: f64, pred_max_decel: f64,
                                params: &VehicleParams, gap_extra: f64) -> f64 {
         let vsafe = self.maximum_safe_follow_speed(gap, ego, pred, pred_max_decel, params, gap_extra);
@@ -3297,7 +3302,8 @@ impl Simulator {
             }
             // 连接器驻留实验（默认关）：量化「复刻原版 1 s 入口驻留」对宏观指标的影响。
             // 原版实测：停驶恰 1.00 s、起点 transferPos 3.4–5.5 m、且 96% 的停车对应的
-            // 目标车道头车总距 < 50 m（详见 README「第 5 轮」5.3）。机理未解出，故仅做实验开关。
+            // 目标车道头车总距 < 50 m（测量与排除记录见 `DEV_LOG.md` §5.3，机理已由 §5.9 结案）。
+            // 复刻实验本身的形状不对（§5.6），故仅做实验开关。
             if self.cfg.conn_hold > 0.0 {
                 if let Some(c) = v.conn {
                     let progress = Self::conn_progress(v.pos, c.len);
@@ -4595,7 +4601,8 @@ impl Simulator {
     ///
     /// 本实现此前只把换道车当**幽灵占位**（`build_lane_index` 双占位、参与安全判定），
     /// 却从未让目标车道后车为它降速——这是第 5 轮隔离出的「合流走廊通行能力」缺陷的候选之一
-    /// （README「下一步」第 2 条 ①）。返回 `后车 id -> 速度上限`，同一后车被多辆换道车约束时取最小。
+    /// （复刻见 `DEV_LOG.md` §6.1，绑定率实测与判负见 §6.2：只压制 1.9% 的换道步）。
+    /// 返回 `后车 id -> 速度上限`，同一后车被多辆换道车约束时取最小。
     fn lane_change_yield_caps(&self, index: &LaneIndex) -> HashMap<String, f64> {
         let mut caps: HashMap<String, f64> = HashMap::new();
         for (id, v) in &self.vehicles {
