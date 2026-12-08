@@ -1399,6 +1399,24 @@ struct LcTarget {
     from_escape: bool,
 }
 
+/// **目标选择失败的四种原因**（TD-54 seam：把「决策」与「记账」分开的第一阶段）。
+///
+/// 原本「为什么没选出目标车道」是 `lc_pick_target` 三个分支里与 `stats_delta`
+/// 四个子计数器**交错**的隐式状态；这里先把它变成一个**值**，记账收进唯一的
+/// [`Simulator::account_lc_no_target`]。于是「决策能否脱离 `step()` 单测」这件事
+/// 至少对**记账面**成立（有单测，不需要 `Simulator`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LcNoTarget {
+    /// 强制分支：两侧方向都不可用（选目标层已无安全过滤，T-001c）
+    MandatoryDirBlocked,
+    /// 增益分支：两侧都被封（无可用邻车道）
+    GainBothBlocked,
+    /// 增益分支：方向不可用（限行/实线）
+    GainDirNotAllowed,
+    /// 逃逸分支：逃往的那一侧方向不可用（本路网不可达）
+    EscapeDirNotAllowed,
+}
+
 /// 布尔 `LS_*` 开关取值（默认关）。
 ///
 /// `get` 是**取值来源**：生产路径传进程环境（`SimConfig::from_env`），测试传注入的 lookup。
@@ -4333,7 +4351,7 @@ impl Simulator {
             };
             if picked.is_none() {
                 // 选目标层已无安全过滤（T-001c），故 None 只剩「两侧方向都不可用」一种原因。
-                stats_delta.lc_nt_mand += 1;
+                Self::account_lc_no_target(stats_delta, LcNoTarget::MandatoryDirBlocked);
             }
             picked
         } else {
@@ -4353,27 +4371,44 @@ impl Simulator {
                     } else {
                         // 与增益分支同样记账，保持公开恒等式 `lc_no_target == lc_nt_mand + lc_nt_gain`：
                         // 「逃往的那一侧方向不可用」归 `DirNotAllowed`（本路网不可达，见 DEV_LOG）。
-                        stats_delta.lc_nt_gain += 1;
-                        stats_delta.lc_nt_dir_not_allowed += 1;
+                        Self::account_lc_no_target(stats_delta, LcNoTarget::EscapeDirNotAllowed);
                         None
                     }
                 }
                 None => match self.pick_gain_target(v, left_ok, right_ok, left_benefit, right_benefit, index) {
                     GainChoice::Side(offset) => Some(v.lane + offset),
                     GainChoice::NoTarget(reason) => {
-                        stats_delta.lc_nt_gain += 1;
-                        match reason {
-                            GainNoTargetReason::BothBlocked => stats_delta.lc_nt_both_blocked += 1,
-                            GainNoTargetReason::DirNotAllowed => {
-                                stats_delta.lc_nt_dir_not_allowed += 1;
-                            }
-                        }
+                        Self::account_lc_no_target(stats_delta, match reason {
+                            GainNoTargetReason::BothBlocked => LcNoTarget::GainBothBlocked,
+                            GainNoTargetReason::DirNotAllowed => LcNoTarget::GainDirNotAllowed,
+                        });
                         None
                     }
                 },
             }
         };
         target.map(|target| LcTarget { target, from_escape })
+    }
+
+    /// **「无目标」的唯一记账点**（TD-54）。
+    ///
+    /// 公开恒等式：一次 `NoTarget` 恰好让 `lc_nt_mand + lc_nt_gain` 增加 1
+    /// （`lc_no_target` 由调用方 `lane_change_decisions` 按原口径累加），
+    /// 且恰有一个「细分原因」计数器 +1。纯函数、不碰车辆状态 ⇒ 可脱离 `Simulator` 单测。
+    fn account_lc_no_target(stats: &mut SimStats, reason: LcNoTarget) {
+        match reason {
+            LcNoTarget::MandatoryDirBlocked => stats.lc_nt_mand += 1,
+            LcNoTarget::GainBothBlocked
+            | LcNoTarget::GainDirNotAllowed
+            | LcNoTarget::EscapeDirNotAllowed => stats.lc_nt_gain += 1,
+        }
+        match reason {
+            LcNoTarget::GainBothBlocked => stats.lc_nt_both_blocked += 1,
+            LcNoTarget::GainDirNotAllowed | LcNoTarget::EscapeDirNotAllowed => {
+                stats.lc_nt_dir_not_allowed += 1
+            }
+            LcNoTarget::MandatoryDirBlocked => {}
+        }
     }
 
     /// 换道决策第 3 步：**安全闸门**（源码两段式的第二段：执行闸门一票否决）。
@@ -6522,6 +6557,35 @@ mod tests {
             assert_eq!(h4[k], h4[0], "保持 4 步：第 {k} 步速度变了：{h4:?}");
         }
         assert_ne!(h4[5], h4[0], "保持期应只有 4 步，第 5 步必须恢复动力学：{h4:?}");
+    }
+
+    /// **TD-54 的验收点**：「无目标」的记账能脱离 `Simulator` 单测。
+    ///
+    /// 逐个原因断言三件事：① `lc_nt_mand + lc_nt_gain` **恰好 +1**（公开恒等式的左半边）；
+    /// ② 恰好**一个**细分原因计数器 +1；③ 其它子计数器不动（防止一个原因串记两处）。
+    /// 这条测试不需要构造任何路网/车辆 —— 它正是 TD-54 抱怨的「决策逻辑离不开 `step()`」的反例。
+    #[test]
+    fn account_lc_no_target_keeps_public_identity() {
+        // (原因, 期望 lc_nt_mand, 期望 lc_nt_gain, 期望 both_blocked, 期望 dir_not_allowed)
+        const CASES: [(LcNoTarget, u64, u64, u64, u64); 4] = [
+            (LcNoTarget::MandatoryDirBlocked, 1, 0, 0, 0),
+            (LcNoTarget::GainBothBlocked, 0, 1, 1, 0),
+            (LcNoTarget::GainDirNotAllowed, 0, 1, 0, 1),
+            (LcNoTarget::EscapeDirNotAllowed, 0, 1, 0, 1),
+        ];
+        for (reason, want_mand, want_gain, want_both, want_dir) in CASES {
+            let mut st = SimStats::default();
+            Simulator::account_lc_no_target(&mut st, reason);
+            assert_eq!(st.lc_nt_mand, want_mand, "{reason:?}: lc_nt_mand");
+            assert_eq!(st.lc_nt_gain, want_gain, "{reason:?}: lc_nt_gain");
+            assert_eq!(st.lc_nt_both_blocked, want_both, "{reason:?}: lc_nt_both_blocked");
+            assert_eq!(st.lc_nt_dir_not_allowed, want_dir, "{reason:?}: lc_nt_dir_not_allowed");
+            assert_eq!(
+                st.lc_nt_mand + st.lc_nt_gain,
+                1,
+                "{reason:?}: 破坏公开恒等式 lc_nt_mand + lc_nt_gain == lc_no_target"
+            );
+        }
     }
 
     /// 三车道直路网（无连接器、无需求源）：车的 `route` 为空 ⇒ 没有「强制换出」背景，

@@ -82,7 +82,7 @@ LS_SWITCH_COUNT = 26
 #: **新增测试必须同票抬高这个数**（否则新测试可以无声消失）：当前实测 lib 667 + bin 674 = **1341**
 #: （`td-cleanup2` P01 新增 3 条 bin 测试后同步抬高）。改测试数时同步改这里 + `SELF_CASES` 的
 #: `assumes` 与样本字面量；若只改常量不改样本，`--self-test` 会以 **exit 2「样本过期」** 提示（不是判据失效）。
-TEST_MIN_PASSED = 1347
+TEST_MIN_PASSED = 1349
 #: `proto_smoke.py` 断言项数 + 对拍语料份数（§4 第 6 条：不得带着少掉的断言通过；清单加一行 + 份数同步
 #: 改，两者必须是同一份清单）。
 PROTO_SMOKE_ASSERTS, CORPUS_COUNT = 211, 5
@@ -503,21 +503,21 @@ SELF_CASES = [
     ("warning 16 ≤ 18", judge_warnings(16), PASS, {"WARNING_MAX": 18}),
     ("warning 19 超限", judge_warnings(19), FAIL, {"WARNING_MAX": 18}),
     ("tests 667 全绿（单 target）", judge_tests(0, "test result: ok. 667 passed; 0 failed;"), FAIL,
-     {"TEST_MIN_PASSED": 1347}),
+     {"TEST_MIN_PASSED": 1349}),
     ("tests 666 降一条", judge_tests(0, "test result: ok. 666 passed; 0 failed;"), FAIL,
-     {"TEST_MIN_PASSED": 1347}),
+     {"TEST_MIN_PASSED": 1349}),
     # **地板与累加同口径的判别力样本**（复审 N-2 的补丁）：下面两条必须一绿一红 ——
     # 它们的**第一行都是 667**，只差第二行（bin 目标）。旧实现只读第一行 ⇒ 两条都 PASS；
     # 地板按单目标 667 写 ⇒ 同样两条都 PASS。这一对同时钉住「累加」与「地板单位」两件事。
-    ("tests 累加达地板（lib 670 + bin 677 = 1347）", judge_tests(
-        0, "test result: ok. 670 passed; 0 failed;\n"
-           "test result: ok. 677 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 1347}),
+    ("tests 累加达地板（lib 671 + bin 678 = 1349）", judge_tests(
+        0, "test result: ok. 671 passed; 0 failed;\n"
+           "test result: ok. 678 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 1349}),
     ("tests 只剩 lib（bin 目标全消失）必须红", judge_tests(
-        0, "test result: ok. 667 passed; 0 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1347}),
+        0, "test result: ok. 667 passed; 0 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1349}),
     # rc=0 但第二行有 failed：证明 failed 也是全行累加，不只读第一行
     ("tests 第二行有 failed（rc=0）必须红", judge_tests(
         0, "test result: ok. 667 passed; 0 failed;\n"
-           "test result: ok. 673 passed; 1 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1347}),
+           "test result: ok. 673 passed; 1 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1349}),
     ("tests 任一 target 红", judge_tests(
         101, "test result: ok. 667 passed; 0 failed;\n"
              "test result: FAILED. 670 passed; 1 failed;\n"), FAIL),
