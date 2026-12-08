@@ -108,14 +108,14 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/proto_util.rs` | 966 |
 | `src/queue_stat.rs` | 398 |
 | `src/result.rs` | 602 |
-| `src/result_api.rs` | 1081 |
+| `src/result_api.rs` | 1194 |
 | `src/road_api.rs` | 1962 |
 | `src/server.rs` | 2459 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1669 |
 | `src/sim.rs` | 10825 |
 | `src/vehicle_api.rs` | 3579 |
-| **合计** | **37474** |
+| **合计** | **37587** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -1555,19 +1555,20 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `record_step_row_columns_follow_the_probed_semantics` | `src/result.rs:534` |
 | `record_step_without_vehicles_produces_no_samples` | `src/result.rs:559` |
 | `record_step_survives_missing_road_and_non_finite_position` | `src/result.rs:576` |
-| `one_call_creates_exactly_two_correctly_named_non_empty_files` | `src/result_api.rs:429` |
-| `on_disk_bytes_are_header_plus_crlf_for_both_files` | `src/result_api.rs:483` |
-| `two_calls_produce_four_distinct_names_and_never_overwrite` | `src/result_api.rs:530` |
-| `client_params_never_change_where_files_land` | `src/result_api.rs:573` |
-| `unwritable_target_still_returns_success_and_recovers_afterwards` | `src/result_api.rs:619` |
-| `create_failure_still_returns_success_and_writes_no_queue_file` | `src/result_api.rs:680` |
-| `write_failure_still_returns_success_and_leaves_an_empty_file` | `src/result_api.rs:788` |
-| `write_path_contains_no_panicking_error_handling` | `src/result_api.rs:924` |
-| `family_claims_exactly_show_simulation_result` | `src/result_api.rs:947` |
-| `no_samples_means_no_trajectory_file_but_queue_is_always_written` | `src/result_api.rs:970` |
-| `should_write_gates_queue_always_and_trajectory_by_rows` | `src/result_api.rs:1007` |
-| `name_collision_bumps_the_millisecond_until_free` | `src/result_api.rs:1040` |
-| `default_result_dir_is_the_hardcoded_windows_path` | `src/result_api.rs:1075` |
+| `one_call_creates_exactly_two_correctly_named_non_empty_files` | `src/result_api.rs:445` |
+| `on_disk_bytes_are_header_plus_crlf_for_both_files` | `src/result_api.rs:499` |
+| `two_calls_produce_four_distinct_names_and_never_overwrite` | `src/result_api.rs:546` |
+| `client_params_never_change_where_files_land` | `src/result_api.rs:589` |
+| `unwritable_target_still_returns_success_and_recovers_afterwards` | `src/result_api.rs:635` |
+| `create_failure_still_returns_success_and_writes_no_queue_file` | `src/result_api.rs:703` |
+| `write_failure_still_returns_success_and_leaves_an_empty_file` | `src/result_api.rs:834` |
+| `write_path_contains_no_panicking_error_handling` | `src/result_api.rs:970` |
+| `temp_dir_drop_reports_cleanup_failure` | `src/result_api.rs:1010` |
+| `family_claims_exactly_show_simulation_result` | `src/result_api.rs:1060` |
+| `no_samples_means_no_trajectory_file_but_queue_is_always_written` | `src/result_api.rs:1083` |
+| `should_write_gates_queue_always_and_trajectory_by_rows` | `src/result_api.rs:1120` |
+| `name_collision_bumps_the_millisecond_until_free` | `src/result_api.rs:1153` |
+| `default_result_dir_is_the_hardcoded_windows_path` | `src/result_api.rs:1188` |
 | `edge_id_list_is_java_list_text_verbatim` | `src/road_api.rs:573` |
 | `edge_id_list_empty_network_is_exactly_empty_brackets` | `src/road_api.rs:584` |
 | `edge_id_list_is_sorted_ascending_regardless_of_insertion_order` | `src/road_api.rs:593` |
@@ -1965,7 +1966,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3527` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3547` |
 
-共 **669** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **670** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
