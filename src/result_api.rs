@@ -358,9 +358,25 @@ pub(crate) mod test_support {
         }
     }
 
+    /// 清理失败时**必须**报到 stderr（TD-106）。
+    ///
+    /// 本仓禁止 `except: pass` 式静默吞错，Rust 的对应物就是 `let _ =`：子目录上千时
+    /// `remove_dir_all` 会失败，旧写法把失败连路径一起丢掉 ⇒ `%TEMP%` 里悄悄累积
+    /// `liikesim-t801-03-*` 残留（实测存量 19 个），而残留抬高「建占位目录」的耗时 ⇒
+    /// 反过来**放大** [`create_failure_still_returns_success_and_writes_no_queue_file`]
+    /// 撞上长调度的概率（TD-105 的上游因素）。
+    ///
+    /// 通道与生产段的 IO 失败一致：一行 stderr（含路径与 error），不 panic、不传播 ——
+    /// `Drop` 里 panic 会在 unwind 中直接 abort。可失败注入见
+    /// `temp_dir_drop_reports_cleanup_failure`。
     impl Drop for TempDir {
         fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.path);
+            if let Err(e) = std::fs::remove_dir_all(&self.path) {
+                eprintln!(
+                    "[result_api-test] 临时目录清理失败（{}）：{e}",
+                    self.path.display()
+                );
+            }
         }
     }
 
@@ -656,33 +672,46 @@ mod tests {
     ///
     /// 为什么这样构造（票面 U3 选型）：落盘函数内部先 `fresh_file_path` 让位、再 `File::create`，
     /// 只占住**一个**候选名只会让它让位到下一个空闲名、反而写成功 —— 那测的不是失败分支。
-    /// 故把整段候选毫秒戳 `[base, base + MAX_NAME_BUMP]`（共 `MAX_NAME_BUMP + 1` = 1001 个）
+    /// 故把整段候选毫秒戳 `[base, base + MAX_NAME_BUMP]`（共 `MAX_NAME_BUMP + 1` 个）
     /// 都建成**同名目录**：无论让位多少次、还是退回兜底的 `base + MAX_NAME_BUMP`，取到的路径
     /// 都必定是一个已存在的目录，而 `File::create(<已存在目录>)` 在 Windows 上是
     /// `ERROR_ACCESS_DENIED`、在类 Unix 上是 `EISDIR` —— **两种平台都必然 `Err`**。
     /// 刻意不用「只读目录 / 拒绝写 ACL」那条路：Windows 下 ACL 语义不稳定（票面 U3 已否）。
+    /// 实际建出 `MAX_NAME_BUMP + SLACK + 1`（= 1701）个：调用起点允许比 `base` 晚 `SLACK`
+    /// ⇒ 窗口右端要多让出 `SLACK` 毫秒的候选名。
     ///
     /// 时序：候选起点来自 `now_millis()`（真实时钟，无法注入），故窗口开在**将来**的
-    /// `base = now + LEAD`，
-    /// 建完占位目录后自旋等到 `now >= base` 再调用。建目录本身要花毫秒级时间 ⇒ 留 `SLACK`
-    /// 覆盖「窗口起点 → 真正调用」的延迟；万一 `LEAD` 不够（机器慢到窗口都过期了）就放大
-    /// `LEAD` 重试，**不**让用例因为速度假红。
+    /// `base = now + LEAD`，建完占位目录后自旋等到 `now >= base` 再调用；`LEAD` 不够就放大重试。
     ///
-    /// 断言四件事：① 命令仍回**逐字**成功串（威胁模型 R1）；② 不 panic（能走到断言即证明）；
-    /// ③ 该次调用**不产生**任何 `-simQueue.csv`（`TempDir::file_names` 只数**文件**、不数目录
-    /// ⇒ 上面建的 1001 个占位目录不干扰这条）；④ 占位窗口本身没被写坏
-    /// —— 口径是「**`dispatch` 调用前后目录数不变**」（调用前快照 `before`，调用后比 `after`），
-    /// 不是「等于 `placeholders` 这个常量」。后者在重试后必然假红（重试不清上一轮的占位目录，
-    /// 每轮 `base` 不同 ⇒ 旧目录不复用也不删除，2 轮就是 2×），详见 `before` 处的注释。
+    /// # 判据口径（TD-105 订正，本用例原先量错了对象）
+    /// 旧写法在**自旋之前**判 `now > base + SLACK`，量的是「**窗口建立完成时**是否还在窗口内」；
+    /// 真正要紧的是「`dispatch` **调用起点**是否还在窗口内」。两者之间隔着
+    /// `while now_millis() < base { spin_loop() }` —— 自旋退出后若发生一次长调度，
+    /// `fresh_file_path` 取 `now_millis()` 时窗口已滑出 ⇒ 让位找到空闲名 ⇒ 写成功 ⇒ 撞上
+    /// 假的「create 失败分支没被走到」。故改成兄弟用例
+    /// [`write_failure_still_returns_success_and_leaves_an_empty_file`] 的同构形态：
+    /// **调用实际发生之后**立即取 `now_millis()`，超窗则 `continue` 重试。
+    ///
+    /// 断言四件事：① 命令仍回**逐字**成功串（R1）；② 不 panic（能走到断言即证明）；
+    /// ③ 该次调用**不产生**任何文件 —— 口径是「**调用前后的文件名快照相同**」（快照而非
+    /// 「目录必须为空」，是为了对重试不敏感：上一轮滑窗真写出的文件不该算到本轮账上）；
+    /// ④ 占位窗口没被写坏 —— 口径是「**调用前后目录数不变**」，不是「等于 `placeholders`」
+    /// （重试不清上一轮的占位目录 ⇒ 拿常量比必然假红，详见 `before` 处注释）。
     ///
     /// 可失败性：把 `create` 的 `Err` 分支改成 `unwrap` ⇒ `dispatch` 当场 panic ⇒ 本用例红
     /// （实测原文见 `evidence/T-801-10.md` 突变③）。
     #[test]
     fn create_failure_still_returns_success_and_writes_no_queue_file() {
-        /// 窗口尾部余量（毫秒）：覆盖「自旋退出 → `fresh_file_path` 取时间」之间的调度延迟。
-        const SLACK: u128 = 64;
-        /// 首轮窗口起点相对现在的提前量（毫秒）：须大于「建 1001 个占位目录」的耗时。
-        const LEAD: u128 = 1_000;
+        /// 调用起点的允许余量（毫秒）：**不参与**「窗口建好了没」的判定，只界定
+        /// 「`dispatch` 调用起点允许比 `base` 晚多少」⇒ 占位窗口要覆盖
+        /// `[base, base + SLACK + MAX_NAME_BUMP]`（见 `placeholders`）。与兄弟用例
+        /// `write_failure_...` 同为 700：旧值 64 是**偏紧**的，它当时被当成「建窗口耗时」的
+        /// 容忍度，而这里要覆盖「自旋退出 → `fresh_file_path` 取 `now_millis()`」的一次长调度。
+        const SLACK: u128 = 700;
+        /// 首轮提前量（毫秒）：须大于「建 `MAX_NAME_BUMP + SLACK + 1` 个占位目录」的耗时
+        /// —— 本机实测 **322 ms / 1701 个**，取 1.5 s 留 4.6× 余量（机器再慢由下面的判据
+        /// 放大 `LEAD` 重试）。
+        const LEAD: u128 = 1_500;
 
         let tmp = TempDir::new("create-fail");
         // 不放轨迹采样 ⇒ 一次调用只尝试写**队列**这一份，失败分支单一。
@@ -702,7 +731,9 @@ mod tests {
                 );
             }
 
-            // 建目录太慢（窗口起点已过期）⇒ 放大 LEAD 重试，而不是让断言假红。
+            // 建目录太慢（**窗口建立完成时**起点已过期）⇒ 放大 LEAD 重试。
+            // 注意这条只管「窗口还盖不盖得住候选名」，判不了「调用起点」—— 后者由下面
+            // `after_command` 的判据负责（TD-105：两条判据分别管「建立完成时」与「调用时」）。
             if now_millis() > base + SLACK {
                 assert!(attempt < 4, "占位窗口连续 3 次没赶上（%TEMP% 建目录异常慢？）");
                 lead *= 4;
@@ -727,27 +758,42 @@ mod tests {
                  实际 {before} 个 —— 窗口没盖满时让位会找到空闲名、本用例测不到失败分支"
             );
 
+            // 文件名基线：**调用前**快照（只数文件、不数占位目录）。快照式对重试不敏感 ——
+            // 上一轮滑窗时真写出的文件不算到本轮账上，等价于「本轮不得新增任何文件」。
+            let files_before = tmp.file_names();
             let resp = dispatch("showSimulationResult", &json!({}), &mut rec, tmp.path())
                 .expect("本族必须认领该命令");
-            let files = tmp.file_names();
-            if files.is_empty() {
-                assert_eq!(resp, WANT_SUCCESS, "创建结果文件失败仍必须回逐字成功串（R1）");
-                let after = std::fs::read_dir(tmp.path()).expect("读目录").count() as u128;
-                assert_eq!(
-                    after, before,
-                    "占位目录数必须守恒（本次调用不得额外建出/删掉条目；\
-                     快照 {before} → {after}，重试留下的旧窗口不回退、只比调用前后）"
-                );
-                return;
+            // ★ TD-105 核心：**调用实际发生之后**才取时刻。旧写法在自旋之前判窗口，
+            //   量的是「窗口建立完成时」；`after_command` 才是「调用起点」的上界
+            //   （`fresh_file_path` 读到的 `now_millis()` 必落在 `[base, after_command]` 内）。
+            let after_command = now_millis();
+            eprintln!(
+                "[result_api] create 分支：调用返回于 base+{} ms（窗口 base..base+{SLACK}）",
+                after_command.saturating_sub(base)
+            );
+            // 调用起点滑出窗口 ⇒ 本轮结论不可信（窗口盖不住候选名 ⇒ 写入本会成功）
+            // ⇒ 放大 LEAD 重试，**不**让断言假红。这是本用例唯一的重试原因。
+            if after_command > base + SLACK {
+                assert!(attempt < 4, "create 调用起点连续 3 次滑出占位窗口（%TEMP% 异常慢？）");
+                lead *= 4;
+                continue;
             }
-            // 写出了文件 ⇒ 要么极端调度让窗口滑出，要么 `create` 失败分支真的没被走到。
-            assert!(
-                attempt < 3,
-                "create 失败分支没被走到：已建 {placeholders} 个同名目录占位，仍写出 {files:?}\
-                 （上限毫秒 {base}..{}，响应 {resp:?}）",
+
+            let files = tmp.file_names();
+            assert_eq!(
+                files, files_before,
+                "create 失败分支没被走到：已建 {placeholders} 个同名目录占位，本次调用仍写出\
+                 （调用前 {files_before:?} → 调用后 {files:?}，窗口毫秒 {base}..{}，响应 {resp:?}）",
                 base + placeholders - 1
             );
-            lead *= 4;
+            assert_eq!(resp, WANT_SUCCESS, "创建结果文件失败仍必须回逐字成功串（R1）");
+            let after = std::fs::read_dir(tmp.path()).expect("读目录").count() as u128;
+            assert_eq!(
+                after, before,
+                "占位目录数必须守恒（本次调用不得额外建出/删掉条目；\
+                 快照 {before} → {after}，重试留下的旧窗口不回退、只比调用前后）"
+            );
+            return;
         }
     }
 
@@ -938,6 +984,73 @@ mod tests {
                 "落盘路径不得出现 {needle}（威胁模型 R2：任何 IO 错误都不得 panic）"
             );
         }
+    }
+
+    /// TD-106 的可失败注入（票面验收第 3 条）：`TempDir::drop` 清理失败时**必须**往
+    /// stderr 报一行（含路径与 error）。
+    ///
+    /// # 为什么必须换进程取证
+    /// `eprintln!` 写的是**整个进程**的 stderr；libtest 在捕获态下把 stdout/stderr 都收进
+    /// 测试输出（`--nocapture` 只改「是否即时转发」）⇒ 同进程内读不到自己刚写的那行
+    /// （`set_output_capture` 是 unstable API，零新增依赖下不可用）。故用 `current_exe()`
+    /// **自调用**、子串过滤只跑它自己：子进程带 `--nocapture` 时那行落到 OS 级 stderr ⇒
+    /// 父进程 `Command::output()` 取证。
+    ///
+    /// # 注入手法（为什么确定）
+    /// 把目录**换成同名普通文件**：`remove_dir_all(<普通文件>)` 在 Windows 上是
+    /// `ERROR_DIRECTORY`、类 Unix 上是 `ENOTDIR`，**两平台都必然 `Err`**；既不依赖只读位
+    /// （现代 std 会主动清 `FILE_ATTRIBUTE_READONLY`）也不依赖 ACL 语义。真实诱因「上千子目录
+    /// 删到一半失败」只能做成**概率性**判据、且会真的往 `%TEMP%` 留残留 ⇒ 这里只注入
+    /// **错误通道本身**：`if let Err(e)` 是同一个分支，通道与诱因无关。**前置自检**：先自己调
+    /// 一次 `remove_dir_all` 断言确实 `Err` —— 平台行为若变，红点落在注入手法上，而不是被
+    /// 误判成「drop 没打印」。
+    ///
+    /// 可失败性：删掉 `Drop` 里那段 `eprintln!`（或改回修前的 `let _ =`）⇒ 父进程断言红
+    /// （实测原文见 `.scratch/td-cleanup/evidence/D09.md`）。
+    #[test]
+    fn temp_dir_drop_reports_cleanup_failure() {
+        /// 子进程标记：父进程设它，子进程据此走注入分支（不再当父进程）。
+        const CHILD_ENV: &str = "LIIKESIM_TEST_TEMPDIR_DROP_FAIL_CHILD";
+        /// 那行 stderr 的期望前缀（父进程据此确认通道形态未漂移）。
+        const REPORT_HEAD: &str = "[result_api-test] 临时目录清理失败（";
+
+        if std::env::var(CHILD_ENV).is_ok() {
+            // ── 子进程分支：注入一次 drop 失败，让那行 stderr 落到 OS 级 stderr。
+            let tmp = TempDir::new("dropfail");
+            let path = tmp.path().to_path_buf();
+            std::fs::remove_dir_all(&path).expect("注入第一步：先清空目录");
+            File::create(&path).expect("注入第二步：把目录换成同名普通文件");
+            assert!(
+                std::fs::remove_dir_all(&path).is_err(),
+                "注入失效：`remove_dir_all(<普通文件>)` 居然成功 —— 平台行为变了？\
+                 （此时本用例根本走不到 drop 的 Err 分支）"
+            );
+            drop(tmp); // ⇒ Drop 走 `if let Err(e)` ⇒ eprintln
+            let _ = std::fs::remove_file(&path); // 手工收尾：别在 %TEMP% 留同名文件
+            return;
+        }
+
+        // ── 父进程分支：自调用 + 取证。
+        let exe = std::env::current_exe().expect("取测试二进制路径");
+        let out = std::process::Command::new(&exe)
+            .args(["temp_dir_drop_reports_cleanup_failure", "--nocapture", "--test-threads=1"])
+            .env(CHILD_ENV, "1")
+            .output()
+            .expect("自调用测试二进制失败（子进程 spawn 被拦？）");
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(out.status.success(), "子进程必须绿（它只跑本用例的子进程分支）：{stderr}");
+        let line = stderr.lines().find(|l| l.contains(REPORT_HEAD)).unwrap_or_else(|| {
+            panic!("drop 失败必须往 stderr 报一行（含路径与 error），实际 stderr:\n{stderr}")
+        });
+        assert!(
+            line.contains("liikesim-t801-03-dropfail"),
+            "那行必须含被清理的**路径**（否则 `%TEMP%` 残留无从定位）：{line}"
+        );
+        let (_, detail) = line
+            .split_once("）：")
+            .unwrap_or_else(|| panic!("那行必须形如「…（<路径>）：<error>」，实际：{line}"));
+        assert!(!detail.trim().is_empty(), "那行必须含 error 文本，实际：{line}");
+        eprintln!("[result_api] TD-106 注入实测（子进程 stderr 原样）= {line}");
     }
 
     /// 本族认领集合**恰好 1 条**命令，其余命令一律 `None`（交回顶层兜底串）。
