@@ -3110,6 +3110,65 @@ impl Simulator {
         self.detector.sample(edge, lane, pos_before, pos_after, speed, sec);
     }
 
+    /// **LC2013 `adjustSpeed`（强制换道让行减速）的限速值 —— 速度约束链的第 ⑤ 站**。
+    ///
+    /// 返回 `Option<Option<f64>>`，两层含义**必须分开读**（TD-45：这层结构原来只存在于行号里）：
+    /// * **外层** `Some` = 「本车本步触发该机制」⇒ 调用点据此累加 `mandatory_slow` 计数器；
+    ///   记账口径是「**只要外层条件成立就计一次**，与内层是否真的压低了速度无关」——这是原实现的
+    ///   口径，改动它会静默改变 `[stats]`（T-002 批已见「记账纠正 ≠ 改善」的教训）。
+    /// * **内层** `Some(v)` = 还需要 `speed = min(speed, v)`；`None` = 触发了但不压速度
+    ///   （例如目标车道无前车、或阻塞分支的随机数没中）。
+    ///
+    /// 为什么**刻意不做**原版 `stop()` 的硬停车：目标车道本身已拥堵时硬停车会形成永久死锁
+    /// （车停在离路口 40 m 处永不再启动），而原版只是因为它那条车道没堵才没暴露。
+    /// 减速到 `0.3·maxSpeed` 仍保留「礼让 + 继续前进到路口」的语义。
+    ///
+    /// 随机数用**局部** `rng`（由 `self.rng ^ 车位置 ^ id 长度` 派生）⇒ 本函数不推进
+    /// `self.rng`，因此可以取 `&self`，也不改变其它车的随机流（G1 逐字节的隐含前提）。
+    fn mandatory_slow_constraint(
+        &self,
+        id: &str,
+        v: &Vehicle,
+        road: &Road,
+        params: &VehicleParams,
+        index: &LaneIndex,
+    ) -> Option<Option<f64>> {
+        let urgent = (road.length - v.pos) < self.cfg.mandatory_slow_distance;
+        if !(self.cfg.enable_mandatory_slow && urgent && v.mandatory
+            && !self.has_safe_change_target(v, index))
+        {
+            return None;
+        }
+        if self.cfg.enable_mandatory_stop {
+            // 源码字面版：加速车道内距末端 < 80 m 直接 stop()
+            return Some(Some(if (road.length - v.pos - 0.5 * params.length) < 80.0 {
+                (v.speed - params.max_decel * self.dt).max(0.0)
+            } else {
+                Self::slow_down_cap(v.speed, params, self.dt)
+            }));
+        }
+        let Some(target) = self.preferred_change_lane(v, road) else {
+            return Some(None);
+        };
+        // 阻塞分支：只有目标车道「真的堵」（50 m 内 ≥5 辆低速车）才以 50% 概率硬停车；
+        // 未阻塞则按目标车道前车间距决定加/减速。这样停车只发生在本来也过不去的时刻。
+        let front = v.pos + 0.5 * params.length;
+        if self.blockage(v.edge, target, front, index) >= 0.0 {
+            let mut rng = self.rng ^ (v.pos.to_bits() ^ (id.len() as u64).wrapping_mul(0x9E37_79B9));
+            return Some(if lcg(&mut rng) < 0.5 {
+                Some((v.speed - params.max_decel * self.dt).max(0.0))
+            } else {
+                None
+            });
+        }
+        let gap = self.leader_in_lane(index, v.edge, target, v.pos, id).map(|(g, _, _)| g);
+        Some(Some(match gap {
+            None => (v.speed + params.norm_accel * self.dt).min(params.max_speed),
+            Some(g) if g > 50.0 => (v.speed + params.norm_accel * self.dt).min(params.max_speed),
+            Some(_) => Self::slow_down_cap(v.speed, params, self.dt),
+        }))
+    }
+
     fn update_vehicles(&mut self) {
         self.refresh_vsl_zone_occupancy();
         self.update_vsl_switch();
@@ -3203,6 +3262,22 @@ impl Simulator {
             } else {
                 self.leader_of(&index, &v)
             };
+            // ── 速度约束链（**次序即语义**，TD-45）────────────────────────────────────
+            // 下面 9 站**按固定次序**依次对 `speed` 取 min（第 ⑨ 站直接置 0）。次序不是行文顺序，
+            // 而是复刻原版调用链的产物：每一站都只能进一步**降低**速度，且某些站的输入依赖
+            // 前面站的结果（例如 zipper 取 min 之后才轮到 adjustSpeed）。**改次序 = 改行为**，
+            // 会让默认轨迹漂移（G1 会红）；因此这里把次序显式写死成契约，而不是留给行号暗示。
+            //
+            //   ⓪ 基准  跟驰（本车道/同连接器前车）或自由流（`free_speed_at`）
+            //   ① 前视  跨连接器前车（`LS_NO_LOOKAHEAD=1` 可关；默认开）
+            //   ② 换道  换道执行期「目标车道前车」约束
+            //   ③ 让行  换道执行期「目标车道后车让行」上限（表由 `lane_change_yield_caps` 预建）
+            //   ④ 合流  zipper merge 虚拟前车（表由 `zipper_constraints` 预建）——**保持最后一手**
+            //   ⑤ 让行减速 adjustSpeed（[`Self::mandatory_slow_constraint`]，本次抽出为独立 seam）
+            //   ⑥ 信号  信号停线（本路网全绿 ⇒ 恒 `None`）
+            //   ⑦ 准入  连接器入口准入（`LS_CONN_GAP`，默认 0 = 关）
+            //   ⑧ 驻留  连接器驻留实验（`LS_CONN_HOLD`，默认 0 = 关；直接置 0）
+            // ─────────────────────────────────────────────────────────────────────────
             let mut speed = match own_leader {
                 Some((gap, pred_speed, pred_decel)) => {
                     self.follow_speed_for(v.pos, v.speed, gap, pred_speed, pred_decel, &params)
@@ -3259,42 +3334,11 @@ impl Simulator {
                 }
                 speed = speed.min(zipped);
             }
-            // LC2013 adjustSpeed：强制换道（加速车道/无法直达）但尚无安全间隙时，
-            // 主动减速等待间隙（原版 slowDown()）。**刻意不做原版 stop() 的硬停车**：
-            // 在目标车道本身已拥堵时硬停车会形成永久死锁（车停在离路口 40 m 处永不
-            // 再启动），而原版只是因为它那条车道没堵才没暴露。减速到 0.3*maxSpeed
-            // 仍能保留「礼让+继续前进到路口」的语义。
-            let urgent = (road.length - v.pos) < self.cfg.mandatory_slow_distance;
-            if self.cfg.enable_mandatory_slow && urgent && v.mandatory && !self.has_safe_change_target(&v, &index) {
+            // ⑤ LC2013 adjustSpeed（见 [`Self::mandatory_slow_constraint`] 的契约）
+            if let Some(cap) = self.mandatory_slow_constraint(id, &v, &road, &params, &index) {
                 stats_delta.mandatory_slow += 1;
-                if self.cfg.enable_mandatory_stop {
-                    // 源码字面版：加速车道内距末端 < 80 m 直接 stop()
-                    let adjusted = if (road.length - v.pos - 0.5 * params.length) < 80.0 {
-                        (v.speed - params.max_decel * self.dt).max(0.0)
-                    } else {
-                        Self::slow_down_cap(v.speed, &params, self.dt)
-                    };
-                    speed = speed.min(adjusted);
-                } else if let Some(target) = self.preferred_change_lane(&v, &road) {
-                    // adjustSpeed 的阻塞分支：只有目标车道「真的堵」（50 m 内 ≥5 辆低速车）才
-                    // 以 50% 概率硬停车；未阻塞则按目标车道前车间距决定加/减速。
-                    // 这样停车只发生在本来也过不去的时刻，不会像无条件 stop() 那样死锁。
-                    let front = v.pos + 0.5 * params.length;
-                    let blocked = self.blockage(v.edge, target, front, &index) >= 0.0;
-                    if blocked {
-                        let mut rng = self.rng ^ (v.pos.to_bits() ^ (id.len() as u64).wrapping_mul(0x9E37_79B9));
-                        if lcg(&mut rng) < 0.5 {
-                            speed = speed.min((v.speed - params.max_decel * self.dt).max(0.0));
-                        }
-                    } else {
-                        let gap = self.leader_in_lane(&index, v.edge, target, v.pos, id).map(|(g, _, _)| g);
-                        let adjusted = match gap {
-                            None => ((v.speed + params.norm_accel * self.dt).min(params.max_speed), true),
-                            Some(g) if g > 50.0 => ((v.speed + params.norm_accel * self.dt).min(params.max_speed), true),
-                            Some(_) => (Self::slow_down_cap(v.speed, &params, self.dt), false),
-                        };
-                        speed = speed.min(adjusted.0);
-                    }
+                if let Some(c) = cap {
+                    speed = speed.min(c);
                 }
             }
             // 信号停线（T-209，共识 §4.3/§5.3 的第 1 处接入点）。
