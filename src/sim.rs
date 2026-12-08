@@ -236,6 +236,29 @@ impl Landing {
     }
 
     /// 连接器上的落位（`progress` 是沿走廊的里程，夹在 `[0, conn.length]`）。
+    ///
+    /// **实际值域：`conn.is_some() ⇒ pos ∈ [-conn.length, 0.0]`** —— 上界是 `0.0`，**不是**
+    /// 严格负。`progress >= conn.length` 时 `progress.min(conn.length) - conn.length == 0.0`，
+    /// 而 `conn` 仍是 `Some` ⇒ **端点与下游车道起点重合**。也就是说本函数**不满足**
+    /// 「`conn.is_some() ⇒ pos < 0`」这条 `sim` 的隐含不变量（[`Vehicle::on_road_phase`] 里
+    /// 按该不变量论证过「合取 ≡ `pos >= 0.0`」，那段论证只在 `pos < 0` 那一侧成立）。
+    /// 这是**已知的端点重合**、不是笔误：由
+    /// `tests::landing_on_connector_endpoint_overlaps_conn_length` 锁成事实。**不要**顺手把
+    /// 它改成严格负 —— 台账 TD-101 已判定这条路径在本路网不可达（见下段），改了不改变任何
+    /// 可见行为，却会引入「改过但无法验证」的假安全感；真要改，先证明默认路径逐字节不变（G1）。
+    ///
+    /// **本路网为何走不到**：唯一生产调用方是 `landing_at_xy`（`vehicle_api.rs`），它**先试
+    /// 车道**（`geom::project_to_lane`）、未命中才试连接器（`geom::project_to_connector`，反解
+    /// 时已把 `progress` 夹到 `[0, length]`）。能落进夹紧区的位置带宽度 = 走廊几何长 − 声明
+    /// `length`。实测本路网 9 条连接器只有 2 条为正：**`2/2→3/2` +0.000454 m**（最大）、
+    /// **`3/2→4/2` +0.000173 m**（次大），其余 7 条为负（−0.001073 … −1.040456 m）。
+    /// 0.000454 m ≪ 车道半宽 **1.75 m** ⇒ 那 0.000454 m 走廊尾巴整段落在**下游车道带内**
+    /// ⇒ 车道分支先命中 ⇒ 「`pos = 0.0` 且 `conn = Some`」在本路网不可达。
+    ///
+    /// **什么时候会被触发（换路网前必须复核本条）**：`network.rs` 的 `connector` /
+    /// `rdConnector` 分支对缺 `length` 属性落 `0.0`（`attr_f64(&attrs, "length").unwrap_or(0.0)`）
+    /// ⇒ `progress.min(0.0) - 0.0 == 0.0`，此时任何 `progress >= 0.0` 的落位直接进端点重合。
+    /// 上面两条余量是按**当前** `runs/highM_decoded.xml` 复算的，换路网须重算。
     pub fn on_connector(conn: &Connector, progress: f64) -> Self {
         Self {
             edge: conn.to_edge,
@@ -4810,6 +4833,50 @@ mod tests {
         assert!((x - (3110.63 - 27.3)).abs() < 1e-6, "x={x}");
         // 车道 2 相对中心线偏移 +1.75 m（与 interpolate 同口径）
         assert!((y - (1980.58 + 1.75)).abs() < 1e-6, "y={y}");
+    }
+
+    /// D07 / TD-101：`progress >= conn.length` 时 `Landing::on_connector` 给 `pos = 0.0` **且**
+    /// `conn = Some`（**端点与下游车道起点重合**）⇒ **不满足**「`conn.is_some() ⇒ pos < 0`」。
+    ///
+    /// **本用例记录现状、不是期望值**：断言只能 `== 0.0`，写成 `pos < 0.0` 会**恒红**（实现就给
+    /// 0.0）。台账 TD-101 已判定「改成 `pos < 0` 不改变任何可见行为」⇒ 不改实现；真要改，先证明
+    /// 默认路径逐字节不变（G1）。
+    ///
+    /// 触发条件是「声明 `length` < 走廊几何长」的退化：`network.rs` 对缺 `length` 属性的
+    /// `<connector>`/`<rdConnector>` 落 `0.0`。本路网余量最大仅 +0.000454 m 且被下游车道带
+    /// 覆盖 ⇒ 生产路径不可达，但**换路网必须复核**（推导见 [`Landing::on_connector`]）。
+    ///
+    /// 可失败性（实测）：把实现改成 `… - conn.length - 1.0` ⇒ 本用例红。
+    #[test]
+    fn landing_on_connector_endpoint_overlaps_conn_length() {
+        let conn = Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 2,
+            to_lane: 1,
+            node_id: 1,
+            speed: 20.0,
+            length: 0.0,
+            link_index: 0,
+            kind: ConnKind::Connection,
+        };
+        let landing = Landing::on_connector(&conn, 5.0);
+        assert!(
+            landing.conn.is_some(),
+            "前提：落位仍是连接器相位（`conn = Some`），端点重合只发生在 `Some` 分支里"
+        );
+        assert_eq!(
+            landing.pos, 0.0,
+            "`progress.min(0.0) - 0.0 == 0.0`：端点与下游车道起点**重合**，不是负值。\
+             本用例锁定的是**已知异常**——期望值来自实现现状与台账 TD-101，不得改成 `pos < 0.0`"
+        );
+        assert_eq!(landing.edge, 2, "落位的边取连接器下游侧（`conn.to_edge`）");
+        assert_eq!(landing.lane, 1, "落位的车道取连接器下游侧（`conn.to_lane`）");
+        assert_eq!(
+            landing.conn.expect("上行已断言 `Some`").len,
+            0.0,
+            "`Conn::len` 原样带过声明长度 0.0 ⇒ 这正是让 `pos` 撞到 0.0 的那个退化值"
+        );
     }
 
     #[test]
