@@ -70,10 +70,14 @@ WARNING_MAX = 18
 #: `SWITCH_RE`**（动态加载），不在本文件写第二份正则 —— 两处分叉时「开关数」会出现两个数，而本仓已为
 #: 「第 N 份副本」付过三次账（TD-51/53/82）。
 LS_SWITCH_COUNT = 25
-#: `cargo test --release`（**全部 target 累加**）的 passed 下限（当前实测 lib 667 + bin 671 = 1338，
-#: 但 `--lib` 与 `--bin` 会各跑一份 `sim` 的用例 ⇒ 这里取「lib 目标单独跑时的 667」为地板。
-#: 口径见 `judge_tests`：`--fast` 跑 `cargo test --release`，累加所有 target 的 passed。
-TEST_MIN_PASSED = 667
+#: `cargo test --release`（**全部 target 累加**）的 passed 下限。
+#:
+#: **单位必须与判据同口径**（`td-cleanup` 复审 F-04）：判据量的是「所有 `test result:` 行累加」，
+#: 所以地板也必须是**同一个累加值**。曾经把地板写成单目标 `lib` 的 667 而判据量累加 ⇒
+#: `judge_tests(0, "667 passed")` 也 PASS，即 **bin 目标的 671 条全消失仍绿**（容忍量 671，等于没门）。
+#: 当前实测：lib 667 + bin 671 + 4 个空 target = **1338**。改测试数时同步改这个数
+#: （`CODE_WIKI.md` §9 的标记区是权威来源）。
+TEST_MIN_PASSED = 1338
 #: `proto_smoke.py` 断言项数 + 对拍语料份数（§4 第 6 条：不得带着少掉的断言通过；清单加一行 + 份数同步
 #: 改，两者必须是同一份清单）。
 PROTO_SMOKE_ASSERTS, CORPUS_COUNT = 211, 5
@@ -484,13 +488,20 @@ def _churn(root: Path, verbose: bool, estimate: tuple[int, int] | None) -> Verdi
 SELF_CASES = [
     ("warning 16 ≤ 18", judge_warnings(16), PASS),
     ("warning 19 超限", judge_warnings(19), FAIL),
-    ("tests 667 全绿（单 target）", judge_tests(0, "test result: ok. 667 passed; 0 failed;"), PASS),
+    ("tests 667 全绿（单 target）", judge_tests(0, "test result: ok. 667 passed; 0 failed;"), FAIL),
     ("tests 666 降一条", judge_tests(0, "test result: ok. 666 passed; 0 failed;"), FAIL),
-    # 多 target 累加：lib 667 + bin 671 两行都要算进来（只读第一行会让 671 那侧的用例隐形）
-    ("tests 多 target 累加", judge_tests(
+    # **地板与累加同口径的判别力样本**（复审 N-2 的补丁）：下面两条必须一绿一红 ——
+    # 它们的**第一行都是 667**，只差第二行（bin 目标）。旧实现只读第一行 ⇒ 两条都 PASS；
+    # 地板按单目标 667 写 ⇒ 同样两条都 PASS。这一对同时钉住「累加」与「地板单位」两件事。
+    ("tests 累加达地板（lib 667 + bin 671）", judge_tests(
         0, "test result: ok. 667 passed; 0 failed;\n"
-           "test result: ok. 671 passed; 0 failed;\n"
-           "test result: ok. 0 passed; 0 failed;\n"), PASS),
+           "test result: ok. 671 passed; 0 failed;\n"), PASS),
+    ("tests 只剩 lib（bin 目标全消失）必须红", judge_tests(
+        0, "test result: ok. 667 passed; 0 failed;\n"), FAIL),
+    # rc=0 但第二行有 failed：证明 failed 也是全行累加，不只读第一行
+    ("tests 第二行有 failed（rc=0）必须红", judge_tests(
+        0, "test result: ok. 667 passed; 0 failed;\n"
+           "test result: ok. 670 passed; 1 failed;\n"), FAIL),
     ("tests 任一 target 红", judge_tests(
         101, "test result: ok. 667 passed; 0 failed;\n"
              "test result: FAILED. 670 passed; 1 failed;\n"), FAIL),
