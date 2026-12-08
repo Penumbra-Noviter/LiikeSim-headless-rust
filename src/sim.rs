@@ -1399,6 +1399,34 @@ struct LcTarget {
     from_escape: bool,
 }
 
+/// **速度约束链的一次求值上下文**（TD-45 seam）。
+///
+/// 把「本车这一步的全部输入」收成**只读快照**，于是链上每一站都能写成
+/// `fn(&self, &SpeedChainCtx, …) -> Option<f64>`（只回答「要不要限速、限到多少」），
+/// 而**次序**由 [`Simulator::update_vehicles`] 里的调用顺序显式表达（那儿的 ⓪–⑧ 契约）。
+///
+/// 为什么不直接把 `&mut SimStats` 也放进来：每一站的记账只增自己的字段（`free` /
+/// `lookahead_lead` / `lc_yield` / `zip_slow` / `mandatory_slow` / `conn_blocked`），
+/// 留在签名里能让「这一站记了哪笔账」在类型层面可见（本仓〈诊断计数器口径未拆分会让度量
+/// 冒充瓶颈〉的教训：记账点必须可枚举）。
+struct SpeedChainCtx<'a> {
+    id: &'a str,
+    v: &'a Vehicle,
+    road: &'a Road,
+    params: &'a VehicleParams,
+    /// 车道上限（仅 ⓪ 的自由流基准用）
+    cap: f64,
+    /// 本车前车（路段/连接器口径已归一）：(缺口, 前车速度, 前车最大减速度)
+    own_leader: Option<(f64, f64, f64)>,
+    /// zipper 合流表里本车的虚拟前车
+    zip: Option<(f64, f64, f64)>,
+    /// 换道让行表里本车的上限
+    lc_yield: Option<f64>,
+    index: &'a LaneIndex,
+}
+
+
+///
 /// **目标选择失败的四种原因**（TD-54 seam：把「决策」与「记账」分开的第一阶段）。
 ///
 /// 原本「为什么没选出目标车道」是 `lc_pick_target` 三个分支里与 `stats_delta`
@@ -3128,6 +3156,141 @@ impl Simulator {
         self.detector.sample(edge, lane, pos_before, pos_after, speed, sec);
     }
 
+    /// ⓪ **基准速度**：有前车走跟驰，否则自由流。
+    ///
+    /// 这是链上**唯一会抬高**速度的一站（`free_speed_at` 用 `min(车道限速, maxSpeed)`，
+    /// 跟驰分支的上限则是 `maxSpeedCopy`），因此必须是链首——后面的每一站只能取 min。
+    fn speed_base(&self, ctx: &SpeedChainCtx<'_>, stats: &mut SimStats) -> f64 {
+        match ctx.own_leader {
+            Some((gap, pred_speed, pred_decel)) => {
+                self.follow_speed_for(ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params)
+            }
+            None => {
+                stats.free += 1;
+                self.free_speed_at(ctx.v.speed, ctx.cap, ctx.params)
+            }
+        }
+    }
+
+    /// ① **跨连接器前视**：前方道路将尽时，把下一路段的车也当约束（`findPredVehicle` 跨连接器前车）。
+    ///
+    /// 只在「本车无前车、且不在连接器相位」时生效（`LS_NO_LOOKAHEAD=1` 可整体关闭）。
+    /// 记账：`lookahead_lead`（只在真的找到跨连接器前车时 +1）。
+    fn cap_lookahead(&self, ctx: &SpeedChainCtx<'_>, stats: &mut SimStats) -> Option<f64> {
+        if !(self.cfg.enable_lookahead && ctx.own_leader.is_none() && ctx.v.conn.is_none()) {
+            return None;
+        }
+        let (to_edge, to_lane, conn_len) =
+            self.next_hop(ctx.v.edge, ctx.v.lane, &ctx.v.route, ctx.params.type_id)?;
+        let (gap, pred_speed, pred_decel) =
+            self.lookahead_leader(ctx.index, ctx.v, ctx.road, to_edge, to_lane, conn_len)?;
+        stats.lookahead_lead += 1;
+        Some(self.follow_speed_for(
+            ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params))
+    }
+
+    /// ② **换道执行期：目标车道前车**约束（换道中同时受两条车道约束）。
+    fn cap_lc_target(&self, ctx: &SpeedChainCtx<'_>) -> Option<f64> {
+        let lc = ctx.v.change?;
+        let (gap, pred_speed, pred_decel) =
+            self.leader_in_lane(ctx.index, ctx.v.edge, lc.target, ctx.v.pos, ctx.id)?;
+        Some(self.follow_speed_for(
+            ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params))
+    }
+
+    /// ③ **换道执行期：目标车道后车让行**上限（`LS_LC_YIELD`，默认关）。
+    ///
+    /// 原版在 `CalculateSpeed` 末尾执行 `nextSpeed = min(nextSpeed, speedAdjustment)`，
+    /// 而 zipper 合流是**全部车算完之后**再取一次 min ⇒ 这一站必须排在 zipper 之前，
+    /// 让 zipper 保持最后一手。`cur` = 链上当前速度，仅用于绑定率计数。
+    fn cap_lc_yield(&self, ctx: &SpeedChainCtx<'_>, cur: f64, stats: &mut SimStats) -> Option<f64> {
+        let cap = ctx.lc_yield?;
+        if cap < cur - 1e-9 {
+            stats.lc_yield += 1;
+        }
+        Some(cap)
+    }
+
+    /// ④ **zipper merge（合流）**：把虚拟前车（两条汇入车道按到合流点距离排序）当约束。
+    ///
+    /// `zip_krauss_extra` 可覆盖间距余量（`None` = 沿用位置相关余量）。`cur` 仅用于
+    /// 「这一站是否真的压低了速度」的绑定率计数。
+    fn cap_zip(&self, ctx: &SpeedChainCtx<'_>, cur: f64, stats: &mut SimStats) -> Option<f64> {
+        let (gap, pred_speed, pred_decel) = ctx.zip?;
+        let zipped = match self.cfg.zip_krauss_extra {
+            Some(extra) => {
+                self.follow_speed_with_extra(ctx.v.speed, gap, pred_speed, pred_decel, ctx.params, extra)
+            }
+            None => self.follow_speed_for(ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params),
+        };
+        if zipped < cur - 1e-9 {
+            stats.zip_slow += 1;
+        }
+        Some(zipped)
+    }
+
+    /// ⑥ **信号停线**（T-209）。原版这条分支**整体取代**自由流/跟驰结果
+    /// （`CalculateSpeed:83-85`：`haveStopLine` 时用 `stopSpeed` 顶替）；本实现取 `min`，
+    /// 在本步速度上与「顶替」等价，但不会掩盖别的约束。
+    ///
+    /// **`stopSpeed` 的 headway 实参是 `dt` 而不是 `tau`**（`KraussModelImpl:50` 传
+    /// `getTimeLength()`）。用 `tau` 会让停车点提前约 0.2 m 停住（`x < 0.1 ⇒ 0` 的截断），
+    /// 与原版实测停位（`203.7325` = 几何长 − 2.5 − 3.0）不符。
+    ///
+    /// 本路网 4 条 `<signalTiming>` 全 `GGG` ⇒ `signal_stop_gap` 恒 `None` ⇒ 本站在默认下恒不生效。
+    fn cap_signal_stop(&self, ctx: &SpeedChainCtx<'_>) -> Option<f64> {
+        let gap = self.signal_stop_gap(ctx.index, ctx.v)?;
+        Some(self.maximum_safe_stop_speed(gap, ctx.params.max_decel, self.dt))
+    }
+
+    /// ⑦ **连接器入口准入**（`LS_CONN_GAP`，默认 0 = 关）。
+    ///
+    /// 原版把跨节点建成真实物理空间（`intersectionVehicleNum` 车表），同一条连接器上的车
+    /// 必须按 `transferPos` 物理排队；本实现默认不做额外准入、只保留连接器内跟驰。
+    /// 打开后：「连接器尾部车必须已推进 `<m>` 米才准驶入」。
+    ///
+    /// 与其它站的差别：本站在**够不到连接器**时把速度压到「刚好走到连接器前 0.05 m」，
+    /// 因此它的返回值本身就 ≤ `cur`（仍按 min 施加，语义一致）。
+    fn cap_conn_admission(&self, ctx: &SpeedChainCtx<'_>, cur: f64, stats: &mut SimStats) -> Option<f64> {
+        if !(self.cfg.conn_entry_clear > 0.0 && ctx.v.conn.is_none()) {
+            return None;
+        }
+        let (_te, _tl, _conn_len) =
+            self.next_hop(ctx.v.edge, ctx.v.lane, &ctx.v.route, ctx.params.type_id)?;
+        let remaining = ctx.road.length - ctx.v.pos;
+        if remaining > cur * self.dt + 1e-9 {
+            return None;
+        }
+        let tail = self.conn_tail_progress(ctx.v.edge, ctx.v.lane, ctx.id);
+        if tail >= self.cfg.conn_entry_clear {
+            return None;
+        }
+        let capped = ((remaining - 0.05).max(0.0) / self.dt).min(cur);
+        if capped < cur - 1e-9 {
+            stats.conn_blocked += 1;
+        }
+        Some(capped)
+    }
+
+    /// ⑧ **连接器驻留实验**（`LS_CONN_HOLD`，默认 0 = 关）：命中则**直接置 0**，不是取 min。
+    ///
+    /// 原版实测：停驶恰 1.00 s、起点 `transferPos` 3.4–5.5 m、96% 的停车对应目标车道头车
+    /// 总距 < 50 m（机理已由 `DEVLogger` §5.9 结案为 `zipperMergeVehicles`）。复刻实验的
+    /// 形状不对（§5.6），故只保留为实验开关。
+    fn conn_hold_hit(&self, ctx: &SpeedChainCtx<'_>) -> bool {
+        if !(self.cfg.conn_hold > 0.0) {
+            return false;
+        }
+        let Some(c) = ctx.v.conn else { return false };
+        let progress = Self::conn_progress(ctx.v.pos, c.len);
+        let head_gap = self
+            .leader_in_lane(ctx.index, c.to_edge, c.to_lane, 0.0, ctx.id)
+            .map(|(g, _, _)| g + (c.len - progress))
+            .unwrap_or(f64::INFINITY);
+        (self.current_time() - ctx.v.conn_t0) < self.cfg.conn_hold
+            && head_gap < self.cfg.conn_hold_gap
+    }
+
     /// **LC2013 `adjustSpeed`（强制换道让行减速）的限速值 —— 速度约束链的第 ⑤ 站**。
     ///
     /// 返回 `Option<Option<f64>>`，两层含义**必须分开读**（TD-45：这层结构原来只存在于行号里）：
@@ -3296,61 +3459,31 @@ impl Simulator {
             //   ⑦ 准入  连接器入口准入（`LS_CONN_GAP`，默认 0 = 关）
             //   ⑧ 驻留  连接器驻留实验（`LS_CONN_HOLD`，默认 0 = 关；直接置 0）
             // ─────────────────────────────────────────────────────────────────────────
-            let mut speed = match own_leader {
-                Some((gap, pred_speed, pred_decel)) => {
-                    self.follow_speed_for(v.pos, v.speed, gap, pred_speed, pred_decel, &params)
-                }
-                None => {
-                    stats_delta.free += 1;
-                    self.free_speed_at(v.speed, cap, &params)
-                }
+            let ctx = SpeedChainCtx {
+                id,
+                v: &v,
+                road: &road,
+                params: &params,
+                cap,
+                own_leader,
+                zip: zip.get(id).copied(),
+                lc_yield: lc_yield.get(id).copied(),
+                index: &index,
             };
-            // 前方道路将尽：看下一路段的车（findPredVehicle 的跨连接器前车）
-            //
-            // `LS_NO_LOOKAHEAD=1` 关闭这一段（实验对照开关）。未接线前该开关**零行为**
-            // （期末四轴 C1 实测：`=1` 与默认的 G1 哈希相同），已在此接上真实门控；
-            // 默认 `enable_lookahead = true` ⇒ 默认路径逐字节不变。
-            if self.cfg.enable_lookahead && own_leader.is_none() && v.conn.is_none() {
-                if let Some((to_edge, to_lane, conn_len)) =
-                    self.next_hop(v.edge, v.lane, &v.route, params.type_id)
-                {
-                    if let Some((gap, pred_speed, pred_decel)) =
-                        self.lookahead_leader(&index, &v, &road, to_edge, to_lane, conn_len)
-                    {
-                        stats_delta.lookahead_lead += 1;
-                        speed = speed.min(
-                            self.follow_speed_for(v.pos, v.speed, gap, pred_speed, pred_decel, &params));
-                    }
-                }
+            // ⓪ 基准（唯一会抬高速度的一站）
+            let mut speed = self.speed_base(&ctx, &mut stats_delta);
+            // ①→④、⑥→⑧：全部只能进一步降速；次序即语义（见函数头的 ⓪–⑧ 契约）
+            if let Some(c) = self.cap_lookahead(&ctx, &mut stats_delta) {
+                speed = speed.min(c);
             }
-            // 换道中：同时受目标车道前车约束
-            if let Some(lc) = v.change {
-                if let Some((gap, pred_speed, pred_decel)) = self.leader_in_lane(&index, v.edge, lc.target, v.pos, id) {
-                    speed = speed.min(
-                        self.follow_speed_for(v.pos, v.speed, gap, pred_speed, pred_decel, &params));
-                }
+            if let Some(c) = self.cap_lc_target(&ctx) {
+                speed = speed.min(c);
             }
-            // 换道执行期目标车道后车让行（`speedAdjustment`）：原版在 `CalculateSpeed`
-            // 末尾执行 `nextSpeed = min(nextSpeed, speedAdjustment)`，而 zipper 合流是在
-            // 全部车算完之后再取一次 min，所以这里排在 zipper 之前，让 zipper 保持最后一手。
-            if let Some(&cap) = lc_yield.get(id) {
-                if cap < speed - 1e-9 {
-                    stats_delta.lc_yield += 1;
-                }
-                speed = speed.min(cap);
+            if let Some(c) = self.cap_lc_yield(&ctx, speed, &mut stats_delta) {
+                speed = speed.min(c);
             }
-            // 合流（zipper）：额外 5 m 间距
-            if let Some(&(gap, pred_speed, pred_decel)) = zip.get(id) {
-                let zipped = match self.cfg.zip_krauss_extra {
-                    Some(extra) => self.follow_speed_with_extra(
-                        v.speed, gap, pred_speed, pred_decel, &params, extra),
-                    None => self.follow_speed_for(
-                        v.pos, v.speed, gap, pred_speed, pred_decel, &params),
-                };
-                if zipped < speed - 1e-9 {
-                    stats_delta.zip_slow += 1;
-                }
-                speed = speed.min(zipped);
+            if let Some(c) = self.cap_zip(&ctx, speed, &mut stats_delta) {
+                speed = speed.min(c);
             }
             // ⑤ LC2013 adjustSpeed（见 [`Self::mandatory_slow_constraint`] 的契约）
             if let Some(cap) = self.mandatory_slow_constraint(id, &v, &road, &params, &index) {
@@ -3359,72 +3492,14 @@ impl Simulator {
                     speed = speed.min(c);
                 }
             }
-            // 信号停线（T-209，共识 §4.3/§5.3 的第 1 处接入点）。
-            //
-            // 原版这条分支**整体取代**自由流/跟驰结果（`CalculateSpeed:83-85`：`haveStopLine`
-            // 时用 `stopSpeed` 顶替），我们这里同样取 `min` 而不是「只在自由流时生效」——
-            // 取 min 与「顶替」在本步速度上的结果相同（`stopSpeed` 本身是
-            // `min(maximumSafeStopSpeed, maxNextSpeed)`，而上一步的速度计算已经把
-            // `speed` 收敛到 `[vmin, vmax]`），但取 min 不会掩盖任何别的约束。
-            //
-            // **`stopSpeed` 的 headway 实参是 `dt`，不是 `tau`**（`KraussModelImpl:50`：
-            // `maximumSafeStopSpeed(veh, gap, decel, speed, false, getTimeLength())`）。
-            // 用 `tau` 会让停车点提前约 0.2 m 停住（`x < 0.1 ⇒ 0` 的截断），
-            // 与原版实测停位（恰好停在停车线上，见 `probe-signals2.json` 的
-            // `c_result.max_pos_edge1_5 = 203.7325`）不符。这是本票对票面 `params.tau`
-            // 字样的**订正**，依据是源码 + 实测双方一致。
-            //
-            // G1 逐字节护栏：本路网全绿 ⇒ `signal_stop_gap` 恒 `None` ⇒ 整段不执行，
-            // 不调 `lcg`、不改任何车辆字段、不进任何排序键。
-            //
-            // **刻意不新增 `SimStats` 计数器**：`sim_stats_fields!` 的契约是「字段顺序即
-            // `Debug` 输出顺序」，加字段会改 `traj_diag` 的 `[stats]` 行口径并强制同步
-            // `CODE_WIKI.md` §10.1（四件套归 T-213）。票面验收 4 允许「直接断言
-            // `signal_stop_gap` 恒 `None`」，本票走该路，计数需求留 T-213 判定。
-            if let Some(gap) = self.signal_stop_gap(&index, &v) {
-                speed = speed.min(
-                    self.maximum_safe_stop_speed(gap, params.max_decel, self.dt));
+            if let Some(c) = self.cap_signal_stop(&ctx) {
+                speed = speed.min(c);
             }
-            // 连接器入口准入（§8.1「进入下一车道前检查入口间隙」）。
-            //
-            // 原版把跨节点建成真实物理空间：车辆离开上游路段后进入节点的
-            // `intersectionVehicleNum` 车表，`findPredVehicle` 的 transfer 分支**只比较同一个
-            // `nextConnection` 上的车**，因此同一条连接器上的车必须按 `transferPos` 物理排队。
-            // 本实现默认（`conn_entry_clear = 0`）不做额外准入，只保留连接器内的跟驰；
-            // `LS_CONN_GAP=<m>` 打开「连接器尾部车必须已推进 <m> 米才准驶入」的准入判定，
-            // 复刻原版观测到的合流点排队（停车发生在连接器入口 3–6 m / 路段末端）。
-            if self.cfg.conn_entry_clear > 0.0 && v.conn.is_none() {
-                if let Some((_te, _tl, conn_len)) =
-                    self.next_hop(v.edge, v.lane, &v.route, params.type_id)
-                {
-                    let remaining = road.length - v.pos;
-                    if remaining <= speed * self.dt + 1e-9 {
-                        let tail = self.conn_tail_progress(v.edge, v.lane, id);
-                        if tail < self.cfg.conn_entry_clear {
-                            let capped = ((remaining - 0.05).max(0.0) / self.dt).min(speed);
-                            if capped < speed - 1e-9 {
-                                stats_delta.conn_blocked += 1;
-                            }
-                            speed = capped;
-                        }
-                    }
-                    let _ = conn_len;
-                }
+            if let Some(c) = self.cap_conn_admission(&ctx, speed, &mut stats_delta) {
+                speed = speed.min(c);
             }
-            // 连接器驻留实验（默认关）：量化「复刻原版 1 s 入口驻留」对宏观指标的影响。
-            // 原版实测：停驶恰 1.00 s、起点 transferPos 3.4–5.5 m、且 96% 的停车对应的
-            // 目标车道头车总距 < 50 m（测量与排除记录见 `DEV_LOG.md` §5.3，机理已由 §5.9 结案）。
-            // 复刻实验本身的形状不对（§5.6），故仅做实验开关。
-            if self.cfg.conn_hold > 0.0 {
-                if let Some(c) = v.conn {
-                    let progress = Self::conn_progress(v.pos, c.len);
-                    let head_gap = self.leader_in_lane(&index, c.to_edge, c.to_lane, 0.0, id)
-                        .map(|(g, _, _)| g + (c.len - progress))
-                        .unwrap_or(f64::INFINITY);
-                    if (self.current_time() - v.conn_t0) < self.cfg.conn_hold && head_gap < self.cfg.conn_hold_gap {
-                        speed = 0.0;
-                    }
-                }
+            if self.conn_hold_hit(&ctx) {
+                speed = 0.0;
             }
             next_speed.insert(id.clone(), speed.max(0.0));
         }
