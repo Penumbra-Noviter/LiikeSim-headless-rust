@@ -227,15 +227,27 @@ def parse_numstat(text: str) -> list[tuple[int, int, str]]:
     return rows
 
 
-def judge_churn(added: int, deleted: int, mechanical: int,
+def judge_churn(added: int, deleted: int, mech_added: int, mech_deleted: int,
                 estimate: tuple[int, int] | None, binaries: Sequence[str] = ()) -> Verdict:
-    """§4 第 8 条：人写逻辑行（Σ增+Σ删−机械）≤ [`HUMAN_LINE_MAX`]，且不超预估 [`ESTIMATE_RATIO`]×。
+    """§4 第 8 条：人写逻辑行（Σ增+Σ删−机械）≤ [`HUMAN_LINE_MAX`]，且**人写侧**不超预估 [`ESTIMATE_RATIO`]×。
+
+    **口径：机械行两侧各自扣除，1.5× 比值也判在扣除后的人写侧**（`td-cleanup` 修复轮，D01-fix）。
+    旧实现在这里只用 `human` 判 1000 行上限，1.5× 却判在**原始** `added`/`deleted` 上 ⇒
+    任何碰 `src/sim.rs` 的票都会结构性假红：`CODE_WIKI.md` 的 `test_list` 行号随 `sim.rs` 整体位移，
+    重算行全在 `<!-- doc_sync:begin/end -->` 标记块内（属机械行），却被算进分子。
+    实测（D06）：`+216/−168，机械 337 ⇒ 人写 47`，旧实现仍报「新增 +216 > 1.5×38」⇒ FAIL，
+    而按 §4 口径 ① 人写仅 47 ≤ 57 ⇒ 应 PASS。§4 原文「变更量**扣掉** ② 之后的数字」是同一个分母，
+    预估 `+a/−b` 也是人写口径 ⇒ 两侧必须同口径比。
 
     `estimate` 为空时只判 1000 行上限、跳过超预估判定 ⇒ 状态 `部分`（既不是完整 PASS 也不判 FAIL：票面
     预估在派单 prompt 或票面文件里，脚本**不读文档里的数字**）。
     """
-    human = added + deleted - mechanical
-    actual = f"+{added}/−{deleted}，机械 {mechanical} ⇒ 人写 {human}"
+    # 机械行的单侧扣除不得把某侧压成负数（标记块整段重写时理论上可能出现单侧倒挂）⇒ 夹到 0。
+    human_added = max(added - mech_added, 0)
+    human_deleted = max(deleted - mech_deleted, 0)
+    human = human_added + human_deleted
+    actual = (f"+{added}/−{deleted}，机械 +{mech_added}/−{mech_deleted} ⇒ "
+              f"人写 +{human_added}/−{human_deleted} = {human}")
     if binaries:
         actual += f"；二进制（按 0 计）: {', '.join(binaries)}"  # §4 第 8 条：必须具名列出
     if human > HUMAN_LINE_MAX:
@@ -246,10 +258,12 @@ def judge_churn(added: int, deleted: int, mechanical: int,
         return Verdict("churn", PARTIAL, expected + "（超预估判定未执行）", actual,
                        "未给 --estimate-added/--estimate-deleted ⇒ 1.5× 超预估判定未执行")
     est_add, est_del = estimate
-    over = [f"新增 +{added} > {ESTIMATE_RATIO}×{est_add}"] * (added > ESTIMATE_RATIO * est_add) + [
-        f"删除 −{deleted} > {ESTIMATE_RATIO}×{est_del}"] * (deleted > ESTIMATE_RATIO * est_del)
+    over = [f"人写新增 +{human_added} > {ESTIMATE_RATIO}×{est_add}"] * (
+        human_added > ESTIMATE_RATIO * est_add) + [
+        f"人写删除 −{human_deleted} > {ESTIMATE_RATIO}×{est_del}"] * (
+        human_deleted > ESTIMATE_RATIO * est_del)
     return Verdict("churn", FAIL if over else PASS,
-                   expected + f"；且 ≤ {ESTIMATE_RATIO}× 票面 +{est_add}/−{est_del}", actual,
+                   expected + f"；且人写 ≤ {ESTIMATE_RATIO}× 票面 +{est_add}/−{est_del}", actual,
                    "；".join(over) + "：确属超预估则收尾汇报写「超预估：+A/−B vs +a/−b，原因：…」并在 "
                    "DEV_LOG.md 记一条预测偏差（脚本判不了这一步，故先判 FAIL）" if over else "")
 
@@ -417,17 +431,23 @@ def _churn(root: Path, verbose: bool, estimate: tuple[int, int] | None) -> Verdi
         return Verdict("churn", UNDETERMINED, f"人写逻辑行 ≤ {HUMAN_LINE_MAX}", "git show 失败",
                        "git 不可用")
     rows = parse_numstat(out)
-    mech = sum(a + d for a, d, p in rows if any(p.startswith(x) for x in MECHANICAL_ROOTS))
+    mech_added = sum(a for a, d, p in rows if any(p.startswith(x) for x in MECHANICAL_ROOTS))
+    mech_deleted = sum(d for a, d, p in rows if any(p.startswith(x) for x in MECHANICAL_ROOTS))
     for rel in MARKER_FILES:
         rc_old, old = _run(["git", "show", f"HEAD^:{rel}"], root, verbose)
         if rc_old != 0 or not (root / rel).exists():
             print(f"       （警告：{rel} 的历史取不到 ⇒ 标记块内的改动行未按机械行扣除）")
             break
-        mech += sum(1 for ln in difflib.unified_diff(
+        delta = [ln for ln in difflib.unified_diff(
             _regions(old).splitlines(),
             _regions((root / rel).read_text(encoding="utf-8")).splitlines(), n=0)
-            if ln[:1] in "+-" and not ln.startswith(("+++", "---")))
-    return judge_churn(sum(r[0] for r in rows), sum(r[1] for r in rows), mech, estimate,
+            if ln[:1] in "+-" and not ln.startswith(("+++", "---"))]
+        # 标记块内的重算行**按两侧分别**计入机械（`td-cleanup` D01-fix）：
+        # `test_list` 会随 `src/*.rs` 行号整体位移 ⇒ 一次「删 N 加 N」，不拆侧会让两侧都虚高。
+        mech_added += sum(1 for ln in delta if ln[:1] == "+")
+        mech_deleted += sum(1 for ln in delta if ln[:1] == "-")
+    return judge_churn(sum(r[0] for r in rows), sum(r[1] for r in rows),
+                       mech_added, mech_deleted, estimate,
                        [p for a, d, p in rows if (a, d) == (0, 0)])
 
 # ---------------------------------------------------------------- 自检
@@ -454,10 +474,15 @@ SELF_CASES = [
     ("deps 空 diff", judge_deps("", DEP_BASE_COMMIT), PASS),
     ("deps 有 diff", judge_deps("diff --git a/Cargo.toml", DEP_BASE_COMMIT), FAIL),
     ("deps git 不可用", judge_deps(None, DEP_BASE_COMMIT), UNDETERMINED),
-    ("churn 1001 行超限", judge_churn(1001, 0, 0, None), FAIL),
-    ("churn 机械行不进分母", judge_churn(1200, 0, 300, None), PARTIAL),
-    ("churn 超预估", judge_churn(496, 0, 0, (330, 5)), FAIL),
-    ("churn 恰 1.5× 边界", judge_churn(495, 0, 0, (330, 5)), PASS),
+    ("churn 1001 行超限", judge_churn(1001, 0, 0, 0, None), FAIL),
+    ("churn 机械行不进分母", judge_churn(1200, 0, 1200, 0, None), PARTIAL),
+    ("churn 超预估", judge_churn(496, 0, 0, 0, (330, 5)), FAIL),
+    ("churn 恰 1.5× 边界", judge_churn(495, 0, 0, 0, (330, 5)), PASS),
+    # ---- `td-cleanup` D01-fix：机械行**两侧各自**扣除，1.5× 判在扣除后的人写侧。
+    # 上一对用的是真实事故数据（D06：`CODE_WIKI.md` 的 `test_list` 随 `sim.rs` 位移，
+    # 标记块内 169 增/168 删全属机械行）：不拆侧就报「新增 +216 > 1.5×38」假红，拆侧后应 PASS。
+    ("churn 标记块机械行不触发假超预估", judge_churn(216, 168, 169, 168, (38, 2)), PASS),
+    ("churn 同一份改动若不计机械行就该红", judge_churn(216, 168, 0, 0, (38, 2)), FAIL),
     ("numstat 二进制列按 0 计", parse_numstat("7\t0\tCODE_WIKI.md\n-\t-\tbin.dat\n"),
      [(7, 0, "CODE_WIKI.md"), (0, 0, "bin.dat")]),
     ("聚合 全 PASS / 含 FAIL / 含无法判定 / 部分不算失败",
