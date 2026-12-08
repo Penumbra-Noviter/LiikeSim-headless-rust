@@ -1,0 +1,566 @@
+#!/usr/bin/env python
+"""gate.py —— 一键门禁：把 `AGENTS.md` §4 的 8 条出口门收成 `--fast` / `--full` 两条命令。
+
+存在理由：出口门原先靠人逐条手搓（2026-12-03 `/retro`：一轮手搓 6 类命令共 21 次、两次输出被命令串拼接
+污染、G1 哈希曾被手抄错）。**手抄的数字不是判据** ⇒ 硬常量全部写成本文件顶部常量、一个都不从文档读：
+否则文档漂移时判据跟着漂，等于没判据。
+
+`--fast`（提交前 ≈30 s）= build → warnings → tests → doc_sync；`--full`（收尾 ≈10 min）= `--fast` 四段
++ g1 → proto_smoke → corpora → switches → deps → churn。**`--fast` 明确不含变更量核算**：`churn` 读
+`git show --numstat HEAD`（**本票 commit**），而 `--fast` 是**提交前**跑的 —— 那时该 commit 还不存在，
+读到的是上一票的改动面，只会得到「看起来核算过」的假绿（`AGENTS.md` §4 第 8 条末段要求的分工）。
+
+三值退出码：`0` 全 PASS；`1` 有 FAIL（逐段打印 Expected/Actual）；`2` **无法判定**（缺 `target/release`
+产物、缺 `runs/highM_decoded.xml`、缺语料、git 不可用）。两值分不开「判过了且不合格」与「压根没判成」，
+而后者是最危险的假绿（本仓知识库〈防漏项门禁的假绿比不设门禁更危险〉）；`1` 优先于 `2`（红已确定）。
+
+G1 轨迹（约 84 MB）与冒烟日志/结果目录全写**系统临时目录**、`finally` 删净；脚本**不写 `runs/`**
+（基准数据目录，`AGENTS.md` §6）。注入点 `--expect-g1` / `--expect-g1-bytes` / `--root` / `--only`
+只换输入、不改聚合语义；`--self-test` 用手写字面量锁住判据两侧，删掉任一判据体它立刻报红。
+
+用法::
+
+    python tools/gate.py --fast
+    python tools/gate.py --full --estimate-added 330 --estimate-deleted 5
+    python tools/gate.py --full --only g1 --expect-g1 0000
+    python tools/gate.py --self-test
+"""
+from __future__ import annotations
+
+import argparse
+import difflib
+import hashlib
+import importlib.util
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Callable, Sequence
+
+from _spawn import no_window
+
+__all__ = [
+    "CORPORA", "CORPUS_COUNT", "DEP_BASE_COMMIT", "G1_BYTES", "G1_SHA256", "HUMAN_LINE_MAX",
+    "LS_SWITCH_COUNT", "PROTO_SMOKE_ASSERTS", "SELF_CASES", "SEGMENTS_EXTRA", "SEGMENTS_FAST",
+    "SEGMENTS_FULL", "TEST_MIN_PASSED", "Verdict", "WARNING_MAX", "aggregate", "count_warnings",
+    "judge_churn", "judge_deps", "judge_exit", "judge_g1", "judge_smoke", "judge_switches",
+    "judge_tests", "judge_warnings", "main", "parse_numstat", "render",
+]
+
+# ---------------------------------------------------------------- 硬常量（写死，不读文档）
+
+#: G1 默认轨迹：`traj_diag runs/highM_decoded.xml 3700 <csv>` 的产物指纹（SHA256 + 字节数双判据）。
+#: 来源 `AGENTS.md` §4 第 7 条（2026-12-06 td-burnout 收尾实测，12 票逐票复跑一致）。
+G1_SHA256 = "FE8A93B272B7A595A6B064A2E9C9C26CCFE17046AA7D3B74B8D940610DD58E19"
+G1_BYTES = 88_189_982
+G1_NET, G1_SECONDS = "runs/highM_decoded.xml", 3700
+
+#: `^warning:` 上限 **18 —— 这是上限，不是目标值**。2026-12-06 实测 **16**（票 16 删 `FollowingModel` /
+#: `debug_backlog` / `debug_arrival` 死代码降了 2，余量 0 → 2），仍写 18。理由抄 `AGENTS.md` §4 第 7 条
+#: 原文：改成 16 后 16 立刻成新顶格，任何合法的小幅上升（如新增一个「先落地、后接线」的私有 helper 触发
+#: `dead_code`）都会判 FAIL，逼人提前接线或加 `#[allow]` —— 两者都比「多 1 条警告」更差。上限的职责是
+#: **防回归**，不是追当前值（全局 `AGENTS.md` §三 4 度量纪律：阈值一旦成为唯一目标，会从地板变成天花板）。
+#: **若实测升到 17**，先查是不是新的真死代码，而不是先动这个数字。
+WARNING_MAX = 18
+
+#: 源码 `LS_*` 去重个数（§4 第 7 条；本批共识「零新增」）。口径**复用 `scripts/doc_sync.py` 的
+#: `SWITCH_RE`**（动态加载），不在本文件写第二份正则 —— 两处分叉时「开关数」会出现两个数，而本仓已为
+#: 「第 N 份副本」付过三次账（TD-51/53/82）。
+LS_SWITCH_COUNT = 25
+#: `cargo test --release --lib` 的 passed 下限（当前实测 658，取「不降」语义）。
+TEST_MIN_PASSED = 658
+#: `proto_smoke.py` 断言项数 + 对拍语料份数（§4 第 6 条：不得带着少掉的断言通过；清单加一行 + 份数同步
+#: 改，两者必须是同一份清单）。
+PROTO_SMOKE_ASSERTS, CORPUS_COUNT = 211, 5
+#: §4 第 8 条：人写逻辑行上限；`ESTIMATE_RATIO` = 超票面预估倍数上限（`A > 1.5a` 或 `B > 1.5b` ⇒ FAIL）。
+#: 取 1.5 而非 2：本批实测偏差区间是 1.8–4.0×，2× 会放过 1.8× 那一档。
+HUMAN_LINE_MAX, ESTIMATE_RATIO = 1000, 1.5
+#: §4 第 7 条「`Cargo.toml`/`Cargo.lock` 零 diff」的**批基线**（「零 diff」相对批基线而言，见
+#: `CONSENSUS.md` §1 第 6 条）。换批时改这一行 —— 本脚本唯一的日期敏感常量。
+DEP_BASE_COMMIT = "97bf0b1d6245be6dd1227700b73cbb8b3371dafa"
+DEP_FILES = ("Cargo.toml", "Cargo.lock")
+#: `doc_sync --write` 派生的机械语料目录（§4 第 8 条：不进人写分母）；`MARKER_FILES` = 带标记块的文档，
+#: 块**内**的重算行按机械计、块外叙述仍按人写计。
+MECHANICAL_ROOTS, MARKER_FILES = ("tools/golden/",), ("CODE_WIKI.md",)
+#: 5 份对拍语料，顺序与 `AGENTS.md` §4 第 6 条逐条对应；`None` = 不带 `--golden`（默认 M2）。
+CORPORA: tuple[str | None, ...] = (
+    None, "tools/golden/m4_datacapture/m4_dcp.json", "tools/golden/m4_datacapture/m4_empty.json",
+    "tools/golden/m5_obstacles/m5_obstacles.json", "tools/golden/m6_people_nmv/m6_people_nmv.json")
+
+SEGMENTS_FAST = ("build", "warnings", "tests", "doc_sync")
+SEGMENTS_EXTRA = ("g1", "proto_smoke", "corpora", "switches", "deps", "churn")
+SEGMENTS_FULL = SEGMENTS_FAST + SEGMENTS_EXTRA
+PASS, FAIL, UNDETERMINED, PARTIAL = "PASS", "FAIL", "无法判定", "部分"
+
+_WARNING_LINE = re.compile(r"^warning:", re.M)  # 与 §4 第 7 条 Select-String 同口径
+_TEST_RESULT = re.compile(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed")
+_SMOKE_PASS, _SMOKE_SUM = re.compile(r"通过 (\d+)/(\d+)"), re.compile(r"分节之和 (\d+) == 总 (\d+)：一致")
+_NUMSTAT = re.compile(r"^(\d+|-)\t(\d+|-)\t(.+)$")
+_MARKER_BEGIN, _MARKER_END = "<!-- doc_sync:begin", "<!-- doc_sync:end -->"
+
+
+@dataclass(frozen=True)
+class Verdict:
+    """一段门禁的结论：判成什么、期望什么、实际什么、不通过时怎么处置。"""
+
+    name: str
+    status: str
+    expected: str
+    actual: str
+    detail: str = ""
+
+    def line(self) -> str:
+        """渲染成一行 `[状态] 段名 期望 … / 实际 …`。"""
+        return f"[{self.status}] {self.name:<12} 期望 {self.expected} / 实际 {self.actual}"
+
+
+def _v(name: str, ok: bool, expected: str, actual: str, detail: str = "") -> Verdict:
+    """PASS / FAIL 两态结论的简写（`ok` 为假时 `detail` 说明怎么处置）。"""
+    return Verdict(name, PASS if ok else FAIL, expected, actual, "" if ok else detail)
+
+# ---------------------------------------------------------------- 判据（纯函数，自检覆盖）
+
+
+def count_warnings(output: str) -> int:
+    """统计编译器输出里以 `warning:` 开头的行数。"""
+    return len(_WARNING_LINE.findall(output))
+
+
+def judge_warnings(count: int) -> Verdict:
+    """`count ≤ WARNING_MAX` 为 PASS（上限降到 15 而实测 16 ⇒ FAIL，即可失败性三态之一）。"""
+    return _v("warnings", count <= WARNING_MAX, f"^warning: ≤ {WARNING_MAX}", str(count),
+              "警告上升：先查是不是新的真死代码，别先动上限（AGENTS.md §4 第 7 条）")
+
+
+def judge_tests(returncode: int, output: str) -> Verdict:
+    """exit 0 且 `passed ≥ TEST_MIN_PASSED` 且 `failed == 0`；找不到汇总行 ⇒ 无法判定。
+
+    找不到 `test result:` 行不是 PASS：那说明测试压根没跑起来（编译失败、参数错），与「跑了全绿」是两件
+    事 —— 「没判成」与「判了且合格」必须分开。
+    """
+    m = _TEST_RESULT.search(output)
+    if m is None:
+        return Verdict("tests", UNDETERMINED, f"exit 0 且 passed ≥ {TEST_MIN_PASSED}",
+                       f"exit {returncode}，输出里找不到 `test result:` 行",
+                       "测试没跑起来 ≠ 测试全绿（编译失败/参数错都落到这里）")
+    passed, failed = int(m.group(1)), int(m.group(2))
+    return _v("tests", returncode == 0 and failed == 0 and passed >= TEST_MIN_PASSED,
+              f"exit 0 / passed ≥ {TEST_MIN_PASSED} / failed 0",
+              f"exit {returncode} / passed {passed} / failed {failed}",
+              "测试红或数降 ⇒ 修到全绿；测试数怎么变以 CODE_WIKI.md §9 的机械标记为准")
+
+
+def judge_exit(name: str, expected: str, returncode: int, output: str = "") -> Verdict:
+    """命令 exit 0 为 PASS（`build` 段与各语料对拍用）。"""
+    tail = "" if returncode == 0 else "：" + " ".join(
+        ln.strip() for ln in output.splitlines() if ln.strip())[-160:]
+    return _v(name, returncode == 0, expected, f"exit {returncode}{tail}",
+              "照上方输出处置（漂移类问题见各工具自带的处置提示）")
+
+
+def judge_g1(sha256: str, size: int, expect_sha: str, expect_bytes: int) -> Verdict:
+    """SHA256 **与**字节数都等于期望值才 PASS（缺一不可）。
+
+    字节数是独立的第二判据：只比哈希时「产物被截断却被重新算过」看不出来，只比字节数时任何等长改动都会
+    漏；两者一起比才是 `AGENTS.md` §1 的「逐字节」口径。
+    """
+    return _v("g1", sha256.upper() == expect_sha.upper() and size == expect_bytes,
+              f"{expect_sha.upper()} / {expect_bytes} B", f"{sha256.upper()} / {size} B",
+              "默认轨迹变了：本批硬前提是 G1 逐字节冻结（CONSENSUS §1 第 1 条）")
+
+
+def judge_smoke(returncode: int, output: str) -> Verdict:
+    """exit 0 **且**总项数 == [`PROTO_SMOKE_ASSERTS`] 且 `分节之和 == 总` 一致。
+
+    §4 第 6 条原文「不得带着少掉的断言通过」⇒ 只看 exit 0 不够，必须核对末尾自打印的两行。
+    """
+    hit = _SMOKE_PASS.search(output)
+    if hit is None:
+        return Verdict("proto_smoke", UNDETERMINED, f"exit 0 且 {PROTO_SMOKE_ASSERTS} 项通过",
+                       f"exit {returncode}，输出里找不到 `通过 N/N` 汇总行",
+                       "冒烟没跑起来 ≠ 冒烟全绿")
+    passed, total = int(hit.group(1)), int(hit.group(2))
+    consistent = _SMOKE_SUM.search(output) is not None
+    detail = ""
+    if returncode == 0 and not consistent:
+        detail = "分节之和与总数不一致（有断言未分组）⇒ 不得通过"
+    elif returncode == 0 and total != PROTO_SMOKE_ASSERTS:
+        detail = (f"断言数 {total} ≠ {PROTO_SMOKE_ASSERTS}：不得悄悄删断言；确属新增则同步改 "
+                  "AGENTS.md §4 第 6 条与本文件的 PROTO_SMOKE_ASSERTS")
+    return _v("proto_smoke", returncode == 0 and passed == total == PROTO_SMOKE_ASSERTS and consistent,
+              f"exit 0 / {PROTO_SMOKE_ASSERTS} 项通过 / 分节之和一致",
+              f"exit {returncode} / 通过 {passed}/{total} / 分节之和一致={consistent}", detail)
+
+
+def judge_switches(names: set[str]) -> Verdict:
+    """去重后**恰好**等于 [`LS_SWITCH_COUNT`]（双向判：多了不许新增，少了要说明）。"""
+    return _v("switches", len(names) == LS_SWITCH_COUNT, f"LS_* == {LS_SWITCH_COUNT}",
+              f"{len(names)}" + (f"（{', '.join(sorted(names))}）" if names else ""),
+              "增减开关都要先改 AGENTS.md §4 第 7 条并说明理由（本批共识：零新增）")
+
+
+def judge_deps(diff_text: str | None, base: str) -> Verdict:
+    """`git diff <base> -- Cargo.*` 为空才 PASS；`None`（命令没跑成）⇒ 无法判定。
+
+    `None` 绝不等于「没有 diff」—— 把「git 跑不起来」当成「零 diff」是本脚本最想防的假绿。
+    """
+    if diff_text is None:
+        return Verdict("deps", UNDETERMINED, f"{base[:9]} 起 Cargo 零 diff",
+                       "git 不可用或批基线不可解析", "git 跑不起来时不给结论")
+    empty = not diff_text.strip()
+    return _v("deps", empty, f"git diff {base[:9]} -- {' '.join(DEP_FILES)} 为空",
+              "空" if empty else diff_text.strip().replace("\n", " "),
+              "零新增依赖是本批硬门（Cargo.toml / Cargo.lock 零 diff）")
+
+
+def parse_numstat(text: str) -> list[tuple[int, int, str]]:
+    """`git show --numstat --format=` 输出 → `[(新增, 删除, 路径)]`（二进制列 `-` 按 0 计）。"""
+    rows: list[tuple[int, int, str]] = []
+    for line in text.splitlines():
+        m = _NUMSTAT.match(line)
+        if m:
+            rows.append((0 if m.group(1) == "-" else int(m.group(1)),
+                         0 if m.group(2) == "-" else int(m.group(2)), m.group(3)))
+    return rows
+
+
+def judge_churn(added: int, deleted: int, mechanical: int,
+                estimate: tuple[int, int] | None, binaries: Sequence[str] = ()) -> Verdict:
+    """§4 第 8 条：人写逻辑行（Σ增+Σ删−机械）≤ [`HUMAN_LINE_MAX`]，且不超预估 [`ESTIMATE_RATIO`]×。
+
+    `estimate` 为空时只判 1000 行上限、跳过超预估判定 ⇒ 状态 `部分`（既不是完整 PASS 也不判 FAIL：票面
+    预估在派单 prompt 或票面文件里，脚本**不读文档里的数字**）。
+    """
+    human = added + deleted - mechanical
+    actual = f"+{added}/−{deleted}，机械 {mechanical} ⇒ 人写 {human}"
+    if binaries:
+        actual += f"；二进制（按 0 计）: {', '.join(binaries)}"  # §4 第 8 条：必须具名列出
+    if human > HUMAN_LINE_MAX:
+        return Verdict("churn", FAIL, f"人写逻辑行 ≤ {HUMAN_LINE_MAX}", actual,
+                       f"人写 {human} > {HUMAN_LINE_MAX}：拆票，或走 §4 第 8 条的〈粒度例外申报〉")
+    expected = f"人写逻辑行 ≤ {HUMAN_LINE_MAX}"
+    if estimate is None:
+        return Verdict("churn", PARTIAL, expected + "（超预估判定未执行）", actual,
+                       "未给 --estimate-added/--estimate-deleted ⇒ 1.5× 超预估判定未执行")
+    est_add, est_del = estimate
+    over = [f"新增 +{added} > {ESTIMATE_RATIO}×{est_add}"] * (added > ESTIMATE_RATIO * est_add) + [
+        f"删除 −{deleted} > {ESTIMATE_RATIO}×{est_del}"] * (deleted > ESTIMATE_RATIO * est_del)
+    return Verdict("churn", FAIL if over else PASS,
+                   expected + f"；且 ≤ {ESTIMATE_RATIO}× 票面 +{est_add}/−{est_del}", actual,
+                   "；".join(over) + "：确属超预估则收尾汇报写「超预估：+A/−B vs +a/−b，原因：…」并在 "
+                   "DEV_LOG.md 记一条预测偏差（脚本判不了这一步，故先判 FAIL）" if over else "")
+
+
+def aggregate(verdicts: Sequence[Verdict]) -> int:
+    """折成三值退出码：有 FAIL ⇒ 1；否则有「无法判定」⇒ 2；否则 0。
+
+    `部分` 不影响退出码（既不是完整 PASS 也不能冒充 FAIL），由 [`render`] 单独计数打印。
+    """
+    if any(v.status == FAIL for v in verdicts):
+        return 1
+    return 2 if any(v.status == UNDETERMINED for v in verdicts) else 0
+
+
+def render(verdicts: Sequence[Verdict]) -> None:
+    """打印逐段结论与汇总计数，并把 FAIL / 无法判定的 Expected/Actual 明细块展开。"""
+    for v in verdicts:
+        print(v.line() + (f"\n             ↳ {v.detail}" if v.detail else ""))
+    counts = {s: sum(v.status == s for v in verdicts) for s in (PASS, FAIL, UNDETERMINED, PARTIAL)}
+    print(f"== 汇总：{len(verdicts)} 段 = PASS {counts[PASS]} / FAIL {counts[FAIL]} / "
+          f"无法判定 {counts[UNDETERMINED]} / 部分 {counts[PARTIAL]} ==")
+    for v in verdicts:
+        if v.status in (FAIL, UNDETERMINED):
+            print(f"\n== [{v.status}] {v.name} ==\n   Expected: {v.expected}\n   Actual  : {v.actual}")
+    print({0: "== 结论：PASS ==", 1: "== 结论：FAIL（按上方 Expected/Actual 处置）==",
+           2: "== 结论：无法判定（有段压根没判成，绝不是 PASS）=="}[aggregate(verdicts)])
+
+# ---------------------------------------------------------------- 执行层
+
+
+def _run(cmd: Sequence[str], cwd: Path, verbose: bool) -> tuple[int, str]:
+    """执行命令，返回 `(exit code, stdout+stderr 合并文本)`；不抛异常、不 `check=`。
+
+    **退出码本身就是被判的实际值**：抛异常会把「命令失败」变成「脚本崩了」—— 前者 FAIL、后者无法判定。
+    """
+    if verbose:
+        print(f"       $ {' '.join(cmd)}")
+    proc = subprocess.run(list(cmd), cwd=str(cwd), stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                          errors="replace", **no_window())
+    return proc.returncode, proc.stdout or ""
+
+
+def _exe(root: Path, name: str) -> Path:
+    """`target/release/<name>`（Windows 带 `.exe`）。"""
+    return root / "target" / "release" / f"{name}{'.exe' if sys.platform == 'win32' else ''}"
+
+
+def _build(root: Path, verbose: bool) -> dict[str, Verdict]:
+    """`build` + `warnings` 两段：一次 `cargo build --release` 同时产出两者判据。"""
+    rc, out = _run(["cargo", "build", "--release"], root, verbose)
+    return {"build": judge_exit("build", "exit 0（无 error）", rc, out),
+            "warnings": judge_warnings(count_warnings(out))}
+
+
+def _g1(root: Path, tmp: Path, verbose: bool, expect_sha: str, expect_bytes: int) -> Verdict:
+    """`g1` 段：`traj_diag` 3700 s 写**系统临时目录**，比 SHA256 与字节数，`finally` 删产物。
+
+    判据可失败：`--expect-g1` 传错哈希 ⇒ FAIL（本票可失败性三态之二）。
+    """
+    want = f"{expect_sha.upper()} / {expect_bytes} B"
+    exe, net = _exe(root, "traj_diag"), root / G1_NET
+    if not exe.exists():
+        return Verdict("g1", UNDETERMINED, want, f"缺 {exe}",
+                       "先 cargo build --release（缺产物 ⇒ 无法判定 ≠ FAIL）")
+    if not net.exists():
+        return Verdict("g1", UNDETERMINED, want, f"缺 {net}", "G1 输入路网是基准数据（§6 勿删）")
+    out_csv = tmp / "g1.csv"
+    try:
+        rc, out = _run([str(exe), str(net), str(G1_SECONDS), str(out_csv)], root, verbose)
+        if rc != 0 or not out_csv.exists():
+            return Verdict("g1", UNDETERMINED, want, f"traj_diag exit {rc}，未产出 CSV",
+                           out.strip()[-200:])
+        digest, size = hashlib.sha256(), out_csv.stat().st_size
+        with out_csv.open("rb") as fh:  # 分块读：84 MB 不整读进内存
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+    finally:
+        out_csv.unlink(missing_ok=True)
+    return judge_g1(digest.hexdigest(), size, expect_sha, expect_bytes)
+
+
+def _proto_smoke(root: Path, tmp: Path, verbose: bool) -> Verdict:
+    """`proto_smoke` 段（日志与结果目录都指临时目录：不碰 `runs/`、不碰 `C:\\simfiles\\`）。"""
+    exe = _exe(root, "liikesim-rs")
+    if not exe.exists():
+        return Verdict("proto_smoke", UNDETERMINED, f"exit 0 且 {PROTO_SMOKE_ASSERTS} 项通过",
+                       f"缺 {exe}", "先 cargo build --release")
+    return judge_smoke(*_run(
+        [sys.executable, str(root / "tools" / "proto_smoke.py"), "--exe", str(exe),
+         "--log", str(tmp / "proto_smoke.log"), "--result-dir", str(tmp / "simfiles")],
+        root, verbose))
+
+
+def _corpora(root: Path, tmp: Path, verbose: bool) -> Verdict:
+    """`corpora` 段：5 份语料各跑一次 `m2_parity_diff.py`，全 exit 0 才 PASS。
+
+    缺任一语料 ⇒ 无法判定。缺文件**不静默跳过**：跳过三份还报「5 份全绿」正是 §4 第 6 条要防的假绿
+    （本票可失败性三态之三）。
+    """
+    missing = [str(rel) for rel in CORPORA if rel is not None and not (root / rel).exists()]
+    if not (root / "tools" / "golden" / "m2_signals.json").exists():
+        missing.insert(0, "tools/golden/m2_signals.json（默认 M2）")
+    if missing:
+        return Verdict("corpora", UNDETERMINED, f"{CORPUS_COUNT} 份语料各 exit 0",
+                       f"缺 {len(missing)} 份语料：{', '.join(missing)}",
+                       "缺语料 ⇒ 无法判定（既不是 PASS 也不是 FAIL）")
+    failed: list[str] = []
+    for index, rel in enumerate(CORPORA, start=1):
+        cmd = [sys.executable, str(root / "tools" / "m2_parity_diff.py"),
+               "--log", str(tmp / f"m2_parity_{index}.log")]
+        cmd += ["--golden", str(root / rel)] if rel is not None else []
+        rc, out = _run(cmd, root, verbose)
+        label = "默认 M2" if rel is None else Path(rel).name
+        print(f"       [{index}/{CORPUS_COUNT}] {label}: exit {rc}")
+        if rc != 0:
+            failed.append(f"{label}(exit {rc}: "
+                          f"{' '.join(ln.strip() for ln in out.splitlines() if ln.strip())[-150:]})")
+    return _v("corpora", not failed, f"{CORPUS_COUNT} 份语料各 exit 0",
+              f"{CORPUS_COUNT - len(failed)}/{CORPUS_COUNT} 份 exit 0",
+              "；".join(failed) + "：语料是第三方断言，改实现不改语料")
+
+
+def _switches(root: Path) -> Verdict:
+    """`switches` 段：源码 `LS_*` 去重计数（口径动态加载 `scripts/doc_sync.py` 的 `SWITCH_RE`）。"""
+    path = root / "scripts" / "doc_sync.py"
+    spec = importlib.util.spec_from_file_location("_gate_doc_sync", path) if path.exists() else None
+    if spec is None or spec.loader is None or not (root / "src").is_dir():
+        return Verdict("switches", UNDETERMINED, f"LS_* == {LS_SWITCH_COUNT}",
+                       "缺 scripts/doc_sync.py 或 src/", "缺源码或工具 ⇒ 无法判定")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return judge_switches(module.DocSync(root).src_switches())
+
+
+def _deps(root: Path, verbose: bool) -> Verdict:
+    """`deps` 段：`git diff <批基线> -- Cargo.toml Cargo.lock` 为空。"""
+    if _run(["git", "rev-parse", "--verify", f"{DEP_BASE_COMMIT}^{{commit}}"],
+            root, verbose)[0] != 0:
+        return judge_deps(None, DEP_BASE_COMMIT)
+    rc, out = _run(["git", "diff", DEP_BASE_COMMIT, "--", *DEP_FILES], root, verbose)
+    return judge_deps(None if rc != 0 else out, DEP_BASE_COMMIT)
+
+
+def _regions(text: str) -> str:
+    """抽出文本里全部 `doc_sync` 标记块的正文（拼成一段）。"""
+    out, pos = [], 0
+    while (begin := text.find(_MARKER_BEGIN, pos)) != -1:
+        if (end := text.find(_MARKER_END, begin)) == -1:
+            break
+        out.append(text[begin:end])
+        pos = end + len(_MARKER_END)
+    return "\n".join(out)
+
+
+def _churn(root: Path, verbose: bool, estimate: tuple[int, int] | None) -> Verdict:
+    """`churn` 段：`git show --numstat --format= HEAD` + 机械行扣除 ⇒ [`judge_churn`]。
+
+    机械行 = `tools/golden/` 下派生语料 + `CODE_WIKI.md` 标记块内的重算行（后者用 `difflib.unified_diff`
+    只比标记块正文：块外叙述改动仍按人写计 —— 叙述是人写的，不该借机械通道逃出分母）。取不到 `HEAD^` 时
+    少扣机械行并**打印警告**（不静默降级；方向更严、不会更松）。
+    """
+    rc, out = _run(["git", "show", "--numstat", "--format=", "HEAD"], root, verbose)
+    if rc != 0:
+        return Verdict("churn", UNDETERMINED, f"人写逻辑行 ≤ {HUMAN_LINE_MAX}", "git show 失败",
+                       "git 不可用")
+    rows = parse_numstat(out)
+    mech = sum(a + d for a, d, p in rows if any(p.startswith(x) for x in MECHANICAL_ROOTS))
+    for rel in MARKER_FILES:
+        rc_old, old = _run(["git", "show", f"HEAD^:{rel}"], root, verbose)
+        if rc_old != 0 or not (root / rel).exists():
+            print(f"       （警告：{rel} 的历史取不到 ⇒ 标记块内的改动行未按机械行扣除）")
+            break
+        mech += sum(1 for ln in difflib.unified_diff(
+            _regions(old).splitlines(),
+            _regions((root / rel).read_text(encoding="utf-8")).splitlines(), n=0)
+            if ln[:1] in "+-" and not ln.startswith(("+++", "---")))
+    return judge_churn(sum(r[0] for r in rows), sum(r[1] for r in rows), mech, estimate,
+                       [p for a, d, p in rows if (a, d) == (0, 0)])
+
+# ---------------------------------------------------------------- 自检
+
+#: 判据自检用例 `[(描述, 实跑结论, 手写期望状态)]`。期望值是**字面量**、不由实现反算，每条判据都成对
+#: 出现（该红的 + 该绿的）：只有「会红」的样本时，一个恒返回 FAIL 的实现也能通过自检。
+SELF_CASES = [
+    ("warning 16 ≤ 18", judge_warnings(16), PASS),
+    ("warning 19 超限", judge_warnings(19), FAIL),
+    ("tests 658 全绿", judge_tests(0, "test result: ok. 658 passed; 0 failed;"), PASS),
+    ("tests 657 降一条", judge_tests(0, "test result: ok. 657 passed; 0 failed;"), FAIL),
+    ("tests 无汇总行", judge_tests(101, "error[E0308]: mismatched types"), UNDETERMINED),
+    ("exit 0", judge_exit("build", "x", 0, ""), PASS),
+    ("exit 101", judge_exit("build", "x", 101, "error: could not compile"), FAIL),
+    ("g1 一致（大小写不敏感）", judge_g1(G1_SHA256.lower(), G1_BYTES, G1_SHA256, G1_BYTES), PASS),
+    ("g1 哈希错", judge_g1("00" * 32, G1_BYTES, G1_SHA256, G1_BYTES), FAIL),
+    ("g1 字节数错", judge_g1(G1_SHA256, G1_BYTES + 1, G1_SHA256, G1_BYTES), FAIL),
+    ("smoke 211 一致", judge_smoke(0, "通过 211/211\n分节之和 211 == 总 211：一致"), PASS),
+    ("smoke 少一项", judge_smoke(0, "通过 210/210\n分节之和 210 == 总 210：一致"), FAIL),
+    ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL),
+    ("smoke 无汇总行", judge_smoke(2, "环境失败"), UNDETERMINED),
+    ("switches 25", judge_switches({f"LS_{i}" for i in range(25)}), PASS),
+    ("switches 26", judge_switches({f"LS_{i}" for i in range(26)}), FAIL),
+    ("deps 空 diff", judge_deps("", DEP_BASE_COMMIT), PASS),
+    ("deps 有 diff", judge_deps("diff --git a/Cargo.toml", DEP_BASE_COMMIT), FAIL),
+    ("deps git 不可用", judge_deps(None, DEP_BASE_COMMIT), UNDETERMINED),
+    ("churn 1001 行超限", judge_churn(1001, 0, 0, None), FAIL),
+    ("churn 机械行不进分母", judge_churn(1200, 0, 300, None), PARTIAL),
+    ("churn 超预估", judge_churn(496, 0, 0, (330, 5)), FAIL),
+    ("churn 恰 1.5× 边界", judge_churn(495, 0, 0, (330, 5)), PASS),
+    ("numstat 二进制列按 0 计", parse_numstat("7\t0\tCODE_WIKI.md\n-\t-\tbin.dat\n"),
+     [(7, 0, "CODE_WIKI.md"), (0, 0, "bin.dat")]),
+    ("聚合 全 PASS / 含 FAIL / 含无法判定 / 部分不算失败",
+     [aggregate([Verdict("a", s, "", "")]) for s in (PASS, FAIL, UNDETERMINED, PARTIAL)], [0, 1, 2, 0]),
+]
+
+
+def _self_check() -> int:
+    """跑判据自检；返回 0 = 判据仍灵敏，1 = 有判据失效（此时不给任何「通过」结论）。
+
+    另锁三条**结构性**事实（不是判据，是脚本的存在理由）：`--fast` 恰好四段、`--full` = `--fast` + 追加
+    段（⇒ 变更量核算不在 `--fast` 里）、语料常量份数与 [`CORPUS_COUNT`] 一致（§4 第 6 条「清单一处」）。
+    """
+    bad = 0
+    for label, got, want in SELF_CASES:
+        if (got.status if isinstance(got, Verdict) else got) != want:
+            print(f"[FAIL] {label}: 实得 {got}，期望 {want}", file=sys.stderr)
+            bad += 1
+    if SEGMENTS_FAST != ("build", "warnings", "tests", "doc_sync") \
+            or set(SEGMENTS_FULL) != set(SEGMENTS_FAST) | set(SEGMENTS_EXTRA) \
+            or len(CORPORA) != CORPUS_COUNT:
+        print(f"[FAIL] 段清单/语料常量被改动：--fast {SEGMENTS_FAST} / --full {SEGMENTS_FULL} / "
+              f"语料 {len(CORPORA)} 份", file=sys.stderr)
+        bad += 1
+    if bad:
+        print(f"自检失败 {bad} 项：判据已不灵敏，停止（不给出任何「通过」结论）", file=sys.stderr)
+        return 1
+    print(f"[OK] 自检通过：--fast {len(SEGMENTS_FAST)} 段 / --full {len(SEGMENTS_FULL)} 段 / "
+          f"语料 {CORPUS_COUNT} 份 / 硬常量 G1 {G1_SHA256[:8]}… {G1_BYTES} B、warning ≤ "
+          f"{WARNING_MAX}、LS_* {LS_SWITCH_COUNT}、测试 ≥ {TEST_MIN_PASSED}、"
+          f"冒烟 {PROTO_SMOKE_ASSERTS} 项")
+    return 0
+
+# ---------------------------------------------------------------- CLI
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI 入口。返回三值退出码（0 PASS / 1 FAIL / 2 无法判定）。"""
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    mode = ap.add_mutually_exclusive_group()
+    mode.add_argument("--fast", action="store_true",
+                      help="提交前：build + warning 计数 + cargo test --lib + doc_sync --check")
+    mode.add_argument("--full", action="store_true",
+                      help="收尾：--fast 全部 + G1 + proto_smoke + 5 份语料 + 变更量核算")
+    ap.add_argument("--only", action="append", default=[], metavar="NAME",
+                    help=f"只跑指定段（可重复）；可选：{', '.join(SEGMENTS_FULL)}")
+    ap.add_argument("--root", default=None, help="仓库根（默认取本脚本的上一级）")
+    ap.add_argument("--expect-g1", default=G1_SHA256, help="覆盖 G1 期望哈希（可失败性实测）")
+    ap.add_argument("--expect-g1-bytes", type=int, default=G1_BYTES,
+                    help="覆盖 G1 期望字节数（可失败性实测）")
+    ap.add_argument("--estimate-added", type=int, default=None, help="票面预估 +a（§4 第 8 条）")
+    ap.add_argument("--estimate-deleted", type=int, default=None, help="票面预估 −b（§4 第 8 条）")
+    ap.add_argument("--verbose", action="store_true", help="打印每条实际执行的命令")
+    ap.add_argument("--self-test", action="store_true", help="只跑判据自检（不碰被测仓库）")
+    args = ap.parse_args(argv)
+
+    if args.self_test:
+        return _self_check()
+    if not (args.fast or args.full):
+        ap.error("必须给 --fast 或 --full（或 --self-test）")
+    if unknown := [n for n in args.only if n not in SEGMENTS_FULL]:
+        ap.error(f"未知段名 {unknown}；可选：{', '.join(SEGMENTS_FULL)}")
+    if (args.estimate_added is None) != (args.estimate_deleted is None):
+        ap.error("--estimate-added 与 --estimate-deleted 必须同时给（票面预估是 +a/−b 一对）")
+
+    root = Path(args.root).resolve() if args.root else Path(__file__).resolve().parent.parent
+    todo = [n for n in (SEGMENTS_FULL if args.full else SEGMENTS_FAST)
+            if not args.only or n in args.only]
+    if not todo:
+        ap.error(f"--only {args.only} 与所选模式无交集")
+    estimate = None if args.estimate_added is None else (args.estimate_added, args.estimate_deleted)
+    tmp = Path(tempfile.mkdtemp(prefix="liikesim-gate-"))
+    # 段名 → 执行函数；`build` / `warnings` 共用一次 `cargo build`（见下方 `built`）。
+    steps: dict[str, Callable[[], Verdict]] = {
+        "tests": lambda: judge_tests(*_run(["cargo", "test", "--release", "--lib"],
+                                           root, args.verbose)),
+        "doc_sync": lambda: judge_exit("doc_sync", "exit 0（机械标记与文件引用一致）", *_run(
+            [sys.executable, str(root / "scripts" / "doc_sync.py"), "--check"], root, args.verbose)),
+        "g1": lambda: _g1(root, tmp, args.verbose, args.expect_g1, args.expect_g1_bytes),
+        "proto_smoke": lambda: _proto_smoke(root, tmp, args.verbose),
+        "corpora": lambda: _corpora(root, tmp, args.verbose),
+        "switches": lambda: _switches(root),
+        "deps": lambda: _deps(root, args.verbose),
+        "churn": lambda: _churn(root, args.verbose, estimate)}
+
+    print(f"gate.py：{'--full' if args.full else '--fast'} 共 {len(todo)} 段；仓库根 {root}")
+    verdicts: list[Verdict] = []
+    try:
+        built: dict[str, Verdict] = {}
+        for name in todo:
+            if not built and name in ("build", "warnings"):
+                built = _build(root, args.verbose)
+            verdicts.append(built[name] if name in built else steps[name]())
+            # 早停：build / tests 已 FAIL 时结论已定，后面的段（含 10 分钟的）没有信息量。
+            if verdicts[-1].status == FAIL and name in ("build", "tests"):
+                print(f"       （{name} 已 FAIL，后续段跳过 —— 结论已定）")
+                break
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)  # 84 MB CSV 与冒烟日志一并删净，绝不留仓库里
+    render(verdicts)
+    return aggregate(verdicts)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
