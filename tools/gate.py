@@ -73,7 +73,7 @@ WARNING_MAX = 18
 #: 源码 `LS_*` 去重个数（§4 第 7 条；本批共识「零新增」）。口径**复用 `scripts/doc_sync.py` 的
 #: `SWITCH_RE`**（动态加载），不在本文件写第二份正则 —— 两处分叉时「开关数」会出现两个数，而本仓已为
 #: 「第 N 份副本」付过三次账（TD-51/53/82）。
-LS_SWITCH_COUNT = 25
+LS_SWITCH_COUNT = 26
 #: `cargo test --release`（**全部 target 累加**）的 passed 下限。
 #:
 #: **单位必须与判据同口径**（`td-cleanup` 复审 F-04）：判据量的是「所有 `test result:` 行累加」，
@@ -82,7 +82,7 @@ LS_SWITCH_COUNT = 25
 #: **新增测试必须同票抬高这个数**（否则新测试可以无声消失）：当前实测 lib 667 + bin 674 = **1341**
 #: （`td-cleanup2` P01 新增 3 条 bin 测试后同步抬高）。改测试数时同步改这里 + `SELF_CASES` 的
 #: `assumes` 与样本字面量；若只改常量不改样本，`--self-test` 会以 **exit 2「样本过期」** 提示（不是判据失效）。
-TEST_MIN_PASSED = 1345
+TEST_MIN_PASSED = 1347
 #: `proto_smoke.py` 断言项数 + 对拍语料份数（§4 第 6 条：不得带着少掉的断言通过；清单加一行 + 份数同步
 #: 改，两者必须是同一份清单）。
 PROTO_SMOKE_ASSERTS, CORPUS_COUNT = 211, 5
@@ -503,21 +503,21 @@ SELF_CASES = [
     ("warning 16 ≤ 18", judge_warnings(16), PASS, {"WARNING_MAX": 18}),
     ("warning 19 超限", judge_warnings(19), FAIL, {"WARNING_MAX": 18}),
     ("tests 667 全绿（单 target）", judge_tests(0, "test result: ok. 667 passed; 0 failed;"), FAIL,
-     {"TEST_MIN_PASSED": 1345}),
+     {"TEST_MIN_PASSED": 1347}),
     ("tests 666 降一条", judge_tests(0, "test result: ok. 666 passed; 0 failed;"), FAIL,
-     {"TEST_MIN_PASSED": 1345}),
+     {"TEST_MIN_PASSED": 1347}),
     # **地板与累加同口径的判别力样本**（复审 N-2 的补丁）：下面两条必须一绿一红 ——
     # 它们的**第一行都是 667**，只差第二行（bin 目标）。旧实现只读第一行 ⇒ 两条都 PASS；
     # 地板按单目标 667 写 ⇒ 同样两条都 PASS。这一对同时钉住「累加」与「地板单位」两件事。
-    ("tests 累加达地板（lib 669 + bin 676 = 1345）", judge_tests(
-        0, "test result: ok. 669 passed; 0 failed;\n"
-           "test result: ok. 676 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 1345}),
+    ("tests 累加达地板（lib 670 + bin 677 = 1347）", judge_tests(
+        0, "test result: ok. 670 passed; 0 failed;\n"
+           "test result: ok. 677 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 1347}),
     ("tests 只剩 lib（bin 目标全消失）必须红", judge_tests(
-        0, "test result: ok. 667 passed; 0 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1345}),
+        0, "test result: ok. 667 passed; 0 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1347}),
     # rc=0 但第二行有 failed：证明 failed 也是全行累加，不只读第一行
     ("tests 第二行有 failed（rc=0）必须红", judge_tests(
         0, "test result: ok. 667 passed; 0 failed;\n"
-           "test result: ok. 673 passed; 1 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1345}),
+           "test result: ok. 673 passed; 1 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1347}),
     ("tests 任一 target 红", judge_tests(
         101, "test result: ok. 667 passed; 0 failed;\n"
              "test result: FAILED. 670 passed; 1 failed;\n"), FAIL),
@@ -534,10 +534,10 @@ SELF_CASES = [
     ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL,
      {"PROTO_SMOKE_ASSERTS": 211}),
     ("smoke 无汇总行", judge_smoke(2, "环境失败"), UNDETERMINED),
-    ("switches 25", judge_switches({f"LS_{i}" for i in range(25)}), PASS,
-     {"LS_SWITCH_COUNT": 25}),
-    ("switches 26", judge_switches({f"LS_{i}" for i in range(26)}), FAIL,
-     {"LS_SWITCH_COUNT": 25}),
+    ("switches 26（恰等于）", judge_switches({f"LS_{i}" for i in range(26)}), PASS,
+     {"LS_SWITCH_COUNT": 26}),
+    ("switches 25（少一个）", judge_switches({f"LS_{i}" for i in range(25)}), FAIL,
+     {"LS_SWITCH_COUNT": 26}),
     ("deps 空 diff", judge_deps("", DEP_BASE_COMMIT), PASS),
     ("deps 有 diff", judge_deps("diff --git a/Cargo.toml", DEP_BASE_COMMIT), FAIL),
     ("deps git 不可用", judge_deps(None, DEP_BASE_COMMIT), UNDETERMINED),

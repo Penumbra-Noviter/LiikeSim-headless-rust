@@ -1534,6 +1534,21 @@ pub struct SimConfig {
     /// 单位秒。原版 transfer 态实测 ≈2 s（见 `entry_clear`）。`LS_ENTRY_FREE_S=0` 可恢复
     /// 严格门控做对照。
     pub entry_free_s: f64,
+    /// **自然投放车**（`try_spawn`，即 `carInput` 需求撒出来的车）的「保持初速步数」
+    /// （`LS_SPAWN_HOLD_STEPS`，**默认 0 = 保持现行为**）。
+    ///
+    /// 单位：仿真步。生效点是 `update_vehicles` 里外部注入车的同一分支
+    /// （`inject_spawn_steps > 0` ⇒ 本步不加速、只按当前速度推进，见 `Vehicle::inject_spawn_steps`）。
+    /// 语义与外部注入车的 `INJECT_SPAWN_HOLD_STEPS = 4` **同构**，只是作用对象不同。
+    ///
+    /// **为什么需要它（实验项，不是源码事实）**：T-002 实测原版**自然车**出生后速度恒定 **恰好 4 步**
+    /// （占比 99.5%）、本实现 1 步；而原版的 4 步保持来自
+    /// `PedestrianYieldAdvisorImpl.clearFrameCount < 5 时 return vehicleDto.getSpeed()`
+    /// （见 `TECH_DEBT.md` TD-78，那里判它「修必破 G1」）。本开关把该机制**只对自然投放车**
+    /// 打开，用于量化「保持期到底能不能抬入口吞吐」——T-002 已测得本实现入口带速度
+    /// 5.39 m/s vs 原版 7.22（容量 0.62 vs 0.76 辆/s），这是唯一还没实测过的候选成因。
+    /// **默认 0 ⇒ 默认路径逐字节不变（G1 护栏）**。
+    pub spawn_hold_steps: u8,
     /// `LS_LC_YIELD`（默认关）：=1 打开换道执行期后车让行。
     /// 机制出处 `LC2013ModelImpl.calculateFollowerSpeedWhenChangingLane`。**默认关闭**：机制已按
     /// 源码复刻且实测能生效（946 车辆步 = 换道执行步的 1.9%），但对验收是净负收益——8 项验收
@@ -1623,6 +1638,11 @@ impl SimConfig {
             conn_hold_gap: num("LS_CONN_HOLD_GAP").unwrap_or(45.0),
             zip_krauss_extra: num("LS_ZIP_KRAUSS_EXTRA"),
             entry_free_s: num("LS_ENTRY_FREE_S").unwrap_or(DEFAULT_ENTRY_FREE_S),
+            // 自然投放车的保持步数（实验项，默认 0 = 现行为）。取整并饱和到 u8：
+            // 负值/非法值一律 0（`u8` 转换用 `max(0)` 再 `min(255)`），不 panic。
+            spawn_hold_steps: num("LS_SPAWN_HOLD_STEPS")
+                .map(|v| v.max(0.0).min(255.0).round() as u8)
+                .unwrap_or(0),
             enable_lc_yield: env_flag(&get, "LS_LC_YIELD"),
             lc_yield_gap_extra: num("LS_LC_YIELD_GAP"),
             lc_prob_source: env_flag(&get, "LS_LC_PROB"),
@@ -2295,9 +2315,10 @@ impl Simulator {
             final_target_lane: None,
             route_map: BTreeMap::new(),
             route_edge: RouteEdge::Unset,
-            // 自然投放**不**延迟加速（原版 `departVehicle` 无保持期；TD-16 只针对外部注入车）。
-            // 此初值是 G1 逐字节护栏：默认路径一辆注入车都没有 ⇒ 该字段全程为 0。
-            inject_spawn_steps: 0,
+            // 自然投放默认**不**延迟加速（原版 `departVehicle` 无保持期；TD-16 只针对外部注入车）。
+            // `LS_SPAWN_HOLD_STEPS` 是**实验开关**（默认 0）——把它设成 n 就让自然车也保持初速 n 步，
+            // 用于量化「原版自然车那 4 步保持期（TD-78）能否抬入口吞吐」。默认 0 ⇒ 逐字节不变。
+            inject_spawn_steps: self.cfg.spawn_hold_steps,
             frozen: false,
         });
         // 本步出发增量 + 「曾出现」统计出生即建（原版 `departVehicle` / `allVehicleMap` 同点）
@@ -6407,6 +6428,56 @@ mod tests {
             assert!(v > last, "前车速 {lead_v}：初速 {v} 未高于前一点 {last}");
             last = v;
         }
+    }
+
+    /// **`LS_SPAWN_HOLD_STEPS` 接线（行为断言，不是字段断言）**。
+    ///
+    /// 背景：原版**自然投放车**出生后速度恒定恰好 4 步（`TECH_DEBT.md` TD-78），本实现默认 1 步。
+    /// 本开关把该保持期施加到自然投放车（默认 0 = 现行为）。判据用**两条对照分支**：
+    /// 默认必须立刻加速（否则开关等于没接）、`=N` 时必须连续 N 步逐字不变（否则保持期没生效）。
+    ///
+    /// 为什么不直接断言 `inject_spawn_steps` 的字段值：本仓已记一条教训
+    /// 〈开关接线测试必须断言行为而非字段值〉——字段接对了但生效点没接，字段断言照样绿。
+    #[test]
+    fn spawn_hold_steps_hold_naturally_spawned_speed() {
+        /// 空路（`volume = 0` ⇒ 不自动撒车）手动投放一辆，返回「投放瞬间 + 之后 6 步」的速度序列。
+        fn speeds_after_spawn(settings: &[(&str, Option<&str>)]) -> Vec<f64> {
+            let mut sim = Simulator::new_with_config(
+                straight_net(1, 300.0, 1, 0.0),
+                0.1,
+                &config_with(settings),
+            );
+            assert!(sim.try_spawn(0, 1), "前置：入口空，投放应成功");
+            let mut out = vec![sim.vehicles.values().next().expect("应有车").speed];
+            for _ in 0..6 {
+                sim.step();
+                match sim.vehicles.values().next() {
+                    Some(v) => out.push(v.speed),
+                    None => break,
+                }
+            }
+            out
+        }
+
+        // 分支 1：默认（保持 0 步）⇒ 空路上投放后必须立刻加速
+        let d = speeds_after_spawn(&[]);
+        assert!(d.len() >= 2, "样本不足：{d:?}");
+        assert!(d[1] > d[0], "默认不得有保持期（应立即加速）：{d:?}");
+
+        // 分支 2：保持 2 步 ⇒ 前 2 步逐字不变，且不得永远保持（第 3 步必须开始变）
+        let h2 = speeds_after_spawn(&[("LS_SPAWN_HOLD_STEPS", Some("2"))]);
+        assert!(h2.len() >= 4, "样本不足：{h2:?}");
+        assert_eq!(h2[1], h2[0], "保持期内第 1 步速度变了：{h2:?}");
+        assert_eq!(h2[2], h2[0], "保持期内第 2 步速度变了：{h2:?}");
+        assert_ne!(h2[3], h2[0], "保持期应只有 2 步，第 3 步必须恢复动力学：{h2:?}");
+
+        // 分支 3：保持 4 步（= 原版自然车实测值）⇒ 前 4 步不变，第 5 步恢复
+        let h4 = speeds_after_spawn(&[("LS_SPAWN_HOLD_STEPS", Some("4"))]);
+        assert!(h4.len() >= 6, "样本不足：{h4:?}");
+        for k in 1..=4 {
+            assert_eq!(h4[k], h4[0], "保持 4 步：第 {k} 步速度变了：{h4:?}");
+        }
+        assert_ne!(h4[5], h4[0], "保持期应只有 4 步，第 5 步必须恢复动力学：{h4:?}");
     }
 
     /// 三车道直路网（无连接器、无需求源）：车的 `route` 为空 ⇒ 没有「强制换出」背景，
