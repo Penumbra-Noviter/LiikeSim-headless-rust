@@ -87,47 +87,105 @@ mod signal_api;
 mod sim;
 mod vehicle_api;
 
+/// `serve` 子命令的已校验参数（[`parse_serve_args`] 的产物）。
+///
+/// 只放「解析完就能直接用」的值：`dt` / `port` 已经过定义域校验，`result_dir` 已区分
+/// 「没传」与「传了空串」（后者是错误，不是 `None`）。
+///
+/// `Debug` 仅供单测的 `expect_err` 打印失败态；不是对外协议面（本结构体是私有类型）。
+#[derive(Debug)]
+struct ServeArgs {
+    /// 路网 XML 路径（空串 = 没传，由 [`main`] 拦）。
+    net: String,
+    /// 已校验的步长（[`sim::validate_dt`]）。
+    dt: f64,
+    /// 端口（已校验可解析为 `u16`；`0` = 让 OS 分配，有意放行）。
+    port: u16,
+    /// 落盘根覆盖（`None` = 沿用生产默认值 `C:\simfiles\`）。
+    result_dir: Option<String>,
+}
+
+/// `serve` 子命令的用法串。三处（解析失败 / 缺 `--net` / 帮助）必须逐字一致，
+/// 故只写一次 —— 旧实现把它在两处内联复制，改一处忘另一处就会出现两套用法提示。
+const SERVE_USAGE: &str =
+    "用法: liikesim-rs serve --net <路网.xml> [--dt 0.1] [--port 7000] [--result-dir <落盘根>]";
+
+/// 从 `serve` 之后的 argv 里解析并**校验**全部参数；失败返回人可读的错误串。
+///
+/// 三个带值参数（`--dt` / `--port` / `--result-dir`）走**同一条**路径：先无条件匹配参数名，
+/// **再在分支内**检查有没有下一个 token。这是 TD-108 的要害 —— 旧写法把它们写成
+/// `"--x" if i + 1 < args.len()`，缺 token 时该分支根本不匹配，于是静默落到
+/// `_ => i += 1`，用户以为设了、实际用的是默认值。**守卫本身**就是缺陷成因，
+/// 所以这里不允许把「有没有下一个 token」写成 match 守卫。
+///
+/// 未知 token 仍按旧行为忽略（`_ => i += 1`）—— 本票只收紧「带值参数给不出值」这一类。
+/// **已知残余**：`--port=8000` 这种等号形式算未知 token ⇒ 静默沿用默认 7000，属同一
+/// 「以为设了其实没设」缺陷族但不在本票 AC 内（票面 6 条只覆盖非法值/缺 token/空串）。
+fn parse_serve_args(args: &[String]) -> Result<ServeArgs, String> {
+    let mut parsed = ServeArgs {
+        net: String::new(),
+        dt: 0.1,
+        port: 7000,
+        result_dir: None,
+    };
+    let mut i = 0;
+    while i < args.len() {
+        // 分支内取下一个 token 的统一入口：缺了就返回该参数专属的错误串。
+        let next_value = |flag: &str| -> Result<&String, String> {
+            args.get(i + 1).ok_or_else(|| format!("{flag} 缺少参数值"))
+        };
+        match args[i].as_str() {
+            "--net" => {
+                parsed.net = next_value("--net")?.clone();
+                i += 2;
+            }
+            // 非法步长给错误串并以非零码退出，不猜用户想要什么（波次 B 审核 F2）。
+            "--dt" => {
+                parsed.dt = sim::parse_dt_arg(next_value("--dt")?)?;
+                i += 2;
+            }
+            // TD-107：与 `--dt` 同规则 —— 不静默落回 7000。
+            "--port" => {
+                parsed.port = sim::parse_port_arg(next_value("--port")?)?;
+                i += 2;
+            }
+            // TD-108：token 存在但为空串同样是「没给值」（否则静默落 `C:\simfiles\`）。
+            "--result-dir" => {
+                let raw = next_value("--result-dir")?;
+                if raw.is_empty() {
+                    return Err("--result-dir 缺少参数值".to_string());
+                }
+                parsed.result_dir = Some(raw.clone());
+                i += 2;
+            }
+            _ => i += 1,
+        }
+    }
+    Ok(parsed)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let cmd = args.get(1).map(|s| s.as_str()).unwrap_or("");
     match cmd {
         "serve" => {
-            let mut net = String::new();
-            let mut dt = 0.1;
-            let mut port = 7000u16;
-            // TD-96（票 26）：落盘根的 CLI 覆盖，空 = 不覆盖（沿用 `C:\simfiles\`）。走 CLI 而非 `LS_*`：它是进程实例属性而非行为标定开关，且 `LS_*` 计数是硬常量 25。
-            let mut result_dir = String::new();
-            let mut i = 2;
-            while i < args.len() {
-                match args[i].as_str() {
-                    "--net" if i + 1 < args.len() => { net = args[i + 1].clone(); i += 2; }
-                    // 旧写法是 `args[i + 1].parse().unwrap_or(0.1)`：它对 `"NaN"` / `"inf"`
-                    // **解析成功**（`f64::from_str` 接受这些串），于是 `unwrap_or` 不触发，
-                    // NaN 一路进内核 ⇒ `d = speed × NaN` ⇒ 落地支写出 `pos = NaN, conn = None`
-                    // ⇒ 协议面「`position: 0.0` 却不在该车道」（波次 B 审核 F2 实测）。
-                    // 现在改为显式拒绝：非法步长给出错误串并以非零码退出，不猜用户想要什么。
-                    "--dt" if i + 1 < args.len() => {
-                        match sim::parse_dt_arg(&args[i + 1]) {
-                            Ok(v) => dt = v,
-                            Err(e) => {
-                                eprintln!("参数错误: {e}");
-                                eprintln!("用法: liikesim-rs serve --net <路网.xml> [--dt 0.1] [--port 7000] [--result-dir <落盘根>]");
-                                std::process::exit(2);
-                            }
-                        }
-                        i += 2;
-                    }
-                    "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(7000); i += 2; }
-                    "--result-dir" if i + 1 < args.len() => { result_dir = args[i + 1].clone(); i += 2; }
-                    _ => i += 1,
+            // TD-107 / TD-108：解析与校验收进 `parse_serve_args`（可单测），`main` 只负责
+            // 「失败 ⇒ 错误串 + exit 2」这条出口。旧实现在这里内联 `unwrap_or(7000)`，
+            // 把「缺 token / 解析不了 / 越界」三类失败都吞成默认值。
+            let ServeArgs { net, dt, port, result_dir } = match parse_serve_args(&args[2..]) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("参数错误: {e}");
+                    eprintln!("{SERVE_USAGE}");
+                    std::process::exit(2);
                 }
-            }
+            };
             if net.is_empty() {
-                eprintln!("用法: liikesim-rs serve --net <路网.xml> [--dt 0.1] [--port 7000] [--result-dir <落盘根>]");
+                eprintln!("{SERVE_USAGE}");
                 std::process::exit(2);
             }
             // 不传 `--result-dir` ⇒ `None` ⇒ 落生产默认值 `C:\simfiles\`（行为与今天一致）。
-            let result_dir = if result_dir.is_empty() { None } else { Some(Path::new(&result_dir)) };
+            let result_dir = result_dir.as_deref().map(Path::new);
             if let Err(e) = server::serve(Path::new(&net), dt, port, result_dir) {
                 eprintln!("启动失败: {e}");
                 std::process::exit(1);
@@ -168,5 +226,111 @@ fn main() {
             println!("                                                    启动 socket 服务");
             println!("  diag  <路网.xml>                                  解析诊断");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `&["--net", "x.xml"]` → `Vec<String>`（被测函数的入参形状）。
+    fn argv(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// TD-108：**缺 token 与空串必须报错，不得静默沿用默认值**。
+    ///
+    /// 修前实测（`src/main.rs` 旧 hunk）：三个参数都写成 `"--x" if i + 1 < args.len()`
+    /// ⇒ 缺 token 时该分支**根本不匹配**，直接落到 `_ => i += 1` ⇒ 静默保留默认值
+    /// （`--dt` 留 0.1、`--port` 留 7000 ≈ 落到 `unwrap_or(7000)`）；
+    /// `--result-dir ""` 则因为是**另一个** `result_dir.is_empty()` 判断而静默落
+    /// `C:\simfiles\`。三类都是「用户以为设了，实际没设」。
+    ///
+    /// 期望值来自票面判据（D03 §验收标准 3–5）的逐字错误串，不由被测实现反算。
+    #[test]
+    fn serve_args_missing_value_is_rejected_for_every_valued_flag() {
+        // 三个带值参数同构：尾随无 token ⇒ 该参数专属的错误串（逐字）。
+        for (flag, want) in [
+            ("--port", "--port 缺少参数值"),
+            ("--result-dir", "--result-dir 缺少参数值"),
+            ("--dt", "--dt 缺少参数值"),
+        ] {
+            let got = parse_serve_args(&argv(&["--net", "x.xml", flag]));
+            let msg = got.expect_err(&format!("`{flag}` 后无 token 必须报错（不得静默保留默认值）"));
+            assert_eq!(msg, want, "`{flag}` 缺 token 的错误串须逐字相等");
+        }
+
+        // `--result-dir ""`：token 存在但是空串 ⇒ 同样是「没给值」（票面 AC4 显式点名）。
+        let got = parse_serve_args(&argv(&["--net", "x.xml", "--result-dir", ""]));
+        assert_eq!(
+            got.expect_err("`--result-dir \"\"` 必须报错（否则静默落 C:\\simfiles\\）"),
+            "--result-dir 缺少参数值"
+        );
+
+        // `--net` 也走同一条路径（本票虽只点名三个参数，但抽出来的分支是同构的；
+        // 锁住它可防将来有人只给三个参数加守卫、又把 `--net` 落回静默忽略）。
+        let got = parse_serve_args(&argv(&["--net"]));
+        assert_eq!(
+            got.expect_err("`--net` 后无 token 必须报错"),
+            "--net 缺少参数值"
+        );
+    }
+
+    /// 用法串只有一处定义：三处出口（解析失败 / 缺 `--net` / 帮助）必须逐字一致。
+    ///
+    /// 这条是修「重复字面量」时加的**防回退**断言：旧实现把同一个用法串内联复制两遍，
+    /// 改一处忘另一处就会出现两套互相矛盾的提示。断言值取自票面/`--help` 的既有文本
+    /// （**不由 `SERVE_USAGE` 自己反算**，否则恒真）。
+    #[test]
+    fn serve_usage_text_is_the_documented_one() {
+        assert_eq!(
+            SERVE_USAGE,
+            "用法: liikesim-rs serve --net <路网.xml> [--dt 0.1] [--port 7000] [--result-dir <落盘根>]",
+            "用法串须与 `main.rs` 模块头 docstring 及既有 CLI 输出逐字一致"
+        );
+    }
+
+    /// TD-107：`--port` 的非法值必须**贯穿到 CLI 参数解析层**就失败。
+    ///
+    /// 只加 `parse_port_arg` 是不够的 —— 旧 hunk 的 `if i + 1 < args.len()` 守卫会把
+    /// 「缺 token」过滤掉，所以本测试同时锁住「解析层真的调用了 `parse_port_arg`」：
+    /// 三种非法值都必须在 `parse_serve_args` 这一层就拿到 `Err`。
+    #[test]
+    fn serve_args_rejects_invalid_port_values() {
+        for bad in ["99999", "65536", "abc", "-1"] {
+            let got = parse_serve_args(&argv(&["--net", "x.xml", "--port", bad]));
+            let msg = got.expect_err(&format!(
+                "`--port {bad}` 必须在参数解析层报错（不得静默落回 7000）"
+            ));
+            // 错误串须含「端口」+ 收到的原文（`parse_port_arg` 的形状，票面 AC1）。
+            assert!(
+                msg.contains("端口") && msg.contains(&format!("{bad:?}")),
+                "`--port {bad}` 的错误串须含「端口」与原文，实际：{msg}"
+            );
+        }
+    }
+
+    /// 合法用法必须**原样**通过：默认值不变、`--port 0` 有意放行、路径原样保留。
+    #[test]
+    fn serve_args_keeps_defaults_and_accepts_port_zero() {
+        // 不传任何可选参数 ⇒ 生产默认值（`--dt 0.1` / `--port 7000` / 无 result-dir）。
+        let a = parse_serve_args(&argv(&["--net", "x.xml"])).expect("只给 --net 必须合法");
+        assert_eq!(a.net, "x.xml");
+        assert_eq!(a.dt, 0.1);
+        assert_eq!(a.port, 7000);
+        assert_eq!(a.result_dir, None, "不传 --result-dir ⇒ None（落生产默认值）");
+
+        // `--port 0` = 让 OS 分配端口，是**有意放行**的合法用法（票面 AC2）。
+        let a = parse_serve_args(&argv(&["--net", "x.xml", "--port", "0"]))
+            .expect("--port 0 必须被放行（0 = 让 OS 分配）");
+        assert_eq!(a.port, 0);
+
+        // 全参数显式给全（`proto_smoke.py` 的生产调用形状）。
+        let a = parse_serve_args(&argv(&[
+            "--net", "x.xml", "--dt", "0.05", "--port", "7033", "--result-dir", "runs/out",
+        ]))
+        .expect("全参数合法");
+        assert_eq!((a.net.as_str(), a.dt, a.port, a.result_dir.as_deref()),
+                   ("x.xml", 0.05, 7033, Some("runs/out")));
     }
 }
