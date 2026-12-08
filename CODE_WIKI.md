@@ -1009,13 +1009,13 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 
 ## 7. 诊断工具全表
 
-> **工具数口径**（td-burnout 02 收尾实测，勿混用）：`doc_sync` 的 `tools()` 计 **40** =
-> `tools/` **顶层** `*.py`（**39** 个）+ `*.ps1`（1 个），**不含** `tools/shadow/`；
-> 若按「`tools/*.py` **递归**」数则是 **42**（多出的 3 个是
+> **工具数口径**（`td-cleanup` D01 收尾实测，勿混用）：`doc_sync` 的 `tools()` 计 **41** =
+> `tools/` **顶层** `*.py`（**40** 个）+ `*.ps1`（1 个），**不含** `tools/shadow/`；
+> 若按「`tools/*.py` **递归**」数则是 **43**（多出的 3 个是
 > `tools/golden/m4_datacapture/derive_corpus.py` / `tools/golden/m5_obstacles/derive_corpus.py` /
 > `tools/golden/m6_people_nmv/derive_corpus.py`，均在 `tools/` 子目录下；
 > `tools/shadow/` 下**没有 `.py`**，只有 `README.md` 与一份 Java 参考实现）。
-> 本文件 §7 登记数与 `doc_sync` 的 **40** 对齐（机械标记见 §7 末）。
+> 本文件 §7 登记数与 `doc_sync` 的 **41** 对齐（机械标记见 §7 末）。
 
 ### 7.0 公共入口（被 §7 其它工具 import，本身不是诊断工具）
 
@@ -1175,8 +1175,14 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 > （第一次 `start` 必失败、换道 NPE 会重置整场景、两个调用会断连接）——规程见 `AGENTS.md` §6，
 > 别在别处另抄一份。`m2_parity_diff.py` **不启动 jar**（只读入库的黄金语料）。
 
+### 7.7 一键门禁（`AGENTS.md` §4 的 8 条出口门）
+
+| 工具 | 用途 |
+|---|---|
+| `tools/gate.py` | **一键门禁（T-004）**：把 `AGENTS.md` §4 的 8 条出口门收成两条命令，**硬常量全部写死在脚本顶部常量里**（不从文档读数字 —— 否则文档漂移时判据跟着漂，等于没判据）。`--fast`（提交前，≈ 30 s）= `cargo build --release` + `^warning:` 计数 + `cargo test --release --lib` + `doc_sync --check` 四段；`--full`（收尾，≈ 10 min）= `--fast` 全部 + G1 轨迹指纹 + `proto_smoke.py` + 5 份语料对拍 + `LS_*` 计数 + `Cargo.toml`/`Cargo.lock` 零 diff + §4 第 8 条变更量核算（含 1000 行硬上限与 1.5× 超预估判定）。**`--fast` 明确不含变更量核算**：那一段读 `git show --numstat HEAD`，而 `--fast` 是提交前跑的 —— 那时该 commit 还不存在（`--help` 里写了这句理由）。**三值退出码契约**：`0` 全 PASS / `1` 有 FAIL（逐段打印 Expected/Actual）/ `2` **无法判定**（缺 `target/release` 产物、缺 `runs/highM_decoded.xml`、缺语料、git 不可用）—— 两值分不开「判过了且不合格」与「压根没判成」，后者是最危险的假绿。G1 产物（约 84 MB）与冒烟日志/结果目录全写**系统临时目录**、`finally` 删净，脚本**不写 `runs/`**。`--self-test` 用**手写字面量期望值**锁住每个判据的两侧（该红的红、该绿的绿）；可失败性注入点 `--expect-g1` / `--expect-g1-bytes` / `--root` / `--only` 不改变聚合语义 |
+
 <!-- doc_sync:begin tools_count -->
-`tools/` 下脚本共 **40** 个，本文件 §7 登记 **40** 个。
+`tools/` 下脚本共 **41** 个，本文件 §7 登记 **41** 个。
 
 登记完整。
 <!-- doc_sync:end -->
