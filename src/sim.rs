@@ -763,6 +763,23 @@ sim_stats_fields! {
     /// `lc_esc_start` / `lc_esc_unsafe` 混装**（混装会造出假主线）。
     /// 只有 `LS_LC_ACCEL_ESCAPE=1` 时才可能非零；开关关闭（默认）时恒为 0。
     lc_esc_prob_drop: u64,
+    /// **zipper 合流站触发且压后速度 < 0.5 m/s 的车辆步数**（dwell 深度诊断，2026-12-09）。
+    ///
+    /// 背景：`rsu_mean_halting` 缺口的机理定位（`.scratch/diag-halting/`）表明，两侧停车
+    /// 事件数只差 22%（493 vs 384），而 halting 样本差 3.5×，差距主因是 **dwell 深度**
+    /// （原版 p50 1.00 s、本实现 p50 0.30 s），不是停车次数。本字段只数「cap_zip 真压低
+    /// 且压到 < 0.5 m/s」的样本，用来回答「触发后速度分布到底停得多深」——
+    /// 与 `zip_slow`（只数「是否压低」）口径分离，**不与它混装**（混装会造出假主线）。
+    ///
+    /// 纯诊断计数：只影响 `[stats]` 输出，不参与任何行为分支 ⇒ 默认轨迹逐字节不变
+    /// （G1 背书）。**这是诊断面不是新开关**，不加 `LS_*`、不计入 §4.7 的 26 项开关数。
+    zip_cap_sub_half: u64,
+    /// **单个车辆步内 zipper 触发且压后速度 < 0.1 m/s（≈ halting 阈值）的车辆步数**（dwell 深度诊断）。
+    ///
+    /// `rsu_mean_halting` 的 halting 判据是 `speed < 0.1`（`tools/flow_compare.py:161`），
+    /// `< 0.5` 只算「明显减速」不算「停住」。本字段按 halting 口径重记一笔，直接回答
+    /// 「zipper 触发的车有多少真的进入 halting」。纯诊断计数 ⇒ 默认轨迹逐字节不变。
+    zip_cap_sub_tenth: u64,
 }
 
 /// 需求层诊断：注入成败与顺延积压（只影响诊断输出，不改变仿真语义）。
@@ -3339,6 +3356,14 @@ impl Simulator {
         };
         if zipped < cur - 1e-9 {
             stats.zip_slow += 1;
+            // dwell 深度诊断：触发后压到 < 0.5 m/s（明显减速）与 < 0.1 m/s（halting 口径）
+            // 的样本分别记一笔。只数不行为 ⇒ 默认轨迹逐字节不变。
+            if zipped < 0.5 {
+                stats.zip_cap_sub_half += 1;
+            }
+            if zipped < 0.1 {
+                stats.zip_cap_sub_tenth += 1;
+            }
         }
         Some(zipped)
     }
@@ -7738,8 +7763,10 @@ mod tests {
             lc_esc_start: 24,
             lc_esc_unsafe: 25,
             lc_esc_prob_drop: 26,
+            zip_cap_sub_half: 27,
+            zip_cap_sub_tenth: 28,
         };
-        // 26 个互异值（1..=26）⇒ `Debug` 串里字段名与值恰好一一对应，顺序错位即失配。
+        // 28 个互异值（1..=28）⇒ `Debug` 串里字段名与值恰好一一对应，顺序错位即失配。
         assert_eq!(
             format!("{a:?}"),
             "SimStats { veh_steps: 1, mandatory_slow: 2, zip_slow: 3, lookahead_lead: 4, \
@@ -7747,8 +7774,9 @@ free: 5, dual_occupy: 6, conn_blocked: 7, lc_yield: 8, lc_will_left: 9, lc_will_
 lc_left_unsafe: 11, lc_right_unsafe: 12, lc_start_left: 13, lc_start_right: 14, \
 lc_no_target: 15, lc_try_mand: 16, lc_try_gain: 17, lc_nt_mand: 18, lc_nt_gain: 19, \
 lc_nt_both_blocked: 20, lc_nt_dir_not_allowed: 21, lc_line_bound_hit: 22, lc_esc_will: 23, \
-lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
-            "字段名/顺序是诊断输出口径：前 25 个字段须与宏化前逐字相同，\
+lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26, \
+zip_cap_sub_half: 27, zip_cap_sub_tenth: 28 }",
+            "字段名/顺序是诊断输出口径：前 26 个字段须与宏化前逐字相同，\
 新字段只能追加在尾部（TD-13）"
         );
     }
@@ -7783,6 +7811,8 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
             lc_esc_start: 24,
             lc_esc_unsafe: 25,
             lc_esc_prob_drop: 26,
+            zip_cap_sub_half: 27,
+            zip_cap_sub_tenth: 28,
         };
         // 起点全 0，累加一次后每个字段应等于 delta 自身——即「旧版 += 一遍」的期望值。
         let mut acc = SimStats::default();
@@ -7814,6 +7844,8 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         assert_eq!(acc.lc_esc_start, 24);
         assert_eq!(acc.lc_esc_unsafe, 25);
         assert_eq!(acc.lc_esc_prob_drop, 26);
+        assert_eq!(acc.zip_cap_sub_half, 27);
+        assert_eq!(acc.zip_cap_sub_tenth, 28);
 
         // 再来一次：两次累加应为 2 × delta —— 锁住「累加」而非「赋值」语义。
         acc += &delta;
@@ -7821,6 +7853,8 @@ lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26 }",
         assert_eq!(acc.lc_esc_unsafe, 50);
         assert_eq!(acc.lc_nt_gain, 38);
         assert_eq!(acc.lc_esc_prob_drop, 52);
+        assert_eq!(acc.zip_cap_sub_half, 54);
+        assert_eq!(acc.zip_cap_sub_tenth, 56);
     }
 
     /// `merge_stats` 与 `AddAssign` 同义：`step()` 的汇总口径没在这一层被改写。
