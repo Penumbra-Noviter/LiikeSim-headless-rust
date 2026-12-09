@@ -437,7 +437,8 @@ fn capture_point_attr_diag(index: usize, attrs: &[(Vec<u8>, Vec<u8>)]) -> Option
 /// 处理一个元素（Start 或 Empty 共用）：按标签名分派写入 net / 临时槽。
 ///
 /// `diag` 是**非致命诊断**的去处（生产路径传 [`std::io::stderr`]，见 [`parse_xml`]）；
-/// 目前唯一的消费者是坏采集点属性（`PROJECT_REFERENCE.md` §4 #50）。
+/// 消费者两处：坏采集点属性（`PROJECT_REFERENCE.md` §4 #50）与退化几何的 `<route>`
+/// （几何折线长 0 / 非有限 ⇒ `Road.length` 回落 XML `length` 属性，TD-38）。
 #[allow(clippy::too_many_arguments)]
 fn handle_element(
     net: &mut Network,
@@ -461,11 +462,33 @@ fn handle_element(
         "lanes" => *in_lanes = true,
         "route" if *in_routes => {
             let edge = attr_i32(&attrs, "roadNo").unwrap_or(0);
-            let length = attr_f64(&attrs, "length").unwrap_or(0.0);
+            // 属性 `length` **只作准入门槛**（「这条 `<route>` 是否是有效路段声明」的
+            // XML 完整性判据，与里程口径无关）；动力学用的 `Road.length` 取几何长（TD-38）。
+            let attr_length = attr_f64(&attrs, "length").unwrap_or(0.0);
             let lane_num = attr_i32(&attrs, "laneNum").unwrap_or(0) as usize;
             let width = attr_f64(&attrs, "width").unwrap_or(lane_num as f64 * 3.5);
             let points = attr_val(&attrs, "geom").map(|g| parse_geom(&g)).unwrap_or_default();
-            if edge > 0 && length > 0.0 && lane_num > 0 && points.len() >= 2 {
+            // 几何折线长必须**在构造 `Road` 之前**算好（`length` 是它的字段）：
+            // 不接受「先按属性值构造、再回填」（会让 `Road.length` 存在瞬时错误值）。
+            let geom_len = crate::geom::lane_polyline_len(&points);
+            if edge > 0 && attr_length > 0.0 && lane_num > 0 && points.len() >= 2 {
+                // `Road.length` = `<route geom>` 几何折线长，对齐原版 `Road.java:86-105`
+                // （`calculateSegmentProperties`）末行 `:104` `this.length = totalLength`
+                // （逐段 `p1.distance(p2)` 累加）。
+                let length = if geom_len > 0.0 && geom_len.is_finite() {
+                    geom_len
+                } else {
+                    // 退化守卫：几何长 0 / 非有限 ⇒ 回落属性值 + 非致命诊断。
+                    // 不静默留 0（下游 `road.length − pos`、`pos.clamp(0.0, road.length)`、
+                    // zipper 的余量全假定正长度），也不把几何长塞进准入（那会让已声明的
+                    // 路段从网里消失 ⇒ 协议面误报「路段不存在」，比回落更糟）。不新增 `LS_*`。
+                    let _ = writeln!(
+                        diag,
+                        "[net-warn] route[{edge}] <route geom> 几何折线长为 {geom_len}（非正或非有限），\
+                         Road.length 回落 XML length 属性 {attr_length}（非致命，路段仍入网）"
+                    );
+                    attr_length
+                };
                 net.roads.insert(edge, Road {
                     edge, length, lane_num, width, points,
                     lane_widths: Vec::new(), lane_numbers: Vec::new(),
@@ -1422,5 +1445,149 @@ mod tests {
         assert_eq!(net.roads[&1].lane(1).expect("车道").node_id, 1);
         assert_eq!(net.roads[&2].lane(3).expect("车道").node_id, 2);
         assert_eq!(net.roads[&5].lane(1).expect("车道").node_id, 1);
+    }
+
+    // ---------------- 道路长度口径（TD-38：`Road.length` = `<route geom>` 几何折线长） ----------------
+    //
+    // 源码依据 `simulation/car/sprite/Road.java:86-105`（`calculateSegmentProperties`）：
+    // 原版构造路网时逐段 `p1.distance(p2)` 累加，末行 `this.length = totalLength`（`:104`）
+    // ⇒ 原版 `Road.length` 是**几何值**，与 XML 的 `length` 属性无关。
+    //
+    // **真护栏落点在本解析层**（`parse_xml` / `parse_xml_with_diag`）：`lane_api` 的
+    // `highm_lane_net` 是手搓 `Road` 字面量、绕过 parser ⇒ 把口径改回属性值它仍然绿，
+    // 不能当护栏（spec §4-D3）。下面三条断言里的期望值全部由 `<route geom>` 顶点
+    // **独立手算**（`hypot`），不读实现返回值。
+
+    /// A1：本路网 road1 / road5 的 `<route>` 原文逐字摘录（`runs/highM_decoded.xml`）。
+    ///
+    /// 属性 `length` 与 `geom` 一字不改；几何长由 `geom` 手算：
+    /// - road1：`hypot(2821.36-2612.13, 1980.78-1981.81)` = `209.232535…`（属性 `209.24`，差 `0.007465`）
+    /// - road5：`hypot(2803.34-2666.74, 1994.35-2056.33)` = `150.0036013…`（属性 `150.0`，**几何更大**）
+    ///
+    /// 可失败性：把 `length` 退回属性值 ⇒ 第 1/4 条红；累加时只取首尾直线距离 ⇒ road5 的
+    /// `+0.0036` 方向断言仍绿但 road1 差 > 1e-6 ⇒ 红（本路网是单段直线，故主要靠数值锁）；
+    /// 把位移做成「属性 − 几何」的负号 ⇒ road5 的方向断言红。
+    #[test]
+    fn parsed_road_length_is_the_geom_polyline_length() {
+        let xml = r#"<root>
+  <routes>
+    <route roadNo="1" laneNum="2" length="209.24" width="7.0" geom="[2612.13,1981.81,0;2821.36,1980.78,0]"/>
+    <route roadNo="5" laneNum="1" length="150.0" width="3.5" geom="[2666.74,2056.33,0;2803.34,1994.35,0]"/>
+  </routes>
+</root>"#;
+        let net = parse_xml(xml).expect("本路网两条 <route> 原文应能解析");
+        assert_eq!(net.roads.len(), 2, "两条 <route> 都该入表");
+
+        // road1：几何长 209.232535，属性 209.24（旧口径），差 0.007465 m
+        let road1 = &net.roads[&1];
+        assert!(
+            (road1.length - 209.232535).abs() < 1e-6,
+            "road1 的 Road.length 必须是 <route geom> 折线长 209.232535，实际 {}",
+            road1.length
+        );
+        assert!(
+            (road1.length - 209.24).abs() > 1e-3,
+            "road1 的 Road.length 不得等于 XML 属性 209.24（旧口径），实际 {}",
+            road1.length
+        );
+        // F4 量级断言：口径位移是**毫米级**。出现米级（≥ 1 m）⇒ 改错地方。
+        let d1 = (209.24_f64 - road1.length).abs();
+        assert!(
+            (d1 - 0.007465).abs() < 1e-4,
+            "road1 口径位移必须在毫米级 0.007465 m（±1e-4），实际 {d1}"
+        );
+
+        // road5：几何长比属性值**大** 0.0036013 m（方向断言，防符号反）
+        let road5 = &net.roads[&5];
+        assert!(
+            (road5.length - 150.0036013).abs() < 1e-4,
+            "road5 的 Road.length 必须是折线长 150.0036013，实际 {}",
+            road5.length
+        );
+        assert!(
+            road5.length > 150.0,
+            "road5 的几何长必须**大于**属性值 150.0（得到 149.996… ⇒ 符号反了），实际 {}",
+            road5.length
+        );
+        let d5 = road5.length - 150.0;
+        assert!(
+            (d5 - 0.0036013).abs() < 1e-4,
+            "road5 口径位移必须是 +0.0036013 m（±1e-4），实际 {d5}"
+        );
+    }
+
+    /// A3 / F1：退化几何（两点重合 ⇒ 几何长 `0.0`）⇒ **回落属性值** + `[net-warn]` 诊断。
+    ///
+    /// 三条禁止：① 静默留 `0.0`（下游 `road.length − pos`、`pos.clamp(0, length)`、zipper
+    /// 的余量全假定正长度）；② 丢路段（协议面会误报「路段不存在」，比回落更糟）；
+    /// ③ 走别的输出通道（诊断必须与坏采集点共用 `parse_xml_with_diag` 的生产路径）。
+    ///
+    /// 可失败性：把回落值写成 `0.0` ⇒ 第 1 条断言红；不产诊断 ⇒ 第 3 条红；
+    /// 把几何长塞进准入门槛 ⇒ 第 1 条（路段仍在表里）红。
+    #[test]
+    fn zero_length_geometry_falls_back_to_attribute_length_with_warning() {
+        let xml = r#"<root>
+  <routes>
+    <route roadNo="1" laneNum="1" length="100.0" width="3.5" geom="[0,0,0;0,0,0]"/>
+    <route roadNo="2" laneNum="1" length="80.0" width="3.5" geom="[10,10,0;40,50,0]"/>
+  </routes>
+</root>"#;
+        let mut diag_buf: Vec<u8> = Vec::new();
+        let net = parse_xml_with_diag(xml, &mut diag_buf).expect("退化几何不得导致解析失败");
+
+        // ① 退化路段仍入网，长度回落属性值（不是 0.0）
+        let road = net.roads.get(&1).expect("退化几何的路段仍必须入网（不得丢路段）");
+        assert_eq!(
+            road.length, 100.0,
+            "几何长 0 ⇒ 回落 XML length 属性 100.0（不得静默 0）"
+        );
+        // ② 同批正常路段不受影响：`(10,10)→(40,50)` = 50 m，属性写 80.0 ⇒ 取的是几何长
+        assert!(
+            (net.roads[&2].length - 50.0).abs() < 1e-12,
+            "正常路段仍取几何长（(10,10)→(40,50) = 50 m），实际 {}",
+            net.roads[&2].length
+        );
+
+        // ③ 非静默：恰好一行可辨识诊断，点名路段号与回落值
+        let diag = String::from_utf8(diag_buf).expect("诊断行是 UTF-8");
+        let lines: Vec<&str> = diag.lines().collect();
+        assert_eq!(lines.len(), 1, "只有退化那条产诊断，实得：{diag:?}");
+        assert!(
+            lines[0].starts_with("[net-warn] route[1] "),
+            "前缀必须可辨识（不得与坏采集点的 `capturePoint[…]` 串味）：{:?}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("100"),
+            "诊断要点名回落到的属性值 100：{:?}",
+            lines[0]
+        );
+    }
+
+    /// A3 / F2：`points.len() < 2`（单点 / 缺 `geom`）⇒ 路段**不入网**，解析不报错不 panic。
+    ///
+    /// 准入门槛语义本票**不动**：属性 `length > 0` 与 `points.len() >= 2` 仍是入网条件
+    /// （spec §4-D2：门槛是「XML 路段声明完整性判据」，与里程口径无关）。
+    ///
+    /// 可失败性：把 `points.len() >= 2` 从准入 `if` 里删掉 ⇒ 前两条断言红；
+    /// 把几何长塞进准入 ⇒ 与 `zero_length_geometry_…` 的第 1 条断言交叉红。
+    #[test]
+    fn route_without_polyline_geometry_is_not_admitted() {
+        let xml = r#"<root>
+  <routes>
+    <route roadNo="1" laneNum="1" length="100.0" width="3.5" geom="[5,5,0]"/>
+    <route roadNo="2" laneNum="1" length="100.0" width="3.5"/>
+    <route roadNo="3" laneNum="1" length="100.0" width="3.5" geom="[0,0,0;30,40,0]"/>
+  </routes>
+</root>"#;
+        let net = parse_xml(xml).expect("缺几何不得导致解析失败");
+        assert!(!net.roads.contains_key(&1), "单点 geom ⇒ 不构成折线 ⇒ 路段不入网");
+        assert!(!net.roads.contains_key(&2), "缺 geom 属性 ⇒ 路段不入网");
+        let road = net.roads.get(&3).expect("合法路段仍入网（前提）");
+        assert!(
+            (road.length - 50.0).abs() < 1e-12,
+            "合法路段的几何长按 30-40 折线算 = 50.0（属性写 100.0，证明取的是几何长），实际 {}",
+            road.length
+        );
     }
 }
