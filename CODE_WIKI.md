@@ -1238,32 +1238,36 @@ sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
 **第二个数是「每秒重试」的累计**（会出现 878,052 这种量级），**不是被拒车辆数**；
 真正没投出去的是 `deferred` 与本轮注入总数之差。
 
-### 8.5 `laneLength` = 车道几何折线长 ≠ `Road.length` 属性（**两套长度同时存在，是刻意的**）
+### 8.5 `laneLength` = `Road.length` = 车道几何折线长（**TD-38 后单一口径**）
 
 `getSingleLaneInfo` / `getAllLanesInfo` 的 `laneLength` 返回的是**车道几何折线长**
 （`Utils.roundDouble(road.getLength(), 4)`，而原版的 `Road` 是**sprite 层几何对象**：
-`Road.java:83-96` 构造时逐段累加 `p1.distance(p2)`），**不是** XML 的 `length` 属性值。
+`Road.java:83-96` 构造时逐段累加 `p1.distance(p2)`，末行 `:104` `this.length = totalLength`）。
 
-本路网 road 1 的实例：
+**TD-38（批次 25，2026-12-10）起本实现与源码同口径**：解析层 `network.rs` 用
+`geom::lane_polyline_len(&points)` 算出的几何长写进 `Road.length` ⇒
+**`laneLength` 与 `Road.length` 同源同值**（参数、唯一实现与三个消费者见 `geom.rs` 的
+`lane_polyline_len` 文档）。旧口径（动力学侧取 XML `length` 属性）已消除，**不再存在两套长度**。
+
+本路网 road 1 的历史对照 —— **已修差异的坐标**，保留以便追溯：
 
 | 口径 | 值 | 来源 |
 |---|---|---|
-| XML `length` 属性 | `209.24` | `<route length="209.24">` |
-| **几何折线长** | `209.232535` | `<route geom>` 逐段累加（差 **0.0075**） |
+| XML `length` 属性 | `209.24` | `<route length="209.24">`（TD-38 后**不再使用**） |
+| **几何折线长**（= 现在的 `Road.length` = `laneLength`） | `209.232535` | `<route geom>` 逐段累加（与属性差 **0.0075**） |
 
 11 条车道逐条比对：原版实测 `laneLength` 与 `<route geom>` 折线长残差 ≤ **3.5e-05**（纯 4 位舍入）
 （`tools/m3_parity_diff.py` 实测 `max|delta| = 0`，11/11 在 `1e-4` 内）。
 
-⇒ **本实现同时存在两套长度，这是刻意的**：
-
-| 用途 | 用哪个长度 | 为什么 |
+| 用途 | 用哪个长度 | 说明 |
 |---|---|---|
-| 协议 `laneLength` | **几何折线长**（`geom::lane_polyline_len`） | 复刻原版返回值的真实口径 |
-| 动力学（`pos` 上界、换道位置边界、zipper 的 `road_len - pos`） | **XML `length` 属性**（`Road.length`） | 已按属性值标定过；改动即改轨迹 `pos` 列 ⇒ **必破 G1** |
+| 协议 `laneLength` | **几何折线长**（`geom::lane_polyline_len`，交 `roundDouble(.., 4)`） | 复刻原版返回值的真实口径 |
+| 动力学（`pos` 上界、换道位置边界、zipper 的 `road_len - pos`） | **同一个几何折线长**（`Road.length`） | TD-38 破 G1 一次修成（历史上是 XML 属性值）；默认轨迹由此位移，G1 已于 2026-12-10 按预期重冻结（`PROJECT_REFERENCE.md` §2.3） |
 
-> 原版两侧用的是**同一个**几何值；本实现的动力学侧因为已按属性值标定，
-> 直接改成几何长会整体位移 `pos` 列。故协议侧单独算几何长、内部不动 `Road.length`（TD-38 的内部口径
-> 问题维持候选区，需独立批次 + 全量 7 项验收重跑）。**改 `laneLength` 前必读本节。**
+> **退化守卫**（TD-38，spec §4-D2）：`<route>` 准入仍要求属性 `length > 0` 与
+> `points.len() >= 2`；但几何折线长为 `0` / 非有限时 **`Road.length` 回落属性值 + 打一行
+> `[net-warn] route[<edge>]`**（不静默 0、不丢路段、不新增 `LS_*`）⇒ 「属性值」只在这条病态
+> 回落路径上还可能出现。**改 `laneLength` 或 `Road.length` 前必读本节。**
 
 ---
 
