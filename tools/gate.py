@@ -70,10 +70,12 @@ G1_NET, G1_SECONDS = "runs/highM_decoded.xml", 3700
 #: **若实测升到 17**，先查是不是新的真死代码，而不是先动这个数字。
 WARNING_MAX = 18
 
-#: 源码 `LS_*` 去重个数（§4 第 7 条；本批共识「零新增」）。口径**复用 `scripts/doc_sync.py` 的
-#: `SWITCH_RE`**（动态加载），不在本文件写第二份正则 —— 两处分叉时「开关数」会出现两个数，而本仓已为
-#: 「第 N 份副本」付过三次账（TD-51/53/82）。
-LS_SWITCH_COUNT = 26
+#: 源码 `LS_*` 去重个数（§4 第 7 条；「零新增」是默认纪律，放开需用户批准并在 AGENTS.md 登记）。
+#: 口径**复用 `scripts/doc_sync.py` 的 `SWITCH_RE`**（动态加载），不在本文件写第二份正则 —— 两处分叉时「开关数」
+#: 会出现两个数，而本仓已为「第 N 份副本」付过三次账（TD-51/53/82）。
+#: **26 → 27 的放开（2026-12-09，用户批准，T-003 seed）**：新增 `LS_SEED`（核可控随机种子，ADR-001 方案 B：
+#: 仅接管 `Simulator.rng`，`obstacle_rng`/`DemandSource.rng` 不动；未设或非法值均落回旧硬编码常量 ⇒ G1 逐字节不变）。
+LS_SWITCH_COUNT = 27
 #: `cargo test --release`（**全部 target 累加**）的 passed 下限。
 #:
 #: **单位必须与判据同口径**（`td-cleanup` 复审 F-04）：判据量的是「所有 `test result:` 行累加」，
@@ -82,7 +84,8 @@ LS_SWITCH_COUNT = 26
 #: **新增测试必须同票抬高这个数**（否则新测试可以无声消失）：当前实测 lib 667 + bin 674 = **1341**
 #: （`td-cleanup2` P01 新增 3 条 bin 测试后同步抬高）。改测试数时同步改这里 + `SELF_CASES` 的
 #: `assumes` 与样本字面量；若只改常量不改样本，`--self-test` 会以 **exit 2「样本过期」** 提示（不是判据失效）。
-TEST_MIN_PASSED = 1349
+#: **T-003 seed 新增 2 条 lib 测试（parse_seed + seed 三态）**：1349 → **1353**。
+TEST_MIN_PASSED = 1353
 #: `proto_smoke.py` 断言项数 + 对拍语料份数（§4 第 6 条：不得带着少掉的断言通过；清单加一行 + 份数同步
 #: 改，两者必须是同一份清单）。
 PROTO_SMOKE_ASSERTS, CORPUS_COUNT = 211, 5
@@ -534,10 +537,10 @@ SELF_CASES = [
     ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL,
      {"PROTO_SMOKE_ASSERTS": 211}),
     ("smoke 无汇总行", judge_smoke(2, "环境失败"), UNDETERMINED),
-    ("switches 26（恰等于）", judge_switches({f"LS_{i}" for i in range(26)}), PASS,
-     {"LS_SWITCH_COUNT": 26}),
-    ("switches 25（少一个）", judge_switches({f"LS_{i}" for i in range(25)}), FAIL,
-     {"LS_SWITCH_COUNT": 26}),
+    ("switches 27（恰等于）", judge_switches({f"LS_{i}" for i in range(27)}), PASS,
+     {"LS_SWITCH_COUNT": 27}),
+    ("switches 26（少一个）", judge_switches({f"LS_{i}" for i in range(26)}), FAIL,
+     {"LS_SWITCH_COUNT": 27}),
     ("deps 空 diff", judge_deps("", DEP_BASE_COMMIT), PASS),
     ("deps 有 diff", judge_deps("diff --git a/Cargo.toml", DEP_BASE_COMMIT), FAIL),
     ("deps git 不可用", judge_deps(None, DEP_BASE_COMMIT), UNDETERMINED),

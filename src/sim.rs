@@ -629,6 +629,34 @@ pub(crate) fn lcg(rng: &mut u64) -> f64 {
 /// `new_with_config` 与 `reset()` 都用本常量 ⇒ 「命令序列 → 形状」一一对应。
 const OBSTACLE_RNG_SEED: u64 = 0x0B57_AC1E_5DEE_0001;
 
+/// 主随机源 [`Simulator::rng`] 的**默认初值**（T-003 之前是散落在 `new_with_config` 与
+/// `reset()` 两处的同一字面量；提成常量后两侧同源，避免「构造用 A、复位用 B」的口径漂移）。
+///
+/// 本常量同时是 `LS_SEED` 未设时的默认 seed（见 [`SimConfig::seed`]）：
+/// 默认路径（`traj_diag 3700s`）不设 `LS_SEED` ⇒ `self.rng` 初值仍等于本常量 ⇒
+/// **默认轨迹逐字节不变（G1 护栏，ADR-001 方案 B）**。
+///
+/// 与 [`OBSTACLE_RNG_SEED`] 刻意不同（`CONSENSUS.md` §3-b）：主源被车辆动力学消费，
+/// 障碍物源独立 ⇒ `addObstacle` 的黄金语料不随车辆投放顺序漂移。
+pub const DEFAULT_SIM_SEED: u64 = 0x5DEE_CE66_D0F1_1234;
+
+/// 解析 `LS_SEED` 字符串为 `u64`：接受十进制（`"42"`）与 `0x` 前缀十六进制（`"0xDEE"`）。
+///
+/// 失败（非数字 / 负号 / 溢出）返回 `None` ⇒ 调用点按「未设」处理、落回默认 seed。
+/// 这是与 `num`（`f64` 解析）不同的路径：seed 是**整数**语义，用 `f64` 中转会在
+/// `> 2^53` 时丢精度，而 `u64` 全域都是合法 seed 值域。
+fn parse_seed(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let (body, radix) = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        (hex, 16)
+    } else {
+        (s, 10)
+    };
+    // `u64::from_str_radix` 不接受 `_` 分隔符（那是字面量语法），先剔掉再解析
+    let cleaned: String = body.chars().filter(|c| *c != '_').collect();
+    u64::from_str_radix(&cleaned, radix).ok()
+}
+
 /// 由 carInput 构造需求源：λ = volume/(end-start+1)，分桶键 = startTime + 1 ..= endTime
 fn build_demand(inp: &crate::network::CarInput, seed: u64) -> DemandSource {
     let duration = (inp.end_time - inp.start_time + 1.0).max(1.0);
@@ -1783,6 +1811,34 @@ pub struct SimConfig {
     /// 规则本身**不做安全判定**（只看「那边是加速车道且非空」），安全性交给执行闸门一票否决；
     /// 是否入默认由 `DEV_LOG.md` T-001f 节的前置判据 + 7 项验收决定。
     pub lc_accel_escape: bool,
+    /// **主随机源 [`Simulator::rng`] 的初值**（`LS_SEED`，默认 [`DEFAULT_SIM_SEED`] = 旧硬编码常量）。
+    ///
+    /// **T-003 内核能力**：本实现三个随机源（`Simulator.rng` / `DemandSource.rng` /
+    /// `obstacle_rng`）原全部硬编码常量 ⇒ 每次运行结果完全相同（用户口径「sd = 0」）。
+    /// `LS_SEED` 让**车辆动力学侧**的随机源可配，用于产出运行间分布、做敏感性分析
+    /// （交接文档 backlog #2；ADR-001 方案 B）。
+    ///
+    /// **影响范围（ADR-001 决策）**：
+    /// * ✅ **车辆动力学侧**：`pick_vehicle_type`（车型抽取）/ `randomRoute`（随机路线）/
+    ///   `lc_probability_gate`（换道概率）等所有从 `self.rng` 派生的随机决策。
+    /// * ❌ **需求侧（泊松到达）**：`DemandSource.rng` 仍由 `(road_no, index)` 派生，
+    ///   **不掺入 `LS_SEED`** ⇒ 同一 `carInput` 在不同 seed 下到达数**相同**。
+    ///   理由：保留「同 volume ⇒ 同期望」的 6.6σ 诊断口径（线 K），且泊松 λ 本身已提供
+    ///   需求侧方差来源，不必通过 seed 注入。
+    /// * ❌ **障碍物形状**：`obstacle_rng` 独立常量（`OBSTACLE_RNG_SEED`），
+    ///   **不被 `LS_SEED` 触碰** ⇒ `addObstacle` 黄金语料仍可复现（`CONSENSUS.md` §3-b 护栏）。
+    ///
+    /// **默认护栏**：`LS_SEED` 未设 ⇒ `seed = DEFAULT_SIM_SEED = 0x5DEE_CE66_D0F1_1234`
+    /// ⇒ `self.rng` 初值与 T-003 之前完全相同 ⇒ **默认轨迹逐字节不变（G1）**。
+    /// 设 `LS_SEED=0x5DEE_CE66_D0F1_1234` 应得到**完全相同**的轨迹（`self.rng` 被同值接管）；
+    /// 设其它值 ⇒ 车辆动力学侧随机决策序列改变 ⇒ 轨迹不同。
+    ///
+    /// **`reset()` 也用本值**：`simulationRestart` 后 `self.rng` 复位成 `self.cfg.seed`
+    /// ⇒ 同一 `LS_SEED` 下重跑仍可复现（确定性）。
+    ///
+    /// 解析：接受十进制（`"42"`）与 `0x` 十六进制（`"0xDEE"`）；非法值按「未设」处理
+    /// （见 [`parse_seed`]）。`u64` 全域合法，无饱和/负值边界。
+    pub seed: u64,
 }
 
 impl Default for SimConfig {
@@ -1841,6 +1897,7 @@ impl SimConfig {
             lc_reset_gain: env_flag(&get, "LS_LC_RESET_GAIN"),
             lc_line_bound: env_flag(&get, "LS_LC_LINE_BOUND"),
             lc_accel_escape: env_flag(&get, "LS_LC_ACCEL_ESCAPE"),
+            seed: get("LS_SEED").and_then(|s| parse_seed(&s)).unwrap_or(DEFAULT_SIM_SEED),
         }
     }
 }
@@ -2044,7 +2101,7 @@ impl Simulator {
             next_bsm_seq: 0,
             bsm_first_seq: 1,
             demands: Vec::new(),
-            rng: 0x5DEE_CE66_D0F1_1234,
+            rng: cfg.seed,
             merges,
             conn_index,
             stats: SimStats::default(),
@@ -2185,7 +2242,7 @@ impl Simulator {
         self.rsu_speed_limit_kmh = 0.0;
         self.rsu_has_broadcast = false;
         self.last_broadcast_time = 0.0;
-        self.rng = 0x5DEE_CE66_D0F1_1234;
+        self.rng = self.cfg.seed;
         self.spawn = SpawnStats::default();
         // M1 新增状态（全部清空）
         self.departed_tick.clear();
@@ -11485,5 +11542,53 @@ conn_adm_sub_tenth: 29, conn_follow_sub_tenth: 30, conn_hold_trigger: 31 }",
         assert_eq!(parse_port_arg("0").expect("0 合法：让 OS 分配端口"), 0);
         assert_eq!(parse_port_arg("7000").expect("7000 合法"), 7000);
         assert_eq!(parse_port_arg("65535").expect("65535 合法"), 65535);
+    }
+
+    // ---- T-003 可控 seed（ADR-001 方案 B）：parse_seed 与 SimConfig::seed 三态 ----
+
+    /// `parse_seed`：十进制、`0x` 十六进制、非法值三分。
+    ///
+    /// 契约（ADR-001 Falsify 表第 5 行的纯逻辑子集）：
+    /// * 十进制字符串 → 对应 u64；
+    /// * `0x` / `0X` 前缀 → 十六进制解析（`u64` 全域值域，**不**像 `num`（f64）那样在 `>2^53` 丢精度）；
+    /// * 非数字 / 负号 / 溢出 → `None`（调用点按「未设」处理，落回 [`DEFAULT_SIM_SEED`]）。
+    #[test]
+    fn parse_seed_accepts_decimal_hex_and_rejects_garbage() {
+        // 十进制
+        assert_eq!(parse_seed("42"), Some(42));
+        assert_eq!(parse_seed("0"), Some(0));
+        assert_eq!(parse_seed("18446744073709551615"), Some(u64::MAX));
+        // `0x` / `0X` 十六进制（大小写前缀均接受）
+        assert_eq!(parse_seed("0xDEE"), Some(0xDEE));
+        assert_eq!(parse_seed("0X10"), Some(0x10));
+        assert_eq!(parse_seed("0x5DEE_CE66_D0F1_1234"), Some(0x5DEE_CE66_D0F1_1234));
+        // 超过 2^53 的 u64 十六进制字面量（f64 中转会丢精度，这里必须精确）
+        assert_eq!(parse_seed("0xFFFFFFFFFFFFFFFF"), Some(u64::MAX));
+        // 非法值 ⇒ None
+        assert_eq!(parse_seed("abc"), None);
+        assert_eq!(parse_seed("-1"), None);
+        assert_eq!(parse_seed(""), None);
+        assert_eq!(parse_seed("0x"), None);
+        assert_eq!(parse_seed("18446744073709551616"), None, "u64 溢出");
+    }
+
+    /// `SimConfig::seed` 三态接线：未设 ⇒ [`DEFAULT_SIM_SEED`]；合法值 ⇒ 原样；非法 ⇒ 默认。
+    ///
+    /// **默认轨迹护栏（G1）的纯逻辑锚点**：未设 ⇒ `seed == DEFAULT_SIM_SEED` ⇒
+    /// `Simulator::rng` 初值与 T-003 之前相同 ⇒ 默认路径逐字节不变。这层断言锁的是
+    /// 「接线对不对」，不是「跑一遍 traj_diag 得到同一个 SHA256」——后者由
+    /// `gate.py --full` 的 G1 轨迹指纹段承担。
+    #[test]
+    fn seed_config_tristate_semantics() {
+        // 未设 ⇒ 默认（=旧硬编码常量）
+        assert_eq!(config_with(&[("LS_SEED", None)]).seed, DEFAULT_SIM_SEED);
+        // 合法值接管（十进制与十六进制各一）
+        assert_eq!(config_with(&[("LS_SEED", Some("42"))]).seed, 42);
+        assert_eq!(config_with(&[("LS_SEED", Some("0xDEE"))]).seed, 0xDEE);
+        // 设成旧常量本身 ⇒ 与未设等价（证明 seed 真的接管了 rng 初值）
+        assert_eq!(config_with(&[("LS_SEED", Some("0x5DEE_CE66_D0F1_1234"))]).seed, DEFAULT_SIM_SEED);
+        // 非法值 ⇒ 按未设处理，落回默认（不 panic、不静默变 0）
+        assert_eq!(config_with(&[("LS_SEED", Some("abc"))]).seed, DEFAULT_SIM_SEED);
+        assert_eq!(config_with(&[("LS_SEED", Some("-1"))]).seed, DEFAULT_SIM_SEED);
     }
 }
