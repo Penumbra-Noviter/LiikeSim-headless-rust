@@ -263,29 +263,40 @@ pub fn segment_longitudinal_radian(road: &Road, pos: f64) -> f64 {
 /// 原版构造路网时逐段 `p1.distance(p2)` 累加，末行 `this.length = totalLength`
 /// （`Road.java:104`）⇒ 原版 `Road.length` 是**几何值**，与 XML 的 `length` 属性无关。
 ///
-/// 注意本实现 `Road::length` 字段是 **XML 属性值**（动力学标定用，`CONSENSUS.md` §3.2
-/// 明令不动）⇒ 需要「原版里程口径」的调用方必须走本函数，不能读该字段。
+/// **TD-38 起本实现与源码同口径**：`network.rs` 解析 `<route>` 时把本函数算出的几何长
+/// 写进 `Road.length`（旧口径是 XML `length` 属性值，两者在 road1 差 `0.0075 m`、
+/// road5 差 `0.0036 m`）⇒ 现在「`Road::length`」与「本函数对 `road.points` 的返回值」同值；
+/// 需要**不依赖上游不变量**的几何长（例如不愿假定解析层一定用了几何长）仍应调用本函数。
 ///
-/// **本函数的消费者**（两处，都是「原版读几何 `Road.length`」的位置）：
+/// 入参 `points` 是路段折线的顶点切片（`Road::points`）。名字里的 `lane` 是**历史遗留**：
+/// 算的是整条 road 的折线长，与具体车道无关；保留旧名是因为它是 grep 锚与文档锚
+/// （`geom.rs` 文档、`CODE_WIKI` §8.5、`TECH_DEBT` TD-38 都按这个名字指代）。
+///
+/// **本函数的消费者**（三处，都是「原版读几何 `Road.length`」的位置）：
+/// - 解析层 `Road.length` 的取值 —— `network` 的 `handle_element` 的 `<route>` 分支；
 /// - 协议 `laneLength` 属性 —— `lane_api` 的 `lane_attr_value` 分支（交 `round_double`
 ///   四位舍入）；开放项 O6 实测 11/11 车道吻合、残差 ≤ 3.5e-5（纯四位舍入误差）；
 /// - 队列口径的「车道长 − 车里程」（`VehicleDto.getTravelPosRe`；见 `queue_stat.rs`——
 ///   票 23 起队列口径已从 `result.rs` 搬到独立模块，`result.rs` 只留序列化）。
 ///
-/// 「误读 `Road::length`」的实现会被既有断言打红：本路网 road1 属性 `209.24` vs 几何
-/// `209.2325`、road5 `150.0` vs `150.0036`，差值都远超 `laneLength` 的 1e-4 容差
-/// （`lane_api` 的 `lane_length_differs_from_road_length_attribute`）。
+/// 旧口径（`Road.length` 取 XML 属性值）的**真护栏在解析层**：`network.rs` 的
+/// `parsed_road_length_is_the_geom_polyline_length`（本路网 road1 属性 `209.24` vs 几何
+/// `209.2325`、road5 `150.0` vs `150.0036`）；把解析层的取值退回属性值，它立刻红。
+/// 签名收窄成顶点切片后，「误读 `Road::length`」在**编译期**就写不出来 —— 不再依赖测试抓
+/// （`lane_api` 的 `lane_length_differs_from_road_length_attribute` 只证明 fixture 自洽，
+/// 不代表生产解析口径）。
 ///
 /// **本函数是全库唯一实现**：`lane_api` 曾有同名私有实现（T-801-05 删除、改为委托本函数）
 /// 与随之保留的同名薄封装；TD-95 连薄封装一起删掉、调用点直连这里 ⇒ 全库只剩本文件
-/// 这一处定义（判据按名字 grep `lane_polyline_len`，命中全在 `src/geom.rs`）。
+/// 这一处定义（判据按名字 grep `lane_polyline_len`，`pub fn` 定义点只有本文件）。
+/// `network.rs` 只**调用**本函数、不在解析分支就地累加（否则会造出第二份几何口径）。
 ///
 /// 非有限或退化的段（长度 0 / `NaN`）**跳过**：`hypot` 对它们本就贡献 0，显式跳过只是
 /// 让 `NaN` 顶点不会把总长污染成 `NaN`（原版 `Point.distance` 遇 NaN 顶点同样给 NaN，
 /// 但本路网无此输入；这里取更保守的一侧并在测试里锁住）。
-pub fn lane_polyline_len(road: &Road) -> f64 {
+pub fn lane_polyline_len(points: &[(f64, f64)]) -> f64 {
     let mut total = 0.0;
-    for pair in road.points.windows(2) {
+    for pair in points.windows(2) {
         let seg = (pair[1].0 - pair[0].0).hypot(pair[1].1 - pair[0].1);
         if seg.is_finite() {
             total += seg;
@@ -655,21 +666,21 @@ mod tests {
 
     /// 两点直线：长度 = 两端距离；折线：逐段累加（**手算**：3-4-5 勾股 + 4）。
     ///
-    /// 可失败性：把 `hypot(dx, dy)` 写成 `dx.abs() + dy.abs()`（曼哈顿距离）⇒ 9 变 11 ⇒ 红；
-    /// 只算首段 ⇒ 5 ⇒ 红；读 `Road::length` 属性 ⇒ 本 fixture 属性 1.0 ≠ 几何 9.0 ⇒ 红。
+    /// 可失败性：把 `hypot(dx, dy)` 写成 `dx.abs() + dy.abs()`（曼哈顿距离）⇒ 折线的 9 变
+    /// 11 ⇒ 红；循环里只累加首段 ⇒ 9 变 5 ⇒ 红。（入参收窄成顶点切片后 `Road::length`
+    /// 已不在本函数的输入面上，「读属性值 ⇒ 红」这条结构性失效，不再作为可失败项。）
     #[test]
     fn lane_polyline_len_is_the_geometric_polyline_length() {
         // 单段：(0,0) → (3,4) ⇒ 5
         let rect = straight_road(1, 0.0, 3.0, 4.0, 1, 3.5); // 注意 straight_road 造的是直线，下面直接改几何
         let mut single = rect.clone();
         single.points = vec![(0.0, 0.0), (3.0, 4.0)];
-        assert!((lane_polyline_len(&single) - 5.0).abs() < 1e-12);
+        assert!((lane_polyline_len(&single.points) - 5.0).abs() < 1e-12);
 
-        // 折线：(0,0) → (3,4) → (3,8) ⇒ 5 + 4 = 9；属性长故意写成 1.0（证明不读属性）
+        // 折线：(0,0) → (3,4) → (3,8) ⇒ 5 + 4 = 9
         let mut poly = rect;
-        poly.length = 1.0;
         poly.points = vec![(0.0, 0.0), (3.0, 4.0), (3.0, 8.0)];
-        assert!((lane_polyline_len(&poly) - 9.0).abs() < 1e-12, "折线长必须是 5 + 4 = 9");
+        assert!((lane_polyline_len(&poly.points) - 9.0).abs() < 1e-12, "折线长必须是 5 + 4 = 9");
     }
 
     /// 退化与坏输入：单点 / 空几何 ⇒ `0.0`；含 `NaN` 顶点的段**跳过**（不得污染成 `NaN`）。
@@ -679,11 +690,11 @@ mod tests {
     fn lane_polyline_len_survives_degenerate_geometry() {
         let mut road = straight_road(1, 0.0, 10.0, 10.0, 1, 3.5);
         road.points = vec![(5.0, 5.0)];
-        assert_eq!(lane_polyline_len(&road), 0.0, "单点几何 ⇒ 0.0");
+        assert_eq!(lane_polyline_len(&road.points), 0.0, "单点几何 ⇒ 0.0");
         road.points.clear();
-        assert_eq!(lane_polyline_len(&road), 0.0, "空几何 ⇒ 0.0");
+        assert_eq!(lane_polyline_len(&road.points), 0.0, "空几何 ⇒ 0.0");
         road.points = vec![(0.0, 0.0), (f64::NAN, 0.0), (30.0, 0.0)];
-        let len = lane_polyline_len(&road);
+        let len = lane_polyline_len(&road.points);
         assert!(len.is_finite(), "含 NaN 顶点的段必须跳过，长度不得是 NaN：{len}");
         // 两条段都接触 NaN 顶点 ⇒ 都跳过 ⇒ 总长 0（不是 30：`hypot(30 - NaN, 0)` 也是 NaN）
         assert_eq!(len, 0.0, "接触 NaN 顶点的段全部跳过 ⇒ 0.0，且有限");

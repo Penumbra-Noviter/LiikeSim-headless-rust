@@ -85,7 +85,9 @@ LS_SWITCH_COUNT = 27
 #: （`td-cleanup2` P01 新增 3 条 bin 测试后同步抬高）。改测试数时同步改这里 + `SELF_CASES` 的
 #: `assumes` 与样本字面量；若只改常量不改样本，`--self-test` 会以 **exit 2「样本过期」** 提示（不是判据失效）。
 #: **T-003 seed 新增 2 条 lib 测试（parse_seed + seed 三态）**：1349 → **1353**。
-TEST_MIN_PASSED = 1353
+#: **TD-38 票 A 新增 3 条解析层测试（`network.rs`，被 lib 与 main 同编 ⇒ 两个 target 各 +3）**：
+#: 1353 → **1359**（本机实测 lib 676 + bin 683；同一处数字在 `SELF_CASES` 里还有三份副本，必须同批改）。
+TEST_MIN_PASSED = 1359
 #: `proto_smoke.py` 断言项数 + 对拍语料份数（§4 第 6 条：不得带着少掉的断言通过；清单加一行 + 份数同步
 #: 改，两者必须是同一份清单）。
 PROTO_SMOKE_ASSERTS, CORPUS_COUNT = 211, 5
@@ -512,9 +514,9 @@ SELF_CASES = [
     # **地板与累加同口径的判别力样本**（复审 N-2 的补丁）：下面两条必须一绿一红 ——
     # 它们的**第一行都是 667**，只差第二行（bin 目标）。旧实现只读第一行 ⇒ 两条都 PASS；
     # 地板按单目标 667 写 ⇒ 同样两条都 PASS。这一对同时钉住「累加」与「地板单位」两件事。
-    ("tests 累加达地板（lib 671 + bin 678 = 1349）", judge_tests(
-        0, "test result: ok. 671 passed; 0 failed;\n"
-           "test result: ok. 678 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 1349}),
+    ("tests 累加达地板（lib 676 + bin 683 = 1359）", judge_tests(
+        0, "test result: ok. 676 passed; 0 failed;\n"
+           "test result: ok. 683 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 1359}),
     ("tests 只剩 lib（bin 目标全消失）必须红", judge_tests(
         0, "test result: ok. 667 passed; 0 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1349}),
     # rc=0 但第二行有 failed：证明 failed 也是全行累加，不只读第一行

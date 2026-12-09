@@ -33,7 +33,10 @@
 //! 末端时结果仍是 0 而非负数）。四项逐条照抄源码：
 //! 1. **只覆盖 `lane.nodeId != 0` 的车道**（`if (laneDto.getLane().getNodeId() != 0)`）；
 //! 2. **长度用几何折线长**（`getTravelPosRe` 读原版 `Road.length`，那是逐段累加的几何值）
-//!    ⇒ 走 [`crate::geom::lane_polyline_len`]，**不**读 `Road::length`（那是 XML 属性值）；
+//!    ⇒ 走 [`crate::geom::lane_polyline_len`]。TD-38 起本实现的 `Road.length` 与它同值，
+//!    这里仍**直接算折线长**的理由从「口径不同」变成「与本函数唯一的几何输入
+//!    （`road.points`）同源 + 不依赖『解析层一定用了几何长』这一上游不变量」
+//!    （旧口径下两者不同值，这段代码因此从未读过该字段）；
 //! 3. 参与条件 = `isActive() && getSpeed().floatValue() < 0.1` —— 本实现的等价判据是
 //!    「在路段相位（[`crate::sim::Vehicle::on_road_phase`]，唯一读出点）+ 速度 < 0.1」。
 //!    不在路段相位 = 连接器相位（原版那类车已被移出车道表）；
@@ -68,7 +71,7 @@ use crate::sim::Simulator;
 pub fn record_queue(rows: &mut Vec<QueueRow>, sim: &Simulator, sim_time: f32) {
     for (edge, road) in &sim.net.roads {
         // 几何折线长与车道无关 ⇒ 提到车道循环外（每步每路只算一次）。
-        let lane_len = crate::geom::lane_polyline_len(road);
+        let lane_len = crate::geom::lane_polyline_len(&road.points);
         let mut lanes = road.lane_numbers.clone();
         lanes.sort_unstable();
         for lane in lanes {

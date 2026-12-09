@@ -233,7 +233,7 @@ fn lane_attr_value(
             Ok(Value::from(crate::java_number::round_float(f64::from(mean), 4)))
         }
         "laneLength" => Ok(Value::from(crate::java_number::round_double(
-            crate::geom::lane_polyline_len(road),
+            crate::geom::lane_polyline_len(&road.points),
             4,
         ))),
         "speedLimit" => {
@@ -504,6 +504,11 @@ mod tests {
     /// 逐字摘录而非「近似造一个」，是为了让 `laneLength` 的期望值有**独立来源**：
     /// golden O6 的 11 条 `orig_laneLength` 就是对这份几何算折线长再 4 位舍入来的，
     /// 测试用同一份输入、独立算出的期望值 ⇒ 不是拿实现反推期望。
+    ///
+    /// **`length` 列是 XML `length` 属性值，不是几何长**（数值不动：它是 XML 逐字摘录）。
+    /// TD-38 起生产解析路径把 `Road.length` 改成几何折线长，而本 fixture 是手搓
+    /// `Road` 字面量、**绕过解析器** ⇒ 该列不再代表生产解析结果（见
+    /// `lane_length_differs_from_road_length_attribute` 的定位说明）。
     fn highm_lane_net() -> Network {
         // (edge, XML length 属性, geom 两点, laneNum)
         let spec: [(i32, f64, [(f64, f64); 2], i32); 5] = [
@@ -803,19 +808,31 @@ mod tests {
         }
     }
 
-    /// AC4（关键判据）：`laneLength` **不是** `Road.length` 属性。
+    /// A4：`laneLength` **不是** `Road.length` 属性（fixture 自检 + 区分力声明）。
     ///
     /// road 1 属性 `209.24` vs 几何 `209.2325`；road 5 属性 `150.0` vs 几何 `150.0036`。
     /// 两条相差都 > 1e-2 ⇒ 任何「读 `road.length`」的实现必红。
     ///
     /// 期望值来自 XML 的 `length=` 与 `geom=` 两列（`runs/highM_decoded.xml`），
     /// 不是从本实现反推的。
+    ///
+    /// **TD-38 后的定位（spec §4-D3）**：本 fixture 是手搓 `Road` 字面量、绕过 `parse_xml`
+    /// ⇒ 它只证明「协议用手算几何折线长」这一半，**不代表生产解析口径**；把解析层的
+    /// `Road.length` 退回属性值，本用例仍然是绿的。「`Road.length` 必须等于几何长」的
+    /// 区分力已转移到 `network.rs` 的解析层测试
+    /// `parsed_road_length_is_the_geom_polyline_length`。下面三条断言本身仍可失败：
+    /// `laneLength` 若改成读 `road.length`，第 2 条（必须等于几何长）当场红。
     #[test]
     fn lane_length_differs_from_road_length_attribute() {
         let mut sim = sim_highm();
         for (edge, attr_len, geom_len) in [(1, 209.24_f64, 209.2325_f64), (5, 150.0, 150.0036)] {
-            // 前置：fixture 里的属性值确实是 XML 那个数（否则本测试在比空气）
-            assert_eq!(sim.net.roads[&edge].length, attr_len, "fixture 属性值");
+            // fixture 自检：`length` 列确实是 XML 那个属性值。
+            // **不代表生产口径** —— TD-38 起生产解析出的 `Road.length` 是几何长；
+            // 本 fixture 直接构造 `Road`、绕过了 `network.rs` 的解析路径。
+            assert_eq!(
+                sim.net.roads[&edge].length, attr_len,
+                "fixture 自检：`length` 列是 XML length 属性值（非生产解析结果）"
+            );
             assert!(
                 (attr_len - geom_len).abs() > 1e-3,
                 "road {edge}: 属性与几何必须差得够远（> 1e-3，即大于断言容差 1e-4 一个数量级），\
