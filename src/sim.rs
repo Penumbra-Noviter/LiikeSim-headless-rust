@@ -4867,7 +4867,14 @@ impl Simulator {
     /// 返回 `后车 id -> 速度上限`，同一后车被多辆换道车约束时取最小。
     fn lane_change_yield_caps(&self, index: &LaneIndex) -> HashMap<String, f64> {
         let mut caps: HashMap<String, f64> = HashMap::new();
-        for (id, v) in &self.vehicles {
+        // **确定性加固**（TD 2026-12-09）：`&self.vehicles`（HashMap）遍历顺序跨进程/种子
+        // 不稳定。本站的 min 取值虽幂等、`caps` 也是按 id 查找（顺序无关），但为与
+        // `advance_lane_changes` 同一理由排序——把「顺序敏感」钉成「立刻破 G1」的机械判据。
+        // 纯保险，G1 逐字节不变。
+        let mut ids: Vec<&String> = self.vehicles.keys().collect();
+        ids.sort();
+        for id in ids {
+            let v = &self.vehicles[id];
             let Some(lc) = v.change else { continue };
             let Some((fid, gap)) = self.follower_with_id(index, v.edge, lc.target, v.pos, id) else {
                 continue;
@@ -4906,7 +4913,14 @@ impl Simulator {
     /// 偏移达到车道宽度即完成（`executeLaneChange`）。
     fn advance_lane_changes(&mut self) {
         let mut done: Vec<String> = Vec::new();
-        let ids: Vec<String> = self.vehicles.keys().cloned().collect();
+        let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
+        // **确定性加固**（TD 2026-12-09）：`self.vehicles` 是 `std::collections::HashMap`
+        // （`RandomState` hasher），不加 `.sort()` 时 `ids` 的遍历顺序跨进程/跨种子不稳定。
+        // 当前两个消费点恰好顺序无关（每车独立推进横向轨迹、`done` 的状态变更不交叉），
+        // 所以默认路径逐字节可复现——但这是靠当前代码结构的「幸运」，任何引入顺序敏感的
+        // 后续改动都会无声破坏确定性。排序成本 O(n log n) 一次，换来「顺序敏感即立刻破
+        // G1」的机械判据，是纯保险（加固不改行为，G1 逐字节）。
+        ids.sort();
         for id in ids {
             let Some(v) = self.vehicles.get(&id).cloned() else { continue };
             let Some(mut lc) = v.change else { continue };
