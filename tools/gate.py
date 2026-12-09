@@ -57,9 +57,12 @@ __all__ = [
 # ---------------------------------------------------------------- 硬常量（写死，不读文档）
 
 #: G1 默认轨迹：`traj_diag runs/highM_decoded.xml 3700 <csv>` 的产物指纹（SHA256 + 字节数双判据）。
-#: 来源 `AGENTS.md` §4 第 7 条（2026-12-06 td-burnout 收尾实测，12 票逐票复跑一致）。
-G1_SHA256 = "FE8A93B272B7A595A6B064A2E9C9C26CCFE17046AA7D3B74B8D940610DD58E19"
-G1_BYTES = 88_189_982
+#: 来源 `AGENTS.md` §4 第 7 条。**2026-12-10 重冻结（批次 25 / TD-38）**：`Road.length` 改取
+#: `<route geom>` 几何折线长后，默认轨迹已按预期改变；新值 = 票 B 两次独立 `traj_diag` 逐字节同值
+#: （`4BF71A08…F557AA` / 88,337,791 B）。旧值 `FE8A93B2…DD58E19` / 88,189,982 B 降为**历史坐标**
+#: （`runs/r5/final.csv` 仍是 TD-38 前的旧基线，勿删勿改）。
+G1_SHA256 = "4BF71A08D1C16F258889426C37DC71706DD969D90B7D472417C03CAEC9F557AA"
+G1_BYTES = 88_337_791
 G1_NET, G1_SECONDS = "runs/highM_decoded.xml", 3700
 
 #: `^warning:` 上限 **18 —— 这是上限，不是目标值**。2026-12-06 实测 **16**（票 16 删 `FollowingModel` /

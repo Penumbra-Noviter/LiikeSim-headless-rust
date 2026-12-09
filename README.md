@@ -12,7 +12,8 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
   `rsu_mean_halting`（0.037 vs 目标 0.10–0.13）、`mean_vehicle_count`（44.0 vs 48.7 ± 3）
   与端到端 `mean_reward`（−2.6912 vs [−2.5, −1.5]；前者在原版分布内）。
   数值唯一权威处：`PROJECT_REFERENCE.md` §2.2。
-- 默认构建**确定性**（sd = 0），基线轨迹 `runs/r5/final.csv`（SHA256 `FE8A93B2…DD58E19`）。
+- 默认构建**确定性**（sd = 0），基线轨迹指纹 `4BF71A08…F557AA` / **88,337,791 B**
+  （TD-38 后重冻结，2026-12-10；`runs/r5/final.csv` 是 TD-38 前的旧基线，历史坐标，勿删勿改）。
 - 主线未解问题：**换道瓶颈在合流走廊的间隙/安全判定，不在目标车道选择**——
   早前记的「98.5% 卡在目标选择」是计数器归属错误造成的度量谎言（详见 `DEV_LOG.md`
   的 T-001a / T-001c 两节）。
