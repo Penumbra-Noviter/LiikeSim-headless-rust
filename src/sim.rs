@@ -780,6 +780,21 @@ sim_stats_fields! {
     /// `< 0.5` 只算「明显减速」不算「停住」。本字段按 halting 口径重记一笔，直接回答
     /// 「zipper 触发的车有多少真的进入 halting」。纯诊断计数 ⇒ 默认轨迹逐字节不变。
     zip_cap_sub_tenth: u64,
+    /// 纯诊断计数：连接器入口准入（⑦ `cap_conn_admission`）触发**且**压后速度 < 0.1 m/s 的车辆步数。
+    ///
+    /// `LS_CONN_GAP` 默认 0 ⇒ 默认路径本站恒不触发 ⇒ 本字段**预期恒 0**；非 0 说明有配置泄漏。
+    /// 用途：证伪「连接器准入是否在默认下产生 halting dwell」。
+    conn_adm_sub_tenth: u64,
+    /// 纯诊断计数：**真在连接器内**（`v.conn.is_some()`）且本步速度链终值 < 0.1 m/s 的车辆步数。
+    ///
+    /// 这是「连接器内 dwell 累计」的主诊断落点——默认路径下 ⑦⑧ 两站都关，
+    /// 连接器内唯一会作用的速度约束是跟驰（`own_leader` 经 `conn_leader` / `conn_tail_progress`
+    /// 选出的缺口）。halting 判据 `speed < 0.1`（`tools/flow_compare.py:161`）。
+    conn_follow_sub_tenth: u64,
+    /// 纯诊断计数：连接器驻留实验（⑧ `conn_hold_hit`）命中的车辆步数。
+    ///
+    /// `LS_CONN_HOLD` 默认 0 ⇒ 预期恒 0；非 0 说明开关未关。用途：证明该站默认不参与 halting。
+    conn_hold_trigger: u64,
 }
 
 /// 需求层诊断：注入成败与顺延积压（只影响诊断输出，不改变仿真语义）。
@@ -3407,6 +3422,11 @@ impl Simulator {
         let capped = ((remaining - 0.05).max(0.0) / self.dt).min(cur);
         if capped < cur - 1e-9 {
             stats.conn_blocked += 1;
+            // dwell 深度诊断：准入压到 < 0.1 m/s（halting 口径）记一笔。只数不行为。
+            // 默认路径本站恒不触发（`conn_entry_clear` 默认 0）⇒ 本字段预期恒 0。
+            if capped < 0.1 {
+                stats.conn_adm_sub_tenth += 1;
+            }
         }
         Some(capped)
     }
@@ -3638,7 +3658,14 @@ impl Simulator {
                 speed = speed.min(c);
             }
             if self.conn_hold_hit(&ctx) {
+                stats_delta.conn_hold_trigger += 1;
                 speed = 0.0;
+            }
+            // dwell 深度诊断（连接器内跟驰）：真在连接器内且速度链终值 < 0.1 m/s 记一笔。
+            // 只数不行为 ⇒ 默认轨迹逐字节不变。默认路径下 ⑦⑧ 两站都关，
+            // 连接器内唯一会作用的速度约束是跟驰（own_leader 经 conn_leader 选缺口）。
+            if v.conn.is_some() && speed < 0.1 {
+                stats_delta.conn_follow_sub_tenth += 1;
             }
             next_speed.insert(id.clone(), speed.max(0.0));
         }
@@ -7779,8 +7806,11 @@ mod tests {
             lc_esc_prob_drop: 26,
             zip_cap_sub_half: 27,
             zip_cap_sub_tenth: 28,
+            conn_adm_sub_tenth: 29,
+            conn_follow_sub_tenth: 30,
+            conn_hold_trigger: 31,
         };
-        // 28 个互异值（1..=28）⇒ `Debug` 串里字段名与值恰好一一对应，顺序错位即失配。
+        // 31 个互异值（1..=31）⇒ `Debug` 串里字段名与值恰好一一对应，顺序错位即失配。
         assert_eq!(
             format!("{a:?}"),
             "SimStats { veh_steps: 1, mandatory_slow: 2, zip_slow: 3, lookahead_lead: 4, \
@@ -7789,7 +7819,8 @@ lc_left_unsafe: 11, lc_right_unsafe: 12, lc_start_left: 13, lc_start_right: 14, 
 lc_no_target: 15, lc_try_mand: 16, lc_try_gain: 17, lc_nt_mand: 18, lc_nt_gain: 19, \
 lc_nt_both_blocked: 20, lc_nt_dir_not_allowed: 21, lc_line_bound_hit: 22, lc_esc_will: 23, \
 lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26, \
-zip_cap_sub_half: 27, zip_cap_sub_tenth: 28 }",
+zip_cap_sub_half: 27, zip_cap_sub_tenth: 28, \
+conn_adm_sub_tenth: 29, conn_follow_sub_tenth: 30, conn_hold_trigger: 31 }",
             "字段名/顺序是诊断输出口径：前 26 个字段须与宏化前逐字相同，\
 新字段只能追加在尾部（TD-13）"
         );
@@ -7827,6 +7858,9 @@ zip_cap_sub_half: 27, zip_cap_sub_tenth: 28 }",
             lc_esc_prob_drop: 26,
             zip_cap_sub_half: 27,
             zip_cap_sub_tenth: 28,
+            conn_adm_sub_tenth: 29,
+            conn_follow_sub_tenth: 30,
+            conn_hold_trigger: 31,
         };
         // 起点全 0，累加一次后每个字段应等于 delta 自身——即「旧版 += 一遍」的期望值。
         let mut acc = SimStats::default();
@@ -7860,6 +7894,9 @@ zip_cap_sub_half: 27, zip_cap_sub_tenth: 28 }",
         assert_eq!(acc.lc_esc_prob_drop, 26);
         assert_eq!(acc.zip_cap_sub_half, 27);
         assert_eq!(acc.zip_cap_sub_tenth, 28);
+        assert_eq!(acc.conn_adm_sub_tenth, 29);
+        assert_eq!(acc.conn_follow_sub_tenth, 30);
+        assert_eq!(acc.conn_hold_trigger, 31);
 
         // 再来一次：两次累加应为 2 × delta —— 锁住「累加」而非「赋值」语义。
         acc += &delta;
@@ -7869,6 +7906,9 @@ zip_cap_sub_half: 27, zip_cap_sub_tenth: 28 }",
         assert_eq!(acc.lc_esc_prob_drop, 52);
         assert_eq!(acc.zip_cap_sub_half, 54);
         assert_eq!(acc.zip_cap_sub_tenth, 56);
+        assert_eq!(acc.conn_adm_sub_tenth, 58);
+        assert_eq!(acc.conn_follow_sub_tenth, 60);
+        assert_eq!(acc.conn_hold_trigger, 62);
     }
 
     /// `merge_stats` 与 `AddAssign` 同义：`step()` 的汇总口径没在这一层被改写。
