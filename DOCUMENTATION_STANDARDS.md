@@ -85,7 +85,7 @@
 | 门禁 | 挂载点 | 作用 |
 |------|--------|------|
 | `scripts/pool_cleanup_check.py --check --candidate-section "## 候选区"` | pre-commit（`scripts/pre-commit.sh`） | TO-TICKETS/TECH_DEBT 清出机制：候选区只留开放条目、**复核关闭表**（节标题层级自适应 `##`/`###`、状态列按表头探测、无状态列变体由 J1 候选区∩关闭表编号互斥 / J2 关闭表 ≤60 行 / J3 表内编号唯一 三条补足、`\|` 转义感知）、活跃表无 ✅❌、归档索引上限、表格列数、脚注编号。门禁**成功时也打印判定面**（每道检查一行「命中（布局=X，判据=Y）/ 跳过（原因）」），未知布局仍 exit 0 |
-| `scripts/doc_sync.py --check` | pre-commit | CODE_WIKI 机械标记防漂移（`src_size` / `test_list` / 开关 / 工具四类）+ 文档里反引号包住的仓库相对路径存在性 |
+| `scripts/doc_sync.py --check` | pre-commit | CODE_WIKI 机械标记防漂移（`src_size` / `test_list` / 开关 / 工具四类）+ 文档里反引号包住的仓库相对路径存在性。**覆盖面 = 根 8 + 分卷 11 = 19**（`devlog/` 8 + `reference/` 1 + `wiki/` 2，`docgov2` 批次 2026-12-10 扩面，在 `scripts/doc_sync.py` 的 `DOCS` **显式列举**，不用 glob 动态发现）。**标记区边界**：`check_refs` 对每份文档先剥离 `<!-- doc_sync:begin … end -->` 区块再取反引号引用 ⇒ `wiki/test-list.md`（**整份处于 `test_list` 标记区内**）的 715 条反引号路径**不进入校验面**；把它列进 `DOCS` 的价值是它自身作为被引用文件仍可校验存在性。校验面实测（`(target, ref)` 去重键）：根 95 对 → 扩面后 **172 对**（分卷侧去重 127 对）；分卷侧**出现次数 1049** ≠ 校验面 127 对（两口径不可互相证伪） |
 | `scripts/doc_standards_check.py --check` | pre-commit | 本总表合规：登记表格式与根目录 `.md` 双向覆盖、门禁表脚本存在、pre-commit 确实挂了三道 |
 
 钩子体在 `scripts/pre-commit.sh`（入库，可 review），由 `scripts/install-hooks.bat` 复制到
@@ -93,8 +93,9 @@
 `sh .git/hooks/pre-commit` 应 exit 0；临时跳过用 `git commit --no-verify`（跳过后收尾补跑）。
 
 **能力边界（不得据「门禁全绿」宣称文档健康）**：三道门禁只覆盖机械层——标记数字、登记集合、结构上限、
-清出状态。**叙述层**缺陷（同一事实双写、ADR 与修订记录脱节、跨文档数字过期、`.scratch/` 引用失效）
-不在覆盖内，靠 code-review 的 Standards 轴与收尾核对承接。**清出机制门禁的状态维度**在复核关闭表
+清出状态、**引用存在性（覆盖面已含分卷 11 份，`docgov2` 批次 2026-12-10 扩面；`doc_sync` 只校反引号包住的仓库相对路径存在性，
+标记区内的引用仍被剥离不进校验面）**。**叙述层**缺陷（同一事实双写、ADR 与修订记录脱节、跨文档数字过期、
+`.scratch/` 引用失效、引用存在但内容错误）不在覆盖内，靠 code-review 的 Standards 轴与收尾核对承接。**清出机制门禁的状态维度**在复核关闭表
 无「状态」列时会显式打印「状态维度不适用，跳过（无状态列）」——由 J1/J2/J3 三条结构判据补足实质内容
 （本仓 2026-12-10 `docgov2` 批次落地，此前该表检查对本仓是结构性 no-op：锚点层级与状态列位置假设双错）。
 

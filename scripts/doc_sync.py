@@ -51,9 +51,46 @@ MARKER_FILES = {
     "tools_count": "CODE_WIKI.md",
 }
 
-#: 会被扫描到的文档（README 只做导航，但仍校验它的链接）
-DOCS = ("README.md", "CODE_WIKI.md", "PROJECT_REFERENCE.md", "DEV_LOG.md",
-        "TO-TICKETS.md", "TECH_DEBT.md", "AGENTS.md", "DOCUMENTATION_STANDARDS.md")
+#: 会被扫描到的文档（README 只做导航，但仍校验它的链接）。
+#: **覆盖面 = 根 8 + 分卷 11 = 19**（`docgov2` 批次 2026-12-10 扩面，spec §4.3）：
+#: 根 8 份 + `devlog/` 8 + `reference/` 1 + `wiki/` 2。
+#: **显式列举，不用 glob 动态发现**——动态发现会让「新增一份分卷文档」变成
+#: 静默扩面（没人 review 过覆盖面变化），且 `--root` 探针会随目录内容抖动。
+#: 新增分卷文档时必须在此显式追加一行。
+#:
+#: **标记区内引用不进入校验面**：本脚本的 `check_refs` 对每份文档先 `_strip_markers`
+#: 剥掉 `<!-- doc_sync:begin … end -->` 区块再取反引号引用。`wiki/test-list.md`
+#: **整份处于 `test_list` 标记区内** ⇒ 它的 715 条反引号路径被整块剥离，
+#: **一条都不进入校验面**。把它列进 `DOCS` 的价值是：它自身作为被引用文件
+#: （`CODE_WIKI.md §9` 等指向它）时仍可校验存在性；以及标记区外若新增叙述引用即被覆盖。
+#: 校验面实测（`check_refs` 的 (target, ref) 去重键，`docgov2` 取证）：
+#: 根 8 文档 95 对 → 扩面后 172 对（分卷侧去重 127 对）；
+#: 分卷侧反引号路径**出现次数 1049** ≠ 校验面 127 对——两口径不可互相证伪。
+DOCS = (
+    # 根 8
+    "README.md",
+    "CODE_WIKI.md",
+    "PROJECT_REFERENCE.md",
+    "DEV_LOG.md",
+    "TO-TICKETS.md",
+    "TECH_DEBT.md",
+    "AGENTS.md",
+    "DOCUMENTATION_STANDARDS.md",
+    # devlog/ 8（含 INDEX）
+    "devlog/INDEX.md",
+    "devlog/2026-11-calibration-rounds.md",
+    "devlog/2026-11-m1-m2.md",
+    "devlog/2026-11-t001.md",
+    "devlog/2026-12-m3-m4.md",
+    "devlog/2026-12-m5-m6.md",
+    "devlog/2026-12-t002-diagnostics.md",
+    "devlog/2026-12-t801-cleanup2.md",
+    # reference/ 1
+    "reference/known-differences.md",
+    # wiki/ 2（test-list.md 见上方标记区边界说明）
+    "wiki/socket-api.md",
+    "wiki/test-list.md",
+)
 
 #: 引用自检时视为「仓库相对路径」的根。
 #: 注意**不含 `docs/`**：本项目文档里的 `docs/03` 指逆向源 `F:\rs\docs`，不在本仓库内。
