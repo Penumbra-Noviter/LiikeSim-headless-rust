@@ -84,7 +84,7 @@
 
 | 门禁 | 挂载点 | 作用 |
 |------|--------|------|
-| `scripts/pool_cleanup_check.py --check --candidate-section "## 候选区"` | pre-commit（`scripts/pre-commit.sh`） | TO-TICKETS/TECH_DEBT 清出机制：候选区只留开放条目、活跃表无 ✅❌、归档索引上限、表格列数、脚注编号 |
+| `scripts/pool_cleanup_check.py --check --candidate-section "## 候选区"` | pre-commit（`scripts/pre-commit.sh`） | TO-TICKETS/TECH_DEBT 清出机制：候选区只留开放条目、**复核关闭表**（节标题层级自适应 `##`/`###`、状态列按表头探测、无状态列变体由 J1 候选区∩关闭表编号互斥 / J2 关闭表 ≤60 行 / J3 表内编号唯一 三条补足、`\|` 转义感知）、活跃表无 ✅❌、归档索引上限、表格列数、脚注编号。门禁**成功时也打印判定面**（每道检查一行「命中（布局=X，判据=Y）/ 跳过（原因）」），未知布局仍 exit 0 |
 | `scripts/doc_sync.py --check` | pre-commit | CODE_WIKI 机械标记防漂移（`src_size` / `test_list` / 开关 / 工具四类）+ 文档里反引号包住的仓库相对路径存在性 |
 | `scripts/doc_standards_check.py --check` | pre-commit | 本总表合规：登记表格式与根目录 `.md` 双向覆盖、门禁表脚本存在、pre-commit 确实挂了三道 |
 
@@ -94,7 +94,14 @@
 
 **能力边界（不得据「门禁全绿」宣称文档健康）**：三道门禁只覆盖机械层——标记数字、登记集合、结构上限、
 清出状态。**叙述层**缺陷（同一事实双写、ADR 与修订记录脱节、跨文档数字过期、`.scratch/` 引用失效）
-不在覆盖内，靠 code-review 的 Standards 轴与收尾核对承接。
+不在覆盖内，靠 code-review 的 Standards 轴与收尾核对承接。**清出机制门禁的状态维度**在复核关闭表
+无「状态」列时会显式打印「状态维度不适用，跳过（无状态列）」——由 J1/J2/J3 三条结构判据补足实质内容
+（本仓 2026-12-10 `docgov2` 批次落地，此前该表检查对本仓是结构性 no-op：锚点层级与状态列位置假设双错）。
+
+**与 doc-scaffold skill 模板的分叉**：本仓 `scripts/pool_cleanup_check.py` 与 `doc-scaffold` 分发的模板
+（`~/.dsh/skills/doc-scaffold/scripts/pool_cleanup_check.py`）**已分叉**——本仓版支持「复核关闭表
+无状态列变体」+ J1/J2/J3 + 判定面，模板版仍按 5 列带状态列假设（Control/conver 等项目沿用）。回推
+候选见 `TECH_DEBT.md` 候选区 `TD-122`（`docgov2` 批次登记），本批**不回推**。
 
 ## 五、知识库闭环（`AGENTS.md` §3.5）
 

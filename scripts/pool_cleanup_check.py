@@ -1,4 +1,4 @@
-"""清出机制机械检查（挂 pre-commit，失败即拒绝提交）。
+r"""清出机制机械检查（挂 pre-commit，失败即拒绝提交）。
 
 只读、无副作用——遵循仓库「gate first, side effects after」惯例，本脚本只报告违规与
 处置指引，绝不自动修改文档（折叠/归档由人按指引执行，git 历史可溯）。
@@ -16,7 +16,9 @@ TO-TICKETS.md 文档（编号前缀 E-/TD-/R-/T- 均支持，连字符可选—�
 检查项（唯一权威 = 各仓库 TECH_DEBT.md 规范说明「清出机制」，本清单为速览）：
 1. TECH_DEBT 候选区主表只留开放条目（📝 待立项 / 🔄 进行中）
 2. TECH_DEBT 不得再出现「技术债处置记录」台账节（仅 simplified 模式）
-3. TECH_DEBT 复核关闭表状态全为 ❌ 复核关闭
+3. TECH_DEBT 复核关闭表：锚点层级自适应（标题文本 == 复核关闭，2–4 级）；状态列按表头探测
+   （无「状态」列 ⇒ 判定面显式声明「状态维度不适用」）；统一执行 J1 候选区编号 ∩ 关闭表编号 = ∅、
+   J2 行数 ≤ 60、J3 表内编号唯一（归一化保留字母段，TD-C1 ≠ TD-01）
 4. TO-TICKETS 活跃工单/活跃表无 ✅/❌ 滞留
 5. TO-TICKETS 已完成归档为每批一行纯索引，不得出现完整批次节（仅 simplified 模式）
 6. TO-TICKETS 归档节内索引行数 ≤ MAX_INDEX_ROWS（仅 simplified 模式）
@@ -26,8 +28,9 @@ TO-TICKETS.md 文档（编号前缀 E-/TD-/R-/T- 均支持，连字符可选—�
 9. 两文件非空且含必要节（候选区 / 活跃工单 + 已完成归档）
 10. 节内表格行列数与表头不符的行显式报格式异常——绝不静默跳过（防列错位漏判状态）
 
-表格解析契约：单元格不得含未转义 `|`（Markdown 表格列分隔符）；含则列数错位，
-由检查 10 报格式异常并在提交前修复，而非误读状态列。
+判定面（verdict ledger）：`check_files(..., report=[...])` 承载每道检查一条「命中（布局 /
+判据）/ 跳过（原因）」，由检查函数写入、与执行路径同源；成功时也打印，节缺失跳过且仍
+exit 0，只有违规才 exit 1。单元格切格支持 GFM 转义 ``\|``（还原为单元格内 `|`）。
 """
 
 from __future__ import annotations
@@ -41,6 +44,8 @@ from pathlib import Path
 __all__ = ["MAX_INDEX_ROWS", "check_files", "main"]
 
 MAX_INDEX_ROWS = 60
+# 复核关闭表行数上限（与清出机制「60 行滚动保留」同源）；不复用 MAX_INDEX_ROWS（语义不同）
+MAX_CLOSED_ROWS = 60
 _STATUS_OPEN = {"📝 待立项", "🔄 进行中"}
 _STATUS_CLOSED = "❌ 复核关闭"
 _COL_ID = 0
@@ -48,7 +53,8 @@ _COL_STATUS = 4
 
 _DISPOSAL_SECTION = "## 技术债处置记录"
 _CANDIDATE_SECTION = "## 技术债候选区"
-_CLOSED_SECTION_PREFIX = "### 复核关闭"
+# 复核关闭锚点改为「标题文本 == 复核关闭」+ 层级自适应（旧锚 `### 复核关闭` 与本仓不符，曾整道 no-op）
+_CLOSED_SECTION_TITLE = "复核关闭"
 _ACTIVE_SECTIONS = ("## 活跃工单", "## 活跃表")
 _INDEX_SECTION_PREFIX = "## 已完成归档"
 _MAINTENANCE_SECTIONS = ("## 维护说明", "## 处置记录说明")
@@ -64,20 +70,37 @@ _E_PATTERN = r"(?<![\w-]){p}-?(\d+)(?:[+/](\d+))*"
 _EMPTY_PLACEHOLDERS = {"_（无）_", "（无）", "暂无", "_（空）_", "（空）", "—"}
 # 表头首格标签（不同项目「编号」列名不同，如 Control 的候选区、conver 的 Ticket）
 _HEADER_FIRST_CELLS = {"编号", "候选", "Ticket", "批次", "编号（E-N）"}
+_HEADING_RE = re.compile(r"^(#{2,4})\s+(.*)$")  # 2–4 级标题 → (层级, 标题文本)
+_ROW_ID_RE = re.compile(r"^\s*([A-Za-z]+-?[A-Za-z]*\d+)")  # TD-C1 / TD-85 / R64
+_ID_NORM_RE = re.compile(r"^([A-Za-z]+)-?([A-Za-z]*)(\d+)$")  # 归一化输入
 
 
 def _cells(line: str) -> list[str]:
-    """表格行去壳取格（去头尾竖线、去空白）。
-
-    契约：单元格内含未转义 `|` 属格式缺陷——由 _table_rows 的列数校验报格式异常，
-    而非在本层猜测列位。
-    """
+    """表格行去壳取格，支持 GFM 转义 ``\\|``：未转义竖线切格，再还原 ``\\|`` 为 ``|``。"""
     core = line.strip()
     if core.startswith("|"):
         core = core[1:]
-    if core.endswith("|"):
+    if core.endswith("|") and not core.endswith("\\|"):
         core = core[:-1]
-    return [c.strip() for c in core.split("|")]
+    out: list[str] = []
+    buf: list[str] = []
+    escaped = False
+    for ch in core:
+        if escaped:
+            buf.append(ch)
+            escaped = False
+            continue
+        if ch == "\\":
+            buf.append(ch)
+            escaped = True
+            continue
+        if ch == "|":
+            out.append("".join(buf).strip())
+            buf = []
+            continue
+        buf.append(ch)
+    out.append("".join(buf).strip())
+    return [c.replace("\\|", "|") for c in out]
 
 
 def _detect_prefix(td: str) -> str:
@@ -92,6 +115,33 @@ def _detect_prefix(td: str) -> str:
 def _is_simplified(td: str) -> bool:
     """simplified = 无「技术债处置记录」台账节（B 简化结构）。"""
     return _DISPOSAL_SECTION not in td
+
+
+def _find_closed_section(text: str) -> tuple[int, int, int] | None:
+    """定位复核关闭节 → (锚层级, 锚行索引, 节结束行索引(不含))；未找到返回 None。
+
+    锚 = 去前导 # 后标题文本 == 复核关闭、层级 2–4；节范围 = 锚行之后到下一个
+    层级 ≤ 锚层级的标题为止（否则候选区扫描会误吞关闭表行）。
+    """
+    lines = text.splitlines()
+    at = next((i for i, l in enumerate(lines)
+               if (m := _HEADING_RE.match(l.strip())) and m.group(2).strip() == _CLOSED_SECTION_TITLE), None)
+    if at is None:
+        return None
+    level = len(_HEADING_RE.match(lines[at].strip()).group(1))
+    end = next((j for j in range(at + 1, len(lines))
+                if (m := _HEADING_RE.match(lines[j].strip())) and len(m.group(1)) <= level), len(lines))
+    return level, at, end
+
+
+def _norm_id(raw: str) -> str | None:
+    """编号归一化：大写 + 保留前缀/中段字母 + 数字去前导零。TD-C1→TD-C1、TD-01→TD-1。
+
+    保留中段字母 ⇒ TD-C1 与 TD-01 是两个编号（否则 TD-C1/TD-01、TD-C4/TD-04、
+    TD-C5/TD-05 三对会立刻假红，见 R2）。
+    """
+    m = _ID_NORM_RE.match(raw.strip())
+    return f"{m.group(1).upper()}-{m.group(2).upper()}{int(m.group(3))}" if m else None
 
 
 def _e_numbers(text: str, prefix: str) -> list[int]:
@@ -197,7 +247,12 @@ def _table_violations(
     return violations
 
 
-def _check_candidate_section(text: str, section: str = _CANDIDATE_SECTION) -> list[str]:
+def _check_candidate_section(
+    text: str,
+    section: str = _CANDIDATE_SECTION,
+    end_prefix: str | None = None,
+    ledger: list[str] | None = None,
+) -> list[str]:
     def bad(cells: list[str]) -> str | None:
         if not any(cells[_COL_STATUS].startswith(s) for s in _STATUS_OPEN):
             return (
@@ -206,32 +261,90 @@ def _check_candidate_section(text: str, section: str = _CANDIDATE_SECTION) -> li
             )
         return None
 
-    # 截止 = 复核关闭节（若有），否则下一顶级节（## ）——兼容无复核关闭表的仓库
-    # （如 conver mobile 用「## 候选区」，候选区后直接接「## 技术债处置记录」）
-    end_prefix = _CLOSED_SECTION_PREFIX if _CLOSED_SECTION_PREFIX in text else _TOP_HEADING
-    return _table_violations(
-        text, section, end_prefix, None, "TECH_DEBT 候选区", bad
-    )
+    # 截止 = 复核关闭节锚行（层级自适应定位，由调用方传入）；未找到则下一顶级节（## ）
+    violations = _table_violations(text, section, end_prefix, None, "TECH_DEBT 候选区", bad)
+    if ledger is not None:
+        ran = any(line.startswith(section) for line in text.splitlines())
+        ledger.append(f"候选区：{'命中' if ran else '跳过（未找到节）'}（布局={section}，判据=状态∈开放集）")
+    return violations
 
 
-def _check_closed_section(text: str) -> list[str]:
-    def bad(cells: list[str]) -> str | None:
-        # 前缀匹配：兼容 `❌ 复核关闭（理由…）` 注释后缀（Control 写法），
-        # 但仍拦下 `❌ 不立项` 等非关闭态
-        if not cells[_COL_STATUS].startswith(_STATUS_CLOSED):
-            return (
-                f"TECH_DEBT 复核关闭表 {cells[_COL_ID]} 状态「{cells[_COL_STATUS]}」"
-                f"非「{_STATUS_CLOSED}」"
-            )
-        return None
-
-    # 限界 = 下一个顶级节（## ）：复核关闭表后若有其他表格，不该被误读为本表行
-    return _table_violations(
-        text, _CLOSED_SECTION_PREFIX, _TOP_HEADING, None, "TECH_DEBT 复核关闭表", bad
-    )
+# ---- 复核关闭表三条实质判据（J1/J2/J3）：与布局无关地统一执行 ----
+# 独立具名，便于探针对单条判据做「恒返回 []」反证（可失败性证据 #9）
 
 
-def _check_active_section(text: str) -> list[str]:
+def _j1_no_overlap(candidate_ids: set[str], closed_ids: set[str]) -> list[str]:
+    """J1：候选区编号 ∩ 复核关闭表编号 = ∅（同一编号不可既是开放又已关闭）。"""
+    overlap = sorted(candidate_ids & closed_ids)
+    return ([f"TECH_DEBT 复核关闭表 J1：编号 {', '.join(overlap)} 同时出现在候选区与复核关闭表"
+             "——同一编号不可既是开放条目又已关闭"] if overlap else [])
+
+
+def _j2_row_cap(row_count: int) -> list[str]:
+    """J2：复核关闭表数据行数 ≤ MAX_CLOSED_ROWS（60 行滚动保留）。"""
+    return ([f"TECH_DEBT 复核关闭表 J2：{row_count} 行 > 上限 {MAX_CLOSED_ROWS}——删最旧行"
+             "（git 历史可溯：git log -p -- TECH_DEBT.md）"] if row_count > MAX_CLOSED_ROWS else [])
+
+
+def _j3_ids_unique(norm_ids: list[str]) -> list[str]:
+    """J3：复核关闭表内编号（归一化后）唯一。入参含重复项，按计数查重。"""
+    seen: dict[str, int] = {}
+    for n in norm_ids:
+        seen[n] = seen.get(n, 0) + 1
+    return [f"TECH_DEBT 复核关闭表 J3：编号 {n} 重复出现 {c} 次"
+            for n, c in sorted(seen.items()) if c > 1]
+
+
+def _check_closed_section(
+    text: str, candidate_ids: set[str] | None = None, ledger: list[str] | None = None
+) -> list[str]:
+    """复核关闭表检查：层级自适应锚点 + 状态列按表头探测 + J1/J2/J3 + 判定面。
+
+    状态列按表头探测；无「状态」列 ⇒ 判定面显式声明「状态维度不适用」（不静默），
+    由 J1/J2/J3 补足实质内容（R7）。节缺失 ⇒ 判定面「跳过（未找到）」并返回 []
+    （未知布局不阻断）。编号归一化保留字母段（TD-C1 ≠ TD-01）。
+    """
+    found = _find_closed_section(text)
+    if found is None:
+        if ledger is not None:
+            ledger.append("复核关闭表：跳过（未找到复核关闭节）")
+        return []
+    level, a, e = found
+    lines = text.splitlines()
+    ncols = 0
+    status_idx = None
+    for line in lines[a + 1:e]:  # 表头：找首个编号列名行 → 列数 + 状态列索引
+        if line.strip().startswith("|") and (c := _cells(line)) and c[0] in _HEADER_FIRST_CELLS:
+            ncols, status_idx = len(c), next((i for i, n in enumerate(c) if "状态" in n), None)
+            break
+    rows, malformed = _table_rows(text, lines[a], lines[e] if e < len(lines) else None, None)
+    violations = [f"TECH_DEBT 复核关闭表 表格格式异常（应 {ncols} 列）：{r}" for r in malformed]
+    if status_idx is not None:  # 有状态列才判「全为 ❌ 复核关闭」
+        violations += [
+            f"TECH_DEBT 复核关闭表 {c[_COL_ID]} 状态「{c[status_idx]}」非「{_STATUS_CLOSED}」"
+            for c in rows if not c[status_idx].startswith(_STATUS_CLOSED)
+        ]
+    # J1/J2/J3（编号归一化保留字母段，TD-C1 ≠ TD-01）
+    norm_ids = []
+    for c in rows:
+        m = _ROW_ID_RE.match(c[_COL_ID])
+        if m and _norm_id(m.group(1)):
+            norm_ids.append(_norm_id(m.group(1)))
+    cand_norm = {n for n in (_norm_id(i) for i in candidate_ids or []) if n}
+    violations += _j1_no_overlap(cand_norm, set(norm_ids))
+    violations += _j2_row_cap(len(rows)) + _j3_ids_unique(norm_ids)
+    if ledger is not None:
+        st = "" if status_idx is not None else "无状态列，状态维度不适用，跳过（无状态列）"
+        ledger.append(
+            f"复核关闭表：命中（布局={'#' * level} {_CLOSED_SECTION_TITLE} / {ncols} 列{st}，判据="
+            f"{'状态+' if status_idx is not None else ''}J1+J2+J3，可判定行={len(rows)}）"
+        )
+    return violations
+
+
+def _check_active_section(
+    text: str, ledger: list[str] | None = None
+) -> list[str]:
     def bad(cells: list[str]) -> str | None:
         if any(("✅" in c or "❌" in c) for c in cells):
             return f"TO-TICKETS 活跃工单出现完成/关闭态行「{'|'.join(cells[:2])}」——完成即归档"
@@ -243,6 +356,11 @@ def _check_active_section(text: str) -> list[str]:
         violations += _table_violations(
             text, section, _INDEX_SECTION_PREFIX, None, "TO-TICKETS 活跃工单", bad
         )
+    if ledger is not None:
+        hit = next((s for s in _ACTIVE_SECTIONS if any(
+            line.startswith(s) for line in text.splitlines())), None)
+        ledger.append(f"活跃工单：{'命中' if hit else '跳过（未找到节）'}"
+                      f"（布局={hit or '—'}，判据=无 ✅/❌ 滞留）")
     return violations
 
 
@@ -349,6 +467,7 @@ def check_files(
     tickets: Path,
     mode: str | None = None,
     candidate_section: str = _CANDIDATE_SECTION,
+    report: list[str] | None = None,
 ) -> list[str]:
     """对两文件执行全部清出规则检查，返回违规列表（空 = 合规）。
 
@@ -356,6 +475,11 @@ def check_files(
     自动判定，也可用 mode="simplified" / "legacy" 显式指定（测试/防护场景用显式，
     避免「台账节重现」这类防护项自身翻转模式判定）。candidate_section 覆盖候选区节名
     （conver mobile 用「候选区」）。
+
+    report（可选关键字参数）= **判定面（verdict ledger）**第二通道：每道检查一条
+    「命中（布局 X，判据 Y）/ 跳过（原因）」，由各检查函数写入（与实际执行路径同源，
+    不在打印处另写）。返回类型 / __all__ / exit code 契约不变——pre-commit 钩子只看
+    exit code，不联动改。合规与跳过由此可区分（否则判定面会退化成自证）。
     """
     if not tech_debt.is_file():
         return [f"缺少 {tech_debt}"]
@@ -366,6 +490,10 @@ def check_files(
     prefix = _detect_prefix(td)
     simplified = (mode == "simplified") if mode else _is_simplified(td)
     violations: list[str] = []
+    ledger: list[str] = [
+        f"模式：{'simplified' if simplified else 'legacy'}"
+        f"（处置记录台账{'缺失' if simplified else '存在'}）"
+    ]
     if not td.strip():
         violations.append("TECH_DEBT.md 为空（应含候选区 / 复核关闭 / 维护说明）")
     if not tk.strip():
@@ -376,16 +504,31 @@ def check_files(
         violations.append("TO-TICKETS 缺少「活跃工单/活跃表」节")
     if tk.strip() and _INDEX_SECTION_PREFIX not in tk:
         violations.append("TO-TICKETS 缺少「已完成归档」节")
-    violations += _check_candidate_section(td, candidate_section)
-    violations += _check_closed_section(td)
-    violations += _check_active_section(tk)
+
+    # 候选区截止 = 复核关闭节锚行（层级自适应定位一次，候选区与关闭表共用）
+    closed = _find_closed_section(td)
+    candidate_end = td.splitlines()[closed[1]] if closed else _TOP_HEADING
+    # 候选区编号（供 J1；候选区状态检查已是 live 的，此处只额外取编号）
+    cand_rows, _ = _table_rows(td, candidate_section, candidate_end, None)
+    candidate_ids = {
+        norm for c in cand_rows
+        if (m := _ROW_ID_RE.match(c[_COL_ID])) and (norm := _norm_id(m.group(1)))
+    }
+    violations += _check_candidate_section(td, candidate_section, candidate_end, ledger)
+    violations += _check_closed_section(td, candidate_ids, ledger)
+    violations += _check_active_section(tk, ledger)
     violations += _check_duplicate_heads(td, "TECH_DEBT")
     violations += _check_duplicate_heads(tk, "TO-TICKETS")
     violations += _check_footer_max([td, tk], td, prefix)
+    if not _has_maintenance_section(td):
+        ledger.append("脚注编号：跳过（无维护说明/处置记录说明节）")
     if simplified:
         violations += _check_disposal_section_absent(td)
         violations += _check_no_full_batch_sections(tk)
         violations += _check_index_row_count(tk)
+        ledger.append("归档索引上限：命中（simplified 模式）")
+    if report is not None:
+        report.extend(ledger)
     return violations
 
 
@@ -410,9 +553,15 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
     root = Path(__file__).resolve().parent.parent
     candidate = args.candidate_section or "## 技术债候选区"
+    ledger: list[str] = []
     violations = check_files(
-        root / "TECH_DEBT.md", root / args.tickets_file, candidate_section=candidate
+        root / "TECH_DEBT.md",
+        root / args.tickets_file,
+        candidate_section=candidate,
+        report=ledger,
     )
+    # 判定面：成功时也打印（让人一眼确认哪些检查真跑了）；违规时附在明细后。
+    # 行文由 check_files 的检查函数写入（report 通道），此处只打印、不另写结论文案。
     if violations:
         print(f"[pool-cleanup] {len(violations)} 项不通过：")
         for v in violations:
@@ -421,6 +570,9 @@ def main(argv: list[str] | None = None) -> int:
         print("          表格行列数须与表头一致；脚注最大编号与全库一致；可 git commit --no-verify 临时绕过，但请随后补上。")
         return 1
     print("[pool-cleanup] OK：候选区 / 复核关闭 / 归档索引 / 脚注编号全部合规")
+    print("[pool-cleanup] 判定面（verdict ledger）：")
+    for line in ledger:
+        print(f"  · {line}")
     return 0
 
 
