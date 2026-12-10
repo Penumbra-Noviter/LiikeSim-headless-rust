@@ -1,0 +1,10 @@
+# 行尾约定（只钉「行尾错了就会执行失败」的文件，不做全仓归一化）。
+#
+# 背景：本仓 Windows 工作区 core.autocrlf=true ⇒ 入库存 LF、检出默认转 CRLF。
+# 文档与 .rs 工作区是 CRLF（既有事实，不动）；tools/*.py 本来就是混的（部分 LF 部分 CRLF），
+# Python 两种都能跑，故不钉。真正会坏的是**被 sh 直接执行**的钩子体：
+# 带 CRLF 的 `#!/bin/sh\r` 在 Git Bash 里报 bad interpreter ⇒ 「换机器钩子失效」。
+#
+# 改动这一节前先看 `git ls-files --eol` 的现状，别把大面积文件标成 modified。
+scripts/pre-commit.sh    text eol=lf
+scripts/install-hooks.bat text eol=crlf
