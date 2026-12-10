@@ -6676,7 +6676,8 @@ mod tests {
             final_target_lane: None,
             route_map: BTreeMap::new(),
             route_edge: RouteEdge::Unset,
-            // 测试用「直接摆车」等价自然车：不延迟加速。
+            // 测试用「直接摆车」= **绕过投放路径**，因此**不带**保持期（与 `try_spawn` 的默认
+            // `INJECT_SPAWN_HOLD_STEPS` = 4 步不同）：这些用例关心的是摆好之后的动力学。
             inject_spawn_steps: 0,
             frozen: false,
         };
@@ -6774,6 +6775,12 @@ mod tests {
     ///
     /// 为什么不直接断言 `inject_spawn_steps` 的字段值：本仓已记一条教训
     /// 〈开关接线测试必须断言行为而非字段值〉——字段接对了但生效点没接，字段断言照样绿。
+    ///
+    /// ⚠ **坏输入落到相反端点，别当成同一类**（spec〈Implementation Decisions〉4）：
+    /// `-1` 走数值语义 `max(0)` ⇒ 落 **0（关）**；`abc` 走「未设」语义（解析失败 ⇒ `None`）⇒
+    /// 落 **4（开）**。两者都是「坏输入」，落点却在**相反**端点 —— 值域落点由
+    /// `spawn_hold_steps_lookup_lands_on_pinned_endpoints` 逐点钉住，本条的三个合法取值
+    /// （`0` / `2` / `4`）覆盖不到它们。
     #[test]
     fn spawn_hold_steps_hold_naturally_spawned_speed() {
         /// 空路（`volume = 0` ⇒ 不自动撒车）手动投放一辆，返回「投放瞬间 + 之后 6 步」的速度序列。
@@ -6822,6 +6829,45 @@ mod tests {
             assert_eq!(h4[k], h4[0], "保持 4 步：第 {k} 步速度变了：{h4:?}");
         }
         assert_ne!(h4[5], h4[0], "保持期应只有 4 步，第 5 步必须恢复动力学：{h4:?}");
+    }
+
+    /// **`LS_SPAWN_HOLD_STEPS` 的落点钉死（值域端点表，含坏输入）**。
+    ///
+    /// 为什么需要这条：上面那条行为测试只覆盖 `0` / `2` / `4` 三个**合法**取值，而解析式
+    /// `num(..).map(|v| v.max(0.0).min(255.0).round() as u8).unwrap_or(INJECT_SPAWN_HOLD_STEPS)`
+    /// 里的四个算子（`max` / `min` / `round` / `unwrap_or`）任一处松弛都不会让它变红 —— 期末审核实测：
+    /// `min(255.0)`→`min(10.0)`、删 `.round()` 两个变异在 1375 条测试下**各杀 0 条**，本条补那个缺口。
+    ///
+    /// 断言口径：直接断言 [`SimConfig::spawn_hold_steps`] 的**最终值**（语义单元 = 该配置项的落点）。
+    /// 用字段值而非行为，与〈开关接线测试必须断言行为而非字段值〉不冲突 —— 那条教训针对「字段接对了但
+    /// 生效点没接」（由上面的行为测试承担）；本条测**值域落点**，而 `-1` / `300` / `NaN` 在行为层看不出。
+    ///
+    /// ⚠ **坏输入落到相反端点，别当成同一类**（spec〈Implementation Decisions〉4）：
+    /// `abc`（解析失败 ⇒ `None`）⇒ 默认 **4 = 开**；`-1`（数值语义 `max(0)`）⇒ **0 = 关**。
+    ///
+    /// 注入 lookup（`config_with`）⇒ **不碰进程环境**。
+    #[test]
+    fn spawn_hold_steps_lookup_lands_on_pinned_endpoints() {
+        // (lookup 取值, 期望落点, 该点由哪个算子决定)
+        const CASES: [(Option<&str>, u8, &str); 9] = [
+            (None, 4, "未设 ⇒ unwrap_or(INJECT_SPAWN_HOLD_STEPS) = 4（开）"),
+            (Some("0"), 0, "显式 0 ⇒ 关闭（回退装置）"),
+            (Some("-1"), 0, "max(0.0) ⇒ 0 = **关**（与 abc 端点相反）"),
+            (Some("abc"), 4, "解析失败 ⇒ None ⇒ 默认 4 = **开**（与 -1 端点相反）"),
+            (Some("300"), 255, "min(255.0) ⇒ 255（不 panic、不溢出）"),
+            (Some("1e9"), 255, "同一个 min 夹住科学计数法写法"),
+            (Some("inf"), 255, "min 在 round 之前 ⇒ +∞ 同样夹到 255"),
+            (Some("NaN"), 0, "max(0.0) 对 NaN 返回另一操作数 ⇒ 0 = 关"),
+            (Some("4.6"), 5, "round 取最近整数（删 .round() 会落 4）"),
+        ];
+        for (raw, want, why) in CASES {
+            let cfg = config_with(&[("LS_SPAWN_HOLD_STEPS", raw)]);
+            assert_eq!(
+                cfg.spawn_hold_steps, want,
+                "LS_SPAWN_HOLD_STEPS={raw:?}：期望落点 {want}（{why}），实际 {}",
+                cfg.spawn_hold_steps
+            );
+        }
     }
 
     /// **TD-54 的验收点**：「无目标」的记账能脱离 `Simulator` 单测。
@@ -7739,10 +7785,18 @@ mod tests {
     ///
     /// `run_until_vehicle` 返回时该车已跑完「投放 + 第 1 步物理推进」，因此
     /// `last_speed` = 投放初速、`speed` = 第 1 步之后的速度 —— 保持期内两者必须**逐字相等**。
+    ///
+    /// 配置走 `config_with(&[])`（= 全部开关「未设」⇒ 默认 4 步）注入 `new_with_config`，
+    /// 与 `controlled_vehicle_ignores_target_lane_for_one_step` 的写法一致：
+    /// **不触碰进程环境**（`Simulator::new` → `SimConfig::from_env()` → `std::env::var`）。
     #[test]
     fn naturally_spawned_vehicle_holds_four_steps_from_step_one() {
         // 需求源 20 辆 / 11 s ⇒ 每秒必有投放（整秒边界，0.1 s 步长 ⇒ 10 步一整秒）
-        let mut sim = Simulator::new(straight_net(1, 1000.0, 1, 20.0), 0.1);
+        let mut sim = Simulator::new_with_config(
+            straight_net(1, 1000.0, 1, 20.0),
+            0.1,
+            &config_with(&[]),
+        );
         let id = run_until_vehicle(&mut sim, 30);
 
         // 第 1 步：保持期内 speed 与投放初速逐字相等（自由流下若已加速就说明保持期没生效）
