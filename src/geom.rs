@@ -328,16 +328,144 @@ fn corridor_geometry(net: &Network, conn: &Connector) -> Option<(Segment, f64)> 
     Some(((a, b), half))
 }
 
-/// 连接器的**路段端点几何长**：上游车道末端中心点 → 下游车道起点中心点的直线距离（米）。
+/// 车道中心折线上第 `idx` 个**顶点**（横向偏移按与该顶点相邻的段法向施加）。
 ///
-/// 源码依据 `Connection.java:132`（`extractPath()` 的近直分支）：原版 `Connection.length`
-/// 既不取 XML `length` 属性、也不取 `<shape>` 折线，而是运行时从**路段端点几何**现算
-/// `fromEnd.distance(toStart)`。端点口径与 [`corridor_geometry`] 一致（车道中心线端点）：
-/// 上游 = [`lane_point_at`]`(from, from_lane, from.length)`（`from.length` 在 TD-38 后已是
-/// 几何长 ⇒ 端点是「几何末端」），下游 = [`lane_point_at`]`(to, to_lane, 0.0)`（起点）。
+/// 源码依据 `Road.java:77-83`（`extractPointsMid()`）：`pointsMid[k]` 是边界多边形第 `k` 对顶点的
+/// 中点 ⇒ **车道**中心线的采样顶点（不是插值点）。`Connection.extractPath()` 取的四点
+/// （`pointsMid[n-2]` / `[n-1]` / `[0]` / `[1]`，`Connection.java:117-125`）就是这种顶点。
 ///
-/// **只做纯几何**：返回 `None` 的情形（引用的边/车道不存在、走廊退化、坐标非有限、
-/// 距离非正）交由调用方决定回落策略——解析层（`network.rs::resolve_connector_lengths`）
+/// **顶点法向的选择是「选择」而非源码事实**：第 0 个顶点用**出段**（段 0）法向，其余顶点用
+/// **入段**（段 `idx-1`）法向 —— 与 [`lane_point_at`] 在 `t = 1` 时取「当前段法向」的口径一致。
+/// 源码侧不可判（原版顶点由边界多边形顶点的中点生成，角点处取哪一段取决于上游边界生成方式）；
+/// 本路网 5 条路全是单段直线 ⇒ 该选择不可观测。
+///
+/// 退化：`idx` 越界 ⇒ `None`；单点几何 ⇒ 返回该点本身（横向偏移无方向可施加）。
+pub(crate) fn lane_vertex_at(road: &Road, lane: i32, idx: usize) -> Option<(f64, f64)> {
+    let n = road.points.len();
+    if idx >= n {
+        return None;
+    }
+    if n < 2 {
+        return road.points.first().copied();
+    }
+    let seg = idx.saturating_sub(1);
+    let (a, b) = (road.points[seg], road.points[seg + 1]);
+    let (_, nx, ny) = seg_normal(a, b)?;
+    let off = lane_center_offset(road, lane);
+    let p = road.points[idx];
+    Some((p.0 + nx * off, p.1 + ny * off))
+}
+
+/// 两向量夹角（度，值域 `[0,180]`）—— 复刻 JavaFX `Point2D.angle` 的**语义**。
+///
+/// ⚠ **定义域是推定**（`javafx.geometry.Point2D` 不在反编译集内）：按 `Connection.extractPath()`
+/// 的 `< 10` / `> 175` 两个分支反推，只有 `[0,180]`（`acos` 归一化点积）才自洽 —— 若为 `atan2` 的
+/// `[-180,180]`，「反向」会被判成 `-180` 而落进第三分支，与 `> 175` 分支的存在矛盾。
+/// 本路网实算 24.37°，距两阈值均 > 14° ⇒ **分支选择对该推定不敏感**。
+///
+/// 退化：任一向量零长/非有限 ⇒ `None`（无方向可谈，交调用方回落）。
+fn vector_angle_deg(u: (f64, f64), v: (f64, f64)) -> Option<f64> {
+    let nu = (u.0 * u.0 + u.1 * u.1).sqrt();
+    let nv = (v.0 * v.0 + v.1 * v.1).sqrt();
+    if !nu.is_finite() || !nv.is_finite() || nu <= 0.0 || nv <= 0.0 {
+        return None;
+    }
+    let val = ((u.0 * v.0 + u.1 * v.1) / (nu * nv)).clamp(-1.0, 1.0);
+    let deg = val.acos().to_degrees();
+    deg.is_finite().then_some(deg)
+}
+
+/// `QuadraticBezierUtils.calculateThirdPoint`：`>175°` 分支的控制点。
+///
+/// 源码依据 `QuadraticBezierUtils.java:12-20`：两端点连线中点，沿其法向偏 `√3/2` 倍弦长
+/// ⇒ 得到以两点为底边的等边三角形顶点，用二次 Bezier 逼近平角掉头。
+/// **本路网无掉头连接器 ⇒ 该分支不可达**，但分支本身是源码事实（`Connection.java:133-137`），
+/// 照抄并由合成 fixture 覆盖（不写「不可达 ⇒ 跳过」）。
+fn third_point(p1: (f64, f64), p2: (f64, f64)) -> (f64, f64) {
+    (
+        (p1.0 + p2.0) / 2.0 + 3.0_f64.sqrt() * (p1.1 - p2.1) / 2.0,
+        (p1.1 + p2.1) / 2.0 + 3.0_f64.sqrt() * (p2.0 - p1.0) / 2.0,
+    )
+}
+
+/// `QuadraticBezierUtils.computeIntersection`：`10°–175°` 分支的控制点。
+///
+/// 源码依据 `QuadraticBezierUtils.java:22-38`：求「上游车道轴线」`(p1,p2)` 与「下游车道轴线」
+/// `(q1,q2)` 的交点。`|denominator| < 1e-8` 时**退化返回两端点中点**（源码即
+/// `p2.midpoint(q1)` = `fromEnd` 与 `toStart` 的中点）—— 这是**源码的守卫**，不是本实现的补充。
+fn axis_intersection(
+    p1: (f64, f64),
+    p2: (f64, f64),
+    q1: (f64, f64),
+    q2: (f64, f64),
+) -> (f64, f64) {
+    let den = (p1.0 - p2.0) * (q1.1 - q2.1) - (p1.1 - p2.1) * (q1.0 - q2.0);
+    if den.abs() < 1.0e-8 {
+        return ((p2.0 + q1.0) / 2.0, (p2.1 + q1.1) / 2.0);
+    }
+    let pp = p1.0 * p2.1 - p1.1 * p2.0;
+    let qq = q1.0 * q2.1 - q1.1 * q2.0;
+    (
+        (pp * (q1.0 - q2.0) - (p1.0 - p2.0) * qq) / den,
+        (pp * (q1.1 - q2.1) - (p1.1 - p2.1) * qq) / den,
+    )
+}
+
+/// 二次 Bezier 弧长 —— 逐字复刻 `QuadraticBezierUtils.bezierLength(..., endT = 1.0)`。
+///
+/// 源码依据 `QuadraticBezierUtils.java:40-50`：**`dt = 0.1` 等参数折线**，不是解析弧长。
+/// 两个必须照抄的细节：
+/// 1. `t += dt` 的浮点累加使 `t` 序列为 `0.0, 0.1, …, 0.9999999999999999`，后者仍 `< 1.0`
+///    ⇒ **实际采 11 个点**（末段被覆盖，只丢末端 1e-16 的残差）；写成 `0..10` 会丢末段（≈0.3 m）。
+/// 2. 折线的欠采样误差**留在值里**：本连接器上比 2 万段参考值**短 0.002980 m**（0.0075%）。
+///    这是**源码伪影，照抄**，不「修正」为精确弧长。
+///
+/// 与源码的已知非同一性均 **≤ 1 ulp**（远低于 1e-6 验收容差）：`Math.pow(1-t, 2.0)` → `u * u`
+/// （同为正确舍入）；`Point2D.distance` 的 `sqrt(dx²+dy²)` 形态保留（与 [`seg_normal`] 同源）。
+fn quadratic_bezier_len(p0: (f64, f64), ctrl: (f64, f64), p2: (f64, f64)) -> f64 {
+    let point_at = |t: f64| -> (f64, f64) {
+        let u = 1.0 - t;
+        (
+            u * u * p0.0 + 2.0 * u * t * ctrl.0 + t * t * p2.0,
+            u * u * p0.1 + 2.0 * u * t * ctrl.1 + t * t * p2.1,
+        )
+    };
+    let mut total = 0.0;
+    let mut prev = point_at(0.0);
+    let mut t = 0.0;
+    while t < 1.0 {
+        let curr = point_at(t);
+        let (dx, dy) = (curr.0 - prev.0, curr.1 - prev.1);
+        total += (dx * dx + dy * dy).sqrt();
+        prev = curr;
+        t += 0.1;
+    }
+    total
+}
+
+/// 连接器长度：**按端点夹角三分的原版口径**（米）。
+///
+/// 源码依据 `Connection.java:114-145`（`extractPath()`）——原版 `Connection.length` 既不取 XML
+/// `length` 属性、也不取 `<shape>` 折线（`:75-97` 构造函数一次都没读它们），而是运行时现算：
+///
+/// | 端点夹角 `angle` | `length` |
+/// |---|---|
+/// | `< 10°` | `fromEnd.distance(toStart)`（端点直线，`:132`） |
+/// | `> 175°` | `bezierLength(fromEnd, calculateThirdPoint(fromEnd, toStart), toStart)`（`:137`） |
+/// | 其余（含 `== 10` / `== 175`） | `bezierLength(fromEnd, computeIntersection(fromStart, fromEnd, toStart, toEnd), toStart)`（`:142`） |
+///
+/// `angle` = **上游车道末段方向** `(pointsMid[n-1] - pointsMid[n-2])` 与**下游车道首段方向**
+/// `(pointsMid[1] - pointsMid[0])` 的夹角（`:120-126`）——注意**不是**弦方向；批次 26 曾用
+/// 「弦方向 vs 上游路段末段方向」的错口径得出 12.22°，原版口径真值是 24.37°。
+///
+/// **端点口径的取舍（有意为之，勿「统一」）**：弦端点（`< 10°` 分支的返回值）沿用 TD-118 的
+/// [`lane_point_at`] 取法，使本路网 8 条非 Bezier 连接器的长度**逐位不变** ⇒ 破 G1 的改动面
+/// 收敛到 `5→2` 一条；方向点与 Bezier 曲线端点走 [`lane_vertex_at`] 顶点口径（与 `pointsMid`
+/// 一一对应）。**这不是「两种取法等价」**——单段几何下二者差 0 或 ≤1e-14 m，多段折线下
+/// `lane_point_at(length)` 仍落在末顶点（`segment_at` 的 `t = 1` 分支），差异上限为浮点累加残差。
+///
+/// **只做纯几何**：返回 `None`（引用的边/车道不存在、车道几何不足两个顶点、走廊退化、坐标非
+/// 有限、长度非正）交调用方决定回落策略 —— 解析层（`network.rs::resolve_connector_lengths`）
 /// 才负责「`None` ⇒ 回落 XML 属性 + `[net-warn]` 诊断」。
 ///
 /// **不解析 `<shape>`**（原版不用它算长度；`Connection` 里 `<shape>` 是死字段）。
@@ -349,7 +477,27 @@ pub fn connector_endpoint_len(net: &Network, conn: &Connector) -> Option<f64> {
     }
     let a = lane_point_at(from, conn.from_lane, from.length)?;
     let b = lane_point_at(to, conn.to_lane, 0.0)?;
-    let (len, _, _) = seg_normal(a, b)?;
+    let (chord, _, _) = seg_normal(a, b)?;
+    let (nf, nt) = (from.points.len(), to.points.len());
+    if nf < 2 || nt < 2 {
+        return None;
+    }
+    let fs = lane_vertex_at(from, conn.from_lane, nf - 2)?;
+    let fe = lane_vertex_at(from, conn.from_lane, nf - 1)?;
+    let ts = lane_vertex_at(to, conn.to_lane, 0)?;
+    let te = lane_vertex_at(to, conn.to_lane, 1)?;
+    let angle = vector_angle_deg((fe.0 - fs.0, fe.1 - fs.1), (te.0 - ts.0, te.1 - ts.1))?;
+    let len = if angle < 10.0 {
+        chord
+    } else {
+        // 曲线端点取弦端点（同一对端点），控制点由车道轴线/等边三角形给出 —— 与源码三点同源。
+        let ctrl = if angle > 175.0 {
+            third_point(fe, ts)
+        } else {
+            axis_intersection(fs, fe, ts, te)
+        };
+        quadratic_bezier_len(a, ctrl, b)
+    };
     if !len.is_finite() || len <= 0.0 {
         return None;
     }
@@ -905,6 +1053,83 @@ mod tests {
             connector_endpoint_len(&zero_net, &zero_net.connectors[0]),
             None,
             "走廊零长 ⇒ None"
+        );
+    }
+
+    /// `>175°` 分支：合成掉头 fixture（上游 `+x` 末段、下游 `−x` 首段 ⇒ 夹角 180°）。
+    ///
+    /// 手算（`Connection.java:137` + `QuadraticBezierUtils.java:12-20`）：
+    /// `fromEnd = (10,0)`、`toStart = (20,0)` ⇒ 弦 = 10；
+    /// `calculateThirdPoint` = `((10+20)/2 + √3·(0−0)/2, (0+0)/2 + √3·(20−10)/2) = (15, 5√3)`
+    /// ⇒ 二次 Bezier `(10,0) → (15,8.660254) → (20,0)` 的 `dt=0.1` 折线长 ≈ **13.776714**。
+    ///
+    /// 可失败性：删掉 `angle > 175.0` 分支（落进 `computeIntersection`）⇒ 两条轴线共线
+    /// （都是 `y = 0`，`den = −100 ≠ 0` 不走中点守卫）⇒ 控制点变 `(0,0)` ⇒ 折线长退化到 ≈15.0
+    /// ≠ 13.776714 ⇒ 红。**本路网无掉头连接器**，该分支只能靠这条合成分支覆盖。
+    #[test]
+    fn connector_endpoint_len_uses_third_point_branch_at_turnaround() {
+        let mut from = straight_road(1, 0.0, 10.0, 10.0, 1, 3.5);
+        from.points = vec![(0.0, 0.0), (10.0, 0.0)];
+        let mut to = straight_road(2, 20.0, 10.0, 10.0, 1, 3.5);
+        to.points = vec![(20.0, 0.0), (10.0, 0.0)];
+        let mut net = network(vec![from, to]);
+        let conn = connector((1, 1), (2, 1), 999.0); // 声明长度与几何无关
+        net.connectors.push(conn.clone());
+        let len = connector_endpoint_len(&net, &conn).expect("三点可解 ⇒ Some");
+        assert!(len > 10.0, "180° 掉头弧长必须长于弦 10.0，实际 {len}");
+        assert!(
+            (len - 13.776714).abs() < 1e-4,
+            "手算 dt=0.1 折线长 ≈ 13.776714，实际 {len}"
+        );
+    }
+
+    /// `10°–175°` 分支：合成 45° fixture（上游 `(0,0)→(10,0)`、下游 `(0,10)→(10,20)`）。
+    ///
+    /// 手算（`QuadraticBezierUtils.java:22-38`）：上游轴线 `y = 0`、下游轴线 `y = x + 10`
+    /// ⇒ 交点控制点 `(−10, 0)`；弦 = `|(10,0) − (0,10)| = 10√2 ≈ 14.142136`；
+    /// Bezier `(10,0) → (−10,0) → (0,10)` 的 `dt=0.1` 折线长 ≈ **21.734503**。
+    ///
+    /// 可失败性：把 `axis_intersection` 换成 `third_point` ⇒ 控制点变 `(5−5√3, 5−5√3)` ⇒ 弧长变
+    /// ⇒ 红。
+    #[test]
+    fn connector_endpoint_len_uses_axis_intersection_at_mid_angle() {
+        let mut from = straight_road(1, 0.0, 10.0, 10.0, 1, 3.5);
+        from.points = vec![(0.0, 0.0), (10.0, 0.0)];
+        let mut to = straight_road(2, 0.0, 10.0, 14.142135623730951, 1, 3.5);
+        to.points = vec![(0.0, 10.0), (10.0, 20.0)];
+        let mut net = network(vec![from, to]);
+        let conn = connector((1, 1), (2, 1), 999.0);
+        net.connectors.push(conn.clone());
+        let len = connector_endpoint_len(&net, &conn).expect("三点可解 ⇒ Some");
+        let chord = 14.142135623730951_f64;
+        assert!(len > chord, "绕行弧长必须长于弦 {chord}，实际 {len}");
+        assert!(
+            (len - 21.734503).abs() < 1e-4,
+            "手算 dt=0.1 折线长 ≈ 21.734503，实际 {len}"
+        );
+    }
+
+    /// 求交退化守卫：`|den| < 1e-8` ⇒ 控制点取 `fromEnd` 与 `toStart` 的**中点**
+    /// （`QuadraticBezierUtils.java:32-34` 的源码守卫，不是本实现的补充）。
+    ///
+    /// fixture：上游段长 `3e-5`、下游段长 `1.41e-5`、夹角 45° ⇒ `den = 3e-10 < 1e-8` 触发守卫。
+    /// 守卫生效 ⇒ 三点（`fromEnd` / 中点 / `toStart`）共线 ⇒ 折线长 = 弦长 = **1e-5**。
+    ///
+    /// 可失败性（守卫必须可区分）：去掉守卫 ⇒ 求出真交点 `(2e-5, 0)` ⇒ 折线长 **1.536861e-5**
+    /// ≠ 1e-5（差 54%）⇒ 红。选这组退化 fixture 就是为了让两者不同值，否则守卫在/不在同值 = 伪测试。
+    #[test]
+    fn connector_endpoint_len_falls_back_to_midpoint_on_degenerate_axes() {
+        let mut from = straight_road(1, 0.0, 3e-5, 3e-5, 1, 3.5);
+        from.points = vec![(0.0, 0.0), (3e-5, 0.0)];
+        let mut to = straight_road(2, 3e-5, 4e-5, 1.4142135623730952e-5, 1, 3.5);
+        to.points = vec![(3e-5, 1e-5), (4e-5, 2e-5)];
+        let mut net = network(vec![from, to]);
+        let conn = connector((1, 1), (2, 1), 999.0);
+        net.connectors.push(conn.clone());
+        let len = connector_endpoint_len(&net, &conn).expect("退化但可解 ⇒ Some");
+        assert!(
+            (len - 1e-5).abs() < 1e-12,
+            "守卫生效时三点共线 ⇒ 弧长 = 弦长 1e-5，实际 {len}"
         );
     }
 

@@ -1748,8 +1748,9 @@ mod tests {
         );
     }
 
-    /// 测试 5：真实路网（**默认跳过**，`NET_REAL_NET=<路网.xml>` 时执行）9 条连接器的
-    /// `conn.length` **逐条 ≠** XML 属性值，并打印「属性值 vs 几何长 + 端点夹角」对照表。
+    /// 测试 5：真实路网（**默认跳过**，`NET_REAL_NET=<路网.xml>` 时执行）9 条连接器的长度口径与
+    /// **分支归属**：只有 `5→2(1/3)` 走 Bezier（端点夹角 24.37°），其余 8 条走直线且长度与 TD-118
+    /// 的直线口径**逐位相同**（`5→2` 由 39.226024 → 39.525771）。
     #[test]
     fn real_network_connector_lengths_are_geometric() {
         let Ok(path) = std::env::var("NET_REAL_NET") else { return };
@@ -1757,28 +1758,75 @@ mod tests {
         let xml = std::fs::read_to_string(&path).expect("路网 XML 可读（属性值对照源）");
         assert_eq!(net.connectors.len(), 9, "本路网恰 9 条连接器（6 connector + 3 rdConnector）");
 
-        eprintln!("[td118-a] from->to(lane) | 属性值 | 几何长 | 差 | 夹角°");
+        eprintln!("[td119-a] from->to(lane) | 属性值 | 长度 | 差 | 夹角° | 分支");
+        let (mut bezier, mut turnaround) = (0usize, 0usize);
         let mut differing = 0usize;
-        let mut max_angle = 0.0_f64;
         for c in &net.connectors {
             let attr_len = attr_length_from_xml(&xml, c);
-            let (geo_len, angle) = connector_geo_len_and_angle(&net, c);
-            let diff = (geo_len - attr_len).abs();
+            let (chord, angle) = connector_chord_and_angle(&net, c);
+            let diff = (c.length - attr_len).abs();
             if diff > 1e-3 { differing += 1; }
-            max_angle = max_angle.max(angle);
-            eprintln!("[td118-a] {}->{}({}/{}) attr={:.4} geo={:.4} diff={:.4} ang={:.2}°",
+            let branch = if angle < 10.0 {
+                "直线(<10°)"
+            } else if angle > 175.0 {
+                turnaround += 1;
+                "Bezier(>175°)"
+            } else {
+                bezier += 1;
+                "Bezier(10~175°)"
+            };
+            eprintln!("[td119-a] {}->{}({}/{}) attr={:.4} len={:.17} diff={:.4} ang={:.2}° {}",
                       c.from_edge, c.to_edge, c.from_lane, c.to_lane,
-                      attr_len, geo_len, diff, angle);
+                      attr_len, c.length, diff, angle, branch);
+            if angle < 10.0 {
+                assert_eq!(c.length, chord, "直线分支的长度必须逐位等于端点弦长（D3 取舍的可执行契约）");
+            } else {
+                assert!(c.length > chord, "Bezier 弧长必须长于弦 {chord}，实际 {}", c.length);
+            }
         }
-        eprintln!("[td118-a] 9 条中几何长≠属性值(>1e-3)：{differing} 条；最大端点夹角 {max_angle:.2}°");
-        assert!(
-            differing >= 1,
-            "本路网至少一条连接器几何长≠属性值（证明口径切到几何）"
-        );
-        // 高不确定点 #1：端点夹角仅供判定 Bezier 是否需提票 C（>10° 须回报、归票 C，本票不实现）。
-        if max_angle >= 10.0 {
-            eprintln!("[td118-a] ⚠ 存在端点夹角≥10°（{max_angle:.2}°）⇒ 直线口径对该条有偏差，Bezier 须提票 C（回报，本票不实现）");
+        eprintln!("[td119-a] 9 条中 Bezier 分支 {bezier} 条 / >175° 分支 {turnaround} 条；长度≠属性值(>1e-3)：{differing} 条");
+        assert_eq!((bezier, turnaround), (1, 0), "本路网恰好 1 条走 10~175° Bezier、0 条走掉头分支");
+        assert!(differing >= 1, "本路网至少一条连接器长度≠属性值（证明口径切到几何）");
+
+        // 锚值 ①：`5→2(1/3)` = 原版口径（Bezier），夹角 24.37°（批次 26 的旧错口径给 12.22°）。
+        let c52 = find_conn(&net, (5, 1), (2, 3));
+        let (_, ang52) = connector_chord_and_angle(&net, c52);
+        assert!((c52.length - 39.525771).abs() < 1e-6,
+                "5→2 长度须为 39.525771±1e-6，实际 {}", c52.length);
+        assert!((ang52 - 24.37).abs() < 0.01, "5→2 端点夹角须为 24.37°±0.01，实际 {ang52}");
+
+        // 锚值 ②：其余 8 条与改前（TD-118 直线口径，17 位实测值）**逐位相同**。
+        let expected: [((i32, i32), (i32, i32), f64); 8] = [
+            ((3, 1), (4, 1), 30.06892006908995185),
+            ((3, 2), (4, 2), 30.07016627822350330),
+            ((3, 3), (4, 2), 30.28596783052767449),
+            ((1, 1), (2, 1), 20.32647713086817731),
+            ((1, 2), (2, 2), 20.31142461151525680),
+            ((2, 1), (3, 1), 14.00385525420199251),
+            ((2, 2), (3, 2), 14.00043213618779525),
+            ((2, 3), (3, 3), 13.99700901822353494),
+        ];
+        for (from, to, want) in expected {
+            let c = find_conn(&net, from, to);
+            assert_eq!(c.length, want, "{from:?}→{to:?} 必须与改前逐位相同");
+            let (_, ang) = connector_chord_and_angle(&net, c);
+            assert!(ang < 1.0, "{from:?}→{to:?} 夹角须 <1.0°（走直线分支），实际 {ang}");
         }
+    }
+
+    /// 按 `(from_edge, from_lane) → (to_edge, to_lane)` 取连接器（不依赖 `net.connectors` 的顺序）。
+    fn find_conn<'a>(
+        net: &'a Network,
+        from: (i32, i32),
+        to: (i32, i32),
+    ) -> &'a crate::network::Connector {
+        net.connectors
+            .iter()
+            .find(|c| {
+                (c.from_edge, c.from_lane, c.to_edge, c.to_lane)
+                    == (from.0, from.1, to.0, to.1)
+            })
+            .expect("该连接器存在于本路网")
     }
 
     /// 从路网 XML 文本里反查某条连接器的 XML `length` 属性值（真实路网测试专用）。
@@ -1821,21 +1869,38 @@ mod tests {
         pairs
     }
 
-    /// 真实路网单条连接器的「几何长 + 端点夹角」（度）：夹角 = 上游→下游连线方向 与 上游路段末段方向 的夹角。
-    fn connector_geo_len_and_angle(net: &Network, conn: &Connector) -> (f64, f64) {
+    /// 真实路网单条连接器的「端点弦长 + 原版口径端点夹角（度）」。
+    ///
+    /// 弦长走生产路径同款算术（`geom::seg_normal(lane_point_at(上游末端), lane_point_at(下游起点))`）
+    /// ⇒「直线分支的长度必须逐位等于弦长」这条断言是**位级**判据（D3 取舍的可执行契约）。
+    ///
+    /// 夹角口径 = `Connection.java:120-126`：上游车道**末段**方向 与 下游车道**首段**方向 的夹角
+    /// （`acos` 归一化点积，值域 `[0,180]`）。方向直接用**路段原始顶点**算（横向偏移是沿段法向的
+    /// 整体平移 ⇒ 不改变方向），不经过生产的 `geom::lane_vertex_at` ⇒ 独立第二套算法。
+    ///
+    /// 可失败性：换回批次 26 的旧口径（**弦方向** vs 上游**路段**末段方向）⇒ `5→2` 得 12.22°
+    /// 而非 24.37° ⇒ `real_network_connector_lengths_are_geometric` 的 `24.37 ± 0.01` 立刻红。
+    fn connector_chord_and_angle(net: &Network, conn: &Connector) -> (f64, f64) {
         let Some(from) = net.roads.get(&conn.from_edge) else { return (f64::NAN, f64::NAN) };
         let Some(to) = net.roads.get(&conn.to_edge) else { return (f64::NAN, f64::NAN) };
-        let Some(a) = crate::geom::lane_point_at(from, conn.from_lane, from.length) else { return (f64::NAN, f64::NAN) };
-        let Some(b) = crate::geom::lane_point_at(to, conn.to_lane, 0.0) else { return (f64::NAN, f64::NAN) };
-        let geo = (b.0 - a.0).hypot(b.1 - a.1);
-        let n = from.points.len();
-        if n < 2 { return (geo, f64::NAN); }
-        let (p0, p1) = (from.points[n - 2], from.points[n - 1]);
-        let road_rad = (p1.1 - p0.1).atan2(p1.0 - p0.0);
-        let conn_rad = (b.1 - a.1).atan2(b.0 - a.0);
-        let mut ang = (conn_rad - road_rad).abs().to_degrees();
-        if ang > 180.0 { ang = 360.0 - ang; }
-        (geo, ang)
+        let Some(a) = crate::geom::lane_point_at(from, conn.from_lane, from.length) else {
+            return (f64::NAN, f64::NAN);
+        };
+        let Some(b) = crate::geom::lane_point_at(to, conn.to_lane, 0.0) else {
+            return (f64::NAN, f64::NAN);
+        };
+        let chord = crate::geom::seg_normal(a, b).map_or(f64::NAN, |(len, _, _)| len);
+        let (n, m) = (from.points.len(), to.points.len());
+        if n < 2 || m < 2 {
+            return (chord, f64::NAN);
+        }
+        let ((fsx, fsy), (fex, fey)) = (from.points[n - 2], from.points[n - 1]);
+        let ((tsx, tsy), (tex, tey)) = (to.points[0], to.points[1]);
+        let (ux, uy) = (fex - fsx, fey - fsy);
+        let (vx, vy) = (tex - tsx, tey - tsy);
+        let denom = (ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt();
+        let val = ((ux * vx + uy * vy) / denom).clamp(-1.0, 1.0);
+        (chord, val.acos().to_degrees())
     }
 }
 

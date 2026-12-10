@@ -93,13 +93,13 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/bin/traj_diag.rs` | 57 |
 | `src/detector.rs` | 477 |
 | `src/detector_api.rs` | 1277 |
-| `src/geom.rs` | 1077 |
+| `src/geom.rs` | 1302 |
 | `src/java_number.rs` | 669 |
 | `src/lane_api.rs` | 1527 |
 | `src/lane_state.rs` | 348 |
 | `src/lib.rs` | 24 |
 | `src/main.rs` | 488 |
-| `src/network.rs` | 1841 |
+| `src/network.rs` | 1906 |
 | `src/nmv_api.rs` | 757 |
 | `src/obstacle.rs` | 489 |
 | `src/obstacle_api.rs` | 1184 |
@@ -115,7 +115,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/signal_api.rs` | 1669 |
 | `src/sim.rs` | 11595 |
 | `src/vehicle_api.rs` | 3579 |
-| **合计** | **39123** |
+| **合计** | **39413** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -1350,31 +1350,34 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `ac6_get_all_returns_empty_object` | `src/detector_api.rs:1162` |
 | `ac7_get_all_has_zero_validation_before_the_loop` | `src/detector_api.rs:1189` |
 | `degenerate_commands_share_exactly_one_empty_speed_table` | `src/detector_api.rs:1242` |
-| `forward_path_points_on_single_segment_road` | `src/geom.rs:569` |
-| `forward_path_points_collects_vertices_then_one_crossing_point` | `src/geom.rs:584` |
-| `real_network_lane_midpoints_project_back_to_themselves` | `src/geom.rs:602` |
-| `forward_path_points_rejects_non_positive_distance_and_degenerate_input` | `src/geom.rs:626` |
-| `segment_longitudinal_radian_follows_the_segment_of_the_position` | `src/geom.rs:650` |
-| `segment_longitudinal_radian_handles_negative_and_degenerate_positions` | `src/geom.rs:672` |
-| `lane_polyline_len_is_the_geometric_polyline_length` | `src/geom.rs:700` |
-| `lane_polyline_len_survives_degenerate_geometry` | `src/geom.rs:717` |
-| `lane_boundary_distance_of_own_lane_is_half_width` | `src/geom.rs:736` |
-| `lane_boundary_distance_uses_vehicle_position_and_side_sign` | `src/geom.rs:754` |
-| `lane_boundary_distance_picks_segment_by_vehicle_position` | `src/geom.rs:769` |
-| `lane_boundary_distance_rejects_unknown_lane_and_non_finite` | `src/geom.rs:792` |
-| `project_to_connector_reports_progress_inside_corridor` | `src/geom.rs:815` |
-| `project_to_connector_clamps_progress_to_corridor_ends` | `src/geom.rs:833` |
-| `project_to_connector_skips_unresolvable_connectors` | `src/geom.rs:845` |
-| `connector_endpoint_len_is_straight_line_between_lane_ends` | `src/geom.rs:874` |
-| `project_to_lane_returns_projection_without_clamping_to_declared_length` | `src/geom.rs:918` |
-| `project_to_lane_boundary_between_lanes_belongs_to_no_lane` | `src/geom.rs:934` |
-| `project_to_lane_breaks_cross_edge_overlaps_by_distance_then_ids` | `src/geom.rs:955` |
-| `project_to_lane_rejects_points_outside_network_and_non_finite` | `src/geom.rs:978` |
-| `project_to_lane_handles_degenerate_geometry_without_panicking` | `src/geom.rs:991` |
-| `lane_center_offset_places_lane_centers_symmetrically` | `src/geom.rs:1025` |
-| `lane_center_offset_survives_degenerate_roads` | `src/geom.rs:1039` |
-| `java_float_matches_ticket_literals` | `src/geom.rs:1053` |
-| `java_float_keeps_non_finite_readable` | `src/geom.rs:1069` |
+| `forward_path_points_on_single_segment_road` | `src/geom.rs:717` |
+| `forward_path_points_collects_vertices_then_one_crossing_point` | `src/geom.rs:732` |
+| `real_network_lane_midpoints_project_back_to_themselves` | `src/geom.rs:750` |
+| `forward_path_points_rejects_non_positive_distance_and_degenerate_input` | `src/geom.rs:774` |
+| `segment_longitudinal_radian_follows_the_segment_of_the_position` | `src/geom.rs:798` |
+| `segment_longitudinal_radian_handles_negative_and_degenerate_positions` | `src/geom.rs:820` |
+| `lane_polyline_len_is_the_geometric_polyline_length` | `src/geom.rs:848` |
+| `lane_polyline_len_survives_degenerate_geometry` | `src/geom.rs:865` |
+| `lane_boundary_distance_of_own_lane_is_half_width` | `src/geom.rs:884` |
+| `lane_boundary_distance_uses_vehicle_position_and_side_sign` | `src/geom.rs:902` |
+| `lane_boundary_distance_picks_segment_by_vehicle_position` | `src/geom.rs:917` |
+| `lane_boundary_distance_rejects_unknown_lane_and_non_finite` | `src/geom.rs:940` |
+| `project_to_connector_reports_progress_inside_corridor` | `src/geom.rs:963` |
+| `project_to_connector_clamps_progress_to_corridor_ends` | `src/geom.rs:981` |
+| `project_to_connector_skips_unresolvable_connectors` | `src/geom.rs:993` |
+| `connector_endpoint_len_is_straight_line_between_lane_ends` | `src/geom.rs:1022` |
+| `connector_endpoint_len_uses_third_point_branch_at_turnaround` | `src/geom.rs:1069` |
+| `connector_endpoint_len_uses_axis_intersection_at_mid_angle` | `src/geom.rs:1094` |
+| `connector_endpoint_len_falls_back_to_midpoint_on_degenerate_axes` | `src/geom.rs:1120` |
+| `project_to_lane_returns_projection_without_clamping_to_declared_length` | `src/geom.rs:1143` |
+| `project_to_lane_boundary_between_lanes_belongs_to_no_lane` | `src/geom.rs:1159` |
+| `project_to_lane_breaks_cross_edge_overlaps_by_distance_then_ids` | `src/geom.rs:1180` |
+| `project_to_lane_rejects_points_outside_network_and_non_finite` | `src/geom.rs:1203` |
+| `project_to_lane_handles_degenerate_geometry_without_panicking` | `src/geom.rs:1216` |
+| `lane_center_offset_places_lane_centers_symmetrically` | `src/geom.rs:1250` |
+| `lane_center_offset_survives_degenerate_roads` | `src/geom.rs:1264` |
+| `java_float_matches_ticket_literals` | `src/geom.rs:1278` |
+| `java_float_keeps_non_finite_readable` | `src/geom.rs:1294` |
 | `round_float_uses_f32_arithmetic_and_f32_text` | `src/java_number.rs:278` |
 | `round_float_saturates_at_java_int_max` | `src/java_number.rs:324` |
 | `round_double_matches_java_math_round_long_saturation` | `src/java_number.rs:362` |
@@ -1456,7 +1459,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `route_without_polyline_geometry_is_not_admitted` | `src/network.rs:1645` |
 | `parsed_connector_length_is_endpoint_geometry_not_attribute` | `src/network.rs:1679` |
 | `degenerate_connector_endpoints_fall_back_to_attribute_with_warning` | `src/network.rs:1714` |
-| `real_network_connector_lengths_are_geometric` | `src/network.rs:1753` |
+| `real_network_connector_lengths_are_geometric` | `src/network.rs:1754` |
 | `nmv_commands_are_all_claimed` | `src/nmv_api.rs:306` |
 | `dispatch_does_not_claim_other_families_or_unknown_commands` | `src/nmv_api.rs:317` |
 | `nmv_commands_always_report_unbound` | `src/nmv_api.rs:336` |
@@ -2008,7 +2011,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3527` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3547` |
 
-共 **687** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **690** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
