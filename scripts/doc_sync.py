@@ -375,11 +375,14 @@ class DocSync:
         anchor = next((i for i, ln in enumerate(lines) if cls.G1_ANCHOR in ln), None)
         if anchor is None:
             return None
-        tail = "\n".join(lines[anchor:])
-        hex_m = cls.G1_FULL_RE.search(tail)
+        # 只在锚行 + 下一行内搜（Falsify F3：放开到节尾会误抓节内回退装置段落里的
+        # 旧字节数 `88,407,979`，报出误导性的两端对比——用户可能照它把 gate.py 改错）。
+        # 当前 §2.3 真实布局：锚行 `…⇒ SHA256` 在前一行，64-hex + `**N B**` 紧随其后。
+        window = "\n".join(lines[anchor:anchor + 2])
+        hex_m = cls.G1_FULL_RE.search(window)
         if hex_m is None:
             return None
-        byte_m = cls.G1_BYTES_RE.search(tail)
+        byte_m = cls.G1_BYTES_RE.search(window)
         return hex_m.group(0), (byte_m.group(1) if byte_m else "")
 
     @classmethod
@@ -483,6 +486,16 @@ class DocSync:
                     f"G1b `README.md` 的 G1 token 身份键与权威节当前值不一致："
                     f"`README.md` token 身份键={bad}（出处：README.md 正文）；"
                     f"`{auth_rel}` §2.3 当前值身份键={auth_key}（出处：§2.3）。由人裁定改哪端。")
+            # 完整 64-hex 形态额外要求整串相等（缩写形态只比身份键，见 issues/C.md 高不确定点 5；
+            # 否则 README 若持同前 8 位但尾段被改错的完整指纹会假绿，Falsify/Spec 轴共同确认的缺口）
+            readme_full = [m.group(0).upper() for m in self.G1_FULL_RE.finditer(readme_text)]
+            if auth_hex and readme_full:
+                bad_full = [h for h in readme_full if h != auth_hex.upper()]
+                if bad_full:
+                    problems.append(
+                        f"G1b `README.md` 的完整 64-hex 与权威节当前值整串不等："
+                        f"`README.md` 完整指纹={bad_full}（出处：README.md 正文）；"
+                        f"`{auth_rel}` §2.3 当前值={auth_hex.upper()}（出处：§2.3）。由人裁定改哪端。")
 
         # --- G1c AGENTS.md：G1 token 出现次数 = 0（纯指针）-----------------
         agents_keys = self._g1_tokens(agents_text)

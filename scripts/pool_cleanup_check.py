@@ -117,6 +117,20 @@ def _is_simplified(td: str) -> bool:
     return _DISPOSAL_SECTION not in td
 
 
+def _section_end_line(lines: list[str], at: int, level: int) -> str | None:
+    """返回 `at` 之后第一个层级 ≤ `level` 的标题行原文（作为 `_table_rows` 的 `end_prefix`）。
+
+    与 `_find_closed_section` 的节结束判据同款；返回 None 表示 till-EOF。
+    抽出来共用是为了候选区扫描不会误吞中间同级/更高级节（Falsify F1：中间插
+    一个合法 `##` 节时，仅用 `## 复核关闭` 字面前缀作 end_prefix 会把中间节的
+    表格行当候选区数据行，触发假阳格式异常）。
+    """
+    for j in range(at + 1, len(lines)):
+        if (m := _HEADING_RE.match(lines[j].strip())) and len(m.group(1)) <= level:
+            return lines[j]
+    return None
+
+
 def _find_closed_section(text: str) -> tuple[int, int, int] | None:
     """定位复核关闭节 → (锚层级, 锚行索引, 节结束行索引(不含))；未找到返回 None。
 
@@ -254,6 +268,15 @@ def _check_candidate_section(
     ledger: list[str] | None = None,
 ) -> list[str]:
     def bad(cells: list[str]) -> str | None:
+        # 无表头契约（表头行整行缺失）时 expect_cells 在 _table_rows 内保持 None，
+        # 短数据行会以原生列数进入 rows；这里长度守卫防 `cells[_COL_STATUS]` IndexError
+        # （Falsify F2，revfals_A4.py::X2 实测崩栈），改为显式报格式异常——与检查项 10
+        # 「节内表格行列数与表头不符的行显式报格式异常，绝不静默跳过」契约一致。
+        if len(cells) <= _COL_STATUS:
+            return (
+                f"TECH_DEBT 候选区 表格格式异常（找不到表头行，行仅 {len(cells)} 列 < 状态列 "
+                f"{_COL_STATUS + 1}）：{' | '.join(cells)}"
+            )
         if not any(cells[_COL_STATUS].startswith(s) for s in _STATUS_OPEN):
             return (
                 f"TECH_DEBT 候选区 {cells[_COL_ID]} 状态「{cells[_COL_STATUS]}」非开放条目——"
@@ -505,9 +528,17 @@ def check_files(
     if tk.strip() and _INDEX_SECTION_PREFIX not in tk:
         violations.append("TO-TICKETS 缺少「已完成归档」节")
 
-    # 候选区截止 = 复核关闭节锚行（层级自适应定位一次，候选区与关闭表共用）
-    closed = _find_closed_section(td)
-    candidate_end = td.splitlines()[closed[1]] if closed else _TOP_HEADING
+    # 候选区截止 = 候选区锚行之后第一个 ≤ 锚层级的标题（与 _find_closed_section 同款层级自适应；
+    # 不可直接用「复核关闭节锚行」作 end_prefix —— 中间若插入其它合法顶级节，候选区扫描会
+    # 误吞它们的表格行当数据行，触发假阳格式异常（Falsify F1，revfals_A5.py 实测 3 条假红）。
+    lines = td.splitlines()
+    cand_at = next((i for i, l in enumerate(lines) if l.startswith(candidate_section)), None)
+    if cand_at is not None:
+        cand_level = len(_HEADING_RE.match(lines[cand_at].strip()).group(1)) \
+            if _HEADING_RE.match(lines[cand_at].strip()) else 2
+        candidate_end = _section_end_line(lines, cand_at, cand_level)
+    else:
+        candidate_end = _TOP_HEADING
     # 候选区编号（供 J1；候选区状态检查已是 live 的，此处只额外取编号）
     cand_rows, _ = _table_rows(td, candidate_section, candidate_end, None)
     candidate_ids = {
