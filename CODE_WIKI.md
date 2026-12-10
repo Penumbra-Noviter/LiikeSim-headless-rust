@@ -818,14 +818,15 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
     下一步表里是「删掉的那条」而不是「刚加的那条」。**任意一个命令"顺手立即生效"都会破掉这两条**
     （b1 的变异 B「立即落地」实测杀 3 条、b2 的变异 A「顺序改成 moves→removals→adds」实测杀 2 条）。
     另：`clear()`（`reset()` 内）必须**同时**清表与三队列，否则重启后残留行人会在下一回合凭空出现。
-20. **三个 `continue` 早退分支在速度约束链（⓪–⑧）**之前**，其中「启动保持期」对自然车默认生效**（TD-45 之后必须记住的一条）。
-    `update_vehicles` 的每车循环里，先有**三个**直接 `continue` 的早退分支，之后才组装
-    `SpeedChainCtx` 并走 ⓪–⑧ 九站：
+20. **三个语义早退分支在速度约束链（⓪–⑧）**之前**，其中「启动保持期」对自然车默认生效**（TD-45 之后必须记住的一条）。
+    `update_vehicles` 的每车循环里共 **5 处** `continue`：2 处**防御性跳过**（车已不在表 / 路网无此边，
+    都是 `let … else { continue }` 形态）+ **3 处语义早退分支**；那 3 处全在组装
+    `SpeedChainCtx` 并走 ⓪–⑧ 九站**之前**：
 
     | 早退分支 | 判据字段（锚名） | 默认路径是否进入 |
     |---|---|---|
-    | **冻结车** | `v.frozen`（只有协议 `moveSingleVehicle` 会置位） | ❌ 不进（默认无冻结车） |
-    | **受控一步** | `v.inject_next_speed`（`setSingleVehicleSpeed` / `setSingleVehicleAcceleration`） | ❌ 不进 |
+    | **冻结车** | `v.frozen`（协议侧 `moveSingleVehicle` / `moveMultipleVehicles` **都**经 `Simulator::move_vehicle_to` → `Vehicle::freeze()` 置位） | ❌ 不进（默认无冻结车） |
+    | **受控一步** | `v.inject_next_speed`（四个命令同走唯一写入口 `Vehicle::set_inject_speed`：`setSingleVehicleSpeed` / `setSingleVehicleAcceleration` / `setMultipleVehiclesSpeed` / `setMultipleVehiclesAcceleration`） | ❌ 不进 |
     | **启动保持期** | `v.inject_spawn_steps > 0` | ✅ **自然投放车默认进入 4 步**（`SimConfig::spawn_hold_steps` 默认 = `INJECT_SPAWN_HOLD_STEPS`） |
 
     ⇒ 契约：**自然投放车出生后的前 4 步不经过 ⓪–⑧ 任何一站**（不跟驰、不换道约束、不合流、不信号、
