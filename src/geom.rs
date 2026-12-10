@@ -328,6 +328,34 @@ fn corridor_geometry(net: &Network, conn: &Connector) -> Option<(Segment, f64)> 
     Some(((a, b), half))
 }
 
+/// 连接器的**路段端点几何长**：上游车道末端中心点 → 下游车道起点中心点的直线距离（米）。
+///
+/// 源码依据 `Connection.java:132`（`extractPath()` 的近直分支）：原版 `Connection.length`
+/// 既不取 XML `length` 属性、也不取 `<shape>` 折线，而是运行时从**路段端点几何**现算
+/// `fromEnd.distance(toStart)`。端点口径与 [`corridor_geometry`] 一致（车道中心线端点）：
+/// 上游 = [`lane_point_at`]`(from, from_lane, from.length)`（`from.length` 在 TD-38 后已是
+/// 几何长 ⇒ 端点是「几何末端」），下游 = [`lane_point_at`]`(to, to_lane, 0.0)`（起点）。
+///
+/// **只做纯几何**：返回 `None` 的情形（引用的边/车道不存在、走廊退化、坐标非有限、
+/// 距离非正）交由调用方决定回落策略——解析层（`network.rs::resolve_connector_lengths`）
+/// 才负责「`None` ⇒ 回落 XML 属性 + `[net-warn]` 诊断」。
+///
+/// **不解析 `<shape>`**（原版不用它算长度；`Connection` 里 `<shape>` 是死字段）。
+pub fn connector_endpoint_len(net: &Network, conn: &Connector) -> Option<f64> {
+    let from = net.roads.get(&conn.from_edge)?;
+    let to = net.roads.get(&conn.to_edge)?;
+    if !lane_exists(from, conn.from_lane) || !lane_exists(to, conn.to_lane) {
+        return None;
+    }
+    let a = lane_point_at(from, conn.from_lane, from.length)?;
+    let b = lane_point_at(to, conn.to_lane, 0.0)?;
+    let (len, _, _) = seg_normal(a, b)?;
+    if !len.is_finite() || len <= 0.0 {
+        return None;
+    }
+    Some(len)
+}
+
 /// 点 → 连接器落位：返回命中的连接器与走廊进度（米，夹在 `[0, conn.length]`）。
 ///
 /// 源码依据 `ChangeVehicleState.addVehicleXY` / `moveVehicleToXY` 的「车道全部未命中 →
@@ -832,6 +860,52 @@ mod tests {
         assert!(project_to_connector(&net, 100.0, 1.75).is_none());
         // 空连接器表
         assert!(project_to_connector(&ramp_network(Vec::new()), 115.0, 1.75).is_none());
+    }
+
+    // ---------------- 连接器端点几何长（TD-118 票 A） ----------------
+    //
+    // 源码依据 `Connection.java:132`（`extractPath()` 近直分支）：`Connection.length` =
+    // 上游车道末端中心点 → 下游车道起点中心点的直线距离（`fromEnd.distance(toStart)`），
+    // 既不是 XML `length` 属性、也不是 `<shape>` 折线。端点口径与 `corridor_geometry` 同。
+
+    /// 两端点直线距离 = 手算 `hypot`；引用不存在的边/车道 ⇒ `None`；走廊零长 ⇒ `None`（不 panic）。
+    ///
+    /// 可失败性：把「直线距离」换成折线长 / 属性值 ⇒ 端点直线 5（3-4-5 勾股）会变成别的值 ⇒ 红。
+    #[test]
+    fn connector_endpoint_len_is_straight_line_between_lane_ends() {
+        // 上游 road1：(0,0)→(3,0) 几何长 3；下游 road2：(3,4)→(7,4) 几何长 4。
+        // 上游末端点 = (3, 0)，下游起点点 = (3, 4) ⇒ 直线距离 = hypot(0, 4) = 4（手算）。
+        // 注意上游末端与下游起点 x 相同 ⇒ 纯竖直连线，直线长 = 4 ≠ 折线任何口径。
+        let mut from = straight_road(1, 0.0, 3.0, 3.0, 1, 3.5);
+        from.points = vec![(0.0, 0.0), (3.0, 0.0)];
+        let mut to = straight_road(2, 3.0, 7.0, 4.0, 1, 3.5);
+        to.points = vec![(3.0, 4.0), (7.0, 4.0)];
+        let mut net = network(vec![from, to]);
+        let conn = connector((1, 1), (2, 1), 999.0); // 声明长度 999，与几何无关
+        net.connectors.push(conn.clone());
+        let len = connector_endpoint_len(&net, &conn).expect("两端点都可解 ⇒ Some");
+        assert!(
+            (len - 4.0).abs() < 1e-9,
+            "端点直线长必须手算 = 4.0，实际 {len}"
+        );
+
+        // 下游边不存在 ⇒ None（引用了没进表的路）
+        let bad_to = connector((1, 1), (99, 1), 30.0);
+        assert_eq!(connector_endpoint_len(&net, &bad_to), None);
+        // 上游车道不存在 ⇒ None（拓扑不一致，不静默猜车道）
+        let bad_lane = connector((1, 9), (2, 1), 30.0);
+        assert_eq!(connector_endpoint_len(&net, &bad_lane), None);
+
+        // 走廊零长（两端点重合）⇒ None（不 panic）
+        let mut zero_from = straight_road(1, 0.0, 3.0, 3.0, 1, 3.5);
+        zero_from.points = vec![(3.0, 4.0), (3.0, 4.0)]; // 与下游起点重合
+        let mut zero_net = network(vec![zero_from, straight_road(2, 3.0, 7.0, 4.0, 1, 3.5)]);
+        zero_net.connectors.push(conn);
+        assert_eq!(
+            connector_endpoint_len(&zero_net, &zero_net.connectors[0]),
+            None,
+            "走廊零长 ⇒ None"
+        );
     }
 
     //

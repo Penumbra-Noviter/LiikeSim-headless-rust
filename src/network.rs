@@ -447,6 +447,7 @@ fn handle_element(
     lane_widths: &mut HashMap<i32, Vec<f64>>,
     lane_nums: &mut HashMap<i32, Vec<i32>>,
     lane_infos: &mut HashMap<i32, Vec<LaneInfo>>,
+    conn_attr_lengths: &mut HashMap<(i32, i32, i32, i32), f64>,
     in_routes: &mut bool,
     in_lanes: &mut bool,
     current_car_route: &mut Option<(i32, i32, f64)>,
@@ -526,15 +527,26 @@ fn handle_element(
             let to_lane = attr_i32(&attrs, "toLane").unwrap_or(0);
             let node = attr_i32(&attrs, "nodeId").unwrap_or(0);
             let speed = attr_f64(&attrs, "speed").unwrap_or(30.0);
-            let length = attr_f64(&attrs, "length").unwrap_or(0.0);
+            // TD-118 票 A：XML `length` 属性**不再是** `Connector.length` 的最终取值。
+            // 原版 `Connection`（构造函数 `:75-97`）忽略该属性；`Connection.length` 是运行时
+            // 从路段端点几何现算的（`extractPath()` `:132` 的 `fromEnd.distance(toStart)`）。
+            // 这里只把属性值存进 `attr_length` 作占位 + 退化回落值；真正的几何长由后置 pass
+            // `resolve_connector_lengths`（依赖两条路的几何已回填）覆盖。
+            let attr_length = attr_f64(&attrs, "length").unwrap_or(0.0);
             // `linkIndex` 缺省或非整数 ⇒ 0（= 无灯位），信号层对 `<= 0` 一律不解析灯色。
             let link_index = attr_i32(&attrs, "linkIndex").unwrap_or(0);
             let kind = if name == "rdConnector" { ConnKind::RdConnector } else { ConnKind::Connection };
             if from_edge > 0 {
                 net.connectors.push(Connector {
-                    from_edge, from_lane, to_edge, to_lane, node_id: node, speed, length,
+                    from_edge, from_lane, to_edge, to_lane, node_id: node, speed,
+                    // 占位：`from_edge > 0` 的准入不变；pass 之后被几何长覆盖（测试 1 锁）。
+                    length: attr_length,
                     link_index, kind,
                 });
+                // 记下属性值供后置 pass 的退化回落（连接器元组唯一，重复覆盖同值无害）。
+                conn_attr_lengths.insert(
+                    (from_edge, from_lane, to_edge, to_lane), attr_length,
+                );
             }
         }
         "carInput" => {
@@ -691,6 +703,57 @@ fn parse_xml(xml: &str) -> Result<Network, String> {
     parse_xml_with_diag(xml, &mut std::io::stderr())
 }
 
+/// 后置 pass：把每条连接器的 `length` 从「XML 属性占位值」回填成**路段端点几何长**。
+///
+/// 源码依据 `Connection.extractPath()`（`Connection.java:132`，近直分支）：原版
+/// `Connection.length` 既不用 XML `length` 属性、也不用 `<shape>` 折线，而是从
+/// **上游车道末端 → 下游车道起点**的几何现算（`fromEnd.distance(toStart)`）。
+///
+/// **为何必须是后置 pass**：连接器 XML 可能早于它引用的路出现 ⇒ 就地算不出端点；
+/// 必须等 `parse_xml_with_diag` 的道路回填循环（车道宽/车道号/`length` 都已回填）之后
+/// 才能反解两端点。调用点在回填循环之后、`infer_edge_order` 之前。
+///
+/// **退化守卫（照抄 TD-38 形态，三禁止）**：几何长不可解 / 非正 / 非有限 ⇒ **回落 XML
+/// `length` 属性**（不是 0）+ 一行 `[net-warn]` 诊断点名连接器与回落值；连接器**仍入网**
+/// （不丢）。诊断走生产同一条 `diag` 通道（与坏采集点/退化 `<route>` 共用）。
+///
+/// `attr_lengths` 是解析分支存的「XML `length` 属性值」（连接器元组 → 属性值），供回落用；
+/// 表里没有（合成路网手搓的连接器）按 0 回落。**不解析 `<shape>`**（原版不用它算长度）。
+fn resolve_connector_lengths(
+    net: &mut Network,
+    diag: &mut dyn std::io::Write,
+    attr_lengths: &HashMap<(i32, i32, i32, i32), f64>,
+) {
+    // 两阶段（避开「读 `net.roads` + 写 `net.connectors`」的双借）：先只读算出每条连接器的
+    // 端点几何长（失败记 None），再一次性写回。原版是逐条现算，但几何是纯函数 ⇒ 结果与
+    // 顺序无关，两阶段等价且不 panic。
+    let computed: Vec<Option<f64>> = net.connectors.iter()
+        .map(|conn| crate::geom::connector_endpoint_len(net, conn))
+        .collect();
+
+    for (conn, geo) in net.connectors.iter_mut().zip(computed) {
+        let key = (conn.from_edge, conn.from_lane, conn.to_edge, conn.to_lane);
+        let attr_len = *attr_lengths.get(&key).unwrap_or(&0.0);
+        match geo {
+            Some(geo_len) if geo_len.is_finite() && geo_len > 0.0 => {
+                conn.length = geo_len;
+            }
+            _ => {
+                // 退化守卫：端点不可解 / 走廊退化 ⇒ 回落 XML 属性值（非致命，不丢连接器）。
+                // 不静默留 0（下游 `pos.clamp(0.0, conn.length)`、transfer 推进、zipper 余量
+                // 都假定正长度）；不新增 `LS_*`。
+                let _ = writeln!(
+                    diag,
+                    "[net-warn] connector {}/{} -> {}/{} 端点几何长不可解（走廊退化或引用的边/车道不存在），\
+                     Connector.length 回落 XML length 属性 {attr_len}（非致命，连接器仍入网）",
+                    conn.from_edge, conn.from_lane, conn.to_edge, conn.to_lane
+                );
+                conn.length = attr_len;
+            }
+        }
+    }
+}
+
 /// 同 [`parse_xml`]，但把**非致命诊断**写进 `diag` 而不固定为 stderr。
 ///
 /// 生产路径（[`load_network`] 与上面的 [`parse_xml`]）传 [`std::io::stderr`]；测试传
@@ -708,6 +771,9 @@ fn parse_xml_with_diag(xml: &str, diag: &mut dyn std::io::Write) -> Result<Netwo
     let mut lane_nums: HashMap<i32, Vec<i32>> = HashMap::new();
     // 车道完整属性（含加速车道标记与实线区间）
     let mut lane_infos: HashMap<i32, Vec<LaneInfo>> = HashMap::new();
+    // 连接器 XML `length` 属性值（连接器元组 -> 属性值）：TD-118 票 A 起属性值只作
+    // 后置 pass `resolve_connector_lengths` 的**退化回落值**，不再直接当 `Connector.length`。
+    let mut conn_attr_lengths: HashMap<(i32, i32, i32, i32), f64> = HashMap::new();
     let mut in_routes = false;
     let mut in_lanes = false;
     let mut current_car_route: Option<(i32, i32, f64)> = None;
@@ -716,11 +782,11 @@ fn parse_xml_with_diag(xml: &str, diag: &mut dyn std::io::Write) -> Result<Netwo
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(e)) => {
                 handle_element(&mut net, diag, &mut lane_speeds, &mut lane_widths, &mut lane_nums, &mut lane_infos,
-                               &mut in_routes, &mut in_lanes, &mut current_car_route, &e)?;
+                               &mut conn_attr_lengths, &mut in_routes, &mut in_lanes, &mut current_car_route, &e)?;
             }
             Ok(Event::Empty(e)) => {
                 handle_element(&mut net, diag, &mut lane_speeds, &mut lane_widths, &mut lane_nums, &mut lane_infos,
-                               &mut in_routes, &mut in_lanes, &mut current_car_route, &e)?;
+                               &mut conn_attr_lengths, &mut in_routes, &mut in_lanes, &mut current_car_route, &e)?;
             }
             Ok(Event::End(e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
@@ -767,6 +833,11 @@ fn parse_xml_with_diag(xml: &str, diag: &mut dyn std::io::Write) -> Result<Netwo
                 .collect();
         }
     }
+
+    // TD-118 票 A：连接器长度后置 pass —— 把 `Connector.length` 从 XML 属性占位值回填成
+    // 路段端点几何长。必须在道路回填循环**之后**（依赖车道宽/车道号/`length` 已回填，否则
+    // 端点反解读到空车道宽 ⇒ 全部回落属性值）、`infer_edge_order` **之前**。
+    resolve_connector_lengths(&mut net, diag, &conn_attr_lengths);
 
     // edge_order：主路链（沿 connector/rdConnector 推导）。
     net.edge_order = infer_edge_order(&net);
@@ -1590,4 +1661,181 @@ mod tests {
             road.length
         );
     }
+
+    // ---------------- 连接器长度口径（TD-118 票 A：`Connector.length` = 路段端点几何长） ----------------
+    //
+    // 源码依据 `Connection.extractPath()`（`Connection.java:132`，近直分支）：原版
+    // `Connection.length` 既不是 XML `length` 属性、也不是 `<shape>` 折线，而是运行时从
+    // **上游车道末端 → 下游车道起点**的几何现算（`fromEnd.distance(toStart)`）。
+
+    /// 测试 1 + 2（合并）：连接器 `length="100.0"` 属性，但两端路段几何使端点直线距离 = 50.0
+    /// ⇒ `conn.length` 必须是 50.0、**不等于** 100.0；且给一条**故意错误**的 `<shape>` 折线
+    /// （长度 ≠ 50）⇒ 长度仍是端点直线 50.0（证明来自路段端点、`<shape>` 是死字段）。
+    ///
+    /// 期望值**独立手算**：road1 沿 +x 到 (30,0)，road2 沿 +y 从 (30,50) 起；
+    /// 上游末端 = (30,0)、下游起点 = (30,50)（两路都 1 车道 ⇒ 中心偏移 0）⇒ `hypot(0,50)` = 50。
+    ///
+    /// 可失败性：把 `conn.length` 改回 XML 属性值 ⇒ 第 1 条红（=100）；走 `<shape>` ⇒ 第 2 条红。
+    #[test]
+    fn parsed_connector_length_is_endpoint_geometry_not_attribute() {
+        let xml = r#"<root>
+  <routes>
+    <route roadNo="1" laneNum="1" length="30.0" width="3.5" geom="[0,0,0;30,0,0]"/>
+    <route roadNo="2" laneNum="1" length="40.0" width="3.5" geom="[30,50,0;70,50,0]"/>
+  </routes>
+  <connectors>
+    <connector nodeId="1" fromEdge="1" fromLane="1" toEdge="2" toLane="1" length="100.0"
+               speed="30.0" linkIndex="1"
+               shape="[30,0][29,1][31,49][30,50]"/>
+  </connectors>
+</root>"#;
+        let net = parse_xml(xml).expect("合成路网应可解析");
+        assert_eq!(net.connectors.len(), 1, "一条连接器应入网");
+        let conn = &net.connectors[0];
+        assert!(
+            (conn.length - 50.0).abs() < 1e-9,
+            "连接器长度必须是端点直线几何长 50.0，实际 {}",
+            conn.length
+        );
+        assert!(
+            (conn.length - 100.0).abs() > 1.0,
+            "连接器长度不得等于 XML 属性 100.0（旧口径），实际 {}",
+            conn.length
+        );
+        // 故意给出错误 <shape> 折线（原版 Connection 里 <shape> 是死字段）⇒ 长度仍取端点直线 50。
+        // 上面第 1 条断言（= 50.0）已证明长度来自端点几何；若实现改成解析 <shape>，
+        // 本路网 shape 折线长 ≈ 50.03 ≠ 精确 50.0，第 1 条的 1e-9 容差会变红。
+    }
+
+    /// 测试 3：连接器引用**不存在的下游边** ⇒ 几何不可解 ⇒ `conn.length` 回落 XML `length`
+    /// 属性（**不是 0**）+ 恰好一行 `[net-warn]` 诊断点名连接器与回落值；连接器**仍入网**。
+    ///
+    /// 可失败性：回落成 0 ⇒ 第 1 条红；不产诊断 ⇒ 第 3 条红；丢连接器 ⇒ 前置 `expect` 红。
+    #[test]
+    fn degenerate_connector_endpoints_fall_back_to_attribute_with_warning() {
+        let xml = r#"<root>
+  <routes>
+    <route roadNo="1" laneNum="1" length="30.0" width="3.5" geom="[0,0,0;30,0,0]"/>
+  </routes>
+  <connectors>
+    <connector nodeId="1" fromEdge="1" fromLane="1" toEdge="99" toLane="1" length="77.5"
+               speed="30.0" linkIndex="1"/>
+  </connectors>
+</root>"#;
+        let mut diag_buf: Vec<u8> = Vec::new();
+        let net = parse_xml_with_diag(xml, &mut diag_buf).expect("退化连接器不得导致解析失败");
+
+        assert_eq!(net.connectors.len(), 1, "退化连接器仍必须入网（不得丢连接器）");
+        let conn = &net.connectors[0];
+        assert_eq!(
+            conn.length, 77.5,
+            "端点不可解 ⇒ 回落 XML length 属性 77.5（不得静默 0），实际 {}",
+            conn.length
+        );
+
+        let diag = String::from_utf8(diag_buf).expect("诊断行是 UTF-8");
+        let lines: Vec<&str> = diag.lines().collect();
+        assert_eq!(lines.len(), 1, "只有退化那条产诊断，实得：{diag:?}");
+        assert!(
+            lines[0].starts_with("[net-warn] connector "),
+            "前缀必须可辨识（不得与坏采集点/退化 <route> 串味）：{:?}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("77.5"),
+            "诊断要点名回落到的属性值 77.5：{:?}",
+            lines[0]
+        );
+    }
+
+    /// 测试 5：真实路网（**默认跳过**，`NET_REAL_NET=<路网.xml>` 时执行）9 条连接器的
+    /// `conn.length` **逐条 ≠** XML 属性值，并打印「属性值 vs 几何长 + 端点夹角」对照表。
+    #[test]
+    fn real_network_connector_lengths_are_geometric() {
+        let Ok(path) = std::env::var("NET_REAL_NET") else { return };
+        let net = load_network(std::path::Path::new(&path)).expect("路网可解析");
+        let xml = std::fs::read_to_string(&path).expect("路网 XML 可读（属性值对照源）");
+        assert_eq!(net.connectors.len(), 9, "本路网恰 9 条连接器（6 connector + 3 rdConnector）");
+
+        eprintln!("[td118-a] from->to(lane) | 属性值 | 几何长 | 差 | 夹角°");
+        let mut differing = 0usize;
+        let mut max_angle = 0.0_f64;
+        for c in &net.connectors {
+            let attr_len = attr_length_from_xml(&xml, c);
+            let (geo_len, angle) = connector_geo_len_and_angle(&net, c);
+            let diff = (geo_len - attr_len).abs();
+            if diff > 1e-3 { differing += 1; }
+            max_angle = max_angle.max(angle);
+            eprintln!("[td118-a] {}->{}({}/{}) attr={:.4} geo={:.4} diff={:.4} ang={:.2}°",
+                      c.from_edge, c.to_edge, c.from_lane, c.to_lane,
+                      attr_len, geo_len, diff, angle);
+        }
+        eprintln!("[td118-a] 9 条中几何长≠属性值(>1e-3)：{differing} 条；最大端点夹角 {max_angle:.2}°");
+        assert!(
+            differing >= 1,
+            "本路网至少一条连接器几何长≠属性值（证明口径切到几何）"
+        );
+        // 高不确定点 #1：端点夹角仅供判定 Bezier 是否需提票 C（>10° 须回报、归票 C，本票不实现）。
+        if max_angle >= 10.0 {
+            eprintln!("[td118-a] ⚠ 存在端点夹角≥10°（{max_angle:.2}°）⇒ 直线口径对该条有偏差，Bezier 须提票 C（回报，本票不实现）");
+        }
+    }
+
+    /// 从路网 XML 文本里反查某条连接器的 XML `length` 属性值（真实路网测试专用）。
+    fn attr_length_from_xml(xml: &str, conn: &Connector) -> f64 {
+        for tag in ["connector", "rdConnector"] {
+            let open = format!("<{tag} ");
+            let mut rest = xml;
+            while let Some(pos) = rest.find(&open) {
+                let after = &rest[pos..];
+                let end = after.find("/>").map(|e| e + 2).unwrap_or(after.len());
+                let elem = &after[..end];
+                let pairs = attr_pairs(elem);
+                let get = |name: &str| pairs.iter().find(|(k, _)| k == name).map(|(_, v)| v.clone());
+                let key = (
+                    get("fromEdge").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0),
+                    get("fromLane").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0),
+                    get("toEdge").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0),
+                    get("toLane").and_then(|v| v.parse::<i32>().ok()).unwrap_or(0),
+                );
+                if key == (conn.from_edge, conn.from_lane, conn.to_edge, conn.to_lane) {
+                    return get("length").and_then(|v| v.parse::<f64>().ok()).unwrap_or(f64::NAN);
+                }
+                rest = &rest[pos + open.len()..];
+            }
+        }
+        f64::NAN
+    }
+
+    /// 把一个 XML 起始元素文本解析成 `(k, v)` 对（轻量，仅供测试反查）。
+    fn attr_pairs(elem: &str) -> Vec<(String, String)> {
+        let mut pairs = Vec::new();
+        let mut rest = elem.trim_start_matches(|c: char| c != ' ');
+        while let Some(eq) = rest.find("=\"") {
+            let key = rest[..eq].rsplit(' ').next().unwrap_or("").to_string();
+            let after_eq = &rest[eq + 2..];
+            let Some(close) = after_eq.find('"') else { break };
+            pairs.push((key, after_eq[..close].to_string()));
+            rest = &after_eq[close + 1..];
+        }
+        pairs
+    }
+
+    /// 真实路网单条连接器的「几何长 + 端点夹角」（度）：夹角 = 上游→下游连线方向 与 上游路段末段方向 的夹角。
+    fn connector_geo_len_and_angle(net: &Network, conn: &Connector) -> (f64, f64) {
+        let Some(from) = net.roads.get(&conn.from_edge) else { return (f64::NAN, f64::NAN) };
+        let Some(to) = net.roads.get(&conn.to_edge) else { return (f64::NAN, f64::NAN) };
+        let Some(a) = crate::geom::lane_point_at(from, conn.from_lane, from.length) else { return (f64::NAN, f64::NAN) };
+        let Some(b) = crate::geom::lane_point_at(to, conn.to_lane, 0.0) else { return (f64::NAN, f64::NAN) };
+        let geo = (b.0 - a.0).hypot(b.1 - a.1);
+        let n = from.points.len();
+        if n < 2 { return (geo, f64::NAN); }
+        let (p0, p1) = (from.points[n - 2], from.points[n - 1]);
+        let road_rad = (p1.1 - p0.1).atan2(p1.0 - p0.0);
+        let conn_rad = (b.1 - a.1).atan2(b.0 - a.0);
+        let mut ang = (conn_rad - road_rad).abs().to_degrees();
+        if ang > 180.0 { ang = 360.0 - ang; }
+        (geo, ang)
+    }
 }
+
