@@ -1269,6 +1269,25 @@ sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
 > `[net-warn] route[<edge>]`**（不静默 0、不丢路段、不新增 `LS_*`）⇒ 「属性值」只在这条病态
 > 回落路径上还可能出现。**改 `laneLength` 或 `Road.length` 前必读本节。**
 
+### 8.6 `Connector.length` = 路段端点几何长（**TD-118 后**，与 §8.5 同族口径）
+
+连接器长度口径与 `Road.length`（§8.5）同源：**不再是 XML `length` 属性，而是两端点几何长**。
+TD-118（2026-12-10，票 A）起解析层 `network.rs` 在道路回填后跑后置 pass
+`resolve_connector_lengths`，对每条连接器调 `geom.rs::connector_endpoint_len(&net, &conn)`
+（反解 from/to 两端点 + `seg_normal` 直线距离）⇒ 几何长命中且有限正 ⇒ 写进连接器；
+退化（端点不可解 / 坐标非有限 / 引用下游边缺失）⇒ 回落 XML `length` 属性值 + `[net-warn] connector[...]`
+诊断（不静默 0、不丢连接器、无新增 `LS_*`）。**修它必破 G1**（连接器相位 `pos` 与 zipper 走廊
+长度直接进轨迹），G1 已于票 B 重冻结（`PROJECT_REFERENCE.md` §2.3）。
+
+| 口径 | 用哪个长度 | 说明 |
+|---|---|---|
+| 连接器相位 `pos` 上界 / zipper 走廊长度 / 逐车道对照 | **端点几何长**（`geom::connector_endpoint_len`） | TD-118 破 G1 一次修成（历史上是 XML 属性值） |
+
+**已知残留差异**（`PROJECT_REFERENCE.md` §4 #54）：原版端点夹角 ≥10° 走二次 Bezier 弧长，
+本实现只实现 <10° 直线口径。本路网 9 条连接器实测最大端点夹角 **12.22°**（`5→2`），
+该条对原版有偏差（差 1.04 m），Bezier 复刻登记为票 C（`TECH_DEBT.md` 候选区）。
+9 条属性-vs-几何-vs-夹角对照表见 `DEV_LOG.md`〈TD-118 批次总结〉。
+
 ---
 
 ## 9. 测试基线与验证命令
