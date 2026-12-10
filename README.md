@@ -8,10 +8,12 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 
 ## 当前状态
 
-- **验收 5/8**（8 项硬指标见 `PROJECT_REFERENCE.md` §2）。落在带外的 3 项是
-  `rsu_mean_halting`（0.037 vs 目标 0.10–0.13）、`mean_vehicle_count`（44.0 vs 48.7 ± 3）
-  与端到端 `mean_reward`（−2.6912 vs [−2.5, −1.5]；前者在原版分布内）。
-  数值唯一权威处：`PROJECT_REFERENCE.md` §2.2。
+- **验收 3/8**（8 项硬指标见 `PROJECT_REFERENCE.md` §2）。落在带外的 5 项是
+  `rsu_mean_halting`（0.039 vs 目标 0.10–0.13）、`mean_vehicle_count`（44.09 vs 48.7 ± 3）、
+  `merge_speed_ms`（11.175 vs 11.7 ± 0.5）、`lane_changes`（2271 vs 2178 ± 3%）
+  与端到端 `mean_reward`（−3.0766 vs [−2.5, −1.5]；仍在原版分布内）。
+  **TD-38（批次 25）把 5/8 变成 3/8**：`merge` / `lane` 原本贴边，被 7.5 mm 的 `pos` 口径位移
+  推出带外；本批目标是**正确性**而非验收数字（用户明示接受）。数值唯一权威处：`PROJECT_REFERENCE.md` §2.2。
 - 默认构建**确定性**（sd = 0），基线轨迹指纹 `4BF71A08…F557AA` / **88,337,791 B**
   （TD-38 后重冻结，2026-12-10；`runs/r5/final.csv` 是 TD-38 前的旧基线，历史坐标，勿删勿改）。
 - 主线未解问题：**换道瓶颈在合流走廊的间隙/安全判定，不在目标车道选择**——
