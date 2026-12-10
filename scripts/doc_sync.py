@@ -103,6 +103,8 @@ class DocSync:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.wiki = root / "CODE_WIKI.md"
+        #: 最近一次 `check_g1_consistency` 的判定面摘要行（供 CLI 成功时打印）。
+        self.g1_summary = ""
 
     # ---------------------------------------------------------------- 采集
 
@@ -282,6 +284,8 @@ class DocSync:
             if actual != want:
                 problems.append(f"标记 `{name}` 漂移（跑 --write 重算）")
         problems += self.check_refs()
+        g1_problems, self.g1_summary = self.check_g1_consistency()
+        problems += g1_problems
         return problems
 
     def check_refs(self) -> list[str]:
@@ -316,6 +320,199 @@ class DocSync:
                     problems.append(f"{doc}: 引用不存在 `{ref}`")
         return problems
 
+    # ---------------------------------------------------------------- G1 副本一致性
+
+    #: 权威节标题（`PROJECT_REFERENCE.md` §2.3）——按「去 `#` 后的标题文本」匹配，接受任意层级。
+    G1_AUTH_HEADING = "2.3 验收基线"
+    #: 当前值锚行必含的文本（§2.3 内首个含它的行之后的首个完整 64-hex = 当前值）。
+    G1_ANCHOR = "⇒ SHA256"
+    #: 完整 64-hex 指纹。
+    G1_FULL_RE = re.compile(r"[0-9A-Fa-f]{64}")
+    #: 缩写形态 `8位…6–9位`（如 `5B3D9D77…D0EDA29ED`）；身份键 = 前 8 位大写。
+    G1_ABBREV_RE = re.compile(r"\b([0-9A-Fa-f]{8})…[0-9A-Fa-f]{6,9}\b")
+    #: 字节数形态 `88,604,308 B` / `88_604_308 B`（比对前去 `,`/`_` 转整数）。
+    G1_BYTES_RE = re.compile(r"([0-9][0-9,_]*)\s*B\b")
+
+    @staticmethod
+    def _g1_identity(token: str) -> str:
+        """G1 token 的身份键 = 前 8 位十六进制大写（缩写与完整形态共用）。"""
+        return token[:8].upper()
+
+    def _g1_doc_text(self, rel: str) -> str | None:
+        """读仓库相对路径文档；不存在返回 `None`（调用方据此报缺文件）。"""
+        path = self.root / rel
+        if not path.is_file():
+            return None
+        return path.read_text(encoding="utf-8")
+
+    def _g1_auth_section(self, pr_text: str) -> str:
+        """取权威节（§2.3）的正文（从标题行到下一个层级 ≤ 它的标题之前）。"""
+        lines = pr_text.splitlines()
+        heads: list[tuple[int, int, str]] = []
+        for i, ln in enumerate(lines):
+            m = re.match(r"^(#{1,6})\s+(\S.*)$", ln)
+            if m:
+                heads.append((i, len(m.group(1)), m.group(2).strip()))
+        for idx, (ln_i, lvl, txt) in enumerate(heads):
+            if txt.startswith(self.G1_AUTH_HEADING):
+                end = len(lines)
+                for ln_j, lvl2, _t2 in heads[idx + 1:]:
+                    if lvl2 <= lvl:
+                        end = ln_j
+                        break
+                return "\n".join(lines[ln_i:end])
+        return ""
+
+    @classmethod
+    def _g1_current_value(cls, section: str) -> tuple[str, str] | None:
+        """从权威节取当前值 `(完整 64-hex, 字节数原文)`，定位到锚行之后的首个 token。
+
+        节内还有多处**历史** 64-hex（回退装置的活旧值 + 历史块）⇒ 取「首个含
+        `⇒ SHA256` 的行之后的首个完整 64-hex」，不取节内最后一个或全部；字节数取
+        同一行/次行的 `N B` 形态。找不到锚行返回 `None`（= 缺锚点，必须报红）。
+        """
+        lines = section.splitlines()
+        anchor = next((i for i, ln in enumerate(lines) if cls.G1_ANCHOR in ln), None)
+        if anchor is None:
+            return None
+        tail = "\n".join(lines[anchor:])
+        hex_m = cls.G1_FULL_RE.search(tail)
+        if hex_m is None:
+            return None
+        byte_m = cls.G1_BYTES_RE.search(tail)
+        return hex_m.group(0), (byte_m.group(1) if byte_m else "")
+
+    @classmethod
+    def _g1_tokens(cls, text: str) -> list[str]:
+        """文本里所有 G1 token 的身份键（完整 64-hex 与缩写两形态，去重保序）。"""
+        keys: list[str] = []
+        for m in cls.G1_FULL_RE.finditer(text):
+            k = cls._g1_identity(m.group(0))
+            if k not in keys:
+                keys.append(k)
+        for m in cls.G1_ABBREV_RE.finditer(text):
+            k = m.group(1).upper()
+            if k not in keys:
+                keys.append(k)
+        return keys
+
+    @staticmethod
+    def _norm_bytes(raw: str) -> int | None:
+        """把 `88,604,308` / `88_604_308` / `88604308` 归一化成整数。"""
+        cleaned = raw.replace(",", "").replace("_", "").strip()
+        return int(cleaned) if cleaned.isdigit() else None
+
+    def check_g1_consistency(self) -> tuple[list[str], str]:
+        """G1 副本一致性四判据（G1a–G1d），**双端互校、不指定真值**。
+
+        返回 `(问题清单, 判定面摘要行)`。**不给脚本裁决权**：任一不一致时消息必须
+        同时打印两端取值与各自出处（一节名、一脚本常量名），并写明「由人裁定改哪端」——
+        物理真值仍由 `tools/gate.py` 的 `g1` 段独立承担，本段只做「多端取值互校」。
+        """
+        problems: list[str] = []
+        auth_rel, agents_rel, readme_rel, gate_rel = (
+            "PROJECT_REFERENCE.md", "AGENTS.md", "README.md", "tools/gate.py")
+        for rel in (auth_rel, agents_rel, readme_rel, gate_rel):
+            if (self.root / rel).exists():
+                continue
+            problems.append(f"G1 一致性段无法读取 {rel}（文件不存在）")
+
+        pr_text = self._g1_doc_text(auth_rel) or ""
+        agents_text = self._g1_doc_text(agents_rel) or ""
+        readme_text = self._g1_doc_text(readme_rel) or ""
+        gate_text = self._g1_doc_text(gate_rel) or ""
+
+        # --- 权威节当前值 + 动态登记集 -------------------------------------
+        section = self._g1_auth_section(pr_text)
+        current = self._g1_current_value(section) if section else None
+        if current is None:
+            problems.append(
+                f"G1a 无法定位当前值（缺锚点）：`{auth_rel}` 权威节「{self.G1_AUTH_HEADING}」内"
+                f"找不到含「{self.G1_ANCHOR}」的行（或其后无完整 64-hex）。由人裁定改哪端。")
+        registered = set(self._g1_tokens(section)) if section else set()
+        auth_hex, auth_bytes_raw = current if current else ("", "")
+        auth_key = self._g1_identity(auth_hex) if auth_hex else "(未定位)"
+        auth_bytes = self._norm_bytes(auth_bytes_raw) if auth_bytes_raw else None
+
+        # --- 脚本端两个赋值行（只抓赋值，不抓注释）-------------------------
+        sha_m = re.search(r'^[ \t]*G1_SHA256[ \t]*=[ \t]*"([0-9A-Fa-f]{64})"',
+                          gate_text, flags=re.M)
+        bytes_m = re.search(r"^[ \t]*G1_BYTES[ \t]*=[ \t]*([0-9][0-9_]*)", gate_text, flags=re.M)
+        script_hex = sha_m.group(1) if sha_m else ""
+        script_bytes = self._norm_bytes(bytes_m.group(1)) if bytes_m else None
+        script_key = self._g1_identity(script_hex) if script_hex else "(未定位)"
+
+        # --- G1a 权威节当前值 == 脚本两个赋值行 ----------------------------
+        # 缺锚点 ⇒ 无可比对的当前值：只报锚点问题并跳过 G1a/G1b（避免拿「(未定位)」
+        # 去比造成误导性的次生问题）；G1c / G1d 不依赖当前值，照常执行。
+        if current is not None:
+            if not sha_m:
+                problems.append(
+                    f"G1a `tools/gate.py` 找不到 `G1_SHA256` 赋值行；"
+                    f"`{auth_rel}` §2.3 当前值身份键={auth_key}（出处：§2.3）。由人裁定改哪端。")
+            elif script_hex != auth_hex:
+                problems.append(
+                    f"G1a 当前值两端不一致：`{auth_rel}` §2.3 权威节当前值=`{auth_hex}"
+                    f"（出处：§2.3 锚行「{self.G1_ANCHOR}」之后首个 64-hex）；"
+                    f"`tools/gate.py` 常量 `G1_SHA256`=`{script_hex}（出处：赋值行）。"
+                    f"由人裁定改哪端。")
+            if not bytes_m:
+                problems.append(
+                    f"G1a `tools/gate.py` 找不到 `G1_BYTES` 赋值行；"
+                    f"`{auth_rel}` §2.3 当前值字节数={auth_bytes_raw or '(未定位)'}"
+                    f"（出处：§2.3）。由人裁定改哪端。")
+            elif script_bytes != auth_bytes:
+                problems.append(
+                    f"G1a 字节数两端不一致：`{auth_rel}` §2.3 权威节字节数={auth_bytes}"
+                    f"（出处：§2.3，原文「{auth_bytes_raw} B」，已去 `,` 归一化）；"
+                    f"`tools/gate.py` 常量 `G1_BYTES`={script_bytes}"
+                    f"（出处：赋值行，下划线形态已归一化）。由人裁定改哪端。")
+
+        # --- G1b README：≥1 处且身份键全等于权威节当前值 -------------------
+        readme_keys = self._g1_tokens(readme_text)
+        if current is None:
+            pass  # 缺锚点 ⇒ 无当前值可比，避免误导性次生问题（G1a 已报锚点问题）
+        elif not readme_keys:
+            problems.append(
+                f"G1b `README.md` 缺少 G1 token（需 ≥1 处，完整 64-hex 或 `8位…6–9位` 缩写形态）；"
+                f"`{auth_rel}` §2.3 当前值身份键={auth_key}（出处：§2.3）。由人裁定改哪端。")
+        else:
+            bad = [k for k in readme_keys if k != auth_key]
+            if bad:
+                problems.append(
+                    f"G1b `README.md` 的 G1 token 身份键与权威节当前值不一致："
+                    f"`README.md` token 身份键={bad}（出处：README.md 正文）；"
+                    f"`{auth_rel}` §2.3 当前值身份键={auth_key}（出处：§2.3）。由人裁定改哪端。")
+
+        # --- G1c AGENTS.md：G1 token 出现次数 = 0（纯指针）-----------------
+        agents_keys = self._g1_tokens(agents_text)
+        if agents_keys:
+            problems.append(
+                f"G1c `AGENTS.md` 出现 {len(agents_keys)} 处 G1 token（要求 = 0，本文件只留指针）："
+                f"token 身份键={agents_keys}（出处：AGENTS.md 正文）。由人裁定改哪端。")
+
+        # --- G1d 脚本注释区 token ⊆ 权威节动态登记集 ----------------------
+        comment_keys: list[str] = []
+        for ln in gate_text.splitlines():
+            if ln.strip().startswith("#"):
+                for k in self._g1_tokens(ln):
+                    if k not in comment_keys:
+                        comment_keys.append(k)
+        unregistered = [k for k in comment_keys if k not in registered]
+        for k in unregistered:
+            line_txt = next((ln.strip() for ln in gate_text.splitlines()
+                             if ln.strip().startswith("#") and k in self._g1_tokens(ln)), "")
+            problems.append(
+                f"G1d `tools/gate.py` 注释区出现权威节未登记的 G1 token：身份键 `{k}`"
+                f"（所在行文本：{line_txt}）；`{auth_rel}` §2.3 已登记集="
+                f"{sorted(registered)}（出处：§2.3，动态取，不维护历史白名单）。"
+                f"由人裁定改哪端。")
+
+        summary = (f"G1 副本一致性：§2.3 当前值身份键={auth_key} / gate.py 常量身份键={script_key} / "
+                   f"README 身份键={readme_keys} / AGENTS.md G1 token 计数={len(agents_keys)} / "
+                   f"gate.py 注释 token 数={len(comment_keys)}")
+        return problems, summary
+
 
 def main(argv: list[str] | None = None) -> int:
     """CLI 入口。返回 0 = 通过，1 = 有漂移/引用问题。"""
@@ -346,6 +543,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     print("doc_sync: 通过（机械标记与引用一致）")
+    if sync.g1_summary:
+        print(f"  {sync.g1_summary}")
     if args.verbose:
         print(f"  源码文件 {len(sync.src_files())} 个 / 测试 {len(sync.tests())} 个 / "
               f"开关 {len(sync.src_switches())} 个 / 工具 {len(sync.tools())} 个")
