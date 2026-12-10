@@ -1,0 +1,115 @@
+# DOCUMENTATION_STANDARDS —— liikesim-rs 文档规范总表
+
+> 2026-12-10 建立（doc-scaffold 落地）。本文件是各核心文档的**规范总表**：角色 / 单一事实来源 /
+> 格式与滚动 / 机械门禁。**明细规则以 `AGENTS.md` 为准**，本表只做索引与对照，不复制规则正文。
+>
+> 核心原则：**同一信息只允许存在于一个文档，其他文档引用而非复制**——凡在两处出现即漂移信号，
+> 须合并或改为引用。
+>
+> 项目档位：**完整档**（模块数 ≥ 8、文档 > 1 页、多场景引用；`CODE_WIKI.md` + `scripts/doc_sync.py` 已就位）。
+
+---
+
+## 一、文档清单与单一事实来源分配
+
+| 文档 | 角色 | 唯一来源（什么信息只归它管） |
+|------|------|------------------------------|
+| `AGENTS.md` | 行为规矩（项目级，继承全局） | 项目性质/基线记法、开工 preflight、改动纪律、**批次出口门（硬常量与必绿命令）**、文档分工表、环境事实与坑、记录规矩 |
+| `PROJECT_REFERENCE.md` | 项目事实与决策 | 验收标准与**当前状态**（§2，唯一权威）、标定参数取舍（§3）、**已知差异编号索引**（§4，明细在 `reference/known-differences.md`）、基准数据（§5）、ADR 摘要（§6）、环境事实（§7） |
+| `CODE_WIKI.md` | 技术细节单一权威源（兼 CODE_MAP，不另建） | 文件树与模块职责（§1）、socket 接口**索引**（§2，明细在 `wiki/socket-api.md`）、关键实现约束（§3）、逆向对应表（§4）、VSL 语义（§5）、开关全表（§6）、诊断工具全表（§7）、数据格式与口径（§8）、测试基线与验证命令（§9，清单在 `wiki/test-list.md`）、调试（§10） |
+| `DEV_LOG.md` | 已做 + 叙述 | 每批的动机/改动/实测表/**否证清单**/预测偏差/过程遥测。只记「已做」，不记待办；现行区只留批次 24 起，更早分卷到 `devlog/` |
+| `TO-TICKETS.md` | **唯一任务池** | 活跃工单 + 已完成归档（每批一行）+ 交付后复核断言。待办**绝不落** DEV_LOG / memory |
+| `TECH_DEBT.md` | 技术债候选池 | 未立项候选（编号/来源/强度/状态/归属方向）+ 复核关闭表 + 处置记录（滚动 2 节）；不自动进入 preflight 认领 |
+| `DOCUMENTATION_STANDARDS.md` | 本文件（规范总表） | 文档角色与单一事实来源分配、单体上限与分卷约定、机械门禁清单 |
+| `README.md` | 用户视角 | 一句话定位、怎么跑、技术栈、G1 指纹、文档导航 |
+| `KNOWLEDGE_BASE.md` | 知识库路由（项目侧登记点） | 所属 vault / 项目页 / persona / 经验路径 |
+
+**分卷产物（二级文档，不入登记集合，只做引用存在性校验）**：
+
+- `devlog/` —— 六个年代归档（`2026-11-*.md`、`2026-12-*.md`）+ `devlog/INDEX.md`（归档索引），
+  来源 = `DEV_LOG.md` 批次 23 及更早的 49 节（详见 §2.2）。
+- `reference/` —— `reference/known-differences.md`（已知差异 #1–#54 全文），来源 = `PROJECT_REFERENCE.md` §4（详见 §2.4）。
+- `wiki/` —— `wiki/socket-api.md`（§2 明细）、`wiki/test-list.md`（`test_list` 机械标记宿主），
+  来源 = `CODE_WIKI.md` §2 / §9（详见 §2.3）。
+
+## 二、格式与滚动约定
+
+### 2.1 单体上限与分卷（2026-12-10 立）
+
+- **上限**：单一文档 **≤ 2000 行 且 ≤ 100 KB**（行数或字节任一超限即列入分卷候选；两个条件不叠加判定）。
+- **分卷目的地**：`devlog/`（历史节，按年代）· `reference/`（项目事实的长表）· `wiki/`（技术明细与机器表格）。
+- **分卷三铁律**：
+  1. **正文逐字搬移**，不改写、不重排、不摘要（归档由 `git log -p` 与归档文件共同承担）；
+  2. **编号锚不变**：`§4 #N`、`§2.N`、`## 批次 N`、`#N` 等既有编号在目标文件里保持同一数值，
+     原文件保留「编号 + 标题」索引表——**引用不必改写**；
+  3. 每份归档文件头部写一行「自何处分卷、编号是否变化、索引在哪」。
+- **分卷后验证（机械）**：搬走的每一段正文必须在目标文件里**逐字可命中**；原文件只剩索引与指针；
+  跨文件引用（如 `CODE_WIKI.md §2.10`）统一改写成「`wiki/socket-api.md` + 原编号」。
+
+### 2.2 `DEV_LOG.md`
+
+- **现行区**：批次 24 起（**倒序**，最新在前）+ 索引表（只索引现行节）。
+- **归档区**：`devlog/` 六个年代文件；其索引行在 `devlog/INDEX.md`（原锚点失效，改为「所在归档」列）。
+- **检索顺序**：`devlog/INDEX.md` → 对应归档文件 → `git log -p -- DEV_LOG.md`。
+- 每节含：动机 / 改动 / 实测表 / **否证清单** / 预测偏差；数字只写一处（验收状态归 `PROJECT_REFERENCE.md` §2）。
+
+### 2.3 `CODE_WIKI.md`
+
+- 机械标记的**宿主映射**写在 `scripts/doc_sync.py` 的 `MARKER_FILES`：`src_size` / `env_switch_count` /
+  `tools_count` 在 `CODE_WIKI.md`，`test_list` 在 `wiki/test-list.md`（约 700 行机器表格不占正文）。
+- 手改标记区会被 `--check` 判漂移；必须 `python scripts/doc_sync.py --write` 重算。
+- `tools_count` 的登记集合只从 `CODE_WIKI.md` 正文取 ⇒ **§7 工具全表必须留在 `CODE_WIKI.md`**（不可外移）。
+
+### 2.4 `PROJECT_REFERENCE.md`
+
+- §2 验收状态是唯一权威（`AGENTS.md` 只留计数与指针，不抄逐项数值）。
+- §4 只留「#N + 标题」索引；54 条全文在 `reference/known-differences.md`，编号不变。
+
+### 2.5 `TO-TICKETS.md` / `TECH_DEBT.md`
+
+- 状态流转、清理与滚动规则以 `AGENTS.md` §3 与两文件头部「清出机制」为准；机械检查由
+  `scripts/pool_cleanup_check.py` 执行（本仓候选区节名是「## 候选区」，钩子里带
+  `--candidate-section "## 候选区"`）。
+
+## 三、测试与验证
+
+- 单元/集成：`cargo build --release` 干净 + `cargo test --release` 全绿（测试数看 `wiki/test-list.md` 与
+  `CODE_WIKI.md` §9 的机械标记，不写死）。
+- 一键门禁：`python tools/gate.py --full --estimate-added <a> --estimate-deleted <b>`（10 段：build /
+  warnings / tests / doc_sync / g1 / proto_smoke / corpora / switches / deps / churn）。
+- 协议面：`python tools/proto_smoke.py --exe target/release/liikesim-rs.exe` 与
+  `python tools/m2_parity_diff.py`（5 份语料），两者是**独立于被测代码的第三方断言**。
+
+## 四、机械门禁
+
+| 门禁 | 挂载点 | 作用 |
+|------|--------|------|
+| `scripts/pool_cleanup_check.py --check --candidate-section "## 候选区"` | pre-commit（`scripts/pre-commit.sh`） | TO-TICKETS/TECH_DEBT 清出机制：候选区只留开放条目、活跃表无 ✅❌、归档索引上限、表格列数、脚注编号 |
+| `scripts/doc_sync.py --check` | pre-commit | CODE_WIKI 机械标记防漂移（`src_size` / `test_list` / 开关 / 工具四类）+ 文档里反引号包住的仓库相对路径存在性 |
+| `scripts/doc_standards_check.py --check` | pre-commit | 本总表合规：登记表格式与根目录 `.md` 双向覆盖、门禁表脚本存在、pre-commit 确实挂了三道 |
+
+钩子体在 `scripts/pre-commit.sh`（入库，可 review），由 `scripts/install-hooks.bat` 复制到
+`.git/hooks/pre-commit`（**不入库** ⇒ 换机器/重 clone 必须重跑安装器）。手动自测：
+`sh .git/hooks/pre-commit` 应 exit 0；临时跳过用 `git commit --no-verify`（跳过后收尾补跑）。
+
+**能力边界（不得据「门禁全绿」宣称文档健康）**：三道门禁只覆盖机械层——标记数字、登记集合、结构上限、
+清出状态。**叙述层**缺陷（同一事实双写、ADR 与修订记录脱节、跨文档数字过期、`.scratch/` 引用失效）
+不在覆盖内，靠 code-review 的 Standards 轴与收尾核对承接。
+
+## 五、知识库闭环（`AGENTS.md` §3.5）
+
+- 路由：`KNOWLEDGE_BASE.md` 声明 vault（当前 Obsidian `demo` 程序开发 vault；注册表在 `demo/项目/README.md`）。
+- 预检（读）：先按路由选库，按 frontmatter `project:` 限定范围，两级加载（先扫摘要再精读），
+  单次注入 ≤ 5 条 / ≤ 1000 字。
+- 蒸馏（写）：阶段完成有教训时经 `distill-lesson` skill 写原子笔记（`summary` + `provenance` 必填）；无教训不写。
+- 记忆分工：经验本体入知识库；会话 memory 只留快速指针（单向权威，细节以知识库为准）。
+
+## 六、档位制（`AGENTS.md` §3.6）
+
+| 档位 | 文档 | 启用条件（全部满足才升档） |
+|------|------|---------------------------|
+| 标准档（默认） | `AGENTS.md` + `PROJECT_REFERENCE.md` + `TO-TICKETS.md` + `DEV_LOG.md` | — |
+| 完整档 | 标准档 + `CODE_WIKI.md` + `scripts/doc_sync.py` | 模块数 ≥ 8 且 文档 > 1 页 且 多场景引用（新人 / Agent / review） |
+
+**本项目当前状态：完整档**（2026-08-15 升档；2026-12-10 补 `DOCUMENTATION_STANDARDS.md` 与三道 pre-commit 门禁）。
+新增核心文档须先在本表「一、文档清单」登记角色与单一事实来源，再落盘。

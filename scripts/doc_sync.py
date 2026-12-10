@@ -41,9 +41,19 @@ __all__ = [
 MARKER_BEGIN = "<!-- doc_sync:begin {name} -->"
 MARKER_END = "<!-- doc_sync:end -->"
 
+#: 机械标记的**宿主文件**（相对仓库根）。
+#: `test_list` 单独成文件：约 700 行机器表格会把 CODE_WIKI 正文淹没
+#: （2026-12-10 文档治理分卷，见 `DOCUMENTATION_STANDARDS.md` §二）。
+MARKER_FILES = {
+    "src_size": "CODE_WIKI.md",
+    "test_list": "wiki/test-list.md",
+    "env_switch_count": "CODE_WIKI.md",
+    "tools_count": "CODE_WIKI.md",
+}
+
 #: 会被扫描到的文档（README 只做导航，但仍校验它的链接）
 DOCS = ("README.md", "CODE_WIKI.md", "PROJECT_REFERENCE.md", "DEV_LOG.md",
-        "TO-TICKETS.md", "TECH_DEBT.md", "AGENTS.md")
+        "TO-TICKETS.md", "TECH_DEBT.md", "AGENTS.md", "DOCUMENTATION_STANDARDS.md")
 
 #: 引用自检时视为「仓库相对路径」的根。
 #: 注意**不含 `docs/`**：本项目文档里的 `docs/03` 指逆向源 `F:\rs\docs`，不在本仓库内。
@@ -194,10 +204,14 @@ class DocSync:
             else f"{text[:start]}\n{text[start:end]}{text[end:]}"
 
     def write(self) -> list[str]:
-        """重算并写回全部机械标记，返回被更新的标记名。"""
-        text = self.wiki.read_text(encoding="utf-8")
+        """重算并写回全部机械标记（按宿主文件分组），返回被更新的标记名。"""
         updated: list[str] = []
-        for name in ("src_size", "test_list", "env_switch_count", "tools_count"):
+        texts: dict[Path, str] = {}
+        for name, rel in MARKER_FILES.items():
+            path = self.root / rel
+            if path not in texts:
+                texts[path] = path.read_text(encoding="utf-8")
+            text = texts[path]
             begin = MARKER_BEGIN.format(name=name)
             start = text.index(begin) + len(begin)
             end = text.index(MARKER_END, start)
@@ -206,19 +220,23 @@ class DocSync:
             old_block = text[text.index(begin):end + len(MARKER_END)]
             if new_block != old_block:
                 updated.append(name)
-            text = text[:text.index(begin)] + new_block + text[end + len(MARKER_END):]
-        if updated:
-            self.wiki.write_text(text, encoding="utf-8")
+            texts[path] = text[:text.index(begin)] + new_block + text[end + len(MARKER_END):]
+        for path, text in texts.items():
+            path.write_text(text, encoding="utf-8")
         return updated
 
     def check(self) -> list[str]:
         """校验全部机械标记与引用；返回问题清单（空 = 通过）。"""
         problems: list[str] = []
-        text = self.wiki.read_text(encoding="utf-8")
-        for name in ("src_size", "test_list", "env_switch_count", "tools_count"):
+        for name, rel in MARKER_FILES.items():
+            path = self.root / rel
             begin = MARKER_BEGIN.format(name=name)
+            if not path.is_file():
+                problems.append(f"缺少标记宿主文件 {rel}（标记 {begin}）")
+                continue
+            text = path.read_text(encoding="utf-8")
             if begin not in text:
-                problems.append(f"CODE_WIKI.md 缺少标记 {begin}")
+                problems.append(f"{rel} 缺少标记 {begin}")
                 continue
             start = text.index(begin) + len(begin)
             end = text.index(MARKER_END, start)

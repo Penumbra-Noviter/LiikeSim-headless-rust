@@ -154,7 +154,8 @@ TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与�
 | baseline（恒定 108 km/h，**唯一可做控制变量比对的模态**） | `--mode baseline --max_episode 1` | **−2.6912** | 旧 −2.677，**Δ −0.0146**（−0.55%），由 `isTransfer` 口径修正**算术闭合**（无残差） |
 | train（`--mode train --max_episode 1`） | 同左 | **−4.9797** | pre-M1 二进制同命令 **−4.9569** ⇒ **Δ −0.0228/窗**，114/114 动作逐字节相同、`observation`/`state`/`received_bsm_count` 逐位相同 ⇒ **M1 无回归**，差额同源于 `isTransfer` 口径（同样算术闭合） |
 
-> **`DEV_LOG.md` 6.6 的 −4.0907 不再作对照**：该记录不可复现（同一 seed 下动作 114/114 由
+> **`DEV_LOG.md` 6.6 的 −4.0907 不再作对照**（该节已随 2026-12-10 文档治理分卷到 `devlog/`，
+> 按轮次号 `6.6` 在该目录检索）：该记录不可复现（同一 seed 下动作 114/114 由
 > `np.random.randint` 决定，离线复算逐窗吻合，连跑两次逐位相同；而 pre-M1 实测 −4.9569 与它差 0.866），
 > 属**不同代码或参数状态下的历史单点**。train 方式的新基线是 **−4.9797**。
 > 归因与逐窗对照的完整表格只在 `DEV_LOG.md`〈M1 批次总结〉，此处不复制。
@@ -319,662 +320,66 @@ TD-22 moved 车写入 / TD-30 浮点钳制）都是**真实行为差异**，与�
 
 ## 4. 已知差异（与原版不一致的地方）
 
-按对保真度的影响排序：
+> **2026-12-10 分卷**：54 条**完整条目**在 `reference/known-differences.md`（正文逐字保留、编号 #1–#54 不变）。
+> 本表只保留「编号 + 标题」作锚点——`PROJECT_REFERENCE.md` §4 #N 的引用以本表编号为准，
+> 需要细节时按编号到明细文件检索（或看本行标题定位）。
 
-1. **停车机理不同：原版「合流点短停 1 s」，本实现「提前 20–80 m 短停 ~0.5 s」**。
-   原版 RSU 圈内停车样本 0.129、停车事件 493，**全部**发生在 edge 3 最后 10 m
-   （已驶入连接器 3–6 m 处）、停驶恰 1.0 s；本实现 0.037 / 384，位置在 edge 3 内侧、每次 ~0.5 s。
-   两者奖励值可以撞在一起（本实现用拥堵惩罚换停车惩罚），但作为 RL 环境，
-   **停车/走停波是训练信号的重要来源**。
-   **已结案**：原版停车全部来自 `VehicleFollower.zipperMergeVehicles`——两条 3→4 连接器
-   按「到合流点剩余距离」排队，跟车方要留 `半车长5 + zipper5 + minGap2.5`。
-   本实现**同一机制也在**，但用的是 12.5 m（多叠一层 `min_gap_extra=5`），
-   且两条连接器同时有车的概率更低，所以停车少而短。证据链见 `DEV_LOG.md` 第 5 轮 5.9。
-   **连接器侧落点已排除（T-002d，2026-12-09）**：三个连接器诊断计数器（`conn_adm_sub_tenth` /
-   `conn_follow_sub_tenth` / `conn_hold_trigger`）实测**全 0**——整轮没有任何一辆真在连接器内的车
-   速度终值 <0.1，连接器内是自由流、无 halting dwell 源；`zipper` 站（票 1，`zip_cap_sub_tenth` 仅 3.7%）
-   亦已排除。⇒ halting 缺口的落点**不在速度链 ⓪–⑧ 的连接器侧**，在**非速度链**
-   （连接器内生成/移除时序、dwell 采样相位、或「原版 1.00 s 整停 vs 本实现碎片浅停」的测量口径差）。
-   **非速度链三线已全部结案（2026-12-09）**——只有线 A 命中，B/C 双排除：
-   - **线 B（采样口径）排除**：`rsu_mean_halting` 对两侧都由**同一个** `tools/flow_compare.py` 的
-     `analyse()` 算出（判据 `sp<0.1`、分母 `len(series)`、speed 来源三项逐字节相同）；
-     两侧 CSV 均带原生 `speed` 列、同 0.1 s 步长 ⇒ 不存在两套采样器，缺口是**真实速度数据差**。
-     附带发现：原版 Java 自有 `VehicleStatistics.vehicleLastStepHaltingNumberStatistics` 有 `n=2n+1`
-     累加 bug，但只影响 API 属性 `haltingNumber`，与本指标无关。
-   - **线 C（连接器存活步数）排除**：本实现连接器内存活 mean 47.9 步（≈4.8 s）、原版 54.2 步，
-     **两侧均无一辆 <5 步（0.0%）**——「窗口太短采不到」前提在数据上不成立。
-     本实现采样覆盖反而更靠下游（记到 pos≈0 合流点），均值差来自原版起步更早，非本实现过早移除。
-   - **线 A（dwell 时长分布）命中——这是缺口主因**：本实现 edge3 本体 halting 事件 **384** 次
-     （与既有「0.037/384」逐字吻合，交叉验证口径正确），步数分布 **p50=3 / mean=3.57 步（≈0.36 s）**，
-     **<5 步占 64.8%**（按「连续≥5 步才入 halting 口径」这些不入分子）、**=10 步（原版整步停）仅 0.3%**；
-     够口径（≥5 步）事件仅 135 个、中位 6.22 步，仍短于原版 10 步。
-     **关键归因**：事件**总数**两侧接近（384 vs 493，差 22%），缺口来自**单次 dwell 时长**
-     （0.36 s vs 1.0 s，约 2.8 倍）——本实现的**物理 dwell 确实更短**，不是统计口径把它算小了。
-     注（**已订正，见线 F**）：原版 dwell **可**从 CSV 提取——不在 edge3 本体（该处 min speed
-     1.154 m/s、零个 `<0.1`），而在 **is_transfer 连接器段**（该段 speed 降到 0，同判据扫出
-     493 事件、88.4% =10 步）；线 A 当时只看 edge3 本体故误判「不可提取」，线 F 已证两侧可同判据对照。
-   - **量化证据**：`.scratch/diag-nonchain/` 下 `line-a-dwell.md`（线 A）/ `line-b-sampling.md`（线 B）/
-     `line-c-survival.md`（线 C）/ `line-d-concurrency.md`（线 D）/ `line-e-mingap.md`（线 E）/
-     `line-f-speedcurve.md`（线 F）。
-   - **下游结论**：dwell 短是**结果**非可独立拧的旋钮。原设想的两个上游救济方向已**双双否证**
-     （2026-12-09，线 D + 线 E）：
-     - **「连接器低并发 ⇒ 点一下就过」否证（线 D）**：本实现连接器并发并不比原版低——
-       `P(连接器内≥2车)` 89.20% vs 90.55%（比 0.99x）、`P(≥2条连接器各有车)` 85.06% vs 88.28%，
-       两侧都长期高并发排队。合流区**不缺让行机会**。附带更正：汇入区实为 3（本）/4（原）条连接器，
-       非原设想的「两条 3→4」（edge 命名两侧相反，本记下游 / 原记上游）。
-     - **「下调 `min_gap_extra` 抬 halting」否证（线 E）**：它是**多职责**标定补偿（6 消费点 4 生效：
-       跟驰/位置跟驰聚合点/zipper 站/换道让行），halting dwell 只由 zipper 站一处决定；
-       历史扫描已穷尽（0/2.5/3.5/4.0/5.0），**下调抬 halting 的唯一历史点（mge2.5，0.070）
-       同时破 merge（→9.89）+ ramp（→8.03）两护栏**，且 halting 抬升伴随 stops 飙到 620、
-       在网 49.0——来自**「更堵」而非「dwell 更长」**，与线 A 已证的 dwell 短机理**不同源**；
-       反向的 `LS_ZIP_KRAUSS_EXTRA=0` 反而把 halting 压到 0.001（救济方向本身反了）。
-   - **根因钉死（六线汇流，线 F 三段拆解）**：合流区不缺并发（D）、不缺连接器存活窗口（C）、
-     非采样口径（B）、非 min_gap_extra 可调（E），dwell 短（A）的动力学环节已由线 F 定位——
-     把每个 halting 事件切成**减速/保持/起步三段**，两侧对照：**减速段逐点重合**（p50 都 2 步、
-     mean 2.35 vs 2.39、run 前最低速 0.520 vs 0.492 m/s，rel −6→−1 曲线每步差 <0.05 m/s ⇒
-     刹得一样深一样早）；**起步段完全相同**（从 `<0.1` 回 `>2.0` 都是 1 步 ⇒ 起步动力学无差）；
-     **唯一差异在保持段——本实现 3.57 步（0.36 s）vs 原版 9.67 步（1.0 s），差 2.7 倍**。
-     曲线看：本实现车 rel 1 起 p90 就抬到 0.60（停稳 1 步内开始蠕行），原版 rel 1–9 钉死 0.000、
-     rel 10 才起步。⇒ **排除「刹车参数」与「起步加速度」，差在「停稳后的放行时机 / 让行保持判据」**
-     ——本实现车停稳后约 0.3 s 就判得「可走」蠕行，原版按满 1.0 s。可拧旋钮在「让行保持判据」
-     （停稳后强制最短保持时长），**非下调 `min_gap_extra`**（线 E 已证破护栏/机理不同源）；
-     任何机理改动必重跑全部 7 项（AGENTS §1，merge/ramp 余量极薄）。**不推荐**用测量口径凑 halting
-     （诊断已证物理 dwell 确实更短，靠口径掩盖会破坏 halting 作为「走停波训练信号」的语义）。
-    - **「加停稳保持开关」需先证否（线 G 代码定位，机制层修正线 F）**：线 F 定位的「放行时机」在
-      机制上落点是速度链 ④ 站 `cap_zip`（`sim.rs:3364`）——**纯 gap 判据、无任何停稳保持状态**
-      （`Vehicle` 结构无停稳时刻/步数字段）。关键：**原版 `zipperMergeVehicles`（`:88-161`）与本实现
-      同构**，也是纯 gap 判据、无计时器/步数计数——**原版那 1.0 s 是「gap 判据 + 前车起步动力学」
-      的隐式涌现，不是显式按住**。⇒ 硬加「停稳保持 N 步」是**新增一个原版不存在的机制**、
-      不是补回原版机制，即使 N=10 凑对 halting 也可能是「错误机理凑对指标」。
-      **开此开关前必先证否「真实差异是否真在本判据」**：若两侧判据同构、动力学又一致（线 F），
-      dwell 差异更可能来自 ① 前车起步/让开速率、② `zip_extra_gap`/`min_gap_extra` 两处标定余量
-      与原版 `5.0`/`2.5` 的**等效性**（本实现总安全余量 `min_gap2.5+min_gap_extra5=7.5`
-      vs 原版 `5.0硬编码+minGap2.5=7.5`——数字巧合但组成路径不同，需逐项对齐）、
-      ③ 队列收录/排序口径的细微差。次要风险：开关直动 merge 机理，`merge+0.07/ramp+0.47`
-      余量极薄，必重跑 7 项。
-    - **「前车让开更快」否证 + 根因钉到 gap 阈值（线 H）**：线 G 留下的三候选之一「本实现前车让开更快
-      ⇒ 后车 gap 张开快 ⇒ 3 步就够」**被否证**——队头车起步后 5 步位移速率本 0.331 vs 原 0.350 m/步
-      （本侧**略慢 ~5%**，方向反了），起步动力学两侧逐点重合（原版是确定性恒加速直线、每步 +0.7 m/s，
-      本侧同形但每点略低 ~5%）。⇒ 排除法闭环：减速段（F）、起步段（F/H）、前车让开速率（H）两侧全一致，
-      **唯一系统性差异是后车保持段（3.57 vs 9.67 步）**，而判据同构（G）⇒ 根因锁定为
-      **「后车在多小的 gap 下被判可蠕行」的 gap 阈值计算**。附带钉死几何落点差：本实现让行在 edge3
-      **本体**（合流点上游）、原版在 edge3-transfer **连接器内**，说明两侧「收录进 zipper 的空间范围」
-      口径不同（本 `ZIP_APPROACH_ZONE` vs 原 `travelPosRe < 30−connLen`）——是 gap 阈值之外的
-      **第二候选根因**。正确救济在 gap 阈值侧 / 收录范围侧，**不在「给后车加保持计时器」**
-      （那是用「按时间」遮盖「阈值偏松」，机理不同源）。
-    - **【capstone 反转】「阈值偏松」归因被纠正，真因在收录范围/队列放行（线 I）**：逐项复刻两侧放行
-      扣减链，**推翻 F/G/H 的「阈值偏松」框架**——原版 `followSpeed` 内减的 `minGap` 是 **XML 车型属性
-      `=2.5`**（非硬常量 5；`VehicleTypeManagement:35`←`vehicleProperty.getMinGap()`，本侧 `network.rs:546`
-      同源），于是净扣减 **原 7.5m（zipper 5+minGap 2.5）vs 本 12.5m（zip_extra 5+min_gap 2.5+
-      min_gap_extra 5），本侧严 5.0m（恰=min_gap_extra）**；后车放行所需净 spacing **原≈12.8m vs
-      本≈17.8m**，vsafe 曲线本侧整体右移 5m（spacing=17.5 时原 vsafe=2.40、本=0）。
-      ⇒ **本侧阈值反而更严，单看阈值本侧 dwell 应更长，实测却更短（3.57 vs 9.67 步）**
-      ⇒ **gap 阈值大小不是 dwell 时长的决定量**（`min_gap_extra` zipper 加严与观察反方向，
-      与线 E「`LS_ZIP_KRAUSS_EXTRA=0` 反把 halting 压到 0.001」同向印证）。
-      **真因 = 收录范围/几何落点 + 队列放行机制**：本 `ZIP_APPROACH_ZONE=30`（`sim.rs:127/4274`）
-      把 edge3 本体进口 30m 内的车纳入队列、**在合流点上游就按停并计 halting**；原版只收
-      已上连接器/到合流点<30m（`VehicleFollower:120`），后车在连接器内被真实瓶颈（停驶起点
-      `transferPos 3.2–5.5m`、恒 1.00s）压更久。后车「何时被放行」由**前车出收录窗/队列前移**主导，
-      非 gap 开到阈值。**救济含义：不要调阈值（方向反 + 破护栏）；dwell 缺口若立项应指向
-      收录范围/队列放行机制（`ZIP_APPROACH_ZONE` 收录窗、连接器准入、前车出窗转常规跟驰时机），
-      且必重跑全部 7 项（merge/ramp 余量极薄）。** 保留：CSV 佐证未读出干净 spacing-at-release
-      （`x,y` 混连接器负 pos，不可当里程读），「放行环节具体贡献」需同口径剔样重读或交线 H 几何切分。
-2. **在网车辆数偏低 9%（44.00 vs 48.65）、RSU 停车样本偏低 3.5 倍（0.037 vs 0.129）**。
-   两者同源：两侧**基本图形状不同**（同密度下本实现更快、同速度下更稀），
-   两个标定余量也无法同时对上密度和速度（见 §3.1、§3.2）。
-   第 6 轮把「为什么同密度下更稀」定位到**拥堵位置换位**；第 7 轮初步缩到「无目标换道」，
-   但 T-001a 的计数器拆分与 T-001c 的记账纠正证明那是一次**归属错误**——换道瓶颈在
-   合流走廊的间隙/安全判定，不在目标车道选择（归因过程见 `DEV_LOG.md` 的 T-001a / T-001c 两节）。
-3. **主线上游注入率低 14%**（0.622 vs 0.726 辆/s）。**归因已订正（T-002，2026-12-09）**——
-   实测矩阵、位置剖面与否证清单见 `DEV_LOG.md`〈T-002 入口容量重扫〉，本节只留结论与口径：
-   - **容量 = 入口带速度 ÷ 放行间距**。第 6 轮 6.5 的 `2/dwell` 等价于把间距当成 15 m
-     （实测 17.9–19.5 m）⇒ 它是**恒等式而非因果解释**，且高估容量约 15%。
-   - **「被全网拥堵反压」已否证**：位置-速度剖面显示本实现 edge2/edge3 的密度**低于**原版
-     （103–116 vs 116–135 辆/km）、edge1 沿线**朝合流端不变慢**（两侧都随位置单调加速）
-     ⇒ 在**当前注入水平**下没有下游反压证据。（「提注入后是否会被走廊卡住」尚未测，不作断言。）
-   - 真正的差距在**入口带速度**（本实现 5.39 vs 原版 7.22 m/s，−25%），容量差 −18% 由它决定。
-     该速度又由两件事决定：**投放初速**（5.01 vs 6.97 m/s）与**投放后是否被立即拉低**——
-     后者对应原版投放后**锁定 4 步（0.4 s）**的行为（`TECH_DEBT.md` TD-78），
-     前者对应**同箱（同前车距+同前车速）仍有 −0.46~−1.33 m/s 残差**（`TECH_DEBT.md` TD-117）。
-   - **三个入口侧旋钮已实测无效或净负**：`LS_INIT_SPEED=7.1`（注入 0.619 不变；
-     但它是 ramp 杠杆，ramp 9.466→9.725）、`LS_ENTRY_ZONE=8`（0.616，dwell 差异在量化步长内）、
-     `LS_NO_MANDATORY_SLOW=1`（注入 +1% 到 0.628，代价是 halting 0.013 / stops 246 / lane 2366 三项破）。
-     ⇒ **单点调参不改变注入率**；注入率随需求与入口带速度联动。
-  - **线 J（2026-12-09，#4 只读诊断第一刀）进一步摘掉「入口带速度」杠杆 + 双线否证 TD-78**：
-    出生队列速度轨迹对照（edge1，`rel = sim_time − 首现时刻`）——**rel=0 出生瞬时 median 就差 −26%**
-    （本 5.378 vs 原 7.289），而这是**在原版 4 步冻结生效之前** ⇒ 差先于冻结存在；**rel≥15 稳态 median 已收敛 <5%**
-    （10.207 vs 10.560）⇒ 入口带速度差是**出生区瞬态/排队症状非稳态**。与本会话 T-002c（`LS_SPAWN_HOLD_STEPS=4`
-    补冻结注入 0.626 vs 0.625 毫无变化）**交叉构成 α（TD-78 是注入差真因）双线否证**。重新定性：**入口带速度不是注入率的因果杠杆**——
-    注入差 14% 远大于稳态速度差 3.4%、三条「抬入口带速度」实验（hold4 / init7.1 / init9）全无效。⇒ **β 倾向**：
-    注入率由**需求到达 / 准入节拍 / 投放 headway** 钉死。诚实边界：rel=0 的 −26% 里真出生速度差 vs 1s/0.1s 相位采样差
-    线 J 分不开（继承 TD-117 相位混淆），但 T-002c 实跑否证已让它不再关键。**下一刀指向 β 侧（投放 headway / 需求到达 /
-    准入节拍定量剖面），不要再查入口带速度/TD-78。** 现有最强残余线索仍是下方 G 组（全字面零余量 0.647，但拆余量破 merge/vsl）。
-   - **线 K（2026-12-09，#4 第二刀）β 定量分解 ⇒ 闸门侧为主，#4 收敛**：将 β 拆为需求侧 vs 闸门侧两个互斥子假设。**需求侧被 6.6σ 排除**：整窗 edge1 出生 本 2276 vs 原 2615 = −339（−13.0%）= 6.6σ（Poisson σ≈51），两侧同 carInput volume⇒同期望，单次实现 ≤3σ ⇒ −339 只能是「已到桶未放出」的车滞留到终止。**闸门侧 burstiness 签名命中**：CV 本 1.053 vs 原 0.910、零出生秒 本 0.474 vs 原 0.388（整秒全阻塞+集中补发）。**G 组零余量天花板印证**：间距开到最小仍 0.647、差原版 0.11。⇒ **注入差 = 闸门放行间距/几何的既有取舍**（标定余量 mge/eg 为保 merge/vsl 而存在 ⇒ 压低放行能力 ⇒ 天花板 ~0.62–0.65），**注入率无不破护栏的杠杆**，与 halting #4 同为结构性取舍。方法学：观测 birth headway 是闸门下游量（需求慢与闸门阻塞都拉长它），故用 6.6σ 排除需求侧而非 headway 字面（median 是 1s 量化伪影）。诚实边界：`traj_diag` stderr 直接计数器已补跑（`per_road={1: (2276, 856041)}`、`peak_deferred=539`）——`per_road[1].0=2276` 与 CSV 出生数逐辆吻合，856k 重试/仅 2276 成功 ⇒ 闸门尝试成功率 0.266%（阻塞从间接代理升级为量化重试强度）。口径：`per_road` 第二个数是重试次数非被拒车辆数、`peak_deferred` 是同时最大非终止未放出数；终止时 `deferred_total` 不打，但 −339 缺口即「339 辆终止时仍未上 edge1」的算术铁证。补跑逐字节复证 G1（哈希不变）。
-4. **`adjustSpeed` 那套「强制换道礼让减速」是本实现自己加的，不属于原版**：
-   源码里它是死代码（第 4 轮 + 第 7 轮两次核实：全库仅两份定义、**零调用点**）。
-   本实现默认开启（阈值无限远 = 全程生效），作用等于给强制换道车加一层
-   「地板 0.3·maxSpeed 的慢行」。`LS_MAND_STOP=1` 是硬停车变体（匝道死锁，仅对照），
-   `LS_NO_MANDATORY_SLOW=1` 可整体关闭。
-   **保留是为了维持已对上的宏观指标**，不是源码事实。关掉后 ramp 9.466→**11.074**（原版 10.177）、
-   merge→11.657，说明**本实现现在压住匝道速度的正是它**；代价 halting 0.037→0.013、
-   stops 384→246、LC 2243→**2366 出界**（归一化误差 4.77→9.95）。
-5. **换道执行期「目标车道后车让行」默认关闭**（原版有）：机制已复刻
-   （`DEV_LOG.md` 第 6 轮 6.1），但绑定率只有 1.9%、且对验收是净负（5/8→4/8），
-   故与 `adjustSpeed` 同处理——`LS_LC_YIELD=1` 打开。
-6. **换道增益累积器不重置 + 换道概率用近似式**：两处源码缺口都已实现
-   （`LS_LC_RESET_GAIN` / `LS_LC_PROB`），但因收益不足或叠加会崩，**均默认关闭**。
-   详见 `DEV_LOG.md` 第 7 轮 7.2–7.3。
-7. **BSM 计数偏高 4 倍**：不模拟 802.11p 传播/丢包/时延，RSU 圆内每车每 0.1 s 各发一条。
-8. **~~无信号控制~~ → 已实现相位构型 / 时钟 / 门控；本路网全绿 ⇒ 门控恒惰性**（2026-11-30 修订）。
-   M2 信号族（T-201~T-213）已交付相位内核：`src/signal.rs` 建交叉口构型
-   （`phases` / `phaseTime` / `phaseConnLight` / `cycleTime` / `nowPhase` / `nowCycleTime` / `offset`）、
-   整秒 `phase_change()` 时钟推进、红/黄灯让队首车停在「车道长 − 车长/2 − 3.0 m」的停线、
-   zipper 合流只收录绿灯连接器。**但本路网 4 条 `<signalTiming>` 全 `GGG`、`offset="0"`**
-   ⇒ 本路网默认构建**没有红灯、没有停车线行为**、门控路径恒惰性，默认轨迹逐字节不变
-   （`FE8A93B2…DD58E19`）。
-   **不再是「未实现」**：换成含 `R` 相位的路网即生效（门控真实性由合成路网测试锁定，
-   见 `CODE_WIKI.md` §9 的 `gating_stops_at_len_minus_5_5_when_red` / `zipper_ignores_red_connectors`）。
-   本条的剩余差异与信号有关但**不属门控**：灯色上色（`lampChange()` GUI `Paint`）不做、
-   `offset != 0` 的相位对齐不做（字段解析并保留）、行人相位 `pedPhaseState` 与左转区分支归 M3/M6。
-9. **`getSingleEdgeInfo.timeExitVehicleTravelTimeList` 已实现（M3 收尾订正）**。
-   旧表述为「恒空（训练未用 `--throughput_edge` 时无影响）」，**该表述已于 M3 失效**：
-   T-303 在 `stat_leave_edge`（`src/sim.rs:3188-3202`）实现了 `exit_travel` 写入
-   （`travel = 离开时刻 − 进入时刻`，按 10 Hz 分桶 `push`），`reset()` 一并清空
-   （`src/sim.rs:1800`），并由 `exit_travel_time_equals_leave_minus_enter`（`src/sim.rs:8813`）
-   与「reset 后清空」两层测试锁定。
-   **剩余的实际差异**不是「空 vs 非空」，而是**值与键集合依赖车流**：本实现与原版的
-   `vehicleNumber` 类动态量同理，跨实现不可比 ⇒ `tools/m3_parity_diff.py` 把它的**键集合**归
-   `参考` 桶、**值形态**（键必须是 10 Hz 分桶文本、值必须是浮点数组）仍作 `shape` 判据。
-   该口径见 `CODE_WIKI.md` §2.8 与 `.scratch/m3-roads/spec.md` §5。
-10. **结果确定性**：本实现逐位可复现（sd = 0），原版 sd 1.22。这是能力差异不是缺陷，
-    但意味着不能复现原版的运行间离散度（反过来可作"无噪声基座"）。
-11. **`maxSpeed` 的共享粒度按 `type_id`（原版按「车型实例」）**。原版写的是
-    `vehicleDto.getVehicleType().setMaxSpeed(..)`，本路网有**两组车型实例**（`1_*` 与 `5_*`），
-    写其中一组不影响另一组；本实现按 `type_id` 单键 ⇒ **一次写入影响该车型的全部车**。
-    依据：原版在线实测 `setSingleVehicleMaxSpeed(10)` 后覆盖面 `coverage_count` = 11（原版，`1_*` 组）
-    vs 9（本实现，type_id 全员）；约束效果一致（目标车都是 10.0，VSL 后都出现 `16.6667`）。
-    影响面：只在「写 maxSpeed 后有多少辆车变化」上可见，不改变单车的物理行为。
-    技术债登记见 `TECH_DEBT.md`。
-12. **`addVehicleXY` 对同 id 报冲突（原版静默覆盖并返回成功）**。原版实测同 id 再 `addVehicleXY`
-    返回 `添加车辆成功`（覆盖）；本实现报 `添加车辆失败：车辆{id}已存在于路网中`。
-    **注意 `addVehicle`（非 XY）两侧都报错**——「静默覆盖」只发生在 XY 版本。
-    依据：`.scratch/parity-m1/spike-orig-online.md` §Q2(b) + 对拍 `addVehicleXY.dup_id_text`（预期不一致）。
-    影响面：外部注入用重复 id 时行为可观察地不同；id 冲突按硬错误处理是 spec 已裁决的方向。
-13. **`moveSingleVehicle` 之后 `xCoordinate/yCoordinate` 走几何反算（原版保留旧坐标）**。
-    原版 `moveVehicleToXY` 只改位置与 `moved`，属性里的 x/y 仍是被移动前的值；本实现不存 x/y，
-    属性由 `(edge, lane, pos)` 反算 ⇒ 读到的是**移动后**的坐标。
-    依据：`.scratch/parity-m1/spike-orig-online.md` 修正表第 5 条（`position` 变、`x/y` 属性不变）。
-    影响面：只影响冻结车的坐标读数（其 `position`/`distance` 两侧都不再变；**`speed` 两侧都接受
-    写入并生效** —— T-719 实测，见下方「已对齐」段）；要逐位一致就得加 `xy_override` 字段，
-    代价大于收益，不做。
-14. **~~注入车的「加速启动延迟」未对齐~~（T-717 已对齐；冻结车的速度写入见下方「已对齐」段 #TD-22）**。
-    原版对一个 `addVehicle` / `addVehicleXY` 注入的车，前 **4 步**保持初速、第 5 步才加速
-    （实测 speed 序列 `[16.67, 16.67, 16.67, 16.67, 17.37]`）。机理曾记为「未明」，**已由在线探针定案**：
-    保持期是**步数常数 4**，跨 4 个落位（pos 30/80/100/120）× 6 个车型 × 3 个 `dt`（0.05/0.1/0.2）
-    全部恰在第 5 步起步 ⇒ 不是时长、不是距离、也不是标定参数。本实现因此按**源码事实**复刻
-    （`Vehicle::inject_spawn_steps` 初值 4、`update_vehicles` 速度循环内只锁速度不锁位移），
-    **不开 `LS_*` 开关**；自然投放（`try_spawn`）初值恒 0，故默认轨迹不受影响。
-    复刻后本实现 8 步实测与原版逐位相同（`81.667 → 83.334 → 85.001 → 86.668 → 88.405 → 90.212 → 92.089 → 94.036`）。
-    依据：`.scratch/td-burndown/evidence/probe-orig.md` §TD-16（在线实测）+ 本票
-    `.scratch/td-burndown/evidence/T-717.md`；对拍项 `getArrivedVehicleIdList.speed_trace` 已转为一致。
-15. **`java_double` 与 Java `Double.toString` 在 |x| ≥ 1e7 分叉**。本实现的浮点文本走 Rust 最短往返
-    （`1e7` 风格），Java 给 `1.0E7`。只影响 `addVehicleXY`/`moveSingleVehicle` **错误串里的数字文本**，
-    无客户端依赖；4 位四舍五入的硬契约不受影响（真正 4 位内的数字两侧一致）。
-    依据：波末审核判定「弱/不修」，见 `.scratch/parity-m1/evidence/T-108.md` §7.5 第 1 条。
-    **同源分叉、影响面更大的一处见 #33**（那一处污染的是**成功响应**而不是错误串）。
-16. **连接器相位车「自带 x/y 回填」被拒**。`x_y` 对 `pos < 0` 的分支是**沿上游路段首段向后外推**，
-    与真实连接器走廊（斜向）可差约 9 m，因此把一辆连接器相位车的 x/y 原样回投给
-    `addVehicleXY`/`moveSingleVehicle` 会被判「不在路网上」。修它要改 `x_y`，而 `x_y` 进轨迹 CSV
-    ⇒ **会破默认轨迹 hash**，故明确不修。依据：波末审核（`T-108.md` §7.5 第 2 条）。
-17. **`setMultipleVehiclesTargetLane` 按意图实现（原版恒崩）**。原版因
-    `(Integer) targetLanes.get(i)` 强转 Gson 的 `Double` 恒抛 `ClassCastException`（单元素也崩），
-    本实现正常返回 `设置车辆目标车道成功`。这是本批**两处「明知原版如此、仍故意不照抄」的入默认决定
-    之一**（另一处是 #19 目标车道钩子的确定性概率闸；两处都不加 `LS_*` 开关，理由与 §3.1 的适用边界
-    见 `CODE_WIKI.md` §6）：复刻一个功能性为 0 的崩溃没有收益，也没有客户端依赖它。
-    依据：`.scratch/parity-m1/spike-orig-online.md` §Q4(f)、对拍 `setMultipleVehiclesTargetLane.text`（预期不一致）。
-18. **原版换道 NPE 导致的「整场景重置」不复刻**。原版 `LaneChange.mainLaneChange` 在外部加车后
-    进入换道评估时会抛 NPE（`KraussModelImpl.maxNextSpeed` 拿到 null leader），随后**整个场景被清空**
-    （`getSimulationTime` 回 0、`getEdgeIdList` 变 `[]`），直到下一次 `start`。本实现无此缺陷。
-    影响面：这是**能力差异不是缺陷**；但它曾造成两次误判（「addVehicle 加完就消失」、
-    「addVehicleXY 在本路网不可用」），对拍时必须用 `getEdgeIdList` 做哨兵，见 `AGENTS.md` §6。
-    依据：`.scratch/parity-m1/spike-orig-online.md` §0.2 + 修正表第 1/2/13 条。
-19. **目标车道钩子的换道概率用确定性口径（原版是 ≥0.5 的随机闸）**。原版对 `finalTargetLaneId`
-    触发的换道**也**走 `randomNumber <= calculateLaneChangeProbability`（该式恒 ≥ 0.5，即原版是
-    "大概率但不是必然"）；本实现把 mandatory 的概率闸固定为 **1.0**（确定性），因此
-    「设了目标车道的车是否真的发起换道」在两侧不完全同分布。
-    依据：`.scratch/parity-m1/CONSENSUS.md` §4.3（钩子语义）与附录 B 第 2 条（本批三份已知偏差之一）。
-    **为什么保留**：本项目的基线口径是 **sd = 0**（逐位可复现），引入随机闸会让默认构建失去确定性；
-    且该分支只在**设过目标车道**的车上生效（默认运行无一辆车设过），不触及默认轨迹与验收指标。
-    这是本批**两处入默认的偏离**之一（另一处见 #17），按 `AGENTS.md` §3.1 在此登记；
-    不加开关的理由见 `CODE_WIKI.md` §6 的边界澄清。
-20. **默认路径不做 `pos ∈ [0, length]` 位置边界判定（源码有该判定）**。源码
-    `LaneDto.isLeftLaneChangeAllowed:117-119` / `isRightLaneChangeAllowed` 的第一道边界是
-    「位置不是路段里程时两个方向都判禁换」；本实现的谓词 `network::pos_within_road` 已按此实现
-    （且 `NaN` 按「不在路段内」保守处理），但**上界只在 `LS_LC_LINE_BOUND=1` 时由调用点传入**
-    （`sim::lane_change_allowance` 的 `road_length` 参数），**默认构建一路传 `None` ⇒
-    该判定整条不执行**，`NaN` 保守性也随之不生效。
-    **为什么保持默认关**：开关打开后已实测判负——`merge_speed_ms` 与 `inject_edge1` 两项由 ✓ 变 ✗
-    （完整数字见 `CODE_WIKI.md` §6.3 的 `LS_LC_LINE_BOUND` 条目与 `DEV_LOG.md` T-001e 节）。
-    该行为**已否证**，不要为了"更贴近源码"把它改成默认做位置检查——那会改机理并打破基线轨迹。
-21. **`setPhaseDuration` 的相位环断裂不照抄挂死**（用户裁决 D2）。原版
-    `ChangeTrafficLightsState:100-118` 的环重走**没有环保护**：`phases` 的 `next` 链断裂或自环
-    ⇒ GUI 线程被拖死；`phaseTime.get(phaseId)` 因键是 `phaseNo` 而返回 null ⇒ NPE。原版靠
-    GUI 线程超时/异常对话框兜住。本实现改为**有限步内返回错误串**：环超长（> `phases.len()+1` 步）
-    或 `next` 指向缺失 ⇒ 返回
-    `设置信号灯相位持续时间失败：相位配置错误：相位{id}的下一相位不存在`
-    （**前缀逐字照抄，内层串自定义**），不入死循环、不 panic。
-    **这是本批两处「明知原版如此、仍故意不照抄」之一的入默认决定**（另一处见 #22）。
-    依据：`.scratch/m2-signals/CONSENSUS.md` §5.5 / §12-D2 / §4.5；
-    实现与三构型对照见 `.scratch/m2-signals/evidence/T-208.md` §3；
-    可失败性实测：删步数守卫后该测试**挂死 >45 s**（T-208 证据 E11）与 **>60 s 强制 kill**
-    （`.scratch/m2-signals/orchestration.md`〈Wave B 第 2 票〉）。
-    影响面：只在**相位配置本身非法**（`next` 断裂/自环/环未覆盖全表）时与 `setPhaseDuration` 分叉；
-    本路网相位环完整 ⇒ 协议层不可触发（`m2_parity_diff.py` 把该 case 标 `untriggerable` 归「未覆盖」，
-    单测则直接覆盖 `src/signal.rs` 的三构型）。
-22. **缺必填键不断连接**（用户裁决 D3）。原版对缺 `trafficLightId` / `phaseId` / `state` /
-    `duration` 或类型不可转的请求**抛 NPE 并直接关掉 socket 连接**（客户端整会话作废）。
-    本实现一律返回 `请求失败：<键名>不是数字类型` / `请求失败：state不是字符串类型` 这类错误串，
-    **不 panic、不断连接、不越界索引**；且该键名判定**优先于其它一切形态校验**
-    （如 `getSingleTrafficLightInfo` 传 `{}` 先报 `请求失败：trafficLightId不是数字类型`，
-    而非 `attributes不是列表类型`）。
-    **这是本批两处「明知原版如此、仍故意不照抄」的另一处**（同 #21），理由同 #17/#18：
-    复刻一个让客户端会话报废的崩溃没有收益，也没有客户端依赖它。
-    **知识产权边界**：原版此处**无串可抄**（NPE 关连接），故本实现用的是 `server.rs` 既有的
-    `请求失败：` 前缀风格——这是**自定契约**，不是原版行为，`m2_parity_diff.py` 的白名单
-    `EXPECTED_DIFFS` 只放行这一个前缀（D3）。依据：`.scratch/m2-signals/CONSENSUS.md` §3.2 末 /
-    §12-D3 / §16.1；实测见 `.scratch/m2-signals/evidence/T-211.md` §1.1 的 `err_conn_alive`
-    （17 条负例之后 `getSimulationTime` 仍可答）。
-23. **相位配置非法时的降级策略（不 panic）**。原版 `IntersectionDto` 在**加载期**对非法配置
-    （相位环断裂、`next` 指向缺失相位、`state` 长度与灯位号不匹配、未知灯色字符、`offset != 0`）
-    抛错或死循环；本实现**降级为空相位 / 跳过该灯位 + 记警告串**，`Simulator::new` **永不 panic**
-    ——`Simulator::new` 的签名不可失败，加载期报错会把整个服务拖挂（一个坏路网 XML 就能拒绝服务），
-    故降级是**签名强制的选择**而非偏好。
-    降级原因只写入 `IntersectionTable::warnings()`。
-    **注意**：`warnings()` 目前**无生产消费者**（只有 `#[cfg(test)]` 读它），
-    故降级在**运行期无外部可观测提示**——这一点的取舍已在 `DEV_LOG.md` 记录为
-    「保留为排障面」（删掉它，「某交叉口为什么没灯」就完全静默；接入日志输出后自然转正）。
-    依据：`src/signal.rs::build_one` / `degrade`；测试
-    `broken_phase_chain_degrades_without_panic`、`open_phase_ring_without_return_degrades_without_hang`、
-    `phase_key_must_equal_phase_no`、`node_without_timings_has_empty_phases_and_no_lights`；
-    spec 委派见 `.scratch/m2-signals/spec.md` §7 的 **#23** 行（原标「候选，T-213 判定是否登记」，
-    本票裁定**登记**）。
-    **已知后果（零时长相位卡死）**：XML 写 `phaseDuration="0"`（或非整数经 `attr_i32` 回落 0）时
-    `phase_time[该相位] = 0`，而 `phase_change` 的判等是
-    `phase_time[now_phase] == now_cycle_time`，且 `now_cycle_time` 在环回后归 **1**（不是 0）
-    ⇒ 该判等**永不成立** ⇒ **该相位永久卡住**，且 `warnings()` 为**空**（这条降级路径不触发）。
-    原版**同构**（Java 亦用 `==` 判等、`setNowCycleTime(1)` 同样归 1），属**忠实复刻的源码缺陷**；
-    本批**不改**（改即偏离源码、且会动 T-203 已锁的时钟语义），已登记 `TECH_DEBT.md` 候选。
-24. **`laneLength` 与 `Road.length` 同源同值**（M3 新增，**TD-38 后单一几何长口径**）。
-   `getSingleLaneInfo` / `getAllLanesInfo` 的 `laneLength` 与动力学内部的 `Road.length`
-   自 **TD-38（批次 25，2026-12-10）** 起取**同一个几何折线长** —— 对齐原版
-   `Road.java:83-96`（逐段累加 `p1.distance(p2)`）与 `:104`（`this.length = totalLength`）。
-   本路网 road 1：属性 `209.24` vs 几何 `209.232535`（差 0.0075，**已修差异**）。
-   **历史**：M3 时协议侧按几何长、动力学侧按 XML `length` 属性（两套并存，为保 G1 冻结）；
-   TD-38 一次性破 G1 修掉内部口径，此后不再存在两套长度。口径契约见 `CODE_WIKI.md` §8.5，
-   原版背书 = 红灯停车点实测 `203.7325` = 几何长 − 2.5 − 3.0（差 3.5e-8）。
-25. **`setLaneSpeedLimit` / `setLaneVehicleTypeRestriction` 的两处刻意拒绝（M3 T-305 裁决）**。
-   ① **`NaN` 不入覆盖层**：原版 `Float.parseFloat("NaN")` 会**成功**并把 `NaN` 写进 `Lane.speed`；
-   本实现拒绝并回 `设置车道限速失败：speedLimit不是数字类型`。理由：`serde_json` 本就把 `NaN`
-   落成 `null`（无法用 JSON 数字表达），且 `NaN` 进覆盖层会让后续浮点比较恒假。
-   ② **非整数限行元素拒绝**：原版 `allMatch(Number.class::isInstance)` 只查 Number，`[1.5]` 能过
-   但**永不命中**（消费侧比的是 `Integer` 车型 id）⇒ 原版行为本身是死代码；
-   本实现拒绝而非静默截断，避免造出原版没有的行为。
-   **两处都不加 `LS_*` 开关**（只在命令被调用时才分叉，默认路径零影响），属「本票裁决非源码事实」，
-   已在 `src/lane_api.rs` 的 docstring 显式标注。依据：`.scratch/m3-roads/evidence/T-305.md` §2.1 F4/F8。
-
-26. **跨 `start` 的采集点表累积不复刻**（M4 的 G2）。原版把采集点定义存进**跨 `start` 不清空**的静态表
-    ⇒ 同一进程内先后 `start` 三个不同路网后，`getDataCaptureIdList` 返回的是三次 dcNo 的**并集**
-    （原版实测 `[17, 5, 7, 8, 9, 30]`，其中前两个 dcNo 属更早的路网）。
-    **本实现不实现累积**：本架构**无路网重载**（`serve --net` 在进程启动时定网，`start` 只 `reset()`）
-    ⇒ 该场景在本架构里**造不出来、不可观测**。故 `getDataCaptureIdList` 恒返回**当前路网**的 id 集合。
-    对拍口径：该 case 只作「预期不一致」登记（`tools/m2_parity_diff.py` 的 `EXPECTED_DIFFS` 标签 `M4A`），
-    理由必须同时给出**累积残留**与**`HashMap` 桶序**两条（后者见 #27）。
-    依据：`.scratch/m4-datacapture/CONSENSUS.md` §2.2 与 §7 的 G2 行；
-    证据 `.scratch/m4-datacapture/evidence/T-416.md`（`sparse_ids` 相位同族但未进对拍语料）。
-27. **采集点 id 列表与 JSON 的键序不锁**（M4 的 G3）。原版 `getDataCaptureIdList` 的顺序来自
-    `HashMap.keySet()` 的**桶序**（容量 16/32/64 三组序不同 ⇒ **容量依赖**），JSON 键序同理
-    ⇒ 本实现用**升序**（与 `getEdgeIdList` 同一处分）与 `BTreeMap` 的确定序；对拍**只比集合 /
-    键集合 + 值**，不比顺序。**这不是偏离，是拒绝复刻一个非契约的实现细节**——
-    把桶序冻进判据，任何无害重构都会变红。依据：`CONSENSUS.md` §2.3 与 §7 的 G3 行；
-    口径见 `CODE_WIKI.md` §2.9 末节。
-28. **采集点采样不按「几何段切分」**（M4 的 G4，属**假设**而非实测差异）。原版把一步内的位移按
-    几何段切成 4 个子区间分别判命中；本实现按**一段 `[start, end)`** 判（4 个子区间的并集等于它）
-    ⇒ 落到各采集点上的**点集合**等价；只有当某个点**正好落在切分边界**上时，两侧的计数路径才可能不同。
-    **本批未实测到分叉**（各构型的对拍与冒烟全绿），故按**低风险假设**处理、不入验收；
-    若将来出现边界点样本，按「点集合等价」重新评估。依据：`CONSENSUS.md` §3 假设 A3。
-    **该「并集相等」断言已被实测证伪（T-419）**：原版先 `throughLane` 后判无连接、且落地后剩余里程
-    继续走新路段 ⇒ **驶出支**与**落地支**各有一段**不在**原 4 个子区间并集内（见 **#30**）。
-    本实现已按原版次序补上这两支 ⇒ 现在「一段 `[start, end)`」与原版的差别**只剩**边界点归属，
-    不再是「并集不等」。
-29. **`vehicleAverageSpeed` 的具体数值不与原版逐位相同**（M4 的 G5）。窗口均值是「按车数加权后
-    除总车数」，输入来自采样侧的按车等权均值，而两侧的车流轨迹本身不逐位同轨（见 §2.2 的宏观差异）
-    ⇒ **数值不可比**。本实现的判据只断**语义区间**与**代数性质**：`num == 0 ⇒ -1.0`（含 `.0`）、
-    `num > 0 ⇒ >= 0`，以及「双车 20/30 ⇒ 25.0」（按车数加权，不是按秒等权 20.0）。
-    依据：`CONSENSUS.md` §3 假设 A8；窗口口径见 `CODE_WIKI.md` §2.9。
-30. **采样边界支：驶出支与落地支各自单列采样**（M4 假设 A3 修订，T-419 补实现）。原版把一步内的
-    位移按段推进，**先** `throughLane`（内部 `:404` 采样本段）**后**判 `getNextConnection() == null`
-    （`UpdateVehicleLocation.java:183-213`）⇒ 驶出路网那一步的 `(pos_before, road_len)` 仍被采样；
-    一步走完连接器落地时 `while (dis > 0.01)` 不 break ⇒ 剩余里程继续按**新路段**走一遍
-    `throughLane`（`:185`）⇒ 新边上 `(0, overflow)` 也被采样，`overflow = d − remaining − conn_len`。
-    修复前本实现这两个边界支**零采样**（只有内推支与跨节点支两个钩子）⇒ 实测：单点驶出步 `num = 0`、
-    20 车放大构型末端 `@999.5` 只记 `1/20`、落地步下游点 `num = 0`（M4 期末评审探针 F1/F4）。
-    现补为**四个钩子**（`sim.rs::sample_capture_points` 的唯一调用形状，文档列出四支口径）：
-    ① 内推支 `(pos_before, pos_before+d)`；② 跨节点支 `(pos_before, road_len)`；
-    ③ 驶出支 `(pos_before, road_len)`（同 ② 口径）；④ 落地支 新边 `(0, overflow)`。
-    **口径**：四支共用同一个 `d`（「本步有无位移」的判据，不是区间宽度）与同一个 `speed`
-    （本步用于算位移的 `next_speed`，非上一步 `v.speed`）；`dt = 0.1` 下落地支需 > 200 m/s/步才可达，
-    `dt = 1.0` 的单测构型可达 ⇒ 复刻原版行为，默认 `dt` 下不改变任何轨迹（G1 逐字节不变）。
-    依据：`CONSENSUS.md` §3 假设 A3（**已改为不成立**）；证据
-    `.scratch/m4-datacapture/evidence/T-419-FIX.md`。
-31. **`addObstacle` 缺必填键/坏值不断连接，返回 `请求失败：<键名>不是数字类型`**（M5，D3 的延伸）。
-    原版对缺 `size` / `size="abc"` / 缺 `x` / 缺 `y` **一律关闭 socket 连接、零错误串**
-    （在线实测 P8a–P8d **4/4 CLOSED**，`probe-jar.log` 抓到 NPE / `NumberFormatException("abc")` 栈）；
-    缺 `type` 同样关连接（T-501c 补测 P8e，亦 CLOSED）。本实现按**裁决 D3** 改成错误串，
-    与既有 #22 同一处分（`dataCaptureId` / `interval` 那两处）。
-    **影响面**：训练端拿到错误串而不是断连 —— 会话存活、后续命令照常成功
-    （冒烟 O12/O13/O14 逐条钉住）。**为什么本批不修**：「不关连接」是用户裁决的**统一纪律**，
-    不是本族可以单方面偏离的；改成关连接会让一条坏参数毒化整局训练。
-    依据：`.scratch/m5-obstacles/EVIDENCE-orig-online.md` §1（P8a–P8d）、
-    `.scratch/m5-obstacles/evidence/T-501c.md` §1.1（P8e）。
-32. **`addObstacle` 的 `type` 非字符串/缺失自定为 `请求失败：type不是字符串类型`**（M5 自定，**偏离**）。
-    原版两条路径都**没有串可抄**：缺 `type` ⇒ `p.get("type").toString()` 的 NPE ⇒ 关连接（实测 P8e）；
-    `type` 是数字/数组/对象/布尔 ⇒ `toString()` **会成功**，落到
-    `添加障碍物失败：未知的障碍物类型: 5.0` 这类**脏串**（把 Java 的 `Double.toString` 文本泄进协议面）。
-    本实现把两者统一成一条类型错误（缺键与非法形态**同一串**）。
-    **影响面**：仅影响 `type` 不是字符串时的错误文本；合法输入（`落石`/`塌方`/其它字符串）行为与原版逐字一致。
-    **为什么本批不修**：复刻 `toString()` 要一并复刻 Gson 对 `Double`/`List`/`Map` 的 `toString` 文本，
-    而客户端**从不发**这类形态 ⇒ 收益为零、脏串零依赖。
-    **该差异不进对拍语料**：原版对它**不关连接**（有串），故不落在 D3 的「原版 NPE 关连接」理由范围，
-    用 D3 放行属越权；新增白名单键会破 `m2_parity_diff.py` 的「白名单恰为 D2/D3/M4A 三键」自检
-    ⇒ 只由单元测试承载（`src/obstacle_api.rs::non_string_type_is_request_failure`）。
-    依据：`.scratch/m5-obstacles/CONSENSUS.md` §3-d-2 第 1–2 行 / §7 Q2；
-    `.scratch/m5-obstacles/evidence/T-501c.md` §7（`meta.coverage_note` 原文）。
-33. **`obstaclePoints` / `obstacleCenterPoint` 的科学计数文本与 Gson 分叉**（M5，**与 #15 同源、影响面不同**）。
-    本实现的三属性回读走 `proto_util::round_double`（复刻 `Utils.roundDouble`：f64 + `Math.round(double)`
-    的 **long** 饱和），序列化用 `serde_json`；原版是 Gson `Double.toString`。两者在
-    `|v| ∈ [1e-3, 1e7)` 内**逐字相同**（`fmtprobe` 实跑验证：`200.0` / `104.6015` / `205.0002` /
-    `-12.5` / `34.25` 全对），但在 `|v| < 1e-3` 或 `|v| ≥ 1e7` 分叉：
-    Gson 给 `1.0E-4` / `1.0E7`，`serde_json` 给 `0.0001` / `10000000.0`。
-    **与 #15 的影响面差异**：#15 只污染 `addVehicleXY`/`moveSingleVehicle` 的**错误串**里的数字文本；
-    本条污染的是 `getAllObstaclesInfo` 的**成功响应**（客户端要解析的三属性）。
-    **可达性极低**：训练路网坐标在 0~2000 m 量级，该分叉带只在「坐标恰好落在 `(0, 1e-3)` 或
-    `≥ 1e7`」时可达（例如 `x = 0.0001`）。
-    **为什么本批不修**：对齐需自写 `java_double_text`（复刻 Java 的十进制→科学计数切换规则），
-    成本远大于收益；对拍工具已按**数值语义**比这三属性（容差 0），不按文本比。
-    依据：`.scratch/m5-obstacles/CONSENSUS.md` §3-h 末（含 `fmtprobe` 实测表）/
-    `.scratch/m5-obstacles/evidence/T-501b.md` §7 第 ②③④ 行。
-34. **`isVehicleObstructed`（车辆受阻）恒 `false` 是**契约**，不是缺陷**（M5 前提 1，用户裁决）。
-    原版的受阻判定有**三条独立断链**，任一条成立都使该机制恒不生效：
-    ① 事件调度表 `EmergencyEventManager.scheduledEvents` **全仓无任何写入方**
-    （只在 `EmergencyEventManager.java` 内部被引用 4 次：`:14` 声明、`:25/:30/:38` 读取）；
-    ② 调度函数 `EmergencyEventManager.update()` **零调用点**（即使被调用，表是空的也什么都不做）；
-    ③ 车辆侧的受阻标志 `haveObstacle` **零写入点**。
-    ⇒ 原版 `LC2013ModelImpl.isVehicleObstructed()`（`:245-274`）在任何输入下都返回 `false`。
-    **为什么是契约而不是待修缺陷**：这是**双向断链**（生产者没有 + 消费者没被调），不是「本路网恰好没落石」
-    这种单点惰性 ⇒ 即便本实现实现了完整的阻挡机理，也**无法**与原版行为更接近 ——
-    只会造出原版没有的可观测差异。
-    **影响面**：落石**不改变**任何车辆动力学（不加跟驰/换道约束、不改轨迹）⇒ 默认轨迹与「无落石」逐字节相同
-    （G1 背书）。**后人不要来「修好」它**：修了会让本实现偏离原版。
-    依据：`.scratch/m5-obstacles/CONSENSUS.md` §0 第 1 条 / §6 否证 4（三条证据的逐条核实）
-    + `TECH_DEBT.md` TD-58（已按本条改写）。
-35. **车辆对行人「不让行」**（M6 用户裁决 Q2-A：「不复刻 + 登记」）。原版每步对车辆跑行人让行顾问
-    （`PedestrianYieldAdvisorImpl`），本实现**不改任何车辆动力学**；行人只做协议面状态
-    （加/移/读），既不自走也不影响车。**影响面是实测的、不是推断的**：车头正前方
-    **3 / 6 / 10 m** 处放一个静态行人，原版车辆**第 1 步即分叉**（`speed 16.7786` vs 无行人对照 `16.67`），
-    表现为**抑制加速**（全程 `speed` 单调不降、**没有**观测到刹车），10 步累积差
-    **−1.29 m/s（3 m）/ −3.56 m/s（10 m）**；且行人离开走廊后原版**保持当前速度约 4–5 步**才恢复加速
-    （`clearFrameCount < 5` 分支）。⇒ 只要客户端加的行人落在车辆前方约 10 m 走廊内，
-    两侧速度序列**从第 1 步起**就不同，差异随时间累积。
-    **默认路径零行人 ⇒ 零分叉**（`traj_diag` 从不调 `addPeopleXY`，G1 逐字节不变）。
-    出处：源码 `PedestrianYieldAdvisorImpl.java:43-50`（`candidates.isEmpty() ⇒ clearFrameCount++ ⇒ <5 时返回当前速度`）、
-    `simulation/car/dto/VehicleDto.java:85`（`pedClearFrameCount = 0`，**对所有车**成立）、`VehicleFollower.java:46/75-86`（`yieldToPedestrians()` 的调用点与全体车循环）；
-    实测见 `.scratch/m6-people-nmv/evidence/T-601a.md` §6（P34–P36 三个距离 × 11 步序列 + H0 无行人对照
-    + 与 TD-16 基线 8 步逐值比对）。**机理层**（`clearFrameCount` 对所有自然车生效 ⇒ 忠实实现会与 G1
-    冻结基线互斥）已按裁决登记为 `TECH_DEBT.md` TD-78，**本批不做**。
-36. **行人 `peopleId` 只收 JSON 字符串，且在解析层早失败（D3 型自定契约）**。数字形态（`1`）⇒
-    `请求失败：peopleId不是字符串类型`；不可解析整数（`"abc"` / `"1.0"` / `" 1"`）⇒
-    `请求失败：peopleId不是整数`，**不毒化整局**。`move` / `remove` / `getSinglePeopleInfo` 对
-    「能解析但不在表内」按原版语义回 `不在路网中` 并**回显原始串**（`"01"` 命中 `id=1`，
-    错误串里回显的是 `01`）。
-    **这是 D3 改写，不是原版可观测串**：原版该类输入直接关连接（外层参数解析异常逃出族前缀 `catch`），
-    且 `addPeopleXY` 的 `peopleId` 在**入队时**不解析、只在落地时 `Integer.parseInt` ⇒ 一条手误
-    **永久毒化**整个行人子系统（`add` 回成功 → 此后每步 `仿真步进失败：For input string: "abc"` →
-    连 `simulationRestart` 都救不回，实测 P37 四次同形堆栈）。用户裁决 Q3-A 选择「早失败」，
-    收益由此可量：原版这条输入毁掉的是整个进程的行人子系统。
-    出处：源码 `ClientRequest.java` 的 `addPeopleXY` 参数块（反编译 `:1684-1689`，jar 栈实测 `:1512-1519`，
-    行号有整体偏移，按类名/方法名定位）、`Interface/StateChanging/Impl/ChangePedestrianState.java:88`
-    （反编译；jar 栈实测 `:132`）；实测见 `evidence/T-601a.md` §7 与 §10.4 的行号偏移表。
-37. **跨 `start` / `simulationRestart` 不保留行人（本实现两条复位都清）**。原版 `start` 只清
-    `allPedestrianInput`（GUI 需求输入），`Simulation.pedestrians2` 要等 `resetSimulation()` 才清 ⇒
-    **socket 加的行人跨 `start` 残留**（探针实测：六次重连 + 重 start 之后仍能对同一张表加/删，
-    Phase F 以此为前提）。本实现 `start` 与 `simulationRestart` 都走 `Simulator::reset()` ⇒
-    表与三个 pending 队列**一起清空**。
-    理由与 M4 G2（#26「跨 `start` 累积不复刻」）同源：本架构的 `start` 是「新一回合」的唯一入口，
-    保留上一回合的外部注入状态会让回放不可复现。**代价**：跨 `start` 的残留行为不可观测，
-    对拍语料因此声明 `meta.reset = [start]`。
-    出处：源码 `InitUtils.reset:204`、`Simulation.resetSimulation:273`；实测见 `evidence/T-601a.md` §3.1 末段。
-38. **非机动车 5 条恒报 `请求失败：非机动车运行管理器尚未绑定`**（原版对这类失败**关连接、零响应**）。
-    原版 5 条命令都先 `NonMotorRuntimeRegistry.requireRuntime()`，而 runtime 的唯一绑定点是 GUI 输入表
-    （`SimulationScene.java:75-79`）⇒ 纯 socket 会话下**恒未绑定**；原版抛未捕获
-    `IllegalStateException`，`ClientHandler.java:29-43` 只捕 `IOException` ⇒ 连接被终结，
-    8/8 条（含 3 条参数错误）在协议面**完全不可区分**。本仓按 D3 改写成 `请求失败：` + 内层串，
-    并**复刻参数校验顺序**（NMV 的四类内层串 `缺少字符串参数` / `缺少整数参数` / `缺少数值参数` /
-    `缺少attributes参数` 都是外层助手在 `requireRuntime()` **之前**抛的）。
-    **不是缺陷**：换成有 GUI 输入表的形态才会生效；本架构无该通道（§2.0 的 2026-12-05 增补段）。
-    出处：源码 `SimulationScene.java:75-79`、`NonMotorRuntimeRegistry.java:29-35`（jar 栈实测 `:30`）、
-    `ClientRequest.java:1646-1862`；实测见 `evidence/T-601a.md` §5（8/8 CLOSED + jar console 逐字栈）。
-39. **`getSinglePeopleInfo` 的 JSON 键序是确定升序，大数文本形态可能与原版分叉**。
-    本实现按键名升序输出（`angle` / `xCoordinate` / `yCoordinate` / `zCoordinate`）；原版是 Gson 迭代
-    `HashMap` 的**桶序**（实测 `xCoordinate,yCoordinate,zCoordinate,angle`）。桶序**不是契约**（依赖容量与
-    哈希实现）⇒ 与 #27（M4 G3「列表/JSON 不锁桶序」）**同一处分**：**拒绝复刻实现细节**，对拍语料
-    用 `json_semantic`（键序无关）比。
-    另有一处**文本形态**差异：`y = 1e9` 原版回读 `1.0E9`（Java `Double.toString` 在 `|x| ≥ 10^7` 切科学计数法），
-    本实现回 `1000000000.0` —— 数值相同、`json.loads` 结果相等，属于 #15（`java_double` 同族）的既有口径，
-    同样**不**仿 Java 的文本形态。判别力不受影响：`round_double` 与 `round_float` 的分歧是
-    `1000000000.0` vs `214748.36`（差 4 个数量级），不会被文本形态掩盖。
-    出处：源码 `Interface/ValueRetrieval/Impl/PedestrianValueRetrieval.java:24-31`（列表文本）/
-    `:102-116`（四属性取值与 `roundDouble`）；实测见 `evidence/T-601a.md` §3.3
-    （P8d 原文 `{"xCoordinate":1000000.0625,"yCoordinate":1.0E9,…}`）与 §2 Phase D 的键序记录。
-40. **`-simQueue.csv` 是纯文本 CSV，原版是 XLS（HSSF/BIFF8 二进制）**。表头/列序/文件名照抄原版
-    （`时间,路段编号,车道编号,排队长度`），**内容载体不同**：原版文件头 4 字节 `d0cf11e0`（OLE2/BIFF8，
-    纯 socket 实测 516,608 B），本实现是 UTF-8 文本。**理由**：零新增依赖硬门排除 XLS crate，
-    手写 OLE2 成本 1k+ 行且无消费者（客户端从不读这些文件）。
-    影响面：只有「用 Excel 直接打开」这一种使用方式的形态差异；行数/列序/数值文本口径按原版
-    （见 `CODE_WIKI.md` §2.12）。出处：`CONSENSUS.md` D2 + F1、`spec.md` §6 第 1 条。
-41. **不做 GUI 结果面板与六类图**（`showAll` 的展示面）。**这是项目定位，不是功能缺口**——
-    与 §2.0.2 第 3/4 行（无头服务不做 GUI / 不做编辑器）同源。`-simdelay.csv` / `-simStopTimes.csv`
-    同理不实现：原版只在 GUI 选中 `roadNo`/`laneNo` 后才写，纯 socket 会话**不可达**（实测确认不生成）。
-    影响面：无协议面影响；协议面仍 68/68。出处：`CONSENSUS.md` P3 + D1、`spec.md` §6 第 2 条 / §7。
-42. **不复刻 endTime 自动落盘**：原版在 `isSimulationEnd()` 时自动调 `analysis` 落盘，本实现**只在显式调用
-    `showSimulationResult` 时**写文件。**理由**：客户端从不读这些文件 + 长跑每局会多写 84 MB 量级；
-    用户当年专门做过 `simapp-nottraj.jar` 关掉该成本（2026-12-05 裁决 D8）。与 §4 #17/#18 同源
-    （原版缺陷/不可见副作用可不照抄，须登记）。影响面：不调用命令 ⇒ 磁盘零增长（`traj_diag` 路径结构性不产结果文件）。
-43. **不复刻 `clear()` 不清轨迹表的内存泄漏** ⇒ 空场景**只产队列表头文件、不产轨迹文件**。原版
-    `clear()` 清 23 个容器但**不含** `carTrajectoryMap`（实测：重启后不步进直接调用会写出**上一局**完整轨迹
-    605,747 B 同尺寸）。本实现每次 `start` / `simulationRestart` 清空两张表 ⇒ 空场景轨迹为空 ⇒
-    按「无采样不建文件」不产出文件。**这一条可被机器断言**（`proto_smoke` 的 RS23/RS24，实测 47 B 单文件）。
-    影响面：跨回合残留不可观测（与 #26「跨 `start` 累积不复刻」同处分：自洽优先）。
-44. **结果文件不清理、不设配额、不覆盖** —— 登记为**已知风险**（威胁模型 R5）。**每次调用新增 2 个文件**；
-    默认 3700 s 一局的轨迹约 **88 MB 量级**（本仓 `traj_diag` 实测 **88,337,791 B**，TD-38 重冻结后的当前值；
-    重复调用每次都换名 ⇒ 同一局内多次导出会**线性累加**。**不做**自动清理、不设配额、不加 `LS_*` 覆盖
-    （原版同构 + D4 裁决「落盘根硬编码」）。运维侧规避：自行清理 `C:\simfiles\`。出处：`CONSENSUS.md` D4、
-    `threat-model.md` R5、`spec.md` §6 第 5 条。
-45. **早退闸门不复刻**：原版在「相位容量 / 相位延差 / 断面流量 / 断面速度 / 队列 五个集合全空」时直接返回、
-    不写任何文件；本实现按「队列恒写、轨迹非空才写」执行。**理由**：判据集合里的四类 B 档不实现
-    （D3a 只复刻队列长度 + 逐车轨迹），且该闸门在本路网**恒不触发**（`init` 即按信控相位填容量表，
-    实测空场景原版仍写文件）。影响面：换成「相位配置为空」的路网时原版会不产文件、本实现仍产队列表头。
-46. **队列行序确定化为 `(时刻, 路段, 车道)` 升序**。原版行序来自 `edgeDtoToLaneDto` / `laneVehicleNum`
-    两个 `HashMap` 的遍历序（容量依赖、**无契约**），本实现显式排序 ⇒ 文件可 diff、可逐字节断言。
-    影响面：只影响行序（集合与值不变）；对拍口径同 #27（不锁桶序）。
-47. **`java_double_text` 的指数形态与 Java 不同**。实测（rustc 1.97.1 探针）本实现在 **`|v| < 1e-4`** 或
-    **`|v| >= 1e16`** 时出 Rust 形态（`1e-5` / `1e16`），而 Java `Double.toString` 在 **`|v| < 1e-3`** 或
-    **`>= 1e7`** 就切科学计数法（`1.0E-7` / `1.0E7`）；`[1e-4, 1e-3)` 与 `[1e7, 1e16)` 两带是「Java 指数、
-    本实现定点」（`0.00042` / `10000000.0`）—— 即**两端形态差、中间两带正相反**。
-    **本路网数据不落这些区间**（坐标 `1e3`、`radian` `1e-3`–`1e0`、`simTime` ≤ 3700、`z` 恒 `0.0`），
-    故结果文件当前逐字可比；换路网若出现 `|radian| < 1e-4` 的近乎轴向段，两侧文本会分叉。
-    **不做算法级复刻**（Java 的 `FloatingDecimal` 与 Rust 的 Ryu 有极小概率连位数都不同，见 U6）。
-    出处：T-801-02 的阈值实测 + `CODE_WIKI.md` §2.12 / §1 的 `proto_util` 行；属 #15（`java_double` 同族）
-    的细化，#15 只覆盖错误串里的 4 位舍入值，本条覆盖结果文件的**全精度**值。
-48. **已驶离车辆不产「冻结行」**。原版把驶离的车留在车辆表里（只置为非活动），因此其后每步仍会写出一条
-    位置/速度冻结的轨迹行；本实现的车辆驶离即移出 `vehicles` ⇒ 不产生这类行。
-    **未实测**（源码可推；判别样本 U4：跑到有车驶离后看该车编号的最后一行时刻是否等于驶离时刻）。
-    若将来实测证明原版确有此形态，按「照抄」实现而非继续登记。影响面：轨迹行数 = `1 + Σ步 在网车数`
-    （原版会略多）。
-49. **重复 `dcNo`：本实现「一次采样让该点 `num += 2`」，原版是「两个独立实体各 `num += 1`」**。
-    **现象**：同一份路网 XML 里出现两条 `dcNo` 相同的 `<capturePoint>` 时，一次跨越该点的采样会让
-    `getSingleDataCaptureInfo` 读到的 `vehicleNum` 一次 `+2`（`vehicleAverageSpeed` 的均值权重同样
-    按两次累加）；原版桶里是两个实体各 `+1`，而 `dataCapturePointIdMap` 只指向后读入的那个
-    ⇒ 从 id 侧看只观测到「后一个」的各 `+1`。
-    **原版行为**：`Init.initDataCapture` 对每条都 `new DataCapturePoint(旧)` 造**独立实体**
-    （`Init.java:307`），再 `idMap.put(dcNo, 新实体)`（`:308`，同键后写覆盖）+ 桶 `add(新实体)`
-    （`:309`，同桶追加）⇒ 桶里两个实体、id 表指最后一个。
-    **本实现行为**：`src/detector.rs` 的 `DetectorTable::rebuild` 同样建两张表、同样后写覆盖 + 同桶
-    追加，但桶里存的是 **`dcNo`**（`by_edge_lane: BTreeMap<(i32, i32), Vec<i32>>`）⇒ 采样时两次
-    `by_id` 解析到**同一个** `CapturePoint`，两次 `record` 打在同一点上。
-    **为什么这样选**：要严格对齐得让桶持有独立实体快照，那会引入「同一 id 两份状态」的第二份真相，
-    与 `spec.md` §8.1 的「静态定义 / 动态统计」两层分工相悖；收益只在退化输入上可见，代价是长期的
-    双份状态维护 ⇒ **不改**。
-    **性质**：退化输入（正常路网 `dcNo` 唯一）、**无测试覆盖**、正常路网两条路径**等价**。
-    按 `AGENTS.md` §3.1 登记为**标定项**：代码侧双向登记见 `src/detector.rs` 的
-    `DetectorTable::rebuild` 文档注释（两处是同一处偏离，改一处须同步另一处）。
-50. **坏采集点属性：本实现逐个字段静默回落默认值，原版让整张路网加载失败**。
-    **现象**：`<capturePoint>` 的 `dcNo` / `nodeId` / `roadNo` / `laneNo` 溢出 `i32` 或非数字、
-    `location` 非数字、以及任一属性**缺失**时，该条采集点**照旧入表**，坏字段取 `0` / `0.0`
-    （`src/network.rs` 的 `capturePoint` 分支逐个 `attr_i32(...).unwrap_or(0)` /
-    `attr_f64(...).unwrap_or(0.0)`）；本批另外新增一行**非致命** stderr 诊断点名坏属性。
-    **原版行为**：`DataCapturePointService.readDataCapturePoints` 是裸 `Integer.parseInt` /
-    `Double.parseDouble`（`:315-320`；缺失属性传 `null` 同样抛 `NumberFormatException`），异常落到
-    读 XML 工具层的 `catch (Exception)`（`XMLUtils.java:503-507`）⇒ `e.printStackTrace()` +
-    `showMsg("路网文件为空或者内容有误！")` + **`return false`（整网加载失败）**。
-    **本实现行为**：只回落该字段 —— 加载照旧成功、`capture_points` 长度不变、返回的错误面不变。
-    **为什么这样选**：**用户裁决（TD-68）：不改行为**。复刻「整网失败」意味着任一在用路网里的一条
-    坏属性就能毁掉整张路网的容错，而容错正是本实现有意保留的能力；保真收益不抵这个代价。故登记为
-    **标定项**，不按缺陷修。
-    **诊断（本批新增）**：加载时向 **stderr** 打一行
-    `[net-warn] capturePoint[<序号>] 属性解析失败已静默回落默认值：<属性名> 缺失 / <属性名>="<原文>" 非法 …`，
-    一行一条采集点、前缀统一、**非致命**（不改加载成败与返回的错误面）。默认路网无
-    `<dataCapturePoints>` 段 ⇒ 默认输出逐字不变（G1 护栏）。代码侧双向登记见 `src/network.rs` 的
-    `capture_point_attr_diag` 文档注释与 `capturePoint` 分支的标定项注释。
-51. **`setLaneVehicleTypeRestriction` 的元素是「零转换」而不是 `intValue()` —— 契约差异，不朝 Java 改（D02 / TD-104）**。
-    **原版站点**：`StateChanging/Impl/ChangeEdgeState.java:62-63` —— `vehicleTypeRestriction`
-    经 `allMatch(Number.class::isInstance)` 校验后**原样存进 `ArrayList`，零转换**（不像饱和组那三处
-    走 `((Number) x).intValue()`）。
-    **本实现行为**：`src/lane_api.rs::int_list` 只接受**整值浮点**（`1.0` 过、`1.5` 拒，
-    回 `vehicleTypeRestriction中包含非数字类型`）。
-    **本实现为何必须这样**：原版那个 `ArrayList` 存的是 Gson 的 `Double`，而消费侧拿它比
-    `Integer` 车型 id ⇒ 非整数值在原版里**永远匹配不上、等于白写**（行为是死代码）；本实现的
-    覆盖层类型是 `Vec<i32>`，若照 `intValue()` 截断就会把 `[1.5]` 变成「限行车型 1」——
-    那是原版**没有**的可观测行为 ⇒ 只能取「拒绝」这一侧。**不加 `LS_*` 开关**（只在命令被调用时
-    分叉，默认路径零影响）。防腐断言见 `src/road_api.rs::tests::lane_and_vehicle_int_list_still_reject_fractional_values`
-    （写在该文件是因为本票把 `lane_api.rs` 锁成零 diff）。
-52. **`setMultipleVehiclesTargetLane` 的元素是「恒 CCE」而不是可用的转换 —— 有意偏离，不朝 Java 改（D02 / TD-104）**。
-    **原版站点**：`StateChanging/Impl/ChangeVehicleState.java:661` —— `(Integer) targetLanes.get(i)`
-    **强转** Gson 的 `Double`，该强转在 `try` 之外 ⇒ **任何 ≥1 个数字元素的请求都抛
-    `ClassCastException`**（单元素也抛），空列表才成功。
-    **本实现行为**：`src/vehicle_api.rs::int_list` 只接受**整值浮点**，`7.5` 回
-    `targetLaneList中包含非数字类型`；合法请求正常写入 `final_target_lane` 并返回成功
-    （按意图实现，见上文 **#17**）。
-    **本实现为何必须这样**：原版此处**没有任何可用的转换语义可继承**（它恒崩），复刻一个功能性为 0
-    的崩溃既无收益也无客户端依赖 ⇒ 按意图实现；而一旦要选「截断 `7.5 ⇒ 7`」就等于**发明**
-    原版不存在的车道目标，故对非整数取拒绝而不是截断。**不加 `LS_*` 开关**（理由同 #17）。
-    防腐断言与 #51 同一条用例。
-53. **`--dt` 上界 `dt < 1.0 − WHOLE_SECOND_EPS` 是本实现新增的输入校验 —— 输入定义域收紧，不改任何默认路径行为（D04 / TD-103；理由层经 D04 与期末审核两次订正）**。
-    **原版**：步长无上界校验，`--dt 1e308` 这类巨大有限值照收（`speed × dt` 溢出成 `inf`、
-    `pos` 饱和）。台账要求「先钉依据，不许随手取一个数」，故此处写清判据来源。
-    **两条依据都是代码事实，不是估值**：
-    ① 位移 `speed × dt` 随 `dt` 增大而溢出（TD-103 原症状）；
-    ② `src/sim.rs::Simulator::step` 跨界时**只把 `time` 加 `1.0`** 并把 `time_step` 清零 ⇒
-    `dt > 1.0` 每步丢掉的余量 `dt − 1.0` 会让**仿真时钟与物理时间脱钩**。
-    实测（`dt = 2.0` 跑 100 步）：物理耗时 **200 s**、时钟 `time` 只到 **100 s**（= 0.5×）。
-    **订正记录**：本条曾写「`dt >= 1.0` ⇒ 激活/相位从每秒一次变成每步一次、节拍放大 10 倍以上，
-    且 `dt < 1.0` 是充要条件」—— **两处都错**：跨界事件按**仿真秒**算始终每秒一次（时钟每次只加 1.0），
-    `dt = 2.0` 实际是**变慢**；而阈值本身是 `1.0 − 1e-9`（不是裸 `1.0`），故 `dt = 0.999999999`
-    首步即跨界、旧界值放行了它。现界值与 `step()` 用**同一个常量** `WHOLE_SECOND_EPS`。
-    ⇒ 判据是「单步累加够不到整秒阈值」，界值 `dt >= 1.0 − WHOLE_SECOND_EPS ⇒ Err`（等号落 `Err` 侧）。
-    **默认路径零影响**：默认值与既有端到端脚本都用 `0.1`（`r5` 系脚本同）⇒ G1 轨迹逐字节不变。
-    **不加 `LS_*` 开关**：这是输入定义域校验，不是「两种都正当」的行为标定项（对照 §3 的标定项）。
-    断言见 `src/sim.rs::tests::inc_dt_upper_bound_is_strictly_below_one_second`（含阈值紧邻三点）。
-54. **`Connector.length` = 三分支端点几何口径（TD-118 + TD-119，2026-12-10 已对齐原版）**。
-    原版 `Connection.length` 既不取 XML `length` 属性、也不取 `<shape>` 折线（`<shape>` 在
-    `Connection` 里是死字段），而是 `extractPath()` 按**端点夹角三分支**现算：
-    `<10°` 端点直线（`Connection.java:132`）/ `>175°` `calculateThirdPoint` 的 Bezier（`:137`）/
-    其余 `computeIntersection` 的 Bezier（`:142`），弧长按 `QuadraticBezierUtils.bezierLength`
-    的 `dt = 0.1` 等参数折线。本实现 TD-118 实现直线分支、TD-119 补齐两个 Bezier 分支；
-    退化（两端点不可解 / 非有限 / 引用下游边缺失）⇒ 回落 XML 属性值 + `[net-warn] connector[...]`
-    （不静默 0、不丢连接器、无新增 `LS_*`）。**两次都必破 G1**（连接器相位 `pos` 与 zipper 走廊长度
-    直接进轨迹），G1 已于两次票 B 各重冻结一次（§2.3）。
-    **本路网分支归属（TD-119 实测）**：9 条中 **1 条**走 `10~175°` Bezier
-    （`5→2(1/3)` 匝道→主链合流，`39.226024` → **`39.525771`**，`+0.299747 m`，+0.764%）、
-    **0 条**走 `>175°`（无掉头连接器；该分支照抄并由合成 fixture 覆盖）、其余 8 条走直线。
-    **已知非同一性（四条，均不影响本路网的取值）**：① `bezierLength` 的 `dt = 0.1` 折线比精确弧长
-    **短 0.002980 m**（0.0075%）——源码伪影，照抄不修；② `Math.pow(1-t, 2.0)` → `u * u`、
-    `Math.hypot` → `sqrt(dx²+dy²)` 一类的取值差异 ≤ 1 ulp（远低于 1e-6 验收容差）；
-    ③ 求交退化守卫 `|den| < 1e-8` 与逐字实现一致（含返回两端点中点）；④ **相邻段零长 /
-    段长 < 1e-9 / 顶点非有限**时，原版会算出 `NaN` 或落进 `else` 支，本实现返回 `None` ⇒
-    回落 XML 属性 + `[net-warn]`（**行为更安全，属有意偏离**，不是逐字复刻）。
-    **订正（TD-119 期发现）**：TD-118 记录的「最大端点夹角 12.22° / 差 1.04 m」是**错口径**
-    （弦方向 vs 上游**路段**末段方向）；原版口径是「上游**车道末段**方向 vs 下游**车道首段**方向」，
-    真值 **24.37°**，相对当前实现的真实差 **+0.299747 m**（不是 1.04 m，后者是 vs XML 属性）。
-    9 条「夹角-分支-长度」对照表见 `DEV_LOG.md`〈批次 27〉。
-
-> **M4 的 7 条已知差异逐条处置**（`CONSENSUS.md` §7 的 G1–G7；T-418 AC5）。**逐条给判定**，
-> 可观测的登记、不可观测的写明理由；本节不重复 `CODE_WIKI.md` 的数字。
->
-> | # | 项 | 性质 | 是否可观测 | 处置 |
-> |---|---|---|---|---|
-> | G1 | `getAllDataCapturesInfo` 输出恒 `{}` ⇒ **输出判据灵敏度为零** | **原版结构性事实**（两侧同形） | 行为可观测，但**不是差异** | 不登记为差异；作为**测试盲区**登记 `TECH_DEBT.md` TD-59，变异 A/B 结论进 `DEV_LOG.md`〈M4 批次总结〉 |
-> | G2 | 跨 `start` 累积不复刻 | 真实行为差异 | **不可观测**（本架构无路网重载） | 见 **#26** + 对拍白名单 `M4A` |
-> | G3 | 列表 / JSON 不锁桶序 | 原版实现细节（容量依赖、非契约） | 文本层面可观测 | 见 **#27**：**拒绝复刻**，对拍走集合/语义比 |
-> | G4 | 「按几何段切分」不复刻 | **假设 A3 已标为不成立**（T-419 实测：两处边界支不在并集内） | 边界点可观测；边界支已按原版补实现 | 见 **#28** + **#30** |
-> | G5 | `vehicleAverageSpeed` 数值不逐位 | 数值差异（车流本身不同轨） | 可观测（比数值即见） | 见 **#29**，判据只断语义区间 + 代数性质 |
-> | G6 | 缺必填键不断连接 | **用户裁决 D3** | 可观测 | **已在 #22**，本批只沿用、不新增 |
-> | G7 | `proto_util` 与 4 份旧副本并存 | **本仓库内部**不一致（非与原版差异） | 源码层面 | **不属本节**（§4 只记与原版的差异）⇒ 归 `TECH_DEBT.md` TD-51（第一阶段已落） |
-
-> **已对齐（不再列入本清单）**：TD-20「`setSingleVehicleRoute` 对幽灵 id 报成功」曾按假设登记为
-> 「可能偏离」（原 `TECH_DEBT.md` 候选，本清单从未收录）。2026-11-28 原版在线探针实测**证伪该假设**：
-> 幽灵 id + `["abc"]` 与幽灵 id + `[]` **都**报 `设置车辆路径失败：车辆不存在的车XYZ不在路网中`，
-> 真实 id + 同组输入都成功 ⇒ 原版是**先查车、后解析**。本实现已把车辆存在性校验移到 `route_plan`
-> 之前（`src/vehicle_api.rs::set_single_vehicle_route`），与 `ChangeVehicleState.setVehicleRoute`
-> 同构。证据：`.scratch/td-burndown/evidence/probe-orig.md` §TD-20
-> （4 组主例 + 2 条字符串形旁证）；本地复现与门禁记录见 `.scratch/td-burndown/evidence/T-718.md`。
-
-> **已对齐（原已知差异，T-716 关闭）：协议层浮点溢出给 `±9.223372036854776E14`，不是 `null`**。
-> 原记载（`TECH_DEBT.md` TD-30）称「`num()` 对非有限中间值落成 JSON `null`，与原版 Gson 输出
-> `Infinity` 字面量同属不可用态」——**本次在线探针实测把这一记载两半都推翻了**：原版既没有
-> `Infinity` 字面量，也不是不可用态，而是**可复刻的有限大数**。
->
-> - **原版实测**（`.scratch/td-burndown/evidence/probe-orig.md` §TD-30）：`speed:1e308` 一步后
->   `{"acceleration":9.223372036854776E14,"lastSpeed":30.0,"position":105.6409,"speed":9.223372036854776E14}`。
-> - **机理**（反编译 `Interface/Utils.java:15-19`）：`roundDouble(x,4)` =
->   `(double)Math.round(x*1e4)/1e4`，而 Java `Math.round(±∞) = ±Long.MAX_VALUE`
->   ⇒ `9223372036854775807/1e4` = **`9.223372036854776E14`**；`Math.round(NaN) = 0`。
->   钳制阈值实测落在 `9e14`（不钳）与 `9.3e14`（钳）之间，与该预测一致。
-> - **本实现**：`src/vehicle_api.rs` 的 `round4` 已按 `Math.round` 规格逐条复刻（有限值
->   `floor(x*1e4+0.5)` / `NaN ⇒ 0` / `±∞ 与越界 ⇒ ±Long.MAX_VALUE`），`speed`、`acceleration`
->   及所有数值属性同走 `num()`，`position` 等同一 `roundDouble` 家族量一并一致。
-> - **因此本项不再是已知差异**（协议序列化层已与原版逐字对齐）；`G1` 轨迹哈希不变
->   （`round4` 只作用于序列化，不入轨迹 CSV）。
-
-> **已对齐（原已知差异，T-719 关闭 TD-22）：冻结车（原版 `moved`）**接受**速度写入，但**不位移**。
-> 原记载（`TECH_DEBT.md` TD-22）称「冻结车接受写入返回成功、内核拒绝生效 ⇒ 响应与状态不一致，
-> 规格未定义」。该票曾被按「原版 `setMoved` 后速度循环同样跳过 ⇒ 两侧形态一致」CLOSE ——
-> **该关闭理由被在线实测推翻**：
->
-> - **原版实测**（`.scratch/td-burndown/evidence/T-719-probe.md` §1，整行逐字）：
->   moved + `setSingleVehicleSpeed(5.0)` ⇒ `step1 {"acceleration":-250.0,"lastSpeed":30.0,`
->   `"position":73.4443,"speed":5.0}` —— 速度**生效**（`(5−30)/0.1 = −250.0`），`position`
->   **一字不动**；其后 5 步 `speed` 黏在 5.0、`acceleration` 恒 0.0；再写 8.0 仍生效。
->   `setSingleVehicleAcceleration(2.0)` ⇒ `step1 speed = 30.2`（§4）；`setSingleVehicleMaxSpeed(10.0)`
->   ⇒ `maxSpeed` 属性即时可读且 `speed` 不被回溯钳制（§5）。
-> - **机理**：moved 车跳过的是「算 `nextSpeed`」与「推进位移」两件事；
->   `VehicleFollower.mainVehicleFollower` 的落地段（`lastSpeed/speed/acceleration`）对**所有**
->   active 车照跑，`nextSpeed` 因此黏在最后一次写入值（从未写过 ⇒ 黏住冻结前速度）。
-> - **本实现**：`src/sim.rs::update_vehicles` 的冻结分支改为「消费 `inject_next_speed` 并刷新
->   `last_speed/speed/accel`，但不插入 `next_speed` ⇒ 位移循环跳过」，与实测同构。
->   **这是源码事实，不开 `LS_*` 开关**；默认构建无冻结车（只有 `moveSingleVehicle` 会置位）
->   ⇒ `G1` 轨迹逐字节不变。
-> - **对照组**（同探针 §7）：**未 moved** 的自然车同样写入后，`speed` 生效**且**按速度位移
->   （`step1` 位移 +0.5 m）⇒ moved / 未 moved 的唯一分叉点就是「是否位移」。
+| # | 标题（明细见 `reference/known-differences.md`） |
+|---|---|
+| 1 | 停车机理不同：原版「合流点短停 1 s」，本实现「提前 20–80 m 短停 ~0.5 s」 |
+| 2 | 在网车辆数偏低 9%（44.00 vs 48.65）、RSU 停车样本偏低 3.5 倍（0.037 vs 0.129） |
+| 3 | 主线上游注入率低 14% |
+| 4 | `adjustSpeed` 那套「强制换道礼让减速」是本实现自己加的，不属于原版 |
+| 5 | 换道执行期「目标车道后车让行」默认关闭 |
+| 6 | 换道增益累积器不重置 + 换道概率用近似式 |
+| 7 | BSM 计数偏高 4 倍 |
+| 8 | ~~无信号控制~~ → 已实现相位构型 / 时钟 / 门控；本路网全绿 ⇒ 门控恒惰性 |
+| 9 | `getSingleEdgeInfo.timeExitVehicleTravelTimeList` 已实现（M3 收尾订正） |
+| 10 | 结果确定性 |
+| 11 | `maxSpeed` 的共享粒度按 `type_id`（原版按「车型实例」） |
+| 12 | `addVehicleXY` 对同 id 报冲突（原版静默覆盖并返回成功） |
+| 13 | `moveSingleVehicle` 之后 `xCoordinate/yCoordinate` 走几何反算（原版保留旧坐标） |
+| 14 | ~~注入车的「加速启动延迟」未对齐~~（T-717 已对齐；冻结车的速度写入见下方「已对齐」段 #TD-22） |
+| 15 | `java_double` 与 Java `Double.toString` 在 \|x\| ≥ 1e7 分叉 |
+| 16 | 连接器相位车「自带 x/y 回填」被拒 |
+| 17 | `setMultipleVehiclesTargetLane` 按意图实现（原版恒崩） |
+| 18 | 原版换道 NPE 导致的「整场景重置」不复刻 |
+| 19 | 目标车道钩子的换道概率用确定性口径（原版是 ≥0.5 的随机闸） |
+| 20 | 默认路径不做 `pos ∈ [0, length]` 位置边界判定（源码有该判定） |
+| 21 | `setPhaseDuration` 的相位环断裂不照抄挂死 |
+| 22 | 缺必填键不断连接 |
+| 23 | 相位配置非法时的降级策略（不 panic） |
+| 24 | `laneLength` 与 `Road.length` 同源同值 |
+| 25 | `setLaneSpeedLimit` / `setLaneVehicleTypeRestriction` 的两处刻意拒绝（M3 T-305 裁决） |
+| 26 | 跨 `start` 的采集点表累积不复刻 |
+| 27 | 采集点 id 列表与 JSON 的键序不锁 |
+| 28 | 采集点采样不按「几何段切分」 |
+| 29 | `vehicleAverageSpeed` 的具体数值不与原版逐位相同 |
+| 30 | 采样边界支：驶出支与落地支各自单列采样 |
+| 31 | `addObstacle` 缺必填键/坏值不断连接，返回 `请求失败：<键名>不是数字类型` |
+| 32 | `addObstacle` 的 `type` 非字符串/缺失自定为 `请求失败：type不是字符串类型` |
+| 33 | `obstaclePoints` / `obstacleCenterPoint` 的科学计数文本与 Gson 分叉 |
+| 34 | `isVehicleObstructed`（车辆受阻）恒 `false` 是 |
+| 35 | 车辆对行人「不让行」 |
+| 36 | 行人 `peopleId` 只收 JSON 字符串，且在解析层早失败（D3 型自定契约） |
+| 37 | 跨 `start` / `simulationRestart` 不保留行人（本实现两条复位都清） |
+| 38 | 非机动车 5 条恒报 `请求失败：非机动车运行管理器尚未绑定` |
+| 39 | `getSinglePeopleInfo` 的 JSON 键序是确定升序，大数文本形态可能与原版分叉 |
+| 40 | `-simQueue.csv` 是纯文本 CSV，原版是 XLS（HSSF/BIFF8 二进制） |
+| 41 | 不做 GUI 结果面板与六类图 |
+| 42 | 不复刻 endTime 自动落盘 |
+| 43 | 不复刻 `clear()` 不清轨迹表的内存泄漏 |
+| 44 | 结果文件不清理、不设配额、不覆盖 |
+| 45 | 早退闸门不复刻 |
+| 46 | 队列行序确定化为 `(时刻, 路段, 车道)` 升序 |
+| 47 | `java_double_text` 的指数形态与 Java 不同 |
+| 48 | 已驶离车辆不产「冻结行」 |
+| 49 | 重复 `dcNo`：本实现「一次采样让该点 `num += 2`」，原版是「两个独立实体各 `num += 1`」 |
+| 50 | 坏采集点属性：本实现逐个字段静默回落默认值，原版让整张路网加载失败 |
+| 51 | `setLaneVehicleTypeRestriction` 的元素是「零转换」而不是 `intValue()` —— 契约差异，不朝 Java 改（D02 / TD-104） |
+| 52 | `setMultipleVehiclesTargetLane` 的元素是「恒 CCE」而不是可用的转换 —— 有意偏离，不朝 Java 改（D02 / TD-104） |
+| 53 | `--dt` 上界 `dt < 1.0 − WHOLE_SECOND_EPS` 是本实现新增的输入校验 —— 输入定义域收紧，不改任何默认路径行为（D04 / TD-103；理由层经 D04 与期末审核两次订正） |
+| 54 | `Connector.length` = 三分支端点几何口径（TD-118 + TD-119，2026-12-10 已对齐原版） |
 
 ## 5. 基准数据
 
