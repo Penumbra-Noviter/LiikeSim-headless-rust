@@ -352,7 +352,7 @@ pub struct Vehicle {
     /// `Unset` = 从未被路径计划改写 ⇒ 属性口径沿用既有实现（`route.last()`，自然车 = 行程终点边）。
     pub route_edge: RouteEdge,
     /// `None` = 从未被路径计划改写 ⇒ 属性口径沿用既有实现（`route.last()`，自然车 = 行程终点边）。
-    /// 外部注入车的「保持初速」剩余步数（**复刻原版行为，不是标定项**）。
+    /// 「保持初速」剩余步数（外部注入车 + 自然投放车**共用**；**复刻原版行为，不是标定项**）。
     ///
     /// 原版对它 `addVehicle` / `addVehicleXY` 注入的车，**前 4 步 `speed` 恒等于注入初速**
     /// （`acceleration` 恒 `0.0`、`lastSpeed` 恒 `初速`），第 5 步才起加速；位置**照常**按当前速度
@@ -368,8 +368,11 @@ pub struct Vehicle {
     /// 实测全部成立、都恰在第 5 步起步 ⇒ 是**步数**常数，不是时长/距离/标定参数，
     /// 故按源码事实入默认、不开 `LS_*` 开关。
     ///
-    /// 生效点：`update_vehicles` 的速度循环（受控一步分支之后）。自然投放（`try_spawn`）初值 **0**
-    /// ⇒ 默认路径零行为（G1 逐字节护栏）。
+    /// 生效点：`update_vehicles` 的速度循环（受控一步分支之后）。
+    /// **两个初值来源**：外部注入车（`add_vehicle` 等）硬编码 `INJECT_SPAWN_HOLD_STEPS`；
+    /// **自然投放车**（`try_spawn`）取 `SimConfig::spawn_hold_steps`，其默认值**就是同一个常量**
+    /// （源码依据 `PedestrianYieldAdvisorImpl.java:43-50`：`clearFrameCount < 5` 时返回当前速度，
+    /// 该计数器对全体车生效）。`LS_SPAWN_HOLD_STEPS=0` 时自然车初值为 0 ⇒ 退回旧行为。
     pub inject_spawn_steps: u8,
     /// 冻结为原地静止障碍（`moveSingleVehicle` / `moveMultipleVehicles` 的 `moved`）。
     ///
@@ -1755,19 +1758,21 @@ pub struct SimConfig {
     /// 严格门控做对照。
     pub entry_free_s: f64,
     /// **自然投放车**（`try_spawn`，即 `carInput` 需求撒出来的车）的「保持初速步数」
-    /// （`LS_SPAWN_HOLD_STEPS`，**默认 0 = 保持现行为**）。
+    /// （`LS_SPAWN_HOLD_STEPS`，**默认 `INJECT_SPAWN_HOLD_STEPS` = 4 = 源码事实**；`=0` 是显式关闭）。
     ///
     /// 单位：仿真步。生效点是 `update_vehicles` 里外部注入车的同一分支
     /// （`inject_spawn_steps > 0` ⇒ 本步不加速、只按当前速度推进，见 `Vehicle::inject_spawn_steps`）。
-    /// 语义与外部注入车的 `INJECT_SPAWN_HOLD_STEPS = 4` **同构**，只是作用对象不同。
+    /// **两侧共用同一常量** `INJECT_SPAWN_HOLD_STEPS`，让「原版事实 4 步」只有一个来源。
     ///
-    /// **为什么需要它（实验项，不是源码事实）**：T-002 实测原版**自然车**出生后速度恒定 **恰好 4 步**
-    /// （占比 99.5%）、本实现 1 步；而原版的 4 步保持来自
-    /// `PedestrianYieldAdvisorImpl.clearFrameCount < 5 时 return vehicleDto.getSpeed()`
-    /// （见 `TECH_DEBT.md` TD-78，那里判它「修必破 G1」）。本开关把该机制**只对自然投放车**
-    /// 打开，用于量化「保持期到底能不能抬入口吞吐」——T-002 已测得本实现入口带速度
-    /// 5.39 m/s vs 原版 7.22（容量 0.62 vs 0.76 辆/s），这是唯一还没实测过的候选成因。
-    /// **默认 0 ⇒ 默认路径逐字节不变（G1 护栏）**。
+    /// **为什么默认 4（源码事实，不是实验项）**：原版 `PedestrianYieldAdvisorImpl.java:43-50` 的
+    /// `clearFrameCount` 初值为 0，对**全体车**（含 `departVehicle` 撒出来的自然车）生效；
+    /// `< 5` 时 `return vehicleDto.getSpeed()` ⇒ 不加速。故原版自然车出生后速度恒定
+    /// **恰好 4 步**（T-002 实测占 99.5%）。本字段就是把这条事实落到自然投放车上。
+    ///
+    /// **环境变量三态（坏输入落到相反端点，别当成同一类）**：未设 / `abc`（解析失败）⇒ 默认 **4 = 开**；
+    /// `0` ⇒ 0 = **关**；`-1` ⇒ `max(0)` ⇒ 0 = **关**；`300` ⇒ 夹到 255（不 panic）。
+    /// `=0` 的关闭语义是**回退装置**：`LS_SPAWN_HOLD_STEPS=0` 的轨迹须逐字节等于旧 G1
+    /// （`runs/td119_r1.csv`），用来证明本批改动面恰为「默认值」。
     pub spawn_hold_steps: u8,
     /// `LS_LC_YIELD`（默认关）：=1 打开换道执行期后车让行。
     /// 机制出处 `LC2013ModelImpl.calculateFollowerSpeedWhenChangingLane`。**默认关闭**：机制已按
@@ -1886,11 +1891,15 @@ impl SimConfig {
             conn_hold_gap: num("LS_CONN_HOLD_GAP").unwrap_or(45.0),
             zip_krauss_extra: num("LS_ZIP_KRAUSS_EXTRA"),
             entry_free_s: num("LS_ENTRY_FREE_S").unwrap_or(DEFAULT_ENTRY_FREE_S),
-            // 自然投放车的保持步数（实验项，默认 0 = 现行为）。取整并饱和到 u8：
-            // 负值/非法值一律 0（`u8` 转换用 `max(0)` 再 `min(255)`），不 panic。
+            // 自然投放车的保持步数（**源码事实，默认 4**；`=0` 是显式关闭）。
+            // 未设 / 解析失败 ⇒ 复用外部注入车那侧的既有常量（不写第二份字面量 4）。
+            // 取整并饱和到 u8，不 panic。⚠ 坏输入落到**相反**端点，别当成同一类：
+            //   `-1`  → `max(0)` ⇒ 0 ⇒ **关闭**（按数值语义夹到 0）；
+            //   `abc` → 解析失败 ⇒ `None` ⇒ **默认 4 ⇒ 开启**（按「未设」语义）；
+            //   `300` → `min(255)` ⇒ 255（25.5 s 不加速，之后正常恢复）。
             spawn_hold_steps: num("LS_SPAWN_HOLD_STEPS")
                 .map(|v| v.max(0.0).min(255.0).round() as u8)
-                .unwrap_or(0),
+                .unwrap_or(INJECT_SPAWN_HOLD_STEPS),
             enable_lc_yield: env_flag(&get, "LS_LC_YIELD"),
             lc_yield_gap_extra: num("LS_LC_YIELD_GAP"),
             lc_prob_source: env_flag(&get, "LS_LC_PROB"),
@@ -2564,9 +2573,10 @@ impl Simulator {
             final_target_lane: None,
             route_map: BTreeMap::new(),
             route_edge: RouteEdge::Unset,
-            // 自然投放默认**不**延迟加速（原版 `departVehicle` 无保持期；TD-16 只针对外部注入车）。
-            // `LS_SPAWN_HOLD_STEPS` 是**实验开关**（默认 0）——把它设成 n 就让自然车也保持初速 n 步，
-            // 用于量化「原版自然车那 4 步保持期（TD-78）能否抬入口吞吐」。默认 0 ⇒ 逐字节不变。
+            // 自然投放车的保持期（**源码事实，默认 `INJECT_SPAWN_HOLD_STEPS` = 4**）：原版
+            // `PedestrianYieldAdvisorImpl.java:43-50` 的 `clearFrameCount` 初值 0 对全体车生效、
+            // `< 5` 时返回当前速度不加速 ⇒ 自然车出生后速度恒定恰好 4 步（T-002 实测占 99.5%）。
+            // `LS_SPAWN_HOLD_STEPS=0` 是**显式关闭**（回退装置，须复现旧 G1）。
             inject_spawn_steps: self.cfg.spawn_hold_steps,
             frozen: false,
         });
@@ -3629,10 +3639,12 @@ impl Simulator {
                 }
                 continue;
             }
-            // 外部注入车的启动保持期（TD-16）：原版前 4 步 `speed` 恒等于当前速度、`acceleration`
-            // 恒 0，第 5 步才起加速。**位置照常按当前速度推进**——位移循环读的是 `next_speed`
-            // 里的这一项，所以这里只写「不加速」的那个速度，不动位移口径。
-            // 自然投放车该字段恒 0 ⇒ 本分支不进入（G1 逐字节护栏）。
+            // 启动保持期（TD-16 外部注入车 + TD-78 自然投放车，**两侧共用同一分支与同一常量**）：
+            // 原版前 4 步 `speed` 恒等于当前速度、`acceleration` 恒 0，第 5 步才起加速。
+            // **位置照常按当前速度推进**——位移循环读的是 `next_speed` 里的这一项，所以这里只写
+            // 「不加速」的那个速度，不动位移口径。
+            // 自然投放车默认**也**进入本分支（`spawn_hold_steps` 默认 = `INJECT_SPAWN_HOLD_STEPS`）；
+            // 只有 `LS_SPAWN_HOLD_STEPS=0` 的显式关闭跑法才会跳过。
             if v.inject_spawn_steps > 0 {
                 next_speed.insert(id.clone(), v.speed.max(0.0));
                 if let Some(veh) = self.vehicles.get_mut(id) {
@@ -6305,9 +6317,17 @@ mod tests {
 
     /// Falsify ①：受控车与目标车道字段**同时置位**时行为必须确定——
     /// 本步速度 = 注入值（跳过跟驰），不参与换道决策（车道不变），目标车道不清。
+    ///
+    /// `LS_SPAWN_HOLD_STEPS=0`：本用例的被测机理是「受控只维持一步」，而默认 4 步保持期
+    /// 会在这 4 步里把速度**同样**钉住 ⇒「第 2 步速度 > 3.0」不再能区分「受控已结束」与
+    /// 「保持期把速度钉住」。显式关闭保持期以恢复原意图（不弱化任何断言）。
     #[test]
     fn controlled_vehicle_ignores_target_lane_for_one_step() {
-        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
+        let mut sim = Simulator::new_with_config(
+            straight_net(1, 300.0, 2, 20.0),
+            0.1,
+            &config_with(&[("LS_SPAWN_HOLD_STEPS", Some("0"))]),
+        );
         let id = run_until_vehicle(&mut sim, 30);
         let lane0 = sim.vehicles[&id].lane;
         {
@@ -6743,9 +6763,14 @@ mod tests {
 
     /// **`LS_SPAWN_HOLD_STEPS` 接线（行为断言，不是字段断言）**。
     ///
-    /// 背景：原版**自然投放车**出生后速度恒定恰好 4 步（`TECH_DEBT.md` TD-78），本实现默认 1 步。
-    /// 本开关把该保持期施加到自然投放车（默认 0 = 现行为）。判据用**两条对照分支**：
-    /// 默认必须立刻加速（否则开关等于没接）、`=N` 时必须连续 N 步逐字不变（否则保持期没生效）。
+    /// 背景：原版**自然投放车**出生后速度恒定**恰好 4 步**（源码事实：
+    /// `PedestrianYieldAdvisorImpl.java:43-50` 的 `clearFrameCount` 初值 0 对**全体车**生效、
+    /// `< 5` 时返回当前速度不加速；T-002 实测原版自然车出生后速度恒定恰好 4 步，占 99.5%）。
+    /// 本实现的默认值就是该事实 —— 复用外部注入车那侧的既有常量 `INJECT_SPAWN_HOLD_STEPS`（= 4），
+    /// 不再写第二份字面量；`LS_SPAWN_HOLD_STEPS=0` 是**显式关闭**（回到旧行为，供对照与回退演练）。
+    ///
+    /// 判据用**三条对照分支**：默认必须连续 4 步逐字不变且第 5 步恢复（否则保持期没生效）、
+    /// `=0` 必须第 1 步即加速（否则「显式关闭」没接）、`=N` 连续 N 步（否则保持期长度错）。
     ///
     /// 为什么不直接断言 `inject_spawn_steps` 的字段值：本仓已记一条教训
     /// 〈开关接线测试必须断言行为而非字段值〉——字段接对了但生效点没接，字段断言照样绿。
@@ -6770,19 +6795,27 @@ mod tests {
             out
         }
 
-        // 分支 1：默认（保持 0 步）⇒ 空路上投放后必须立刻加速
+        // 分支 1：默认（复用 `INJECT_SPAWN_HOLD_STEPS` = 4）⇒ 前 4 步速度逐字不变、第 5 步恢复动力学
         let d = speeds_after_spawn(&[]);
-        assert!(d.len() >= 2, "样本不足：{d:?}");
-        assert!(d[1] > d[0], "默认不得有保持期（应立即加速）：{d:?}");
+        assert!(d.len() >= 6, "样本不足：{d:?}");
+        for k in 1..=4 {
+            assert_eq!(d[k], d[0], "默认保持 4 步：第 {k} 步速度变了：{d:?}");
+        }
+        assert_ne!(d[5], d[0], "默认保持期应只有 4 步，第 5 步必须恢复动力学：{d:?}");
 
-        // 分支 2：保持 2 步 ⇒ 前 2 步逐字不变，且不得永远保持（第 3 步必须开始变）
+        // 分支 2：`=0` 是显式关闭 ⇒ 投放后第 1 步即加速（旧行为，回退装置）
+        let off = speeds_after_spawn(&[("LS_SPAWN_HOLD_STEPS", Some("0"))]);
+        assert!(off.len() >= 2, "样本不足：{off:?}");
+        assert!(off[1] > off[0], "`=0` 是显式关闭，必须第 1 步即加速：{off:?}");
+
+        // 分支 3：保持 2 步 ⇒ 前 2 步逐字不变，且不得永远保持（第 3 步必须开始变）
         let h2 = speeds_after_spawn(&[("LS_SPAWN_HOLD_STEPS", Some("2"))]);
         assert!(h2.len() >= 4, "样本不足：{h2:?}");
         assert_eq!(h2[1], h2[0], "保持期内第 1 步速度变了：{h2:?}");
         assert_eq!(h2[2], h2[0], "保持期内第 2 步速度变了：{h2:?}");
         assert_ne!(h2[3], h2[0], "保持期应只有 2 步，第 3 步必须恢复动力学：{h2:?}");
 
-        // 分支 3：保持 4 步（= 原版自然车实测值）⇒ 前 4 步不变，第 5 步恢复
+        // 分支 4：保持 4 步（与默认同值，显式写死）⇒ 前 4 步不变，第 5 步恢复
         let h4 = speeds_after_spawn(&[("LS_SPAWN_HOLD_STEPS", Some("4"))]);
         assert!(h4.len() >= 6, "样本不足：{h4:?}");
         for k in 1..=4 {
@@ -7696,38 +7729,53 @@ mod tests {
         assert_eq!(positions[4], 88.405, "第 5 步 position（探针值）");
     }
 
-    /// 自然投放的车**不受**启动延迟影响（守卫：别把延迟泄漏到默认路径）。
+    /// 自然投放的车**默认带 4 步保持期**（源码事实，不是实验开关）。
     ///
-    /// 自然车在**投放当步**就该按跟驰/自由流规则推进速度：原版保持期只针对 `addVehicle` /
-    /// `addVehicleXY` 注入的车，`departVehicle` 没有任何保持期（TD-16 探针只覆盖注入车）。
+    /// 源码依据：原版 `PedestrianYieldAdvisorImpl.java:43-50` 的 `clearFrameCount` 初值为 0，
+    /// 对**全体车**（含 `departVehicle` 撒出来的自然车）生效；`< 5` 时
+    /// `return vehicleDto.getSpeed()` ⇒ 不加速。T-002 实测原版自然车出生后速度恒定
+    /// **恰好 4 步**（占 99.5%）。本实现把同一保持期经 `inject_spawn_steps` 施加到自然投放车，
+    /// 默认值复用 `INJECT_SPAWN_HOLD_STEPS`（= 4）；`LS_SPAWN_HOLD_STEPS=0` 可显式关闭。
+    ///
     /// `run_until_vehicle` 返回时该车已跑完「投放 + 第 1 步物理推进」，因此
-    /// `last_speed` = 投放初速、`speed` = 第 1 步之后的速度。
+    /// `last_speed` = 投放初速、`speed` = 第 1 步之后的速度 —— 保持期内两者必须**逐字相等**。
     #[test]
-    fn naturally_spawned_vehicle_accelerates_from_step_one() {
+    fn naturally_spawned_vehicle_holds_four_steps_from_step_one() {
         // 需求源 20 辆 / 11 s ⇒ 每秒必有投放（整秒边界，0.1 s 步长 ⇒ 10 步一整秒）
         let mut sim = Simulator::new(straight_net(1, 1000.0, 1, 20.0), 0.1);
         let id = run_until_vehicle(&mut sim, 30);
 
+        // 第 1 步：保持期内 speed 与投放初速逐字相等（自由流下若已加速就说明保持期没生效）
         let v = sim.vehicles.get(&id).expect("车在网");
         assert_eq!(
-            v.inject_spawn_steps, 0,
-            "自然投放车不得带保持期（初值必须为 0）"
+            v.speed, v.last_speed,
+            "自然车第 1 步应保持初速（默认保持 4 步）：初速 {} → 第 1 步后 {}",
+            v.last_speed, v.speed
         );
-        // 第 1 步就已加速：自由流下 speed 必须严格大于投放初速（保持期会让两者相等）
+        let spawn_speed = v.last_speed;
+
+        // 第 2–4 步仍在保持期内 ⇒ 速度继续逐字不变
+        for i in 2..=4 {
+            sim.step();
+            let v = sim.vehicles.get(&id).expect("车在网");
+            assert_eq!(v.speed, spawn_speed, "第 {i} 步仍在保持期内，速度应逐字不变");
+        }
+
+        // 第 5 步起恢复动力学：自由流下 speed 必须严格大于投放初速
+        sim.step();
+        let v = sim.vehicles.get(&id).expect("车在网");
         assert!(
-            v.speed > v.last_speed,
-            "自然车第 1 步即应加速：初速 {} → 第 1 步后 {}",
-            v.last_speed,
+            v.speed > spawn_speed,
+            "自然车第 5 步应已恢复动力学（保持期只覆盖前 4 步）：{spawn_speed} → {}",
             v.speed
         );
 
-        // 后续每步继续变化，且全程保持期字段恒为 0
+        // 之后继续变化（不是「永久冻结」）
         let mut prev = sim.vehicles[&id].speed;
-        for _ in 0..5 {
+        for _ in 0..3 {
             sim.step();
             let Some(v) = sim.vehicles.get(&id) else { break };
-            assert_eq!(v.inject_spawn_steps, 0, "自然车全程不得带保持期");
-            assert!(v.speed > prev, "自然车应持续加速：{prev} → {}", v.speed);
+            assert!(v.speed > prev, "自然车过了保持期应持续加速：{prev} → {}", v.speed);
             prev = v.speed;
         }
     }
