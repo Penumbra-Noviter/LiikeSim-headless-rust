@@ -339,8 +339,11 @@ fn corridor_geometry(net: &Network, conn: &Connector) -> Option<(Segment, f64)> 
 /// 源码侧不可判（原版顶点由边界多边形顶点的中点生成，角点处取哪一段取决于上游边界生成方式）；
 /// 本路网 5 条路全是单段直线 ⇒ 该选择不可观测。
 ///
+/// 退化为私有：唯一消费者是本文件的 [`connector_endpoint_len`]（测试经 `mod tests` 可见），
+/// 不扩协议面。
+///
 /// 退化：`idx` 越界 ⇒ `None`；单点几何 ⇒ 返回该点本身（横向偏移无方向可施加）。
-pub(crate) fn lane_vertex_at(road: &Road, lane: i32, idx: usize) -> Option<(f64, f64)> {
+fn lane_vertex_at(road: &Road, lane: i32, idx: usize) -> Option<(f64, f64)> {
     let n = road.points.len();
     if idx >= n {
         return None;
@@ -358,10 +361,12 @@ pub(crate) fn lane_vertex_at(road: &Road, lane: i32, idx: usize) -> Option<(f64,
 
 /// 两向量夹角（度，值域 `[0,180]`）—— 复刻 JavaFX `Point2D.angle` 的**语义**。
 ///
-/// ⚠ **定义域是推定**（`javafx.geometry.Point2D` 不在反编译集内）：按 `Connection.extractPath()`
-/// 的 `< 10` / `> 175` 两个分支反推，只有 `[0,180]`（`acos` 归一化点积）才自洽 —— 若为 `atan2` 的
-/// `[-180,180]`，「反向」会被判成 `-180` 而落进第三分支，与 `> 175` 分支的存在矛盾。
-/// 本路网实算 24.37°，距两阈值均 > 14° ⇒ **分支选择对该推定不敏感**。
+/// **已实测验证，不是推定**（2026-12-10，批次 27 审核轮）：JavaFX 8 的 `Point2D` 就在本机
+/// `D:\Desktop\ai-course\jre\lib\ext\jfxrt.jar`，可用 `jjs`（Nashorn）直接调用 ——
+/// `jjs -cp <script>` 探针输出：值域 `[0,180]`、顺/逆时针**同值**、**180° 精确返回 180**
+/// （⇒ 原版 `> 175°` 掉头分支真实可达），且 0°/5°/24.37°/45°/90°/133.85°/170°/176°/180°
+/// 九个角度与本节 `acos` 归一化点积**逐位相同**。`vector_angle_deg_matches_javafx_point2d_angle`
+/// 把其中一个锚点（`(1,1)` vs `(−1,0.02)` ⇒ `133.8542371618249`）固化成回归测试。
 ///
 /// 退化：任一向量零长/非有限 ⇒ `None`（无方向可谈，交调用方回落）。
 fn vector_angle_deg(u: (f64, f64), v: (f64, f64)) -> Option<f64> {
@@ -458,11 +463,15 @@ fn quadratic_bezier_len(p0: (f64, f64), ctrl: (f64, f64), p2: (f64, f64)) -> f64
 /// `(pointsMid[1] - pointsMid[0])` 的夹角（`:120-126`）——注意**不是**弦方向；批次 26 曾用
 /// 「弦方向 vs 上游路段末段方向」的错口径得出 12.22°，原版口径真值是 24.37°。
 ///
-/// **端点口径的取舍（有意为之，勿「统一」）**：弦端点（`< 10°` 分支的返回值）沿用 TD-118 的
-/// [`lane_point_at`] 取法，使本路网 8 条非 Bezier 连接器的长度**逐位不变** ⇒ 破 G1 的改动面
-/// 收敛到 `5→2` 一条；方向点与 Bezier 曲线端点走 [`lane_vertex_at`] 顶点口径（与 `pointsMid`
-/// 一一对应）。**这不是「两种取法等价」**——单段几何下二者差 0 或 ≤1e-14 m，多段折线下
-/// `lane_point_at(length)` 仍落在末顶点（`segment_at` 的 `t = 1` 分支），差异上限为浮点累加残差。
+/// **端点口径的取舍（有意为之，勿「统一」）**：弦端点（`< 10°` 分支的返回值，也是 Bezier 分支的
+/// **曲线端点**）沿用 TD-118 的 [`lane_point_at`] 取法，使本路网 8 条非 Bezier 连接器的长度
+/// **逐位不变** ⇒ 破 G1 的改动面收敛到 `5→2` 一条；**方向点与控制点**（求夹角、求轴线交点、
+/// 掉头第三点）走 [`lane_vertex_at`] 顶点口径（与 `pointsMid` 一一对应）。
+///
+/// **前置条件**：两套取法「几乎同位」隐式依赖 `Road.length == 折线几何长`（TD-38 起成立）。
+/// 该前提被违反时偏差也不是零 —— 实测 20 万条 2–7 顶点随机折线：`lane_point_at(length)` 有 32%
+/// 走的是 `segment_at` 的 `t > 1` 沿末段外推分支（不是 `t = 1`），偏差上限 **8.2e-13 m**（2.1 km 路）。
+/// ⇒ 二者**不是「等价」**，只是「差异在 1e-12 量级」，本路网单段几何下差异为 0。
 ///
 /// **只做纯几何**：返回 `None`（引用的边/车道不存在、车道几何不足两个顶点、走廊退化、坐标非
 /// 有限、长度非正）交调用方决定回落策略 —— 解析层（`network.rs::resolve_connector_lengths`）
@@ -1063,9 +1072,11 @@ mod tests {
     /// `calculateThirdPoint` = `((10+20)/2 + √3·(0−0)/2, (0+0)/2 + √3·(20−10)/2) = (15, 5√3)`
     /// ⇒ 二次 Bezier `(10,0) → (15,8.660254) → (20,0)` 的 `dt=0.1` 折线长 ≈ **13.776714**。
     ///
-    /// 可失败性：删掉 `angle > 175.0` 分支（落进 `computeIntersection`）⇒ 两条轴线共线
-    /// （都是 `y = 0`，`den = −100 ≠ 0` 不走中点守卫）⇒ 控制点变 `(0,0)` ⇒ 折线长退化到 ≈15.0
-    /// ≠ 13.776714 ⇒ 红。**本路网无掉头连接器**，该分支只能靠这条合成分支覆盖。
+    /// 可失败性：删掉 `angle > 175.0` 分支（落进 `computeIntersection`）⇒ 两条轴线都在 `y = 0` 上
+    /// **共线** ⇒ `den = (−10)·0 − 0·10 = −0.0`，`|den| < 1e-8` **成立** ⇒ **中点守卫生效** ⇒
+    /// 控制点变 `(15, 0)` ⇒ 三点共线、折线长退化成**恰好 10.0**（= 弦长）⇒ `len > 10.0` 与
+    /// `≈13.776714` 两条断言双双失败（实测 `den = -0.0`、`guard_fires = true`、`len = 10.0`）。
+    /// **本路网无掉头连接器**，该分支只能靠这条合成分支覆盖。
     #[test]
     fn connector_endpoint_len_uses_third_point_branch_at_turnaround() {
         let mut from = straight_road(1, 0.0, 10.0, 10.0, 1, 3.5);
@@ -1131,6 +1142,30 @@ mod tests {
             (len - 1e-5).abs() < 1e-12,
             "守卫生效时三点共线 ⇒ 弧长 = 弦长 1e-5，实际 {len}"
         );
+    }
+
+    /// `vector_angle_deg` 与 JavaFX `Point2D.angle` 的锚点对照（**独立实现**交叉验证）。
+    ///
+    /// 期望值来自本机 JavaFX 8 实跑（`D:\Desktop\ai-course\jre\lib\ext\jfxrt.jar` + `jjs` Nashorn）：
+    /// `new Point2D(1,1).angle(new Point2D(-1,0.02))` = `133.8542371618249`。同一次探针还确认
+    /// 值域 `[0,180]`、顺/逆时针同值、`180° → 180`（⇒ 原版 `> 175°` 掉头分支真实可达）。
+    ///
+    /// 可失败性：把公式换成 `atan2` 版本 ⇒ 锚点得 `-133.85…` 或 `226.15…` ⇒ 红。
+    #[test]
+    fn vector_angle_deg_matches_javafx_point2d_angle() {
+        let got = vector_angle_deg((1.0, 1.0), (-1.0, 0.02)).expect("两向量非零 ⇒ Some");
+        assert!(
+            (got - 133.8542371618249).abs() < 1e-12,
+            "JavaFX Point2D.angle 实测 133.8542371618249，实际 {got}"
+        );
+        let reversal = vector_angle_deg((1.0, 0.0), (-1.0, 0.0)).expect("非零");
+        assert!(
+            (reversal - 180.0).abs() < 1e-12,
+            "反向必须返回 180（不是 −180，否则 >175° 分支永不成立），实际 {reversal}"
+        );
+        let ccw = vector_angle_deg((1.0, 0.0), (0.0, 1.0)).expect("非零");
+        let cw = vector_angle_deg((1.0, 0.0), (0.0, -1.0)).expect("非零");
+        assert!((ccw - cw).abs() < 1e-12, "顺/逆时针必须同值：{ccw} vs {cw}");
     }
 
     //

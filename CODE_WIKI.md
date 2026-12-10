@@ -93,7 +93,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/bin/traj_diag.rs` | 57 |
 | `src/detector.rs` | 477 |
 | `src/detector_api.rs` | 1277 |
-| `src/geom.rs` | 1302 |
+| `src/geom.rs` | 1337 |
 | `src/java_number.rs` | 669 |
 | `src/lane_api.rs` | 1527 |
 | `src/lane_state.rs` | 348 |
@@ -115,7 +115,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/signal_api.rs` | 1669 |
 | `src/sim.rs` | 11595 |
 | `src/vehicle_api.rs` | 3579 |
-| **合计** | **39413** |
+| **合计** | **39448** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -1269,24 +1269,43 @@ sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
 > `[net-warn] route[<edge>]`**（不静默 0、不丢路段、不新增 `LS_*`）⇒ 「属性值」只在这条病态
 > 回落路径上还可能出现。**改 `laneLength` 或 `Road.length` 前必读本节。**
 
-### 8.6 `Connector.length` = 路段端点几何长（**TD-118 后**，与 §8.5 同族口径）
+### 8.6 `Connector.length` = **三分支**端点几何口径（**TD-119 后**，与 §8.5 同族口径）
 
-连接器长度口径与 `Road.length`（§8.5）同源：**不再是 XML `length` 属性，而是两端点几何长**。
-TD-118（2026-12-10，票 A）起解析层 `network.rs` 在道路回填后跑后置 pass
-`resolve_connector_lengths`，对每条连接器调 `geom.rs::connector_endpoint_len(&net, &conn)`
-（反解 from/to 两端点 + `seg_normal` 直线距离）⇒ 几何长命中且有限正 ⇒ 写进连接器；
-退化（端点不可解 / 坐标非有限 / 引用下游边缺失）⇒ 回落 XML `length` 属性值 + `[net-warn] connector[...]`
-诊断（不静默 0、不丢连接器、无新增 `LS_*`）。**修它必破 G1**（连接器相位 `pos` 与 zipper 走廊
-长度直接进轨迹），G1 已于票 B 重冻结（`PROJECT_REFERENCE.md` §2.3）。
+连接器长度口径与 `Road.length`（§8.5）同源：**不是 XML `length` 属性**，也不是 `<shape>` 折线
+（`<shape>` 在 `Connection` 里是死字段，构造函数一次都没读它），而是运行时由**车道中心线端点**现算。
+TD-118 起解析层 `network.rs` 在道路回填后跑后置 pass `resolve_connector_lengths`，对每条连接器调
+`geom.rs::connector_endpoint_len(&net, &conn)`；TD-119 起该函数按**端点夹角三分支**（原版
+`Connection.java:128-143` `extractPath()` 逐字复刻）：
+
+| 端点夹角 `angle` | `length` | 源码行 |
+|---|---|---|
+| `< 10°` | `fromEnd.distance(toStart)`（端点直线） | `Connection.java:132` |
+| `> 175°` | `bezierLength(fromEnd, calculateThirdPoint(fromEnd, toStart), toStart)` | `:137` + `QuadraticBezierUtils.java:12-20` |
+| 其余（含 `== 10` / `== 175`） | `bezierLength(fromEnd, computeIntersection(fromStart, fromEnd, toStart, toEnd), toStart)` | `:142` + `QuadraticBezierUtils.java:22-38` |
+
+- **`angle` = 上游车道末段方向 vs 下游车道首段方向**（`pointsMid[n-2]→[n-1]` 与 `[0]→[1]`，
+  `Connection.java:120-126`）—— **不是**「弦方向 vs 上游路段末段方向」。
+  ⚠ 批次 26 那张对照表用的是后者（**错口径**：`5→2` 得 12.22°），原版口径真值是 **24.37°**；
+  同口径下其余 8 条为 0.02° / 0.25° / 0.06°（不是 0.21° / 6.85° / 0.39° / 0.41°）。
+  订正过程见 `DEV_LOG.md`〈批次 27〉——**引历史表格前先看这条**。
+- **`bezierLength` 是 `dt = 0.1` 的等参数折线**（`QuadraticBezierUtils.java:40-50`），不是解析弧长：
+  `t += 0.1` 的浮点累加使序列末项为 `0.9999999999999999 < 1.0` ⇒ **实际采 11 个点**；
+  折线欠采样误差留在值里 —— 本连接器上比 2 万段参考值**短 0.002980 m**（0.0075%）。
+  **源码伪影，照抄不修**（改 `dt` 或换精确弧长都会偏离原版口径）。
+- **本路网分支计数**：9 条中 **1 条**走 `10°–175°`（`5→2(1/3)`，39.226024 → **39.525771**，
+  `+0.299747 m`，+0.764%）、**0 条**走 `> 175°`（本路网无掉头连接器，该分支只有合成 fixture 覆盖，
+  但分支本身照抄 —— 源码事实不因不可达而省略）、其余 8 条走直线且长度与 TD-118 **逐位不变**。
+- **求交退化守卫**：`|denominator| < 1e-8` ⇒ 控制点取两端点中点（`QuadraticBezierUtils.java:32-34`），
+  照抄。
+- **`Connection.radian` / `controlPoint` / `path` 在仿真侧零消费者**（`radian` 全库仅定义无取用、
+  `path` 是 JavaFX 渲染对象）⇒ 本实现只落**长度**，不落控制点；`src/sim.rs` 全程逐字节不变即其证据。
 
 | 口径 | 用哪个长度 | 说明 |
 |---|---|---|
-| 连接器相位 `pos` 上界 / zipper 走廊长度 / 逐车道对照 | **端点几何长**（`geom::connector_endpoint_len`） | TD-118 破 G1 一次修成（历史上是 XML 属性值） |
+| 连接器相位 `pos` 上界 / zipper 走廊长度 / 逐车道对照 | **三分支端点几何口径**（`geom::connector_endpoint_len`） | TD-118（直线分支）+ TD-119（补 `>175°` / `10–175°` 两个 Bezier 分支）两次破 G1 修成 |
 
-**已知残留差异**（`PROJECT_REFERENCE.md` §4 #54）：原版端点夹角 ≥10° 走二次 Bezier 弧长，
-本实现只实现 <10° 直线口径。本路网 9 条连接器实测最大端点夹角 **12.22°**（`5→2`），
-该条对原版有偏差（差 1.04 m），Bezier 复刻登记为票 C（`TECH_DEBT.md` 候选区）。
-9 条属性-vs-几何-vs-夹角对照表见 `DEV_LOG.md`〈TD-118 批次总结〉。
+9 条「属性值 vs 长度 vs 夹角 vs 分支」对照表见 `DEV_LOG.md`〈批次 27〉；TD-118 的历史表见
+〈TD-118 批次总结〉（**其「夹角」列口径错，以〈批次 27〉为准**）。
 
 ---
 
@@ -1350,34 +1369,35 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `ac6_get_all_returns_empty_object` | `src/detector_api.rs:1162` |
 | `ac7_get_all_has_zero_validation_before_the_loop` | `src/detector_api.rs:1189` |
 | `degenerate_commands_share_exactly_one_empty_speed_table` | `src/detector_api.rs:1242` |
-| `forward_path_points_on_single_segment_road` | `src/geom.rs:717` |
-| `forward_path_points_collects_vertices_then_one_crossing_point` | `src/geom.rs:732` |
-| `real_network_lane_midpoints_project_back_to_themselves` | `src/geom.rs:750` |
-| `forward_path_points_rejects_non_positive_distance_and_degenerate_input` | `src/geom.rs:774` |
-| `segment_longitudinal_radian_follows_the_segment_of_the_position` | `src/geom.rs:798` |
-| `segment_longitudinal_radian_handles_negative_and_degenerate_positions` | `src/geom.rs:820` |
-| `lane_polyline_len_is_the_geometric_polyline_length` | `src/geom.rs:848` |
-| `lane_polyline_len_survives_degenerate_geometry` | `src/geom.rs:865` |
-| `lane_boundary_distance_of_own_lane_is_half_width` | `src/geom.rs:884` |
-| `lane_boundary_distance_uses_vehicle_position_and_side_sign` | `src/geom.rs:902` |
-| `lane_boundary_distance_picks_segment_by_vehicle_position` | `src/geom.rs:917` |
-| `lane_boundary_distance_rejects_unknown_lane_and_non_finite` | `src/geom.rs:940` |
-| `project_to_connector_reports_progress_inside_corridor` | `src/geom.rs:963` |
-| `project_to_connector_clamps_progress_to_corridor_ends` | `src/geom.rs:981` |
-| `project_to_connector_skips_unresolvable_connectors` | `src/geom.rs:993` |
-| `connector_endpoint_len_is_straight_line_between_lane_ends` | `src/geom.rs:1022` |
-| `connector_endpoint_len_uses_third_point_branch_at_turnaround` | `src/geom.rs:1069` |
-| `connector_endpoint_len_uses_axis_intersection_at_mid_angle` | `src/geom.rs:1094` |
-| `connector_endpoint_len_falls_back_to_midpoint_on_degenerate_axes` | `src/geom.rs:1120` |
-| `project_to_lane_returns_projection_without_clamping_to_declared_length` | `src/geom.rs:1143` |
-| `project_to_lane_boundary_between_lanes_belongs_to_no_lane` | `src/geom.rs:1159` |
-| `project_to_lane_breaks_cross_edge_overlaps_by_distance_then_ids` | `src/geom.rs:1180` |
-| `project_to_lane_rejects_points_outside_network_and_non_finite` | `src/geom.rs:1203` |
-| `project_to_lane_handles_degenerate_geometry_without_panicking` | `src/geom.rs:1216` |
-| `lane_center_offset_places_lane_centers_symmetrically` | `src/geom.rs:1250` |
-| `lane_center_offset_survives_degenerate_roads` | `src/geom.rs:1264` |
-| `java_float_matches_ticket_literals` | `src/geom.rs:1278` |
-| `java_float_keeps_non_finite_readable` | `src/geom.rs:1294` |
+| `forward_path_points_on_single_segment_road` | `src/geom.rs:726` |
+| `forward_path_points_collects_vertices_then_one_crossing_point` | `src/geom.rs:741` |
+| `real_network_lane_midpoints_project_back_to_themselves` | `src/geom.rs:759` |
+| `forward_path_points_rejects_non_positive_distance_and_degenerate_input` | `src/geom.rs:783` |
+| `segment_longitudinal_radian_follows_the_segment_of_the_position` | `src/geom.rs:807` |
+| `segment_longitudinal_radian_handles_negative_and_degenerate_positions` | `src/geom.rs:829` |
+| `lane_polyline_len_is_the_geometric_polyline_length` | `src/geom.rs:857` |
+| `lane_polyline_len_survives_degenerate_geometry` | `src/geom.rs:874` |
+| `lane_boundary_distance_of_own_lane_is_half_width` | `src/geom.rs:893` |
+| `lane_boundary_distance_uses_vehicle_position_and_side_sign` | `src/geom.rs:911` |
+| `lane_boundary_distance_picks_segment_by_vehicle_position` | `src/geom.rs:926` |
+| `lane_boundary_distance_rejects_unknown_lane_and_non_finite` | `src/geom.rs:949` |
+| `project_to_connector_reports_progress_inside_corridor` | `src/geom.rs:972` |
+| `project_to_connector_clamps_progress_to_corridor_ends` | `src/geom.rs:990` |
+| `project_to_connector_skips_unresolvable_connectors` | `src/geom.rs:1002` |
+| `connector_endpoint_len_is_straight_line_between_lane_ends` | `src/geom.rs:1031` |
+| `connector_endpoint_len_uses_third_point_branch_at_turnaround` | `src/geom.rs:1080` |
+| `connector_endpoint_len_uses_axis_intersection_at_mid_angle` | `src/geom.rs:1105` |
+| `connector_endpoint_len_falls_back_to_midpoint_on_degenerate_axes` | `src/geom.rs:1131` |
+| `vector_angle_deg_matches_javafx_point2d_angle` | `src/geom.rs:1154` |
+| `project_to_lane_returns_projection_without_clamping_to_declared_length` | `src/geom.rs:1178` |
+| `project_to_lane_boundary_between_lanes_belongs_to_no_lane` | `src/geom.rs:1194` |
+| `project_to_lane_breaks_cross_edge_overlaps_by_distance_then_ids` | `src/geom.rs:1215` |
+| `project_to_lane_rejects_points_outside_network_and_non_finite` | `src/geom.rs:1238` |
+| `project_to_lane_handles_degenerate_geometry_without_panicking` | `src/geom.rs:1251` |
+| `lane_center_offset_places_lane_centers_symmetrically` | `src/geom.rs:1285` |
+| `lane_center_offset_survives_degenerate_roads` | `src/geom.rs:1299` |
+| `java_float_matches_ticket_literals` | `src/geom.rs:1313` |
+| `java_float_keeps_non_finite_readable` | `src/geom.rs:1329` |
 | `round_float_uses_f32_arithmetic_and_f32_text` | `src/java_number.rs:278` |
 | `round_float_saturates_at_java_int_max` | `src/java_number.rs:324` |
 | `round_double_matches_java_math_round_long_saturation` | `src/java_number.rs:362` |
@@ -2011,7 +2031,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3527` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3547` |
 
-共 **690** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **691** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
 
 **M1 前基线（29 个，历史快照，用于读旧记录）**：那时**全部是纯函数**测试、无一构造仿真状态——
