@@ -209,6 +209,33 @@
      下一批判据：指出 gap 计算差异点 + 单点实验证明运行时 vsafe=0 而离线 ≥0.7。**先决不成立时 halting 预测不得兑现**。
      数值唯一处 = `DEV_LOG.md`〈批次 35〉；候选 `TECH_DEBT.md` TD-124 进一步缩窄。
 
+- **【2026-12-11 批次 36】halting 缺口根因定位成功：`PedestrianYieldAdvisorImpl` 停稳保持计时器（非 gap 机制）**。
+  本批零源码改动（`.scratch/b36-runtime-gap/`），**先写 spec 再测量**（批次 33/35 教训兑现）。
+
+  1. **否证 H1（跨 lane gap）**：`Connection.java`（`simulation/car/entity/`）**未重写 `equals`/`hashCode`**
+     ⇒ `Objects.equals(nextConnection)` 是**引用相等** ⇒ 两条 lane 的 `(3,2)→(4,2)`/`(3,3)→(4,2)` 是**不同对象**
+     ⇒ `findPredVehicle` transfer 分支（`VehicleDto:203`）**只匹配同 lane，跨 lane 不可达**。
+     ⇒ 主循环 vsafe 只看得见同 lane 前车；zipper 是**唯一跨 lane 机制**。探针 P 决定性否证：
+     **304/436（70%）的 10 步 dwell，zipper vsafe 全程 0.7 却停满**（zip-held 组每段也只压 1–5 步）⇒
+     标准 gap 机制（Krauss/主循环/zipper/下游/停车线/speedAdjustment）**全部不持有它**，落点不是 gap。
+  2. **根因 = 停稳保持计时器**：`VehicleFollower.mainVehicleFollower()` 速度链顺序
+     `:43 calculateSpeed`（Krauss）→ `:45 zipper` → `:46 yieldToPedestrians()`（**advisor 最后一环**）→ `:56` 落成 speed。
+     `yieldToPedestrians:79-85` 调 `advisor.advise()` 后 `setNextSpeed(max(0,cap))` **最终覆写** nextSpeed。
+     `PedestrianYieldAdvisorImpl.advise():34-42`：车速降到 ~0 后 `pedStoppedFrameCount` 逐帧累加，
+     **`stopped ∈ [1,9]` 期间恒返 `0.0`** ⇒ `setNextSpeed(max(0,0))=0` **钉死 0**（压过 Krauss/zipper 的 0.7）；
+     达 10 落穿到行人逻辑 ⇒ 经 `clearFrameCount<5` 后返回 vsafe ⇒ **0.00→0.70 释放**。
+     关键性质：`stopped<10` 检查在行人 prescreen **之前**，**零行人也触发**；对全体车（含连接器车）生效。
+  3. **三条前提全证实**：① advisor 必注册（`Simulation:140`）；② 步序 `Director:58-59` VehicleFollower 先于位移；
+     ③ dwell **436/493 恰 10 步**（22 段 1 步、35 段 11 步）= 减速到 0 的 1 步 + 保持 9 步，与 `stopped<10` **完全吻合**
+     （gap 机制的 dwell 长度应随 gap 连续变化，不会集中在 10）。Falsify：22 段 1 步 dwell = 短暂 gap 停顿
+     （`view.getV()` 中途 >1e-6 重置计时器），两类机制共存，异常可解释。
+  4. **本实现未复刻该计时器**：`src/sim.rs` 无 `stoppedFrameCount`/`ped_stopped`（`:8985` 的 `stopped` 是测试局部变量），
+     只复刻了 advisor 的 `clearFrameCount<5` 分支（= `LS_SPAWN_HOLD_STEPS`/TD-78，spawn 保持 4 步）。
+     ⇒ 连接器车停下后立刻被 vsafe=0.7 放行（1 步停），**这正是 halting 缺口根因**（本 1 步 vs 原版 10 步）。
+  5. **判定 Go**：TD-124 从"未定位"升级为"**根因已定位**"。下一批实现路径 = 速度链末尾加
+     "车速~0 ⇒ stoppedFrameCount 累加、∈[1,9] 强制 nextSpeed=0、达 10 落穿"计时器。
+     **这是源码事实（非标定项），但实现会破 G1 → 需用户明确批准**。数值唯一处 = `DEV_LOG.md`〈批次 36〉。
+
 2. **在网车辆数偏低 9%（44.00 vs 48.65）、RSU 停车样本偏低 3.5 倍（0.037 vs 0.129）**。
    两者同源：两侧**基本图形状不同**（同密度下本实现更快、同速度下更稀），
    两个标定余量也无法同时对上密度和速度（见 §3.1、§3.2）。
