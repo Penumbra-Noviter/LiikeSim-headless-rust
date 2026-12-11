@@ -29,8 +29,8 @@ fi
 
 failed=0
 
-# 检查 1：清出机制。本仓候选区节名是「## 候选区」（不是脚本默认的「## 技术债候选区」）。
-if ! "$PY" scripts/pool_cleanup_check.py --check --candidate-section "## 候选区"; then
+# 检查 1：清出机制。本仓候选区节名是「## 技术债候选区」。
+if ! "$PY" scripts/pool_cleanup_check.py --check --candidate-section "## 技术债候选区"; then
     echo "" >&2
     echo "pre-commit 拦截：TO-TICKETS/TECH_DEBT 清出机制违规。" >&2
     echo "  候选区只留开放条目（📝/🔄）；完成项移入归档；活跃表禁 ✅/❌。" >&2
