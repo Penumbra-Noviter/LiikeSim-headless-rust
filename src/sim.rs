@@ -374,6 +374,9 @@ pub struct Vehicle {
     /// （源码依据 `PedestrianYieldAdvisorImpl.java:43-50`：`clearFrameCount < 5` 时返回当前速度，
     /// 该计数器对全体车生效）。`LS_SPAWN_HOLD_STEPS=0` 时自然车初值为 0 ⇒ 退回旧行为。
     pub inject_spawn_steps: u8,
+    /// 原版 `PedestrianYieldAdvisorImpl` 的停稳帧计数；`1..9` 时下一步速度保持为 0。
+    /// 按车辆实体跨路段/连接器持续，非标定项，不配置开关。
+    pub ped_stopped_frame_count: u8,
     /// 冻结为原地静止障碍（`moveSingleVehicle` / `moveMultipleVehicles` 的 `moved`）。
     ///
     /// **永不复位**（原版 `setMoved(true)` 只在 `moveVehicleToXY` 出现，无任何清除点）：
@@ -382,6 +385,19 @@ pub struct Vehicle {
 }
 
 impl Vehicle {
+    /// 更新原版 `PedestrianYieldAdvisorImpl` 的停稳帧计时器并返回是否保持停驶。
+    ///
+    /// advisor 在速度落位前读取当前速度：当前速度 `<= 1e-6` 时计数递增，否则清零；
+    /// 计数 `1..9` 会让本步 `next_speed` 覆写为零，第 10 帧不再保持。
+    fn update_pedestrian_stop_hold(&mut self) -> bool {
+        if self.speed <= 1.0e-6 {
+            self.ped_stopped_frame_count = self.ped_stopped_frame_count.saturating_add(1);
+        } else {
+            self.ped_stopped_frame_count = 0;
+        }
+        self.ped_stopped_frame_count > 0 && self.ped_stopped_frame_count < 10
+    }
+
     /// 该车此刻是否处于**路段相位**（在路段车道上，而不是还挂在上游连接器里）。
     ///
     /// **这是「里程为负 ⇒ 车在连接器相位」这一编码的唯一读出点。** 统计口径
@@ -2578,6 +2594,7 @@ impl Simulator {
             // `< 5` 时返回当前速度不加速 ⇒ 自然车出生后速度恒定恰好 4 步（T-002 实测占 99.5%）。
             // `LS_SPAWN_HOLD_STEPS=0` 是**显式关闭**（回退装置，须复现旧 G1）。
             inject_spawn_steps: self.cfg.spawn_hold_steps,
+            ped_stopped_frame_count: 0,
             frozen: false,
         });
         // 本步出发增量 + 「曾出现」统计出生即建（原版 `departVehicle` / `allVehicleMap` 同点）
@@ -2664,6 +2681,7 @@ impl Simulator {
             route_edge: RouteEdge::Unset,
             // 外部注入车起算保持期（TD-16：原版前 4 步保持初速、第 5 步才加速）。
             inject_spawn_steps: INJECT_SPAWN_HOLD_STEPS,
+            ped_stopped_frame_count: 0,
             frozen: false,
         };
         self.vehicles.insert(id.to_string(), vehicle);
@@ -3646,9 +3664,12 @@ impl Simulator {
             // 自然投放车默认**也**进入本分支（`spawn_hold_steps` 默认 = `INJECT_SPAWN_HOLD_STEPS`）；
             // 只有 `LS_SPAWN_HOLD_STEPS=0` 的显式关闭跑法才会跳过。
             if v.inject_spawn_steps > 0 {
-                next_speed.insert(id.clone(), v.speed.max(0.0));
+                let mut state = v.clone();
+                let stop_hold = state.update_pedestrian_stop_hold();
+                next_speed.insert(id.clone(), if stop_hold { 0.0 } else { v.speed.max(0.0) });
                 if let Some(veh) = self.vehicles.get_mut(id) {
                     veh.inject_spawn_steps -= 1;
+                    veh.ped_stopped_frame_count = state.ped_stopped_frame_count;
                 }
                 continue;
             }
@@ -3736,7 +3757,14 @@ impl Simulator {
             if v.conn.is_some() && speed < 0.1 {
                 stats_delta.conn_follow_sub_tenth += 1;
             }
-            next_speed.insert(id.clone(), speed.max(0.0));
+            // 原版 `yieldToPedestrians` 是 Krauss / zipper 之后的最后速度覆写：计数读取
+            // 本步尚未提交的 `v.speed`，`1..9` 时即使前序各约束允许行驶也强制 nextSpeed=0。
+            let mut state = v.clone();
+            let stop_hold = state.update_pedestrian_stop_hold();
+            next_speed.insert(id.clone(), if stop_hold { 0.0 } else { speed.max(0.0) });
+            if let Some(veh) = self.vehicles.get_mut(id) {
+                veh.ped_stopped_frame_count = state.ped_stopped_frame_count;
+            }
         }
         self.merge_stats(&stats_delta);
 
@@ -6679,9 +6707,117 @@ mod tests {
             // 测试用「直接摆车」= **绕过投放路径**，因此**不带**保持期（与 `try_spawn` 的默认
             // `INJECT_SPAWN_HOLD_STEPS` = 4 步不同）：这些用例关心的是摆好之后的动力学。
             inject_spawn_steps: 0,
+            ped_stopped_frame_count: 0,
             frozen: false,
         };
         sim.vehicles.insert(id.to_string(), v);
+    }
+
+    #[test]
+    fn pedestrian_stop_hold_counts_old_speed_and_releases_at_ten() {
+        let mut sim = Simulator::new(straight_net(1, 500.0, 1, 0.0), 0.1);
+        put_car(&mut sim, "STOP", 1, 1, 10.0);
+        let vehicle = sim.vehicles.get_mut("STOP").unwrap();
+        vehicle.speed = 0.0;
+        vehicle.inject_spawn_steps = 3; // 原版 spawn clear counter 与 stop timer 独立
+
+        for expected_count in 1..=9 {
+            let vehicle = sim.vehicles.get_mut("STOP").unwrap();
+            assert!(vehicle.update_pedestrian_stop_hold(), "第 {expected_count} 帧应保持");
+            assert_eq!(vehicle.ped_stopped_frame_count, expected_count);
+        }
+        let vehicle = sim.vehicles.get_mut("STOP").unwrap();
+        assert!(!vehicle.update_pedestrian_stop_hold(), "第 10 帧必须落穿保持");
+        assert_eq!(vehicle.ped_stopped_frame_count, 10);
+
+        // 当前速度离开停稳阈值即清零；重新停下从 1 计，不能沿用旧计数。
+        vehicle.speed = 1.0e-6 + f64::EPSILON;
+        assert!(!vehicle.update_pedestrian_stop_hold());
+        assert_eq!(vehicle.ped_stopped_frame_count, 0);
+        vehicle.speed = 0.0;
+        assert!(vehicle.update_pedestrian_stop_hold());
+        assert_eq!(vehicle.ped_stopped_frame_count, 1);
+        assert_eq!(vehicle.inject_spawn_steps, 3);
+    }
+
+    #[test]
+    fn pedestrian_stop_hold_is_step_based_and_saturates_safely() {
+        for dt in [0.05, 0.1, 0.2] {
+            let mut sim = Simulator::new(straight_net(1, 500.0, 1, 0.0), dt);
+            put_car(&mut sim, "STOP", 1, 1, 10.0);
+            let vehicle = sim.vehicles.get_mut("STOP").unwrap();
+            vehicle.speed = 0.0;
+            for count in 1..=9 {
+                assert!(vehicle.update_pedestrian_stop_hold(), "dt={dt}, count={count}");
+            }
+            assert!(!vehicle.update_pedestrian_stop_hold(), "dt={dt}, count=10");
+            vehicle.ped_stopped_frame_count = u8::MAX;
+            assert!(!vehicle.update_pedestrian_stop_hold(), "饱和后不回绕到保持区");
+            assert_eq!(vehicle.ped_stopped_frame_count, u8::MAX);
+        }
+    }
+
+    #[test]
+    fn pedestrian_stop_hold_overrides_free_flow_then_releases_on_tenth_frame() {
+        let mut sim = Simulator::new(straight_net(1, 1000.0, 1, 0.0), 0.1);
+        put_car(&mut sim, "STOP", 1, 1, 10.0);
+        {
+            let vehicle = sim.vehicles.get_mut("STOP").unwrap();
+            vehicle.speed = 0.0;
+            vehicle.last_speed = 0.0;
+        }
+
+        for frame in 1..=9 {
+            sim.step();
+            let vehicle = &sim.vehicles["STOP"];
+            assert_eq!(vehicle.speed, 0.0, "前序自由流不得穿透 hold，第 {frame} 帧");
+            assert_eq!(vehicle.ped_stopped_frame_count, frame);
+        }
+        sim.step();
+        let vehicle = &sim.vehicles["STOP"];
+        assert_eq!(vehicle.ped_stopped_frame_count, 10);
+        assert!(vehicle.speed > 0.0, "第 10 帧 advisor 落穿，应恢复正常速度链：{}", vehicle.speed);
+    }
+
+    #[test]
+    fn pedestrian_stop_hold_does_not_intercept_controlled_or_frozen_vehicles() {
+        let mut sim = Simulator::new(straight_net(1, 1000.0, 1, 0.0), 0.1);
+        put_car(&mut sim, "CONTROLLED", 1, 1, 10.0);
+        put_car(&mut sim, "FROZEN", 1, 1, 100.0);
+        {
+            let controlled = sim.vehicles.get_mut("CONTROLLED").unwrap();
+            controlled.speed = 0.0;
+            controlled.inject_next_speed = Some(5.0);
+            let frozen = sim.vehicles.get_mut("FROZEN").unwrap();
+            frozen.speed = 0.0;
+            frozen.frozen = true;
+        }
+        sim.step();
+        assert_eq!(sim.vehicles["CONTROLLED"].speed, 5.0);
+        assert_eq!(sim.vehicles["CONTROLLED"].ped_stopped_frame_count, 0);
+        assert_eq!(sim.vehicles["FROZEN"].speed, 0.0);
+        assert_eq!(sim.vehicles["FROZEN"].ped_stopped_frame_count, 0);
+    }
+
+    #[test]
+    fn pedestrian_stop_hold_runs_during_natural_spawn_hold() {
+        let mut sim = Simulator::new(straight_net(1, 1000.0, 1, 0.0), 0.1);
+        put_car(&mut sim, "SPAWN", 1, 1, 10.0);
+        {
+            let spawn = sim.vehicles.get_mut("SPAWN").unwrap();
+            spawn.speed = 0.0;
+            spawn.inject_spawn_steps = 2;
+        }
+        for frame in 1..=10 {
+            sim.step();
+            let spawn = &sim.vehicles["SPAWN"];
+            assert_eq!(spawn.ped_stopped_frame_count, frame);
+            if frame < 10 {
+                assert_eq!(spawn.speed, 0.0, "spawn hold 不应绕过 advisor，第 {frame} 帧");
+            } else {
+                assert!(spawn.speed > 0.0, "第 10 帧必须落穿保持");
+            }
+        }
     }
 
     /// **TD-117 基线锁**：`safe_init_speed` 必须与**原版公式的独立移植**逐点一致。

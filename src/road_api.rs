@@ -547,6 +547,7 @@ mod tests {
             route_map: Default::default(),
             route_edge: RouteEdge::Unset,
             inject_spawn_steps: 0,
+            ped_stopped_frame_count: 0,
             frozen: false,
         };
         sim.vehicles.insert(id.to_string(), v);

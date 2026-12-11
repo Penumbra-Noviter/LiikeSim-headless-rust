@@ -1209,6 +1209,7 @@ mod tests {
                 route_edge: Default::default(),
                 // 与 sim.rs 的 put_car 同口径：直接摆车等价自然车，不延迟加速。
                 inject_spawn_steps: 0,
+                ped_stopped_frame_count: 0,
                 frozen: false,
             };
             s.vehicles.insert(id.to_string(), v);

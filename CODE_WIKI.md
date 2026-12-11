@@ -109,13 +109,13 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/queue_stat.rs` | 401 |
 | `src/result.rs` | 602 |
 | `src/result_api.rs` | 1288 |
-| `src/road_api.rs` | 1962 |
+| `src/road_api.rs` | 1963 |
 | `src/server.rs` | 2459 |
 | `src/signal.rs` | 2296 |
-| `src/signal_api.rs` | 1669 |
-| `src/sim.rs` | 11697 |
-| `src/vehicle_api.rs` | 3579 |
-| **合计** | **39555** |
+| `src/signal_api.rs` | 1670 |
+| `src/sim.rs` | 11833 |
+| `src/vehicle_api.rs` | 3580 |
+| **合计** | **39694** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -318,14 +318,14 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
     |---|---|---|
     | **冻结车** | `v.frozen`（协议侧 `moveSingleVehicle` / `moveMultipleVehicles` **都**经 `Simulator::move_vehicle_to` → `Vehicle::freeze()` 置位） | ❌ 不进（默认无冻结车） |
     | **受控一步** | `v.inject_next_speed`（四个命令同走唯一写入口 `Vehicle::set_inject_speed`：`setSingleVehicleSpeed` / `setSingleVehicleAcceleration` / `setMultipleVehiclesSpeed` / `setMultipleVehiclesAcceleration`） | ❌ 不进 |
-    | **启动保持期** | `v.inject_spawn_steps > 0` | ✅ **自然投放车默认进入 4 步**（`SimConfig::spawn_hold_steps` 默认 = `INJECT_SPAWN_HOLD_STEPS`） |
+    | **启动保持期** | `v.inject_spawn_steps > 0` | ✅ **自然投放车默认进入 4 步**（`SimConfig::spawn_hold_steps` 默认 = `INJECT_SPAWN_HOLD_STEPS`）；仍执行原版行人 advisor 等价计时器 |
 
     ⇒ 契约：**自然投放车出生后的前 4 步不经过 ⓪–⑧ 任何一站**（不跟驰、不换道约束、不合流、不信号、
-    不入口准入），只按投放初速推进 + 计数器自减。这是**静默例外**：按 8 站（+ `conn_hold_hit`）契约
-    给链加站的人会默认以为「所有车每一步都过站」，而该例外让同一条链对这 4 步完全失效。
-    **改动纪律**：① 新增/移动早退分支都必须放在 `SpeedChainCtx` 组装**之前**（放到链后即等于给链加站，
-    语义变了而契约表看不出来）；② 要让「保持期也受某站约束」只能改本例外本身，往链里加站解决不了——
-    那是机理改动，须按 `AGENTS.md` §4 重跑 7 项验收（G1 会变）。
+    不入口准入），只按投放初速推进 + 计数器自减；但原版 advisor 的停稳计时器仍在此分支之后执行：旧速度 ≤1e-6 时更新
+    `ped_stopped_frame_count`，1..9 帧把 next speed 覆写为 0。该覆盖位于本早退内部，不等价于经过 ⓪–⑧。
+    这是**静默例外**：按 8 站（+ `conn_hold_hit`）契约给链加站的人会默认以为「所有车每一步都过站」，
+    而该例外让同一条链对这 4 步完全失效。**改动纪律**：① 新增/移动早退分支都必须放在 `SpeedChainCtx` 组装**之前**；
+    ② 若要让保持期受某个约束站限制，必须改本例外本身；那是机理改动，须按 `AGENTS.md` §4 重跑 7 项验收（G1 会变）。
 
 ---
 
