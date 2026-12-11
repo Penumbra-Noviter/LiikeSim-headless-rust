@@ -12,6 +12,7 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
   `rsu_mean_halting` 由 0.043 升至 0.131，仍高于上界 0.001；`mean_vehicle_count` 与 `lane_changes` 进入目标带，
   `stop_events` 保持在带内；坡道速度、合流速度、注入率仍出带，端到端 `mean_reward` 本批未重测。
   本批目标是源码行为正确性，**不能视作整体验收判优**。数值唯一权威处：`PROJECT_REFERENCE.md` §2.2。
+- **批次 39（2026-12-12，全量折回消费技术债候选）**：TD-120 纯重构（`SpawnHold` 枚举）已落地，G1 逐字节不变、`gate --full` 10/10 PASS；TD-123 e2e A/B 判负关闭（hold=4 比 hold=0 更少停车/更高奖励，方向与 batch 32 相反，归 §8.7 结构性口径）；TD-122 doc-scaffold 模板回推已落盘。TD-125 4 格 ZIP 网格全部否证（翻 `LS_ZIP_APPROACH=0` 崩停车机制；`k0` 比 `k5` 更少停车）并定位剩余缺口 = dwell 尾巴失控 + (3,1) 新停车群，已立项为下一批最小假设（timer 非续触/单次封顶），**未实现/未翻默认**。
 - 默认构建**确定性**（sd = 0），基线轨迹指纹 `AD3EBCD6…BBA419F` / **92,067,813 B**
   （批次 37 后重冻结，2026-12-12；`LS_SPAWN_HOLD_STEPS=0` 的旧回退坐标与字节数登记在
   `PROJECT_REFERENCE.md` §2.3 的历史块，此处不重复写哈希；`runs/r5/final.csv` 是 TD-38 前的旧基线，历史坐标，勿删勿改）。
