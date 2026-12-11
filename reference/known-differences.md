@@ -160,6 +160,34 @@
   撤销与否留给验收批决定。
   叙述与完整表见 `DEV_LOG.md`〈批次 33〉；候选登记 `TECH_DEBT.md` TD-124（数值只留 DEV_LOG 一处，此处不复抄）。
 
+- **【2026-12-11 批次 34】`follow_speed` 定点对拍：公式差判负，缺口改判为「原版有一套把速度压到精确 0 的机制、本实现没有、且该机制未定位」**。
+  本批零源码改动（`.scratch/b34-followspeed-para/`，票 A 独立复算），执行批次 33 交接的「唯一推荐路径」——
+  把两侧 Krauss 移植成纯 Python，在**实测 `(gap, v_lead)` 点**上逐点对拍。结果分三层：
+
+  1. **公式差（H1）判负**：同一 `(gap, v_lead)` 点两侧 vsafe 几乎处处相等（`ap0` 33/33、`ap0_kz0` 11/11 全等；
+     原版 493 段里 348 相等、145 个差异方向单一且由 gap 余量口径造成）。本路网 6 个 `carInput` 全是
+     `className="家用小轿车"` ⇒ 原版 `KraussModelImpl.followSpeed:58-77` 的**自动驾驶分支恒不触发**
+     （最初「缺自动驾驶分支」假设当场判负）。⇒ **Krauss 公式本身不是缺口来源**。
+  2. **原版 1 s 停驶的形态 = 速度被压到精确 0 并保持**（探针 E，无公式依赖）：493 段停驶里 **98.80% 的步
+     speed 精确 = 0.0**、**493/493 段 `transferPos` 全程冻结**（4767/4767 步零推进）。且两道 vsafe
+     （主循环 `findPredVehicle` 那道 + zipper 那道）在停驶段内**早早允许 ≥0.7 m/s**
+     （主循环 493/493 第 0 步即允许；zipper 355/493 第 0 步、其余 ≤5 步），**0/493 全程被压**。
+     因果链闭合：`UpdateVehicleLocation:66` `longitudinal = speed·dt` ⇒ **speed=0 ⇒ 位置零推进**（无独立冻结机制）。
+  3. **本实现 `ap0` 连接器内车以 ~20 m/s 自由流通过、根本不排队**（0/143,923 halting），33 段 1 步停
+     是 vmax 放行（33/33 首停步 vsafe 已 ≥0.1）、非 vsafe 压停。本实现 zipper 结构（两道 vsafe、成员集、排序）
+     **与原版同构**——`conn_leader` 复刻 `findPredVehicle` transfer 分支、`cap_zip` 复刻 zipper 那道；
+     「多收下游车撑大 gap」也判负（0/33 停驶段前车是下游车）。
+
+  **本批的部分失败（如实登记）**：**没有**把「原版速度被压到精确 0」的算子定位到源码。用轨迹侧 gap 复算的
+  两侧 vsafe 都 ≥0.7、与实测恒 0.0 矛盾 ⇒ 压 0 的机制**不在 Krauss vsafe 公式里**、也不在已对拍的
+  gap/成员集口径里。已排除：自动驾驶分支、缺尾车链路、下游车撑 gap、公式算子差。
+  **下一批落点（未验证）**：定位「原版连接器内 speed 被压到精确 0」的 `nextSpeed=0` 写入点——优先查
+  `CalculateSpeed.calculateSpeed` transfer 分支的 `speedLimit` 传递、`VehicleFollower:157`
+  `min(nextSpeed, getNextSpeed())` 里 `getNextSpeed()` 是否为上一步遗留 0、以及 zipper `gap` 变量的
+  `transferPosRe` 基坐标系（与我用 `connLen−transferPos` 复算的进度差可能有差）。
+  判据：指出具体写入点 + 用一次单点实验证明本实现在同状态下也会给 0。**先决不成立时 halting 预测不得兑现**。
+  数值唯一处 = `DEV_LOG.md`〈批次 34〉；候选 `TECH_DEBT.md` TD-124 状态更新。
+
 2. **在网车辆数偏低 9%（44.00 vs 48.65）、RSU 停车样本偏低 3.5 倍（0.037 vs 0.129）**。
    两者同源：两侧**基本图形状不同**（同密度下本实现更快、同速度下更稀），
    两个标定余量也无法同时对上密度和速度（见 §3.1、§3.2）。
