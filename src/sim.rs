@@ -102,7 +102,7 @@ const GREEN_LOOKAHEAD_SECONDS: i32 = 3;
 /// 原版实测前 4 步 `speed` 恒等于注入初速、第 5 步才加速，且「恒为 4 步」（跨 4 个落位 ×
 /// 6 个车型 × 3 个 `dt` 全成立，见 `.scratch/td-burndown/evidence/probe-orig.md` §TD-16）。
 /// 因此它既不是时长也不是距离、更不是可调标定量，故**不提供** `LS_*` 开关。
-/// 字段语义与生效点见 `Vehicle::inject_spawn_steps`。
+/// 字段语义与生效点见 `Vehicle::spawn_hold`（来源判别见 `SpawnHold`）。
 const INJECT_SPAWN_HOLD_STEPS: u8 = 4;
 /// zipper merge 的额外间距（`zipperMergeVehicles` 里 `gap - 5.0`）
 /// zipper merge 的额外间距（`zipperMergeVehicles` 里 `gap - 5.0`）。
@@ -296,6 +296,55 @@ pub enum RouteEdge {
     Planned(i32),
 }
 
+/// 「启动保持期」的**来源判别 + 剩余步数**（TD-120：把原先由一个 `u8` 字段兼任的两类语义
+/// 折进一个枚举，让读点不再靠猜）。
+///
+/// 原版对**全体车**施加同一保持期机理（`PedestrianYieldAdvisorImpl.java:43-50` 的
+/// `clearFrameCount < 5` 时返回当前速度），但两类车的**初值来源**不同：
+/// - [`SpawnHold::NaturalSpawn`]：自然投放车（`try_spawn` / 直接摆车）取
+///   [`SimConfig::spawn_hold_steps`]（默认 = `INJECT_SPAWN_HOLD_STEPS`；
+///   `LS_SPAWN_HOLD_STEPS=0` 为显式关闭）。
+/// - [`SpawnHold::Injected`]：外部协议注入车（`add_vehicle` 等）硬编码
+///   `INJECT_SPAWN_HOLD_STEPS`。
+///
+/// 判别位只回答「这辆车属于哪一类」，**不改变保持期机理本身**：两类车共用
+/// `update_vehicles` 的同一条保持期分支（`steps() > 0` ⇒ 本步不加速、只按当前速度推进）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnHold {
+    /// 自然投放车（含 `road_api` / `signal_api` / `vehicle_api` 的「直接摆车」：
+    /// 它们把剩余步数置 0、不进入保持期，但来源仍属自然投放一侧，非协议注入）。
+    /// 元组值 = 剩余保持步数。
+    NaturalSpawn(u8),
+    /// 外部协议注入车（`add_vehicle` 等，硬编码 `INJECT_SPAWN_HOLD_STEPS`）。
+    /// 元组值 = 剩余保持步数。
+    Injected(u8),
+}
+
+impl Default for SpawnHold {
+    /// 测试/兜底默认 = 自然投放车、剩余步数 0（不进保持期）。
+    fn default() -> Self {
+        SpawnHold::NaturalSpawn(0)
+    }
+}
+
+impl SpawnHold {
+    /// 剩余保持步数（两种来源同义，故共用读点）。
+    #[inline]
+    pub fn steps(self) -> u8 {
+        match self {
+            SpawnHold::NaturalSpawn(n) | SpawnHold::Injected(n) => n,
+        }
+    }
+
+    /// 递减剩余保持步数（读点每跑一步保持期调一次）。
+    #[inline]
+    pub fn decrement(&mut self) {
+        match self {
+            SpawnHold::NaturalSpawn(n) | SpawnHold::Injected(n) => *n = n.saturating_sub(1),
+        }
+    }
+}
+
 /// 车辆运行时状态
 #[derive(Debug, Clone)]
 pub struct Vehicle {
@@ -352,7 +401,7 @@ pub struct Vehicle {
     /// `Unset` = 从未被路径计划改写 ⇒ 属性口径沿用既有实现（`route.last()`，自然车 = 行程终点边）。
     pub route_edge: RouteEdge,
     /// `None` = 从未被路径计划改写 ⇒ 属性口径沿用既有实现（`route.last()`，自然车 = 行程终点边）。
-    /// 「保持初速」剩余步数（外部注入车 + 自然投放车**共用**；**复刻原版行为，不是标定项**）。
+    /// 「保持初速」剩余步数（**复刻原版行为，不是标定项**）。
     ///
     /// 原版对它 `addVehicle` / `addVehicleXY` 注入的车，**前 4 步 `speed` 恒等于注入初速**
     /// （`acceleration` 恒 `0.0`、`lastSpeed` 恒 `初速`），第 5 步才起加速；位置**照常**按当前速度
@@ -368,12 +417,13 @@ pub struct Vehicle {
     /// 实测全部成立、都恰在第 5 步起步 ⇒ 是**步数**常数，不是时长/距离/标定参数，
     /// 故按源码事实入默认、不开 `LS_*` 开关。
     ///
-    /// 生效点：`update_vehicles` 的速度循环（受控一步分支之后）。
-    /// **两个初值来源**：外部注入车（`add_vehicle` 等）硬编码 `INJECT_SPAWN_HOLD_STEPS`；
-    /// **自然投放车**（`try_spawn`）取 `SimConfig::spawn_hold_steps`，其默认值**就是同一个常量**
-    /// （源码依据 `PedestrianYieldAdvisorImpl.java:43-50`：`clearFrameCount < 5` 时返回当前速度，
-    /// 该计数器对全体车生效）。`LS_SPAWN_HOLD_STEPS=0` 时自然车初值为 0 ⇒ 退回旧行为。
-    pub inject_spawn_steps: u8,
+    /// 生效点：`update_vehicles` 的速度循环（受控一步分支之后）——`> 0` 时本步不加速、只按
+    /// 当前速度推进，随后递减。
+    ///
+    /// **TD-120 拆分**：本字段只承载「**还剩几步保持**」这一个语义，与「**初值来自哪一类**」
+    /// （原由同一个 `u8` 字段兼任）合并为 [`Vehicle::spawn_hold`] 的一个枚举，读点据此既知
+    /// 还剩几步、也知道来源，不再靠猜。
+    pub spawn_hold: SpawnHold,
     /// 原版 `PedestrianYieldAdvisorImpl` 的停稳帧计数；`1..9` 时下一步速度保持为 0。
     /// 按车辆实体跨路段/连接器持续，非标定项，不配置开关。
     pub ped_stopped_frame_count: u8,
@@ -1776,8 +1826,9 @@ pub struct SimConfig {
     /// **自然投放车**（`try_spawn`，即 `carInput` 需求撒出来的车）的「保持初速步数」
     /// （`LS_SPAWN_HOLD_STEPS`，**默认 `INJECT_SPAWN_HOLD_STEPS` = 4 = 源码事实**；`=0` 是显式关闭）。
     ///
-    /// 单位：仿真步。生效点是 `update_vehicles` 里外部注入车的同一分支
-    /// （`inject_spawn_steps > 0` ⇒ 本步不加速、只按当前速度推进，见 `Vehicle::inject_spawn_steps`）。
+    /// 单位：仿真步。生效点是 `update_vehicles` 里外部注入车与自然投放车**共用**的那一条保持期
+    /// 分支（`spawn_hold.steps() > 0` ⇒ 本步不加速、只按当前速度推进，见
+    /// `Vehicle::spawn_hold`）。
     /// **两侧共用同一常量** `INJECT_SPAWN_HOLD_STEPS`，让「原版事实 4 步」只有一个来源。
     ///
     /// **为什么默认 4（源码事实，不是实验项）**：原版 `PedestrianYieldAdvisorImpl.java:43-50` 的
@@ -2593,7 +2644,7 @@ impl Simulator {
             // `PedestrianYieldAdvisorImpl.java:43-50` 的 `clearFrameCount` 初值 0 对全体车生效、
             // `< 5` 时返回当前速度不加速 ⇒ 自然车出生后速度恒定恰好 4 步（T-002 实测占 99.5%）。
             // `LS_SPAWN_HOLD_STEPS=0` 是**显式关闭**（回退装置，须复现旧 G1）。
-            inject_spawn_steps: self.cfg.spawn_hold_steps,
+            spawn_hold: SpawnHold::NaturalSpawn(self.cfg.spawn_hold_steps),
             ped_stopped_frame_count: 0,
             frozen: false,
         });
@@ -2680,7 +2731,7 @@ impl Simulator {
             route_map: BTreeMap::new(),
             route_edge: RouteEdge::Unset,
             // 外部注入车起算保持期（TD-16：原版前 4 步保持初速、第 5 步才加速）。
-            inject_spawn_steps: INJECT_SPAWN_HOLD_STEPS,
+            spawn_hold: SpawnHold::Injected(INJECT_SPAWN_HOLD_STEPS),
             ped_stopped_frame_count: 0,
             frozen: false,
         };
@@ -3663,12 +3714,12 @@ impl Simulator {
             // 「不加速」的那个速度，不动位移口径。
             // 自然投放车默认**也**进入本分支（`spawn_hold_steps` 默认 = `INJECT_SPAWN_HOLD_STEPS`）；
             // 只有 `LS_SPAWN_HOLD_STEPS=0` 的显式关闭跑法才会跳过。
-            if v.inject_spawn_steps > 0 {
+            if v.spawn_hold.steps() > 0 {
                 let mut state = v.clone();
                 let stop_hold = state.update_pedestrian_stop_hold();
                 next_speed.insert(id.clone(), if stop_hold { 0.0 } else { v.speed.max(0.0) });
                 if let Some(veh) = self.vehicles.get_mut(id) {
-                    veh.inject_spawn_steps -= 1;
+                    veh.spawn_hold.decrement();
                     veh.ped_stopped_frame_count = state.ped_stopped_frame_count;
                 }
                 continue;
@@ -6706,7 +6757,7 @@ mod tests {
             route_edge: RouteEdge::Unset,
             // 测试用「直接摆车」= **绕过投放路径**，因此**不带**保持期（与 `try_spawn` 的默认
             // `INJECT_SPAWN_HOLD_STEPS` = 4 步不同）：这些用例关心的是摆好之后的动力学。
-            inject_spawn_steps: 0,
+            spawn_hold: SpawnHold::NaturalSpawn(0),
             ped_stopped_frame_count: 0,
             frozen: false,
         };
@@ -6719,7 +6770,7 @@ mod tests {
         put_car(&mut sim, "STOP", 1, 1, 10.0);
         let vehicle = sim.vehicles.get_mut("STOP").unwrap();
         vehicle.speed = 0.0;
-        vehicle.inject_spawn_steps = 3; // 原版 spawn clear counter 与 stop timer 独立
+        vehicle.spawn_hold = SpawnHold::NaturalSpawn(3); // 原版 spawn clear counter 与 stop timer 独立
 
         for expected_count in 1..=9 {
             let vehicle = sim.vehicles.get_mut("STOP").unwrap();
@@ -6737,7 +6788,7 @@ mod tests {
         vehicle.speed = 0.0;
         assert!(vehicle.update_pedestrian_stop_hold());
         assert_eq!(vehicle.ped_stopped_frame_count, 1);
-        assert_eq!(vehicle.inject_spawn_steps, 3);
+        assert_eq!(vehicle.spawn_hold.steps(), 3);
     }
 
     #[test]
@@ -6806,7 +6857,7 @@ mod tests {
         {
             let spawn = sim.vehicles.get_mut("SPAWN").unwrap();
             spawn.speed = 0.0;
-            spawn.inject_spawn_steps = 2;
+            spawn.spawn_hold = SpawnHold::NaturalSpawn(2);
         }
         for frame in 1..=10 {
             sim.step();
@@ -8026,8 +8077,12 @@ mod tests {
 
         inject(&mut sim, "R", 100.0);
         assert_eq!(
-            sim.vehicles["R"].inject_spawn_steps, INJECT_SPAWN_HOLD_STEPS,
+            sim.vehicles["R"].spawn_hold.steps(), INJECT_SPAWN_HOLD_STEPS,
             "重注入同 id 必须重置为完整保持期（4 步），不得沿用旧计数"
+        );
+        assert!(
+            matches!(sim.vehicles["R"].spawn_hold, SpawnHold::Injected(_)),
+            "注入路径来源判别位必须为 Injected（TD-120：读点可判别来源）"
         );
         for i in 1..=4 {
             sim.step();

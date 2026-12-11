@@ -109,13 +109,13 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/queue_stat.rs` | 401 |
 | `src/result.rs` | 602 |
 | `src/result_api.rs` | 1288 |
-| `src/road_api.rs` | 1963 |
+| `src/road_api.rs` | 1964 |
 | `src/server.rs` | 2459 |
 | `src/signal.rs` | 2296 |
-| `src/signal_api.rs` | 1670 |
-| `src/sim.rs` | 11833 |
-| `src/vehicle_api.rs` | 3580 |
-| **合计** | **39694** |
+| `src/signal_api.rs` | 1671 |
+| `src/sim.rs` | 11888 |
+| `src/vehicle_api.rs` | 3581 |
+| **合计** | **39752** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -318,7 +318,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
     |---|---|---|
     | **冻结车** | `v.frozen`（协议侧 `moveSingleVehicle` / `moveMultipleVehicles` **都**经 `Simulator::move_vehicle_to` → `Vehicle::freeze()` 置位） | ❌ 不进（默认无冻结车） |
     | **受控一步** | `v.inject_next_speed`（四个命令同走唯一写入口 `Vehicle::set_inject_speed`：`setSingleVehicleSpeed` / `setSingleVehicleAcceleration` / `setMultipleVehiclesSpeed` / `setMultipleVehiclesAcceleration`） | ❌ 不进 |
-    | **启动保持期** | `v.inject_spawn_steps > 0` | ✅ **自然投放车默认进入 4 步**（`SimConfig::spawn_hold_steps` 默认 = `INJECT_SPAWN_HOLD_STEPS`）；仍执行原版行人 advisor 等价计时器 |
+    | **启动保持期** | `v.spawn_hold.steps() > 0`（TD-120：`SpawnHold::{NaturalSpawn,Injected}(u8)` 枚举承载「剩余步数 + 来源判别」，读点据此可判别来源） | ✅ **自然投放车默认进入 4 步**（`SimConfig::spawn_hold_steps` 默认 = `INJECT_SPAWN_HOLD_STEPS`）；仍执行原版行人 advisor 等价计时器 |
 
     ⇒ 契约：**自然投放车出生后的前 4 步不经过 ⓪–⑧ 任何一站**（不跟驰、不换道约束、不合流、不信号、
     不入口准入），只按投放初速推进 + 计数器自减；但原版 advisor 的停稳计时器仍在此分支之后执行：旧速度 ≤1e-6 时更新
@@ -452,7 +452,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 | `LS_ZIP_ZONE=<m>` | zipper 作用区半径，**以合流点（连接器末端）为原点**（默认 30 = 源码字面） |
 | `LS_CONN_GAP=<m>` | 连接器入口准入：同一连接器尾部车须已推进多少米才准下一辆驶入（默认 0 = 关；实测扫到 24 m 也几乎无影响，因为连接器从未饱和） |
 | `LS_ENTRY_FREE_S=<s>` | 入口门控对新车的豁免窗口（默认 0；**非 0 会重叠投放并打死系统**，已被证伪的推断） |
-| `LS_SPAWN_HOLD_STEPS=<n>` | **自然投放车**（`carInput` 撒出来的车）保持初速的步数。**默认 = `INJECT_SPAWN_HOLD_STEPS`（= 4）= 源码事实，不是实验项**（批次 28 / TD-78 翻默认）：原版 `PedestrianYieldAdvisorImpl.java:43-50` 的 `clearFrameCount` 初值 0 对**全体车**生效、`< 5` 时返回当前速度不加速 ⇒ 自然车出生后速度恒定恰好 4 步（T-002 实测占 99.5%）。与外部注入车**共用同一 `inject_spawn_steps` 字段与同一生效分支**，只是作用对象不同。**`=0` 是显式关闭**（回退装置：产物须逐字节等于旧 G1，即 `=0` 的回退目标见 `PROJECT_REFERENCE.md` §2.3 的历史坐标；本文件**不写死哈希与字节数**，只指向）。⚠ 坏输入落到**相反**端点，不许当成同一类：`abc`（解析失败）⇒ 默认 **4 = 开**、`-1` ⇒ `max(0)` ⇒ **0 = 关**、`300` ⇒ 夹到 255（不 panic）。默认轨迹因此在批次 28 改变，G1 已重冻结（`PROJECT_REFERENCE.md` §2.3） |
+| `LS_SPAWN_HOLD_STEPS=<n>` | **自然投放车**（`carInput` 撒出来的车）保持初速的步数。**默认 = `INJECT_SPAWN_HOLD_STEPS`（= 4）= 源码事实，不是实验项**（批次 28 / TD-78 翻默认）：原版 `PedestrianYieldAdvisorImpl.java:43-50` 的 `clearFrameCount` 初值 0 对**全体车**生效、`< 5` 时返回当前速度不加速 ⇒ 自然车出生后速度恒定恰好 4 步（T-002 实测占 99.5%）。与外部注入车**走同一生效分支**，但字段已按 TD-120 拆为 `SpawnHold::{NaturalSpawn,Injected}(u8)`（枚举同时承载剩余步数与来源判别，批次 39），只是作用对象与来源不同。**`=0` 是显式关闭**（回退装置：产物须逐字节等于旧 G1，即 `=0` 的回退目标见 `PROJECT_REFERENCE.md` §2.3 的历史坐标；本文件**不写死哈希与字节数**，只指向）。⚠ 坏输入落到**相反**端点，不许当成同一类：`abc`（解析失败）⇒ 默认 **4 = 开**、`-1` ⇒ `max(0)` ⇒ **0 = 关**、`300` ⇒ 夹到 255（不 panic）。默认轨迹因此在批次 28 改变，G1 已重冻结（`PROJECT_REFERENCE.md` §2.3） |
 
 ### 6.3 源码缺口补全（已实现但**默认关**，见 PROJECT_REFERENCE「已知差异」）
 

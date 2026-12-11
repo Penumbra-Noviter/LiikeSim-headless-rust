@@ -1259,7 +1259,7 @@ mod tests {
 
     use super::*;
     use crate::network::{CarInput, ConnKind, Connector, Road, VehicleType};
-    use crate::sim::{Conn, LaneChange, VehicleParams};
+    use crate::sim::{Conn, LaneChange, SpawnHold, VehicleParams};
 
     /// 合成路网：一条沿 +x 的直线路（`lanes` 条 3.5 m 车道）+ 一条投放需求源。
     /// 车型取 `VehicleType::default()`（id=3、家用小轿车、maxSpeed 33.33）。
@@ -1316,8 +1316,9 @@ mod tests {
             final_target_lane: None,
             route_map: BTreeMap::new(),
             route_edge: RouteEdge::Unset,
-            // 测试用「直接摆车」等价自然车：不延迟加速（注入保持期见 TD-16）。
-            inject_spawn_steps: 0,
+            // 测试用「直接摆车」等价自然车：不延迟加速（注入保持期见 TD-16）⇒ 剩余步数 0；
+            // 来源归自然投放一侧（非协议注入）。
+            spawn_hold: SpawnHold::NaturalSpawn(0),
             ped_stopped_frame_count: 0,
             frozen: false,
         };

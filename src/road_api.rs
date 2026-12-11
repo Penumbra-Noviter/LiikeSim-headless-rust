@@ -453,7 +453,7 @@ fn to_json(obj: Map<String, Value>) -> String {
 mod tests {
     use super::*;
     use crate::network::{LaneInfo, Network, Road};
-    use crate::sim::{RouteEdge, Vehicle, VehicleParams};
+    use crate::sim::{RouteEdge, SpawnHold, Vehicle, VehicleParams};
     use serde_json::json;
 
     // ============ 测试夹具 ============
@@ -546,7 +546,8 @@ mod tests {
             final_target_lane: None,
             route_map: Default::default(),
             route_edge: RouteEdge::Unset,
-            inject_spawn_steps: 0,
+            // 直接摆车：剩余步数 0 ⇒ 不进保持期；来源归自然投放一侧（非协议注入）。
+            spawn_hold: SpawnHold::NaturalSpawn(0),
             ped_stopped_frame_count: 0,
             frozen: false,
         };

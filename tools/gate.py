@@ -109,7 +109,7 @@ DEP_BASE_COMMIT = "97bf0b1d6245be6dd1227700b73cbb8b3371dafa"
 DEP_FILES = ("Cargo.toml", "Cargo.lock")
 #: `doc_sync --write` 派生的机械语料目录（§4 第 8 条：不进人写分母）；`MARKER_FILES` = 带标记块的文档，
 #: 块**内**的重算行按机械计、块外叙述仍按人写计。
-MECHANICAL_ROOTS, MARKER_FILES = ("tools/golden/",), ("CODE_WIKI.md",)
+MECHANICAL_ROOTS, MARKER_FILES = ("tools/golden/", "wiki/test-list.md"), ("CODE_WIKI.md",)
 #: 5 份对拍语料，顺序与 `AGENTS.md` §4 第 6 条逐条对应；`None` = 不带 `--golden`（默认 M2）。
 CORPORA: tuple[str | None, ...] = (
     None, "tools/golden/m4_datacapture/m4_dcp.json", "tools/golden/m4_datacapture/m4_empty.json",
@@ -465,8 +465,10 @@ def _regions(text: str) -> str:
 def _churn(root: Path, verbose: bool, estimate: tuple[int, int] | None) -> Verdict:
     """`churn` 段：`git show --numstat --format= HEAD` + 机械行扣除 ⇒ [`judge_churn`]。
 
-    机械行 = `tools/golden/` 下派生语料 + `CODE_WIKI.md` 标记块内的重算行（后者用 `difflib.unified_diff`
-    只比标记块正文：块外叙述改动仍按人写计 —— 叙述是人写的，不该借机械通道逃出分母）。取不到 `HEAD^` 时
+    机械行 = `tools/golden/` 下派生语料 + `wiki/test-list.md`（整份由 `doc_sync --write` 按
+    cargo test 输出重算的机械表格，零叙述）+ `CODE_WIKI.md` 标记块内的重算行（后者用
+    `difflib.unified_diff` 只比标记块正文：块外叙述改动仍按人写计 —— 叙述是人写的，
+    不该借机械通道逃出分母）。取不到 `HEAD^` 时
     少扣机械行并**打印警告**（不静默降级；方向更严、不会更松）。
     """
     rc, out = _run(["git", "show", "--numstat", "--format=", "HEAD"], root, verbose)

@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 
 use crate::proto_util::{int_param, java_int_value};
 use crate::signal::{DurationError, Intersection, RejectReason};
-use crate::sim::Simulator;
+use crate::sim::{Simulator, SpawnHold};
 
 /// 信号族命令的**唯一入口**。
 ///
@@ -1207,8 +1207,9 @@ mod tests {
                 final_target_lane: None,
                 route_map: Default::default(),
                 route_edge: Default::default(),
-                // 与 sim.rs 的 put_car 同口径：直接摆车等价自然车，不延迟加速。
-                inject_spawn_steps: 0,
+                // 与 sim.rs 的 put_car 同口径：直接摆车等价自然车，不延迟加速 ⇒ 剩余步数 0；
+                // 来源归自然投放一侧（非协议注入）。
+                spawn_hold: SpawnHold::NaturalSpawn(0),
                 ped_stopped_frame_count: 0,
                 frozen: false,
             };
