@@ -84,7 +84,12 @@ WARNING_MAX = 18
 #: 会出现两个数，而本仓已为「第 N 份副本」付过三次账（TD-51/53/82）。
 #: **26 → 27 的放开（2026-12-09，用户批准，T-003 seed）**：新增 `LS_SEED`（核可控随机种子，ADR-001 方案 B：
 #: 仅接管 `Simulator.rng`，`obstacle_rng`/`DemandSource.rng` 不动；未设或非法值均落回旧硬编码常量 ⇒ G1 逐字节不变）。
-LS_SWITCH_COUNT = 29
+#: **29 → 30（2026-12-13，用户批准，批次 50B T-50B）**：新增 `LS_ZIP_RELEASE_FRAMES`
+#: （合流站放行的停驶帧数门槛，**标定项、默认 0 = 关 = 现行为**）。实测判负、未入默认：
+#: `zip_release_hit` 绑定 537/86/48 次（N=10/15/20），dwell ≥2 s 6.1% → 0.6%（N=10），
+#: 但 halting 0.131 → 0.144/0.150/0.139、stop_events 427 → 512/508/460，e2e `mean_reward`
+#: −7.062 → −7.420、`stop_event_count_sum` 419 → 440。保留作对照。
+LS_SWITCH_COUNT = 30
 #: `cargo test --release`（**全部 target 累加**）的 passed 下限。
 #:
 #: **单位必须与判据同口径**（`td-cleanup` 复审 F-04）：判据量的是「所有 `test result:` 行累加」，

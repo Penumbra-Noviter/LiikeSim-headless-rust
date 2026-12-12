@@ -892,6 +892,16 @@ sim_stats_fields! {
     ///
     /// `LS_CONN_HOLD` 默认 0 ⇒ 预期恒 0；非 0 说明开关未关。用途：证明该站默认不参与 halting。
     conn_hold_trigger: u64,
+    /// 纯诊断计数：合流站放行规则（④ `cap_zip` 的 `LS_ZIP_RELEASE_FRAMES`）命中的车辆步数。
+    ///
+    /// 口径 = 「已连续停驶 `≥ N` 帧 **且** 合流虚拟前车当前速度 `> 0`」的车辆步数，
+    /// 即 `cap_zip` 输出 `min(链上当前速度, 虚拟前车速度)` 而非合流跟驰值的那些样本。
+    /// 停驶帧数取 `Vehicle::ped_stopped_frame_count`（原版停稳计时器，**上一帧结算后**的值）。
+    ///
+    /// 用途（`DEV_LOG.md`〈批次 50B〉）：**判负归因的唯一凭据**——没有它就无法区分
+    /// 「规则零生效」与「生效但指标不动」。纯诊断计数：只影响 `[stats]` 输出，不参与任何
+    /// 行为分支 ⇒ 默认轨迹逐字节不变（G1 背书）；且开关默认 0 ⇒ 默认恒 0。
+    zip_release_hit: u64,
 }
 
 /// 需求层诊断：注入成败与顺延积压（只影响诊断输出，不改变仿真语义）。
@@ -1819,6 +1829,26 @@ pub struct SimConfig {
     /// `min_gap_extra`（5 m）→ 比原版严 5 m。设 `=0` 可让 zipper 口径与原版逐项对齐
     /// （实测停车 384 → 18，证明停车确实全部由 zipper 产生）。
     pub zip_krauss_extra: Option<f64>,
+    /// **合流站放行的停驶帧数门槛**（`LS_ZIP_RELEASE_FRAMES`，**标定项，默认 0 = 关 = 现行为**）。
+    ///
+    /// 语义：`> 0` 时，速度链第 ④ 站（`cap_zip`）对「**已连续停驶 `≥ N` 帧** 且 **合流虚拟
+    /// 前车当前速度 `> 0`**」的车不再输出合流跟驰值（常为 0），改输出
+    /// `min(链上当前速度, 虚拟前车速度)`；虚拟前车停着（真队列）时行为不变。
+    ///
+    /// **为什么是标定项而不是源码事实**：原版 `zipperMergeVehicles` 的合流约束**没有帧数
+    /// 上限**——伙伴在作用区内就一直按跟驰安全速度压着。本开关偏离源码，用来检验
+    /// 「长停驶尾巴是否就是 `rsu_mean_halting` 缺口的成因」。
+    /// 依据 = `DEV_LOG.md`〈批次 50A〉：`≥20` 帧的停驶尾巴 `real_queue` **0.0%**（不是真队列）、
+    /// 直行道 3-1 本实现 **46** 段 / 原版 **0** 段，且写入点与批次 42 的 `cap_zip` 同区。
+    ///
+    /// **停驶帧数的来源**：复用 `Vehicle::ped_stopped_frame_count`（原版
+    /// `PedestrianYieldAdvisorImpl` 停稳计时器，`1..9` 钉住、`10` 起沉默），**不新增逐车字段**。
+    /// 合流站读到的是**上一帧结算后**的值（计时器在速度链之后结算）。
+    ///
+    /// **坏输入语义**（票面〈高不确定实现点〉2）：未设 / 非法 / `≤ 0` ⇒ `0` ⇒ **现行为**；
+    /// `0` 是显式关闭。取值经 [`SimConfig::from_lookup`] 的**单一口径解析入口**，测试可注入
+    /// 查表覆盖（不改进程环境）。
+    pub zip_release_frames: u8,
     /// 入口门控对新投放车辆的豁免窗口（`LS_ENTRY_FREE_S`，默认 `DEFAULT_ENTRY_FREE_S`）。
     /// 单位秒。原版 transfer 态实测 ≈2 s（见 `entry_clear`）。`LS_ENTRY_FREE_S=0` 可恢复
     /// 严格门控做对照。
@@ -1997,6 +2027,13 @@ impl SimConfig {
             conn_hold: num("LS_CONN_HOLD").unwrap_or(0.0),
             conn_hold_gap: num("LS_CONN_HOLD_GAP").unwrap_or(45.0),
             zip_krauss_extra: num("LS_ZIP_KRAUSS_EXTRA"),
+            // 合流站放行的停驶帧数门槛（**标定项，默认 0 = 关 = 现行为**；`=0` 是显式关闭）。
+            // 坏输入一律落回现行为：未设/非法 ⇒ `None` ⇒ 0；负数按数值语义夹到 0；超大值饱和到 255。
+            // ⚠ 与 `LS_SPAWN_HOLD_STEPS` 的差别：那支的坏输入会落到**相反**端点（默认 4 = 开），
+            // 本支的默认就是「关」⇒ 三种坏输入（未设/非法/≤0）方向一致。
+            zip_release_frames: num("LS_ZIP_RELEASE_FRAMES")
+                .map(|v| v.max(0.0).min(255.0).round() as u8)
+                .unwrap_or(0),
             entry_free_s: num("LS_ENTRY_FREE_S").unwrap_or(DEFAULT_ENTRY_FREE_S),
             init_gap_consistent: std::env::var("LS_INIT_GAP_CONSISTENT")
                 .map(|v| v != "0" && !v.is_empty())
@@ -3572,18 +3609,39 @@ impl Simulator {
             }
             None => self.follow_speed_for(ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params),
         };
-        if zipped < cur - 1e-9 {
+        // **合流站放行（`LS_ZIP_RELEASE_FRAMES`，默认 0 = 关 = 现行为，标定项）**：
+        // 合流约束只负责把车停下、不负责把它一直按住。已连续停驶 `≥ N` 帧**且**虚拟前车
+        // 当前速度 `> 0`（伙伴在动 ⇒ 不是真队列）时，本站不再输出合流跟驰值（常为 0），
+        // 改输出 `min(链上当前速度, 虚拟前车速度)`；伙伴停着时行为不变。
+        //
+        // **标定项而非源码事实**：原版 `zipperMergeVehicles` 的合流约束没有帧数上限。
+        // 依据 = `DEV_LOG.md`〈批次 50A〉：`≥20` 帧的停驶尾巴 `real_queue` 0.0%，
+        // 直行道 3-1 本实现 46 段 / 原版 0 段。
+        //
+        // 停驶帧数**复用** `Vehicle::ped_stopped_frame_count`（原版停稳计时器），不新增逐车
+        // 字段。读到的值是**上一帧结算后**的值 —— 计时器在本速度链之后才结算（`update_vehicles`
+        // 末尾的 `update_pedestrian_stop_hold`），因此本帧判「已停 N 帧」实际用的是截至上一帧
+        // 的连续停驶帧数。
+        let release = self.cfg.zip_release_frames;
+        let released = release > 0
+            && ctx.v.ped_stopped_frame_count >= release
+            && pred_speed > 0.0;
+        if released {
+            stats.zip_release_hit += 1;
+        }
+        let out = if released { cur.min(pred_speed) } else { zipped };
+        if out < cur - 1e-9 {
             stats.zip_slow += 1;
             // dwell 深度诊断：触发后压到 < 0.5 m/s（明显减速）与 < 0.1 m/s（halting 口径）
             // 的样本分别记一笔。只数不行为 ⇒ 默认轨迹逐字节不变。
-            if zipped < 0.5 {
+            if out < 0.5 {
                 stats.zip_cap_sub_half += 1;
             }
-            if zipped < 0.1 {
+            if out < 0.1 {
                 stats.zip_cap_sub_tenth += 1;
             }
         }
-        Some(zipped)
+        Some(out)
     }
 
     /// ⑥ **信号停线**（T-209）。原版这条分支**整体取代**自由流/跟驰结果
@@ -8314,8 +8372,9 @@ mod tests {
             conn_adm_sub_tenth: 29,
             conn_follow_sub_tenth: 30,
             conn_hold_trigger: 31,
+            zip_release_hit: 32,
         };
-        // 31 个互异值（1..=31）⇒ `Debug` 串里字段名与值恰好一一对应，顺序错位即失配。
+        // 32 个互异值（1..=32）⇒ `Debug` 串里字段名与值恰好一一对应，顺序错位即失配。
         assert_eq!(
             format!("{a:?}"),
             "SimStats { veh_steps: 1, mandatory_slow: 2, zip_slow: 3, lookahead_lead: 4, \
@@ -8325,7 +8384,8 @@ lc_no_target: 15, lc_try_mand: 16, lc_try_gain: 17, lc_nt_mand: 18, lc_nt_gain: 
 lc_nt_both_blocked: 20, lc_nt_dir_not_allowed: 21, lc_line_bound_hit: 22, lc_esc_will: 23, \
 lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26, \
 zip_cap_sub_half: 27, zip_cap_sub_tenth: 28, \
-conn_adm_sub_tenth: 29, conn_follow_sub_tenth: 30, conn_hold_trigger: 31 }",
+conn_adm_sub_tenth: 29, conn_follow_sub_tenth: 30, conn_hold_trigger: 31, \
+zip_release_hit: 32 }",
             "字段名/顺序是诊断输出口径：前 26 个字段须与宏化前逐字相同，\
 新字段只能追加在尾部（TD-13）"
         );
@@ -8366,6 +8426,7 @@ conn_adm_sub_tenth: 29, conn_follow_sub_tenth: 30, conn_hold_trigger: 31 }",
             conn_adm_sub_tenth: 29,
             conn_follow_sub_tenth: 30,
             conn_hold_trigger: 31,
+            zip_release_hit: 32,
         };
         // 起点全 0，累加一次后每个字段应等于 delta 自身——即「旧版 += 一遍」的期望值。
         let mut acc = SimStats::default();
@@ -8402,6 +8463,7 @@ conn_adm_sub_tenth: 29, conn_follow_sub_tenth: 30, conn_hold_trigger: 31 }",
         assert_eq!(acc.conn_adm_sub_tenth, 29);
         assert_eq!(acc.conn_follow_sub_tenth, 30);
         assert_eq!(acc.conn_hold_trigger, 31);
+        assert_eq!(acc.zip_release_hit, 32);
 
         // 再来一次：两次累加应为 2 × delta —— 锁住「累加」而非「赋值」语义。
         acc += &delta;
@@ -8414,6 +8476,7 @@ conn_adm_sub_tenth: 29, conn_follow_sub_tenth: 30, conn_hold_trigger: 31 }",
         assert_eq!(acc.conn_adm_sub_tenth, 58);
         assert_eq!(acc.conn_follow_sub_tenth, 60);
         assert_eq!(acc.conn_hold_trigger, 62);
+        assert_eq!(acc.zip_release_hit, 64);
     }
 
     /// `merge_stats` 与 `AddAssign` 同义：`step()` 的汇总口径没在这一层被改写。
@@ -9009,6 +9072,124 @@ conn_adm_sub_tenth: 29, conn_follow_sub_tenth: 30, conn_hold_trigger: 31 }",
                 "round {round}：等距时 id 小者（alpha）必须是 pred ⇒ beta 的 gap = {expected}，实得 {gap}"
             );
         }
+    }
+
+    // ============ T-50B：合流硬钳的帧数上限（`LS_ZIP_RELEASE_FRAMES`，默认关） ============
+    //
+    // 场景构造（两车都写死，手算写在注释里，**不用实现表达式重算期望值**）：
+    // `zipper_net` 的 edge1/edge2 各 300 m、连接器各 10 m ⇒ 两车同 `pos = 290` 时到合流点的
+    // 剩余距离 `s = (300 − 290) + 10 = 20`，**等距** ⇒ 由 id 升序决定 pred（见既有
+    // `zipper_constraints_tie_breaks_by_id_not_hashmap_order`）。于是让伙伴叫 `alpha`、
+    // 本车叫 `beta` ⇒ **beta 拿约束**，`gap = 20 − 20 − 半车长之和(2.5+2.5) − zip_extra_gap(5) = −10`。
+    //
+    // `gap = −10` ⇒ `gap_brake = −10 + brake_gap − (min_gap 2.5 + min_gap_extra 5) < 0`
+    // ⇒ Krauss 安全速度 = **0**（源码 `maximumSafeStopSpeed` 的 `g < 0 ⇒ 0`）。
+    // `beta` 的链上当前速度 `cur` = 自由流从静止起步一步 = `max_accel(7.0) × dt(0.1) = **0.7**`
+    //（`VehicleType::default` 的 XML 值 7.0，`network.rs`）。
+    // ⇒ 无释放时末速 = `min(0.7, 0) = 0`；释放后末速 = `min(0.7, 伙伴速度)`。
+
+    /// 本票的合流绑定场景：`beta` 已停稳（速度 0、计时器到 10 帧的静默区），`alpha` 是它的
+    /// 合流虚拟前车，速度由 `partner_speed` 给定。
+    fn zip_release_scenario(settings: &[(&str, Option<&str>)], partner_speed: f64) -> Simulator {
+        let mut sim = Simulator::new_with_config(zipper_net(), 0.1, &config_with(settings));
+        put_car(&mut sim, "alpha", 2, 1, 290.0);
+        put_car(&mut sim, "beta", 1, 1, 290.0);
+        route_to_3(&mut sim, "alpha");
+        route_to_3(&mut sim, "beta");
+        sim.vehicles.get_mut("alpha").unwrap().speed = partner_speed;
+        let me = sim.vehicles.get_mut("beta").unwrap();
+        me.speed = 0.0;
+        // 「已连续停驶 10 帧」——复用原版 `PedestrianYieldAdvisorImpl` 的计时器计数，
+        // 不新增逐车字段。合流站读到的是**上一帧结算后**的值（计时器在速度链之后结算）。
+        me.ped_stopped_frame_count = 10;
+        sim
+    }
+
+    /// 三态接线：未设 / `=0` / `=abc` / `=-3` ⇒ 字段 0（现行为）；`=15` ⇒ 字段 15。
+    ///
+    /// 期望值来自票面〈坏输入语义〉（未设/非法/`≤0` ⇒ 现行为，`0` = 显式关闭），
+    /// **不来自实现表达式**。用注入 lookup 构造配置，不写进程环境。
+    #[test]
+    fn zip_release_frames_config_tristate_semantics() {
+        for raw in [None, Some("0"), Some("abc"), Some("-3")] {
+            let sim = sim_with_config(&[("LS_ZIP_RELEASE_FRAMES", raw)]);
+            assert_eq!(
+                sim.cfg.zip_release_frames, 0,
+                "LS_ZIP_RELEASE_FRAMES={raw:?} 必须落回现行为（0）"
+            );
+        }
+        let sim = sim_with_config(&[("LS_ZIP_RELEASE_FRAMES", Some("15"))]);
+        assert_eq!(sim.cfg.zip_release_frames, 15, "=15 ⇒ 规则以 N=15 生效");
+
+        // 极端值不 panic，且都落在「仍是同一个开关」的合法域内（期望值 = 票面的夹取语义）。
+        let sim = sim_with_config(&[("LS_ZIP_RELEASE_FRAMES", Some("300"))]);
+        assert_eq!(sim.cfg.zip_release_frames, 255, "=300 ⇒ 饱和到 u8 上界");
+        let sim = sim_with_config(&[("LS_ZIP_RELEASE_FRAMES", Some("0.5"))]);
+        assert_eq!(sim.cfg.zip_release_frames, 1, "=0.5 ⇒ 四舍五入到 1");
+    }
+
+    /// ① `N=0`（未设）⇒ 同一场景仍被压到 **0**。
+    ///
+    /// 末速手算：`min(cur 0.7, zipped 0) = 0`（见上方场景注释）。
+    /// 这条同时是「接线不是恒真」的对照：若释放规则漏了「N>0」这道门，本断言会红。
+    #[test]
+    fn zip_release_off_still_caps_to_zero() {
+        let mut sim = zip_release_scenario(&[("LS_ZIP_RELEASE_FRAMES", None)], 6.0);
+        sim.step();
+        assert_eq!(
+            sim.vehicles["beta"].speed, 0.0,
+            "默认关 ⇒ 合流站照旧压到 0；非 0 说明释放规则在默认下生效了（G1 会红）"
+        );
+        assert_eq!(sim.stats.zip_release_hit, 0, "默认关时诊断计数恒 0");
+    }
+
+    /// ② `N=10` 且本车已停 10 帧、伙伴速度 6 m/s ⇒ **末速 > 0**（放行）。
+    ///
+    /// 末速手算：释放后合流站输出 `min(cur 0.7, 伙伴 6.0) = 0.7` ⇒ 末速 0.7（不是「随便 >0」）。
+    /// 0.7 = `max_accel 7.0 × dt 0.1`，即从静止起步一步的自由流值——伙伴更快时不额外压它。
+    #[test]
+    fn zip_release_after_n_frames_with_moving_partner() {
+        let mut sim = zip_release_scenario(&[("LS_ZIP_RELEASE_FRAMES", Some("10"))], 6.0);
+        sim.step();
+        let speed = sim.vehicles["beta"].speed;
+        assert!(
+            speed > 0.0,
+            "已停 10 帧且伙伴在动 ⇒ 必须放行，实得 {speed}（仍为 0 = 规则没生效）"
+        );
+        assert!(
+            (speed - 0.7).abs() < 1e-9,
+            "末速应为 min(cur 0.7, 伙伴 6.0) = 0.7，实得 {speed}"
+        );
+        assert_eq!(sim.stats.zip_release_hit, 1, "绑定场景下诊断计数 +1");
+    }
+
+    /// ③ `N=10` 且本车已停 10 帧、伙伴速度 **0** ⇒ 仍为 **0**（真队列不松）。
+    ///
+    /// 这条守的是「只对『合流伙伴在动』放行」这个守卫：删掉 `pred_speed > 0` 后本断言会红。
+    #[test]
+    fn zip_release_keeps_capping_when_partner_is_stopped() {
+        let mut sim = zip_release_scenario(&[("LS_ZIP_RELEASE_FRAMES", Some("10"))], 0.0);
+        sim.step();
+        assert_eq!(
+            sim.vehicles["beta"].speed, 0.0,
+            "伙伴停着 = 真队列，不得放行"
+        );
+        assert_eq!(sim.stats.zip_release_hit, 0, "未绑定 ⇒ 诊断计数 0");
+    }
+
+    /// ④ `N=15` 而本车只停了 10 帧 ⇒ 不满足帧数门槛 ⇒ 仍为 0。
+    ///
+    /// 这条守的是「`>= N` 的边界方向」：若写成 `count >= N - 1` 或比较反了，本断言会红；
+    /// 同时它证明断言的是**同一场景下的末速差异**，不只是配置字段值。
+    #[test]
+    fn zip_release_requires_reaching_n_frames() {
+        let mut sim = zip_release_scenario(&[("LS_ZIP_RELEASE_FRAMES", Some("15"))], 6.0);
+        sim.step();
+        assert_eq!(
+            sim.vehicles["beta"].speed, 0.0,
+            "只停 10 帧 < N=15 ⇒ 不得放行"
+        );
+        assert_eq!(sim.stats.zip_release_hit, 0);
     }
 
     // ============ T-203：相位时钟接入（S2 纯逻辑 seam + 既有 step() seam） ============
