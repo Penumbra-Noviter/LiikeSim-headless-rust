@@ -113,9 +113,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/server.rs` | 2459 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1671 |
-| `src/sim.rs` | 11955 |
+| `src/sim.rs` | 12043 |
 | `src/vehicle_api.rs` | 3581 |
-| **合计** | **39819** |
+| **合计** | **39907** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -453,6 +453,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 | `LS_CONN_GAP=<m>` | 连接器入口准入：同一连接器尾部车须已推进多少米才准下一辆驶入（默认 0 = 关；实测扫到 24 m 也几乎无影响，因为连接器从未饱和） |
 | `LS_ENTRY_FREE_S=<s>` | 入口门控对新车的豁免窗口（默认 0；**非 0 会重叠投放并打死系统**，已被证伪的推断） |
 | `LS_INIT_GAP_CONSISTENT=<0\|1>` | 投放初速改用**入场跟驰同源**的间距余量（默认关）。开 = 初速不再按余量 0 解出却被余量 2.0 约束。**实测判负**：整跑轨迹与默认逐字节相同（`AD3EBCD6…`），本路网投放序列不改变二分收敛点；保留作对照 |
+| `LS_FOLLOW_LANE_CAP=<0\|1>` | **跟驰分支按车道限速封顶**（默认关）。源码依据：原版 `CalculateSpeed:82` 取 `speedLimit = currentLane.getLane().getSpeed()`（本路网 30.0）→ `:91` 作为 `desSpeed` 传入 `followSpeed` → `:115` Krauss 分支 `Math.min(kraussFollowSpeed, desSpeed)` ⇒ 跟驰**最终**被封顶在车道限速。本实现 `follow_speed_with_extra` 只夹 `vmax_cap = maxSpeedCopy`（XML `maxSpeed` 33.33，`setMaxSpeedCopy` 全库零调用者）。开 = 在 ⓪ `speed_base` 的跟驰出口再 `.min(cap)`（`cap` 即 `lane_speed_cap`，与原版 `speedLimit` 同源；⓪ 是链上唯一会抬速的一站、①–⑧ 只取 min，故 ⓪ 出口封顶等价于全链封顶）。**实测判负**：超速样本确实归零（44,827 → 0，max 33.33 → 30.00，与原版一致），但 ramp 8.243→7.516、merge 10.303→9.542、stop_events 427→548 ⇒ 验收 3/7 → 2/7（下游 edge4 减速经回压传导至合流）；保留作对照 |
 | `LS_SPAWN_HOLD_STEPS=<n>` | **自然投放车**（`carInput` 撒出来的车）保持初速的步数。**默认 = `INJECT_SPAWN_HOLD_STEPS`（= 4）= 源码事实，不是实验项**（批次 28 / TD-78 翻默认）：原版 `PedestrianYieldAdvisorImpl.java:43-50` 的 `clearFrameCount` 初值 0 对**全体车**生效、`< 5` 时返回当前速度不加速 ⇒ 自然车出生后速度恒定恰好 4 步（T-002 实测占 99.5%）。与外部注入车**走同一生效分支**，但字段已按 TD-120 拆为 `SpawnHold::{NaturalSpawn,Injected}(u8)`（枚举同时承载剩余步数与来源判别，批次 39），只是作用对象与来源不同。**`=0` 是显式关闭**（回退装置：产物须逐字节等于旧 G1，即 `=0` 的回退目标见 `PROJECT_REFERENCE.md` §2.3 的历史坐标；本文件**不写死哈希与字节数**，只指向）。⚠ 坏输入落到**相反**端点，不许当成同一类：`abc`（解析失败）⇒ 默认 **4 = 开**、`-1` ⇒ `max(0)` ⇒ **0 = 关**、`300` ⇒ 夹到 255（不 panic）。默认轨迹因此在批次 28 改变，G1 已重冻结（`PROJECT_REFERENCE.md` §2.3） |
 
 ### 6.3 源码缺口补全（已实现但**默认关**，见 PROJECT_REFERENCE「已知差异」）
@@ -511,7 +512,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 > 诊断导出路径不构造观察者 ⇒ 零额外内存、G1 逐字节不变。
 
 <!-- doc_sync:begin env_switch_count -->
-源码中出现的 `LS_*` 开关名去重后共 **28** 个，本文件登记 **28** 个。
+源码中出现的 `LS_*` 开关名去重后共 **29** 个，本文件登记 **29** 个。
 
 登记完整：源码与文档的开关集合一致。
 <!-- doc_sync:end -->

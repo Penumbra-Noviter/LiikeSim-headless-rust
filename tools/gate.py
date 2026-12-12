@@ -84,7 +84,7 @@ WARNING_MAX = 18
 #: 会出现两个数，而本仓已为「第 N 份副本」付过三次账（TD-51/53/82）。
 #: **26 → 27 的放开（2026-12-09，用户批准，T-003 seed）**：新增 `LS_SEED`（核可控随机种子，ADR-001 方案 B：
 #: 仅接管 `Simulator.rng`，`obstacle_rng`/`DemandSource.rng` 不动；未设或非法值均落回旧硬编码常量 ⇒ G1 逐字节不变）。
-LS_SWITCH_COUNT = 28
+LS_SWITCH_COUNT = 29
 #: `cargo test --release`（**全部 target 累加**）的 passed 下限。
 #:
 #: **单位必须与判据同口径**（`td-cleanup` 复审 F-04）：判据量的是「所有 `test result:` 行累加」，

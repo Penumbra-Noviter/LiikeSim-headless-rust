@@ -1841,6 +1841,28 @@ pub struct SimConfig {
     /// `min_gap_extra`），即初速与第一步跟驰同源、不再出场即减速。
     /// 默认关 ⇒ 逐字节不变（G1 由 `gate.py --full` 的 `g1` 段背书）。
     pub init_gap_consistent: bool,
+    /// **跟驰分支的车道限速封顶**（`LS_FOLLOW_LANE_CAP`，布尔，**默认关 = 现行为**）。
+    ///
+    /// 原版 `CalculateSpeed.calculateSpeed` 的标准跟驰路径把车道限速当 `desSpeed` 传进去：
+    /// - `:82` `double speedLimit = currentLane.getLane().getSpeed().floatValue();`（本路网 = 30.0）
+    /// - `:91` `nextSpeed = this.followSpeed(vehicleDto, speedLimit, ...)`
+    /// - `:115` Krauss 分支 `Math.min(kraussModel.followSpeed(...), desSpeed)`
+    /// ⇒ **原版跟驰结果被车道限速封顶**。
+    ///
+    /// 本实现 `follow_speed_with_extra` 只用 `vmax_cap = max_speed_copy(params)`（= XML `maxSpeed`
+    /// 33.33，`setMaxSpeedCopy` 全库零调用者）⇒ **没有这层封顶**。
+    ///
+    /// **实测差异（批次 48）**：本实现 `>30 m/s` 样本 **44,827（2.90%）**，edge4 达 **11.69%**，
+    /// max **33.33**；原版 **0 例**、max **30.00**。突破样本 87.5% 落在跟驰分支。
+    ///
+    /// **开 = 在 ⓪ `speed_base` 之后把跟驰结果夹到 `cap`**（`cap` 即 `lane_speed_cap`，
+    /// 与原版 `speedLimit` 同源）。链上 ⓪ 是唯一会抬高速度的一站、①–⑧ 只取 min，
+    /// 故在 ⓪ 出口封顶等价于给整条链封顶。
+    /// **默认关 ⇒ 逐字节不变**（G1 由 `gate.py --full` 的 `g1` 段背书）。
+    ///
+    /// **预期代价（批次 49 前置上界，夹顶法）**：merge(edge3) −0.004、ramp(edge5+edge2L3) −0.005、
+    /// edge4 −0.218、全路网 −0.053 m/s。即**对验收区域影响 ≈ 0**，超速集中在 edge4。
+    pub follow_lane_cap: bool,
     /// **自然投放车**（`try_spawn`，即 `carInput` 需求撒出来的车）的「保持初速步数」
     /// （`LS_SPAWN_HOLD_STEPS`，**默认 `INJECT_SPAWN_HOLD_STEPS` = 4 = 源码事实**；`=0` 是显式关闭）。
     ///
@@ -1977,6 +1999,9 @@ impl SimConfig {
             zip_krauss_extra: num("LS_ZIP_KRAUSS_EXTRA"),
             entry_free_s: num("LS_ENTRY_FREE_S").unwrap_or(DEFAULT_ENTRY_FREE_S),
             init_gap_consistent: std::env::var("LS_INIT_GAP_CONSISTENT")
+                .map(|v| v != "0" && !v.is_empty())
+                .unwrap_or(false),
+            follow_lane_cap: std::env::var("LS_FOLLOW_LANE_CAP")
                 .map(|v| v != "0" && !v.is_empty())
                 .unwrap_or(false),
             // 自然投放车的保持步数（**源码事实，默认 4**；`=0` 是显式关闭）。
@@ -3351,9 +3376,12 @@ impl Simulator {
 
     /// 跟驰下一步速度（`followSpeed` = clamp(vsafe, vmin, vmax)）
     ///
-    /// 注意 `vmax` 用的是 `VehicleType.maxSpeedCopy`（VSL 会改写它），
-    /// **不是**车道限速——原版跟驰分支里车道限速并不参与上限，
-    /// 只有在没有前车（`freeSpeed`）时才用 `min(车道限速, maxSpeed)`。
+    /// 注意 `vmax` 用的是 `VehicleType.maxSpeedCopy`（XML `maxSpeed`，33.33），
+    /// **本函数内部不含车道限速**——历史注释曾据此断言「原版跟驰分支里车道限速也不参与上限」，
+    /// **该断言已被批次 48 证伪**：原版 `CalculateSpeed:82` 取 `speedLimit = lane.getSpeed()`，
+    /// `:91` 作为 `desSpeed` 传入 `followSpeed`，`:115` 用 `Math.min(..., desSpeed)` 封顶。
+    /// 实测对照即本实现 `>30 m/s` 占 2.90% 而原版 0 例。
+    /// 这一层封顶现由 `LS_FOLLOW_LANE_CAP` 提供（**默认关**，见 `SimConfig::follow_lane_cap`）。
     fn follow_speed_at(&self, ego: f64, gap: f64, pred: f64, pred_max_decel: f64, params: &VehicleParams, _cap: f64) -> f64 {
         self.follow_speed_with_extra(ego, gap, pred, pred_max_decel, params, self.cfg.min_gap_extra)
     }
@@ -3476,7 +3504,15 @@ impl Simulator {
     fn speed_base(&self, ctx: &SpeedChainCtx<'_>, stats: &mut SimStats) -> f64 {
         match ctx.own_leader {
             Some((gap, pred_speed, pred_decel)) => {
-                self.follow_speed_for(ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params)
+                let v = self.follow_speed_for(ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params);
+                // `LS_FOLLOW_LANE_CAP`：原版 `CalculateSpeed:91` 把车道限速当 `desSpeed` 传入，
+                // 再在 `:115` 用 `Math.min(kraussFollowSpeed, desSpeed)` 封顶。本实现的
+                // `follow_speed_with_extra` 只夹 `maxSpeedCopy`（33.33），故此处补同源封顶。
+                if self.cfg.follow_lane_cap {
+                    v.min(ctx.cap)
+                } else {
+                    v
+                }
             }
             None => {
                 stats.free += 1;
@@ -6688,6 +6724,54 @@ mod tests {
         assert!((cap - 5.0).abs() < 1e-9, "降速应立即生效，实际 {cap}");
     }
 
+    /// **`LS_FOLLOW_LANE_CAP` 接线（行为断言，不是字段断言）**。
+    ///
+    /// 原版 `CalculateSpeed:82` 取 `speedLimit = lane.getSpeed()`，`:91` 作为 `desSpeed` 传入
+    /// `followSpeed`，`:115` `Math.min(kraussFollowSpeed, desSpeed)` ⇒ 跟驰被车道限速封顶。
+    /// 本实现原本只用 `maxSpeedCopy`（33.33）夹顶 ⇒ 实测 `>30 m/s` 占 2.90%、原版 0 例。
+    ///
+    /// 判据：**跟驰分支**（有前车、前车足够远使 `vsafe` 不绑定）下把车道限速设成 5.0，
+    /// 开关开时末速必须 ≤ 5.0；开关关时必须 > 5.0（证明默认确实没有这层封顶）。
+    /// 用跟驰而非自由流是关键——自由流分支本来就取 `min(车道限速, maxSpeed)`，
+    /// 在自由流上测这个开关**恒绿**，是伪测试。
+    #[test]
+    fn follow_lane_cap_switch_caps_follow_branch_only() {
+        let mut net = straight_net(1, 5000.0, 2, 0.0);
+        for road in net.roads.values_mut() {
+            road.lanes = vec![
+                LaneInfo { no: 1, width: 3.5, speed: 30.0, acceleration: false,
+                           solid_left: Vec::new(), solid_right: Vec::new(), node_id: 0 },
+                LaneInfo { no: 2, width: 3.5, speed: 30.0, acceleration: false,
+                           solid_left: Vec::new(), solid_right: Vec::new(), node_id: 0 },
+            ];
+        }
+        // 前车在 400 m 外且静止 ⇒ 走跟驰分支（有前车）但缺口极大（`vsafe` 不绑定）
+        let run = |enabled: bool| -> f64 {
+            let mut sim = Simulator::new(net.clone(), 0.1);
+            sim.cfg.follow_lane_cap = enabled;
+            sim.lanes.set_speed_limit(1, 1, 5.0);
+            put_car(&mut sim, "LEAD", 1, 1, 410.0);
+            if let Some(v) = sim.vehicles.get_mut("LEAD") {
+                v.speed = 0.0;
+            }
+            put_car(&mut sim, "EGO", 1, 1, 10.0);
+            if let Some(v) = sim.vehicles.get_mut("EGO") {
+                v.speed = 0.0;
+                v.last_speed = 0.0;
+            }
+            for _ in 0..100 {
+                sim.step();
+            }
+            sim.vehicles.get("EGO").map(|v| v.speed).unwrap_or(-1.0)
+        };
+        let off = run(false);
+        let on = run(true);
+        assert!(off > 5.0 + 1e-6,
+                "开关关时跟驰末速应超过车道限速 5.0（证明默认无封顶），实际 {off}");
+        assert!(on <= 5.0 + 1e-6,
+                "开关开时跟驰末速必须 ≤ 车道限速 5.0，实际 {on}（修前与关时相同 ⇒ 必红）");
+    }
+
     /// **T-309**：自由流分支真的用上了覆盖层限速（端到端，不是只看 `lane_speed_cap`）。
     ///
     /// **口径（重要）**：车道限速**只约束自由流**。`CODE_WIKI.md` §5 第 3 条已记录：
@@ -6695,9 +6779,13 @@ mod tests {
     /// 而**跟驰分支**的速度上限走 `maxNextSpeed → getMaxSpeedCopy()`，
     /// `maxSpeedCopy` 只在构造时从 XML `maxSpeed` 赋值一次、`setMaxSpeed` 不改它
     /// （字节码核实：`setMaxSpeedCopy` 全 jar 只在 `VehicleType` 内部出现）。
+    /// ⚠ **上面这段的「跟驰分支不受车道限速约束」已被批次 48 证伪**：
+    /// 跟驰内部的上限确实是 `maxSpeedCopy`，但 `CalculateSpeed:91` 把车道限速当 `desSpeed`
+    /// 传进去、`:115` 又 `Math.min(..., desSpeed)` ⇒ 跟驰**最终**被车道限速封顶。
+    /// 实测：本实现 `>30 m/s` 占 2.90%、原版 0 例。这层封顶由 `LS_FOLLOW_LANE_CAP` 提供
+    /// （默认关；见 `follow_lane_cap_switch_caps_follow_branch_only`）。
     ///
-    /// ⇒ 正确判据不是「所有样本 ≤ 限速」（跟驰车本来就不受限速约束，
-    /// 原版实测 40 km/h 限速下区内仍有 80% 样本超限），而是
+    /// ⇒ 正确判据不是「所有样本 ≤ 限速」（VSL 只约束自由流这一半仍然成立），而是
     /// **「单车在空车道上（纯自由流）的末速上界被限速压下来」**。
     #[test]
     fn free_flow_speed_is_capped_by_overlay_limit() {
