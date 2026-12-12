@@ -2858,9 +2858,10 @@ impl Simulator {
     /// 初始速度（`VehicleManagement.calculateSafeInitSpeed`）：
     /// 200 m 内无前车取 `normSpeed`，否则二分求跟随模型允许的最大速度。
     fn safe_init_speed(&self, edge: i32, lane: i32, params: &VehicleParams) -> f64 {
-        // 诊断覆盖：入口 dwell = 15 m / 初速，初速因此直接决定入口放行容量
-        // （原版实测 7.1 m/s、本实现 5.7 m/s → dwell 2.0 vs 2.5 s → 注入率 0.726 vs 0.619）。
-        // `LS_INIT_SPEED=<m/s>` 只用于把这条因果链证伪/证实，不参与默认行为。
+        // 诊断覆盖：`LS_INIT_SPEED=<m/s>` 用于证伪「初速 → 入口 dwell → 注入率」这条因果链。
+        // **批次 44 实测：该链不成立** —— 强行把初速抬到 7.1/9/11 后 edge1 注入率为
+        // 0.578/0.607/0.595（默认 0.602，原版 0.726），并未上升。注入率瓶颈不在初速。
+        // （历史注释曾记「原版 7.1 vs 本实现 5.7 ⇒ 注入率 0.726 vs 0.619」，已被此实测推翻。）
         if let Some(v) = self.cfg.init_speed_override {
             return v.clamp(0.0, params.max_speed);
         }
