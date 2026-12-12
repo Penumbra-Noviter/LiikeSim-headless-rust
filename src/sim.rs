@@ -1823,6 +1823,24 @@ pub struct SimConfig {
     /// 单位秒。原版 transfer 态实测 ≈2 s（见 `entry_clear`）。`LS_ENTRY_FREE_S=0` 可恢复
     /// 严格门控做对照。
     pub entry_free_s: f64,
+    /// **投放初速与入场跟驰的余量一致性**（`LS_INIT_GAP_CONSISTENT`，布尔，**默认关 = 现行为**）。
+    ///
+    /// 背景：`safe_init_speed` 刻意用 `gap_extra = 0.0`（对齐原版 `calculateSafeInitSpeed`
+    /// 只减 XML `minGap`），而新车第一步起就走 `follow_speed_for`，在入口区内用
+    /// `entry_gap_extra = 2.0`。两处余量相差 2 m ⇒ 初速是「余量 0」解出来的，
+    /// 入场却被「余量 2.0」约束 ⇒ **vsafe 低于初速，车一出场就被迫减速**。
+    ///
+    /// **批次 47 实测（`probe_ramp.py`，edge1 gap 10–15 m 箱）**：本实现初速 5.40 但
+    /// +0.5 s 时 p50 掉到 **4.65**（继续降到 +2.0 s 的 5.65 才追回）；原版同箱
+    /// 5.96 → **6.37**（单调加速）。两侧 `max_accel` 同为 7.0、`normSpeed` 同为 16.67，
+    /// 故该「出场先减速」只能来自余量跳变。入口 dwell 2.20 s vs 原版 1.75 s 的差
+    /// 与这 0.5 s 级减速同量级，且 dwell 跨过 2 s 整秒边界会把放行周期从 2 s 抬到 3 s
+    /// （批次 46 §4.2）。
+    ///
+    /// **开 = 投放初速改用与入场一致的余量**（入口区内用 `entry_gap_extra`，其余用
+    /// `min_gap_extra`），即初速与第一步跟驰同源、不再出场即减速。
+    /// 默认关 ⇒ 逐字节不变（G1 由 `gate.py --full` 的 `g1` 段背书）。
+    pub init_gap_consistent: bool,
     /// **自然投放车**（`try_spawn`，即 `carInput` 需求撒出来的车）的「保持初速步数」
     /// （`LS_SPAWN_HOLD_STEPS`，**默认 `INJECT_SPAWN_HOLD_STEPS` = 4 = 源码事实**；`=0` 是显式关闭）。
     ///
@@ -1958,6 +1976,9 @@ impl SimConfig {
             conn_hold_gap: num("LS_CONN_HOLD_GAP").unwrap_or(45.0),
             zip_krauss_extra: num("LS_ZIP_KRAUSS_EXTRA"),
             entry_free_s: num("LS_ENTRY_FREE_S").unwrap_or(DEFAULT_ENTRY_FREE_S),
+            init_gap_consistent: std::env::var("LS_INIT_GAP_CONSISTENT")
+                .map(|v| v != "0" && !v.is_empty())
+                .unwrap_or(false),
             // 自然投放车的保持步数（**源码事实，默认 4**；`=0` 是显式关闭）。
             // 未设 / 解析失败 ⇒ 复用外部注入车那侧的既有常量（不写第二份字面量 4）。
             // 取整并饱和到 u8，不 panic。⚠ 坏输入落到**相反**端点，别当成同一类：
@@ -2890,7 +2911,16 @@ impl Simulator {
                 break;
             }
             let mid = 0.5 * (low + high);
-            let next = self.follow_speed_with_extra(mid, gap, pv.speed, pv.params.max_decel, params, 0.0);
+            // 余量口径：默认 0（对齐原版 `calculateSafeInitSpeed` 只减 XML minGap）；
+            // `LS_INIT_GAP_CONSISTENT` 开则改用**入场跟驰同源**的余量，消除「初速按余量 0
+            // 解出、入场按余量 2.0 约束」的跳变（批次 47 实测新车出场先减速 5.40→4.65）。
+            // 新车投放位置是 pos = 0，故恒在入口区内（`entry_zone > 0` 时）。
+            let gap_extra = if self.cfg.init_gap_consistent {
+                if self.cfg.entry_zone > 0.0 { self.cfg.entry_gap_extra } else { self.cfg.min_gap_extra }
+            } else {
+                0.0
+            };
+            let next = self.follow_speed_with_extra(mid, gap, pv.speed, pv.params.max_decel, params, gap_extra);
             if next >= mid {
                 best = mid;
                 low = mid;
@@ -6923,6 +6953,42 @@ mod tests {
     /// 上一条只验「数值相等」，若两侧移植抄了同一个符号错误仍会一起绿；
     /// 这条用纯定性单调性把「符号/方向抄反」单独锁住（不依赖任何参考值）。
     #[test]
+    /// **`LS_INIT_GAP_CONSISTENT` 接线（行为断言）**。
+    ///
+    /// 批次 47：初速二分默认用 `gap_extra = 0`（对齐原版只减 XML `minGap`），而新车入场后
+    /// 立刻走 `follow_speed_for`（入口区余量 `entry_gap_extra = 2.0`）⇒ 余量跳变。
+    /// 开关开 = 初速改用入场同源余量。本测试锁**接线本身**：开关必须改变 `safe_init_speed`
+    /// 的返回值（否则是死开关），且方向必须是**不高于**默认（余量更大 ⇒ 安全速度更低）。
+    ///
+    /// **实测背景（同一开关的整跑 A/B 见 `DEV_LOG.md` 批次 47）**：整跑轨迹逐字节相同
+    /// （`AD3EBCD6…`），说明该跳变在本路网真实投放序列里**不改变二分收敛点**——
+    /// 本测试只锁接线，不主张它改善验收。
+    #[test]
+    fn init_gap_consistent_switch_is_wired() {
+        let mut net = Network::default();
+        net.roads.insert(1, straight_road_t102(1, 300.0, 1));
+        net.edge_order = vec![1];
+        let params = VehicleParams::default();
+        let probe = |consistent: bool, pos: f64| {
+            let mut sim = Simulator::new(net.clone(), 0.1);
+            sim.cfg.init_gap_consistent = consistent;
+            put_car(&mut sim, "lead", 1, 1, pos);
+            sim.vehicles.get_mut("lead").unwrap().speed = 8.0;
+            sim.safe_init_speed(1, 1, &params)
+        };
+        let mut differ = 0;
+        for pos in [15.0, 16.0, 18.0, 20.0, 22.0] {
+            let off = probe(false, pos);
+            let on = probe(true, pos);
+            assert!(on <= off + 1e-9,
+                    "前车距 {pos}：开余量一致性后初速 {on} 不应高于默认 {off}");
+            if (on - off).abs() > 1e-9 {
+                differ += 1;
+            }
+        }
+        assert!(differ > 0, "开关未接线：5 个前车距下初速与默认全部相同");
+    }
+
     fn safe_init_speed_is_monotone_in_gap_and_leader_speed() {
         let mut net = Network::default();
         net.roads.insert(1, straight_road_t102(1, 300.0, 1));
