@@ -95,13 +95,15 @@ LS_SWITCH_COUNT = 30
 #: **单位必须与判据同口径**（`td-cleanup` 复审 F-04）：判据量的是「所有 `test result:` 行累加」，
 #: 所以地板也必须是**同一个累加值**。曾经把地板写成单目标 `lib` 的 667 而判据量累加 ⇒
 #: `judge_tests(0, "667 passed")` 也 PASS，即 **bin 目标的 671 条全消失仍绿**（容忍量 671，等于没门）。
-#: **新增测试必须同票抬高这个数**（否则新测试可以无声消失）：当前实测 lib 667 + bin 674 = **1341**
+#: **新增测试必须同票抬高这个数**（否则新测试可以无声消失）：当前实测 lib 697 + bin 704 = **1401**
 #: （`td-cleanup2` P01 新增 3 条 bin 测试后同步抬高）。改测试数时同步改这里 + `SELF_CASES` 的
 #: `assumes` 与样本字面量；若只改常量不改样本，`--self-test` 会以 **exit 2「样本过期」** 提示（不是判据失效）。
+#: **批次 50B 新增 5 条 lib 测试（`LS_ZIP_RELEASE_FRAMES` 三态 + 三条行为）**：1396 → **1401**
+#: （本机实测 lib 697 + bin 704）。**评审补**：批次 50B 当时漏抬这个地板，本轮补齐。
 #: **T-003 seed 新增 2 条 lib 测试（parse_seed + seed 三态）**：1349 → **1353**。
 #: **TD-38 票 A 新增 3 条解析层测试（`network.rs`，被 lib 与 main 同编 ⇒ 两个 target 各 +3）**：
 #: 1353 → **1359**（本机实测 lib 676 + bin 683；同一处数字在 `SELF_CASES` 里还有三份副本，必须同批改）。
-TEST_MIN_PASSED = 1359
+TEST_MIN_PASSED = 1401
 #: `proto_smoke.py` 断言项数 + 对拍语料份数（§4 第 6 条：不得带着少掉的断言通过；清单加一行 + 份数同步
 #: 改，两者必须是同一份清单）。
 PROTO_SMOKE_ASSERTS, CORPUS_COUNT = 211, 5
@@ -530,9 +532,9 @@ SELF_CASES = [
     # **地板与累加同口径的判别力样本**（复审 N-2 的补丁）：下面两条必须一绿一红 ——
     # 它们的**第一行都是 667**，只差第二行（bin 目标）。旧实现只读第一行 ⇒ 两条都 PASS；
     # 地板按单目标 667 写 ⇒ 同样两条都 PASS。这一对同时钉住「累加」与「地板单位」两件事。
-    ("tests 累加达地板（lib 676 + bin 683 = 1359）", judge_tests(
-        0, "test result: ok. 676 passed; 0 failed;\n"
-           "test result: ok. 683 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 1359}),
+    ("tests 累加达地板（lib 697 + bin 704 = 1401）", judge_tests(
+        0, "test result: ok. 697 passed; 0 failed;\n"
+           "test result: ok. 704 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 1401}),
     ("tests 只剩 lib（bin 目标全消失）必须红", judge_tests(
         0, "test result: ok. 667 passed; 0 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1349}),
     # rc=0 但第二行有 failed：证明 failed 也是全行累加，不只读第一行
@@ -555,10 +557,10 @@ SELF_CASES = [
     ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL,
      {"PROTO_SMOKE_ASSERTS": 211}),
     ("smoke 无汇总行", judge_smoke(2, "环境失败"), UNDETERMINED),
-    ("switches 27（恰等于）", judge_switches({f"LS_{i}" for i in range(27)}), PASS,
-     {"LS_SWITCH_COUNT": 27}),
-    ("switches 26（少一个）", judge_switches({f"LS_{i}" for i in range(26)}), FAIL,
-     {"LS_SWITCH_COUNT": 27}),
+    ("switches 30（恰等于）", judge_switches({f"LS_{i}" for i in range(30)}), PASS,
+     {"LS_SWITCH_COUNT": 30}),
+    ("switches 29（少一个）", judge_switches({f"LS_{i}" for i in range(29)}), FAIL,
+     {"LS_SWITCH_COUNT": 30}),
     ("deps 空 diff", judge_deps("", DEP_BASE_COMMIT), PASS),
     ("deps 有 diff", judge_deps("diff --git a/Cargo.toml", DEP_BASE_COMMIT), FAIL),
     ("deps git 不可用", judge_deps(None, DEP_BASE_COMMIT), UNDETERMINED),
