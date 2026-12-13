@@ -55,7 +55,7 @@ MIN_EVENTS = 100  # 少于该数只报方向
 class SpawnEvent:
     """一次 edge1 投放：首现时刻、首速、清空 15 m 的时刻。"""
 
-    __slots__ = ("vid", "lane", "t0", "speed0", "t_clear", "pos_at_1s", "speed_at_1s")
+    __slots__ = ("vid", "lane", "t0", "speed0", "t_clear", "pos_at_1s", "speed_at_1s", "leader_gap", "p0")
 
     def __init__(self, vid: str, lane: int, t0: float, speed0: float) -> None:
         self.vid = vid
@@ -65,6 +65,10 @@ class SpawnEvent:
         self.t_clear: float | None = None
         self.pos_at_1s: float | None = None  # t0+1 s 时的位置（看「首秒走了多远」）
         self.speed_at_1s: float | None = None
+        # 投放帧同车道前车距（`gap = 领先车 pos − 本车 pos − 半车长之和`）；无前车 = None
+        self.leader_gap: float | None = None
+        # 首样本的位置：≈0 表示「首样本就是投放帧」；明显 >0 说明轨迹采样晚于投放（口径陷阱）
+        self.p0 = 0.0
 
     @property
     def clear_time(self) -> float | None:
@@ -110,18 +114,21 @@ def events_of(rows, orig: bool, entry_edge: int = ENTRY_EDGE) -> list[SpawnEvent
     两侧位置列不同名：本实现 `pos`（沿车道米）、原版 `position`（**正进度**）。
     """
     by_vid: dict[str, list[tuple[float, int, float, float]]] = defaultdict(list)
+    frame_lane: dict[tuple[float, int], list[tuple[float, str]]] = defaultdict(list)
     for r in rows:
         t, vid, _x, _y, sp, lane, edge = r[:7]
         pos = r[7] if len(r) > 7 and r[7] is not None else (r[8] if len(r) > 8 else None)
         if edge != entry_edge or lane is None or pos is None:
             continue
         by_vid[vid].append((t, lane, float(pos), sp if sp is not None else 0.0))
+        frame_lane[(round(t, 1), lane)].append((float(pos), vid))
 
     out: list[SpawnEvent] = []
     for vid, samples in by_vid.items():
         samples.sort()
-        t0, lane, _p0, sp0 = samples[0]
+        t0, lane, p0, sp0 = samples[0]
         ev = SpawnEvent(vid, lane, round(t0, 3), sp0)
+        ev.p0 = round(p0, 3)
         for (t, _ln, pos, sp) in samples:
             if pos >= CLEAR_POS:
                 ev.t_clear = round(t, 3)
@@ -131,6 +138,15 @@ def events_of(rows, orig: bool, entry_edge: int = ENTRY_EDGE) -> list[SpawnEvent
                 ev.pos_at_1s = pos
                 ev.speed_at_1s = sp
                 break
+        # 投放帧同车道前车（`pos` 更大的最近者）⇒ 前车距
+        best: float | None = None
+        for (pos, other) in frame_lane.get((round(t0, 1), lane), []):
+            if other == vid or pos <= p0:
+                continue
+            if best is None or pos < best:
+                best = pos
+        if best is not None:
+            ev.leader_gap = round((best - p0) - 5.0, 2)  # 半车长之和 = (5+5)/2
         out.append(ev)
     out.sort(key=lambda e: (e.lane, e.t0))
     return out
@@ -217,6 +233,98 @@ def print_st(st: ColStats) -> None:
               f"   多等一秒 {len(over)} 次，差多少到 15 m p50 = {f(st.q(st.shortfalls, 0.5))} m")
 
 
+#: 首速分桶的边界（前车距，米）；`None` 表示「无前车」
+BUCKETS: tuple[tuple[str, float | None, float | None], ...] = (
+    ("无前车", None, None),
+    ("gap<0", -1e9, 0.0),
+    ("0–5", 0.0, 5.0),
+    ("5–10", 5.0, 10.0),
+    ("10–15", 10.0, 15.0),
+    ("≥15", 15.0, 1e9),
+)
+SPEED_GAP_A = 0.5  # 同桶首速差阈值（m/s）
+MIN_BUCKET = 30  # 每桶两侧最少事件数
+
+
+def bucket_of(gap: float | None) -> str:
+    if gap is None:
+        return "无前车"
+    for name, lo, hi in BUCKETS:
+        if lo is None:
+            continue
+        if lo <= gap < hi:
+            return name
+    return "≥15"
+
+
+def bucket_stats(st: ColStats, p0_max: float | None = None) -> dict[str, dict]:
+    """每个前车距桶：事件数、首速 p50、t_clear15 p50。
+
+    `p0_max` = 只保留「首样本位置 < p0_max」的事件（用于剔除「轨迹采样晚于投放」的污染）。
+    """
+    out: dict[str, dict] = {}
+    for name, _lo, _hi in BUCKETS:
+        evs = [e for e in st.events
+               if bucket_of(e.leader_gap) == name and (p0_max is None or e.p0 < p0_max)]
+        speeds = [e.speed0 for e in evs]
+        clears = [e.clear_time for e in evs if e.clear_time is not None]
+        out[name] = {
+            "n": len(evs),
+            "speed": st.q(speeds, 0.5),
+            "clear": st.q(clears, 0.5),
+        }
+    return out
+
+
+def sampling_share(st: ColStats, p0_max: float = 1.0) -> float | None:
+    """首样本位置 < `p0_max` 的事件占比 —— 「首样本是否就是投放帧」的指示量。"""
+    if not st.events:
+        return None
+    return sum(1 for e in st.events if e.p0 < p0_max) / len(st.events)
+
+
+def judge_buckets(st: ColStats, base: ColStats, p0_max: float | None = None) -> tuple[str, dict]:
+    """H-a1 / H-a2：同一前车距下我们是不是就已经更慢。"""
+    ours, orig = bucket_stats(st, p0_max), bucket_stats(base, p0_max)
+    rows = []
+    for name, _lo, _hi in BUCKETS:
+        a, b = ours[name], orig[name]
+        if a["n"] < MIN_BUCKET or b["n"] < MIN_BUCKET:
+            continue
+        diff = None
+        if a["speed"] is not None and b["speed"] is not None:
+            diff = round(a["speed"] - b["speed"], 2)
+        rows.append({"bucket": name, "n_ours": a["n"], "n_orig": b["n"],
+                     "speed_ours": a["speed"], "speed_orig": b["speed"], "diff": diff,
+                     "clear_ours": a["clear"], "clear_orig": b["clear"]})
+    slow = [r for r in rows if r["diff"] is not None and r["diff"] <= -SPEED_GAP_A]
+    detail = {"rows": rows, "n_valid": len(rows), "n_slow": len(slow)}
+    if len(rows) < 2:
+        return "样本不足（有效桶 <2，只报方向）", detail
+    if len(slow) >= min(3, len(rows)):
+        return "H-a1 成立 ⇒ 差在投放初速/保持步数（同前车距下我们就更慢）", detail
+    if not slow:
+        return "H-a2 成立 ⇒ 首速不是差异，差异在投放后第一秒的入场跟驰", detail
+    return f"混合 ⇒ 主因桶 {','.join(r['bucket'] for r in slow)}（并因：其余桶近似）", detail
+
+
+def print_buckets(st: ColStats, p0_max: float | None = None) -> None:
+    def f(x, w: int = 6, p: int = 2) -> str:
+        return "  n/a " if x is None else f"{x:{w}.{p}f}"
+
+    bs = bucket_stats(st, p0_max)
+    share = sampling_share(st)
+    tag = "" if p0_max is None else f"（只取首样本位置 <{p0_max:g} m）"
+    print(f"  首速按前车距分桶{tag}（{st.label}）："
+          f"首样本位置 <1 m 的事件占比 = {'n/a' if share is None else f'{100.0 * share:.1f}%'}")
+    print(f"    {'桶':>8s} {'n':>6s} {'首速 p50':>9s} {'t_clear15 p50':>14s}")
+    for name, _lo, _hi in BUCKETS:
+        b = bs[name]
+        if not b["n"]:
+            continue
+        print(f"    {name:>8s} {b['n']:>6d} {f(b['speed'], 9)} {f(b['clear'], 14)}")
+
+
 def print_pin(pin: str, tracks: dict) -> int:
     vid, _, ts = pin.partition(",")
     tr = tracks.get(vid)
@@ -237,9 +345,14 @@ def main(argv=None) -> int:
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--col", action="append", default=[], metavar="LABEL=CSV")
     ap.add_argument("--pin", default=None, help="单点：vid,t（配合单列）")
+    ap.add_argument("--buckets", action="store_true",
+                    help="额外按「投放帧前车距」分桶出首速曲线（H-a1/H-a2，T-70A）")
+    ap.add_argument("--buckets-strict", action="store_true",
+                    help="分桶只取「首样本位置 <1 m」的事件（剔除轨迹采样晚于投放的污染）")
     args = ap.parse_args(argv)
     if not args.col:
         ap.error("至少给一个 --col LABEL=CSV")
+    p0_max = 1.0 if args.buckets_strict else None
 
     cols: list[ColStats] = []
     for spec in args.col:
@@ -262,6 +375,8 @@ def main(argv=None) -> int:
             st.add(ev)
         fill_deltas(st)
         print_st(st)
+        if args.buckets:
+            print_buckets(st, p0_max)
         if args.pin:
             tracks, _meta, _dt = onset.read_all(path)
             return print_pin(args.pin, tracks)
@@ -280,6 +395,15 @@ def main(argv=None) -> int:
               f"（H2：ORIG ≤{H2_ORIG_MAX} ∧ 我们 ≥{H2_OURS_MIN}）")
         print(f"    首样本速度 p50 我们 = {d['sp_ours']}   ORIG = {d['sp_orig']}（H3 阈 {H3_SPEED_GAP} m/s）")
         print(f"    ⇒ **{tag}**")
+        if args.buckets:
+            btag, bd = judge_buckets(st, base, p0_max)
+            print(f"    分桶（前车距）：有效桶 {bd['n_valid']} 个，其中同桶更慢 ≥{SPEED_GAP_A} m/s 的 "
+                  f"{bd['n_slow']} 个")
+            for r in bd["rows"]:
+                print(f"      {r['bucket']:>7s} n={r['n_ours']}/{r['n_orig']:<5d} "
+                      f"首速 我们={r['speed_ours']} ORIG={r['speed_orig']} Δ={r['diff']}  "
+                      f"t_clear15 我们={r['clear_ours']} ORIG={r['clear_orig']}")
+            print(f"    ⇒ **{btag}**")
     return 0
 
 
