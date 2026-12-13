@@ -55,7 +55,8 @@ MIN_EVENTS = 100  # 少于该数只报方向
 class SpawnEvent:
     """一次 edge1 投放：首现时刻、首速、清空 15 m 的时刻。"""
 
-    __slots__ = ("vid", "lane", "t0", "speed0", "t_clear", "pos_at_1s", "speed_at_1s", "leader_gap", "p0")
+    __slots__ = ("vid", "lane", "t0", "speed0", "t_clear", "pos_at_1s", "speed_at_1s", "leader_gap", "p0",
+                 "leader_vid")
 
     def __init__(self, vid: str, lane: int, t0: float, speed0: float) -> None:
         self.vid = vid
@@ -69,6 +70,8 @@ class SpawnEvent:
         self.leader_gap: float | None = None
         # 首样本的位置：≈0 表示「首样本就是投放帧」；明显 >0 说明轨迹采样晚于投放（口径陷阱）
         self.p0 = 0.0
+        # 投放帧那条「前车」的身份（用于判它是不是同帧刚换道进来的车）
+        self.leader_vid: str | None = None
 
     @property
     def clear_time(self) -> float | None:
@@ -140,13 +143,16 @@ def events_of(rows, orig: bool, entry_edge: int = ENTRY_EDGE) -> list[SpawnEvent
                 break
         # 投放帧同车道前车（`pos` 更大的最近者）⇒ 前车距
         best: float | None = None
+        best_vid: str | None = None
         for (pos, other) in frame_lane.get((round(t0, 1), lane), []):
             if other == vid or pos <= p0:
                 continue
             if best is None or pos < best:
                 best = pos
+                best_vid = other
         if best is not None:
             ev.leader_gap = round((best - p0) - 5.0, 2)  # 半车长之和 = (5+5)/2
+            ev.leader_vid = best_vid
         out.append(ev)
     out.sort(key=lambda e: (e.lane, e.t0))
     return out
