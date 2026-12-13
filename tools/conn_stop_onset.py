@@ -290,27 +290,44 @@ def classify(speeds: list[float]) -> str:
 
 
 def frame_at(tracks: dict[str, Track], t: float, dt: float) -> list[tuple[str, int]]:
-    """取时刻 `t` 的全部 `(vid, 行号)`（按步长对齐；无样本返回空）。"""
+    """取时刻 `t` 的全部 `(vid, 行号)`（按步长对齐；无样本返回空）。
+
+    **容差 = dt/2**（不是精确相等）：原版 CSV 的 `sim_time` 带 ±1e-4 的浮点抖动
+    （实测 `2048.1001` / `2048.3999`），按 `1e-6` 精确匹配会漏掉同一帧约 **22%** 的车辆，
+    把真实前车判成「不存在」（批次 62 实测，见 `DEV_LOG.md`〈批次 62〉§62.1）。
+    样本间距恒 ≥ dt ⇒ 最近样本唯一，dt/2 容差不会跨帧误配。
+    """
     out = []
     for vid, tr in tracks.items():
-        j = _index_at(tr, round(t, 3))
+        j = _nearest_index(tr, round(t, 3), dt / 2.0)
         if j is not None:
             out.append((vid, j))
     return out
 
 
-def _index_at(tr: Track, t: float) -> int | None:
-    """二分查时刻（每车样本按时间升序）。"""
-    lo, hi = 0, len(tr.t) - 1
-    while lo <= hi:
+def _index_at(tr: Track, t: float, tol: float = 1e-6) -> int | None:
+    """二分找**最近**样本；距离 ≤ `tol` 才算命中（默认精确口径，前车检索用 dt/2）。"""
+    return _nearest_index(tr, t, tol)
+
+
+def _nearest_index(tr: Track, t: float, tol: float) -> int | None:
+    """二分插入点 + 比较左右候选，返回距离 ≤ `tol` 的最近样本行号（无则 `None`）。"""
+    n = len(tr.t)
+    if n == 0:
+        return None
+    lo, hi = 0, n - 1
+    while lo < hi:
         mid = (lo + hi) // 2
-        if abs(tr.t[mid] - t) < 1e-6:
-            return mid
         if tr.t[mid] < t:
             lo = mid + 1
         else:
-            hi = mid - 1
-    return None
+            hi = mid
+    best: int | None = None
+    for k in (lo - 1, lo):
+        if 0 <= k < n and abs(tr.t[k] - t) <= tol:
+            if best is None or abs(tr.t[k] - t) < abs(tr.t[best] - t):
+                best = k
+    return best
 
 
 def leaders(tracks: dict[str, Track], vid: str, j: int, orig: bool, clen: dict,
@@ -541,7 +558,7 @@ def print_pin(pin: str, tracks: dict[str, Track], orig: bool, clen: dict,
     if tr is None:
         print(f"  [pin] 轨迹里没有车辆 {vid}", file=sys.stderr)
         return 1
-    j = _index_at(tr, t)
+    j = _index_at(tr, t, DT / 2.0)  # 容差 = 半步：原版 sim_time 有 ±1e-4 抖动
     if j is None:
         print(f"  [pin] 车辆 {vid} 在 t={t} 没有样本", file=sys.stderr)
         return 1
