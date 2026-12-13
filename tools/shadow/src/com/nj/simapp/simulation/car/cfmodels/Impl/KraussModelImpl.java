@@ -51,70 +51,54 @@ implements KraussModel {
 
     @Override
     public double followSpeed(VehicleDto veh, double speed, double gap2pred, double predSpeed, double predMaxDecel) {
-        // ---- 探针（只读，仅打印）：定位原版连接器入口 1 s 驻留的判据 ----
-        try {
-            if (veh.isTransfer() && speed < 0.3 && gap2pred < 8.0) {
-                VehicleDto p = veh.getPredVehicle();
-                StringBuilder sb = new StringBuilder(300);
-                sb.append("[GB] id=").append(veh.getVehicleId())
-                  .append(" isTr=").append(veh.isTransfer())
-                  .append(" edge=").append(veh.getEdgeId())
-                  .append(" lane=").append(veh.getLaneId())
-                  .append(" travelPos=").append(veh.getTravelPos())
-                  .append(" travelPosRe=").append(veh.getTravelPosRe())
-                  .append(" transferPos=").append(veh.getTransferPos())
-                  .append(" nextConnLen=").append(veh.getNextConnection() == null ? "-1" : veh.getNextConnection().getLength())
-                  .append(" speed=").append(speed)
-                  .append(" gap2pred=").append(gap2pred)
-                  .append(" predSpd=").append(predSpeed)
-                  .append(" predMaxDec=").append(predMaxDecel);
-                if (p == null) {
-                    sb.append(" pred=null");
-                } else {
-                    sb.append(" | pred=").append(p.getVehicleId())
-                      .append(" pIsTr=").append(p.isTransfer())
-                      .append(" pEdge=").append(p.getEdgeId())
-                      .append(" pLane=").append(p.getLaneId())
-                      .append(" pTravelPos=").append(p.getTravelPos())
-                      .append(" pTransferPos=").append(p.getTransferPos())
-                      .append(" pSpeed=").append(p.getSpeed());
-                }
-                StackTraceElement[] st = new Throwable().getStackTrace();
-                StringBuilder callers = new StringBuilder();
-                for (int si = 1; si < Math.min(st.length, 4); si++) {
-                    callers.append(" << ").append(st[si].getClassName()).append(".").append(st[si].getMethodName()).append(":").append(st[si].getLineNumber());
-                }
-                sb.append(callers);
-                System.out.println(sb.toString());
-            }
-        } catch (Throwable t) {
-            System.out.println("[GB] probe-error " + t);
-        }
         double vsafe = this.maximumSafeFollowSpeed(veh, gap2pred, speed, predSpeed, predMaxDecel);
         double vmin = this.minNextSpeedEmergency(veh, speed);
         double vmax = this.maxNextSpeed(speed, veh);
+        double out;
         if (veh.getVehicleType().getClassName().contains("\u81ea\u52a8\u9a7e\u9a76")) {
             if (predSpeed <= 4.17 && predSpeed > 0.0) {
-                if (gap2pred > 5.0) {
-                    return Math.max(Math.min(vsafe, vmax), vmin);
-                }
-                return predSpeed;
+                out = gap2pred > 5.0 ? Math.max(Math.min(vsafe, vmax), vmin) : predSpeed;
+            } else if (predSpeed <= 16.67 && predSpeed > 4.17) {
+                out = gap2pred > 20.0 ? Math.max(Math.min(vsafe, vmax), vmin) : predSpeed;
+            } else if (predSpeed > 16.67) {
+                out = gap2pred > 50.0 ? Math.max(Math.min(vsafe, vmax), vmin) : predSpeed;
+            } else {
+                out = Math.max(Math.min(vsafe, vmax), vmin);
             }
-            if (predSpeed <= 16.67 && predSpeed > 4.17) {
-                if (gap2pred > 20.0) {
-                    return Math.max(Math.min(vsafe, vmax), vmin);
-                }
-                return predSpeed;
-            }
-            if (predSpeed > 16.67) {
-                if (gap2pred > 50.0) {
-                    return Math.max(Math.min(vsafe, vmax), vmin);
-                }
-                return predSpeed;
-            }
-            return Math.max(Math.min(vsafe, vmax), vmin);
+        } else {
+            out = Math.max(Math.min(vsafe, vmax), vmin);
         }
-        return Math.max(Math.min(vsafe, vmax), vmin);
+        // ---- 探针（只读，仅打印；T-63A / ADR-7）----
+        // 触发面从「已停下（speed<0.3）」放宽到「**连接器相位 + 缺口 < 20 m**」：
+        // 批次 62 判 J1/K2 需要看**压到 0 之前**那几步的输入与返回，旧条件只能看到结果。
+        try {
+            if (veh.isTransfer() && gap2pred < 20.0) {
+                VehicleDto p = veh.getPredVehicle();
+                StackTraceElement[] st = new Throwable().getStackTrace();
+                String caller = st.length > 1 ? st[1].getMethodName() : "?";
+                StringBuilder sb = new StringBuilder(320);
+                sb.append("[ZIP] t=").append(Director.getInstance().getCurrentSimulationTime())
+                  .append(" id=").append(veh.getVehicleId())
+                  .append(" edge=").append(veh.getEdgeId())
+                  .append(" lane=").append(veh.getLaneId())
+                  .append(" trPos=").append(veh.getTransferPos())
+                  .append(" tPR=").append(veh.getTransferPosRe())
+                  .append(" speed=").append(speed)
+                  .append(" gap=").append(gap2pred)
+                  .append(" predSpd=").append(predSpeed)
+                  .append(" vsafe=").append(vsafe)
+                  .append(" vmin=").append(vmin)
+                  .append(" out=").append(out)
+                  .append(" nextSpeed=").append(veh.getNextSpeed())
+                  .append(" caller=").append(caller)
+                  .append(" cls=").append(veh.getVehicleType().getClassName())
+                  .append(" pred=").append(p == null ? "null" : p.getVehicleId());
+                System.out.println(sb.toString());
+            }
+        } catch (Throwable t) {
+            System.out.println("[ZIP] probe-error " + t);
+        }
+        return out;
     }
 
     @Override

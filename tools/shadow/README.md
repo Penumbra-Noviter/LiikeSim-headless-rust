@@ -40,10 +40,22 @@ Start-Process "$opt\jre\bin\javaw.exe" -ArgumentList @(
 2. 在 `stopSpeed` 里补 `double decel = d;`，在 `maxNextSpeed` 里补 `VehicleDto veh = vehicleDto;`
    （CFR 把这两个变量声明丢了，但函数体里在用）。
 
-当前 `src/` 里那份已经修补并带探针（`[GB]` 打印，条件：`isTransfer && speed<0.3 && gap2pred<8`，
-并附调用栈）。
+当前 `src/` 里那份已经修补并带探针：**触发面 = `isTransfer && gap2pred < 20`**（批次 63 / ADR-7 从旧的
+`speed < 0.3 && gap2pred < 8` 放宽——旧条件只能看到**已经停下**的车，看不到「压到 0 之前」的几步），
+每条打一行 `[ZIP]`：
 
-## 已用它得到的结论（2026-11-25）
+```text
+[ZIP] t=<仿真时刻> id= edge= lane= trPos= tPR= speed= gap= predSpd= vsafe= vmin= out= nextSpeed= caller= cls= pred=
+```
+
+- `caller` 区分调用来源：`zipperMergeVehicles`（合流约束，第二手）vs `followSpeed`（`CalculateSpeed` 的同车道跟驰）；
+- `vmin` 是 `minNextSpeedEmergency`（`speed − emergencyDecel·dt` 的地板），`out` 是本函数的返回值，
+  `nextSpeed` 是**施加前**车上的值（zip 再取 `min`）；
+- `cls` 是车型类名（决定是否命中「`自动驾驶` + 小缺口 ⇒ 直接返回 `predSpeed`」那条特判分支）。
+
+## 已用它得到的结论
+
+### 2026-11-25（旧触发面）
 
 原版连接器里的「1 s 停车」= **`VehicleFollower.zipperMergeVehicles`**：
 
@@ -63,3 +75,18 @@ Start-Process "$opt\jre\bin\javaw.exe" -ArgumentList @(
 注意 `tailscale`：探针里 `veh.getPredVehicle()` 与传入的 `predSpeed` 常常**不是同一辆车**——
 因为 `zipperMergeVehicles` 用局部变量 `predVeh` 再调一次 `followSpeed`，覆盖 `nextSpeed`。
 这也是「按 `getPredVehicle()` 反推永远对不上」的原因。
+
+### 2026-12-14（批次 63 / T-63A，新触发面）
+
+会话 `runs/b63_probe2.log`（1200 s，2150 行；判读脚本 `.scratch/batch63-td139/analyze_zip.py`）：
+
+- **`out − speed` 恒为 −0.800**（p10/p50/p90；负缺口子集 92% 命中 `out == vmin`）⇒ 原版合流
+  **每帧只按地板减 0.8 m/s**，`out == 0` 只出现在 `speed ≤ 0.79` 的收尾步 ⇒ **没有一步突降**；
+- **`out < 施加前的 nextSpeed` 占 96%** ⇒ 合流约束恒在 `CalculateSpeed` 之后生效；
+- 17 条停驶序列全为地板磨（`2.14→1.34→0.54→0.00`，`out` 恰为 `vmin`）；
+- 车型类名 100% `家用小轿车` ⇒ `自动驾驶` 特判分支不适用；
+- ⇒ 与本实现 `follow_speed_with_extra` 的 `vmin` 地板 + `cap_zip` 的 `min` 语义**逐条一致**
+  （结论：差异不在规则，在「前向 peer 速度」——见 `DEV_LOG.md`〈批次 63〉）。
+
+**规程坑**：同一 jar 进程的**第二次 `start` 不重置 `endTime`** ⇒ 仿真静默停在第一次跑的时长
+（`simulationStep` 照常返回、`getAllVehiclesInfo` 返空）。要跑更长必须重启进程，见 `AGENTS.md` §6。
