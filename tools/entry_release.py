@@ -1,0 +1,287 @@
+#!/usr/bin/env python
+"""入口放行探针：0.40 s 的 dwell 差落在哪一跳（TD-141 第一段，只读）。
+
+问题
+----
+入口 dwell 我们 **2.40 s**、原版 **2.00 s**（批次 60）。读码已确认两条**源码事实**：
+① 放行是**整秒制**（`sim.rs::activate_vehicles`，每秒一次 + 受阻 `deferred` 顺延，对应
+`VehicleManagement.activateVehicle`）；② 入口占位半径 **15 m**（`SEEN_DISTANCE=10` + 半车长，
+对应 `LaneDto.isAvailableDepartureForVehicle`）。`LS_ENTRY_GAP=0` 已试过无效（`sim.rs:160`）。
+所以剩下的问题是：**那 0.40 s 落在「清空 15 m」这一跳，还是别处？**
+
+预注册判据（spec = `.scratch/batch69-t69a/spec.md`）
+--------------------------------------------------
+    H1 量化闭合：同车道相邻投放间隔 Δ == ceil(t_clear15)，占比 ≥ 0.80
+    H2 差在清空：t_clear15 p50 原版 ≤ 2.0 s 且我们 ≥ 2.2 s
+    H3 下一跳  ：首样本速度差 ≥ 1 m/s ⇒ 初速/hold；否则指向入口跟驰余量
+
+字段定义
+--------
+    t_clear15   本车在 edge1 首个样本 → 首次 `pos ≥ 15` 的线性插值时刻之差（秒）
+    Δ           同一 `(edge, lane)` 内相邻两次首现的间隔（秒）
+    缺口        当 Δ > ceil(t_clear15)（多等了一整秒）时，**应放行那一秒**该车道头车距 15 m 的差额（米）
+
+用法
+----
+    python tools/entry_release.py --col ORIG=runs/orig_sock_highM/traj.csv \
+        --col Z5G5=runs/b37_stopped_hold.csv
+    python tools/entry_release.py --col Z5G5=runs/b37_stopped_hold.csv --pin 1_2_1,12
+
+退出码：`0` 正常 / `1` 空轨迹或读不到 / `3` 表头缺位置列（`pos`/`position` 都没有）。
+"""
+
+from __future__ import annotations
+
+import argparse
+import math
+import sys
+from collections import defaultdict
+
+import flow_compare as fc
+import conn_stop_onset as onset
+
+__all__ = ["SpawnEvent", "ColStats", "events_of", "judge"]
+
+# ---- 预注册常量（改这里等于改预注册）----------------------------------------
+ENTRY_EDGE = 1  # 投放路段（主线=edge1）
+CLEAR_POS = 15.0  # 占位半径：SEEN_DISTANCE(10) + 半车长(5)
+H1_SHARE = 0.80  # Δ == ceil(t_clear15) 的占比下限
+H2_ORIG_MAX = 2.0  # 原版 t_clear15 p50 上限
+H2_OURS_MIN = 2.2  # 我们 t_clear15 p50 下限
+H3_SPEED_GAP = 1.0  # 首速差阈值（m/s）
+MIN_EVENTS = 100  # 少于该数只报方向
+
+
+class SpawnEvent:
+    """一次 edge1 投放：首现时刻、首速、清空 15 m 的时刻。"""
+
+    __slots__ = ("vid", "lane", "t0", "speed0", "t_clear", "pos_at_1s", "speed_at_1s")
+
+    def __init__(self, vid: str, lane: int, t0: float, speed0: float) -> None:
+        self.vid = vid
+        self.lane = lane
+        self.t0 = t0
+        self.speed0 = speed0
+        self.t_clear: float | None = None
+        self.pos_at_1s: float | None = None  # t0+1 s 时的位置（看「首秒走了多远」）
+        self.speed_at_1s: float | None = None
+
+    @property
+    def clear_time(self) -> float | None:
+        return None if self.t_clear is None else self.t_clear - self.t0
+
+
+class ColStats:
+    def __init__(self, label: str, orig: bool) -> None:
+        self.label = label
+        self.orig = orig
+        self.events: list[SpawnEvent] = []
+        self.deltas: list[float] = []
+        self.residuals: list[int] = []  # Δ − ceil(t_clear15)
+        self.shortfalls: list[float] = []  # 多等一秒时头车差多少到 15 m
+        self.first_speeds: list[float] = []
+        self.clear_times: list[float] = []
+        self.pos_at_1s: list[float] = []
+        self.accels: list[float] = []
+
+    def q(self, vals: list[float], p: float) -> float | None:
+        if not vals:
+            return None
+        s = sorted(vals)
+        return s[min(len(s) - 1, int(len(s) * p))]
+
+    def add(self, ev: SpawnEvent) -> None:
+        self.events.append(ev)
+        ct = ev.clear_time
+        if ct is not None:
+            self.clear_times.append(ct)
+            if ev.pos_at_1s is not None:
+                # 0→15 m 段的平均加速度（用首秒位移先验，再按总时长校正）
+                self.pos_at_1s.append(ev.pos_at_1s)
+                self.accels.append(2.0 * CLEAR_POS / (ct * ct) if ct > 0 else 0.0)
+        if ev.speed0 is not None:
+            self.first_speeds.append(ev.speed0)
+
+
+def events_of(rows, orig: bool, entry_edge: int = ENTRY_EDGE) -> list[SpawnEvent]:
+    """把轨迹切成「edge1 上的投放事件」。
+
+    行元组：`(t, vid, x, y, speed, lane, edge, pos, position)`（`flow_compare.load(extra_cols)`）。
+    两侧位置列不同名：本实现 `pos`（沿车道米）、原版 `position`（**正进度**）。
+    """
+    by_vid: dict[str, list[tuple[float, int, float, float]]] = defaultdict(list)
+    for r in rows:
+        t, vid, _x, _y, sp, lane, edge = r[:7]
+        pos = r[7] if len(r) > 7 and r[7] is not None else (r[8] if len(r) > 8 else None)
+        if edge != entry_edge or lane is None or pos is None:
+            continue
+        by_vid[vid].append((t, lane, float(pos), sp if sp is not None else 0.0))
+
+    out: list[SpawnEvent] = []
+    for vid, samples in by_vid.items():
+        samples.sort()
+        t0, lane, _p0, sp0 = samples[0]
+        ev = SpawnEvent(vid, lane, round(t0, 3), sp0)
+        for (t, _ln, pos, sp) in samples:
+            if pos >= CLEAR_POS:
+                ev.t_clear = round(t, 3)
+                break
+        for (t, _ln, pos, sp) in samples:
+            if t >= t0 + 1.0 - 1e-9:
+                ev.pos_at_1s = pos
+                ev.speed_at_1s = sp
+                break
+        out.append(ev)
+    out.sort(key=lambda e: (e.lane, e.t0))
+    return out
+
+
+def fill_deltas(st: ColStats) -> None:
+    """同车道相邻投放：Δ、残差（Δ − ceil(t_clear15)）、多等时的缺口。"""
+    by_lane: dict[int, list[SpawnEvent]] = defaultdict(list)
+    for ev in st.events:
+        by_lane[ev.lane].append(ev)
+    for lane_events in by_lane.values():
+        lane_events.sort(key=lambda e: e.t0)
+        for prev, nxt in zip(lane_events, lane_events[1:]):
+            delta = round(nxt.t0 - prev.t0, 3)
+            st.deltas.append(delta)
+            ct = prev.clear_time
+            if ct is None:
+                continue
+            pred = int(math.ceil(ct - 1e-9))
+            st.residuals.append(int(round(delta)) - pred)
+            if int(round(delta)) > pred:
+                # 多等了一整秒：应放行那一秒（prev.t0 + pred）时头车还差多少到 15 m
+                due = prev.t0 + pred
+                short = CLEAR_POS - (prev.pos_at_1s if prev.pos_at_1s is not None else 0.0)
+                st.shortfalls.append(round(short, 2) if short > 0 else 0.0)
+                _ = due
+
+
+def judge(st: ColStats, base: ColStats) -> tuple[str, dict]:
+    """H1/H2/H3 预注册判定。"""
+    share = None
+    if st.residuals:
+        share = sum(1 for r in st.residuals if r == 0) / len(st.residuals)
+    share_base = None
+    if base.residuals:
+        share_base = sum(1 for r in base.residuals if r == 0) / len(base.residuals)
+    ct_ours = st.q(st.clear_times, 0.5)
+    ct_orig = base.q(base.clear_times, 0.5)
+    sp_ours = st.q(st.first_speeds, 0.5)
+    sp_orig = base.q(base.first_speeds, 0.5)
+    d = {
+        "H1_share": share,
+        "H1_share_base": share_base,
+        "ct_ours": ct_ours,
+        "ct_orig": ct_orig,
+        "sp_ours": sp_ours,
+        "sp_orig": sp_orig,
+        "n_ours": len(st.residuals),
+        "n_base": len(base.residuals),
+    }
+    if len(st.residuals) < MIN_EVENTS or len(base.residuals) < MIN_EVENTS:
+        return "样本不足（只报方向）", d
+    if share is None or share < H1_SHARE:
+        return "H1-不成立", d
+    h2 = (ct_orig is not None and ct_ours is not None
+          and ct_orig <= H2_ORIG_MAX and ct_ours >= H2_OURS_MIN)
+    if not h2:
+        return "H1-成立 ∧ H2-不成立", d
+    if sp_ours is not None and sp_orig is not None and abs(sp_ours - sp_orig) >= H3_SPEED_GAP:
+        return "H1 ∧ H2 成立 ⇒ 定位到「清空慢」，下一跳 = 首速（投放初速/保持步数）", d
+    return "H1 ∧ H2 成立 ⇒ 定位到「清空慢」，下一跳 = 入口跟驰（余量/首车让行）", d
+
+
+def print_st(st: ColStats) -> None:
+    def f(x, w: int = 6, p: int = 2) -> str:
+        return "  n/a " if x is None else f"{x:{w}.{p}f}"
+
+    print(f"=== {st.label} ({'ORIG' if st.orig else 'ours'}) ===  edge1 投放事件 = {len(st.events)}"
+          f"（有 Δ 的配对 = {len(st.deltas)}）")
+    iv = st.deltas
+    if iv:
+        print(f"  投放间隔 Δ p10/p50/p90 = {f(st.q(iv, 0.1), 5, 1)}/{f(st.q(iv, 0.5), 5, 1)}/"
+              f"{f(st.q(iv, 0.9), 5, 1)} s   占比 2 s = {100.0 * sum(1 for x in iv if round(x) == 2) / len(iv):.1f}%"
+              f"  3 s = {100.0 * sum(1 for x in iv if round(x) == 3) / len(iv):.1f}%"
+              f"  4 s = {100.0 * sum(1 for x in iv if round(x) == 4) / len(iv):.1f}%")
+    print(f"  t_clear15（首现→pos≥15）p10/p50/p90 = {f(st.q(st.clear_times, 0.1))}/{f(st.q(st.clear_times, 0.5))}/"
+          f"{f(st.q(st.clear_times, 0.9))} s（n={len(st.clear_times)}）")
+    print(f"  首样本速度 p50 = {f(st.q(st.first_speeds, 0.5))} m/s   首秒位移 p50 = {f(st.q(st.pos_at_1s, 0.5))} m"
+          f"   0→15 m 平均加速度 p50 = {f(st.q(st.accels, 0.5))} m/s²")
+    if st.residuals:
+        share = sum(1 for r in st.residuals if r == 0) / len(st.residuals)
+        over = [r for r in st.residuals if r > 0]
+        print(f"  H1 闭合：Δ == ceil(t_clear15) 占比 = {f(share, 6, 3)}（n={len(st.residuals)}）"
+              f"   多等一秒 {len(over)} 次，差多少到 15 m p50 = {f(st.q(st.shortfalls, 0.5))} m")
+
+
+def print_pin(pin: str, tracks: dict) -> int:
+    vid, _, ts = pin.partition(",")
+    tr = tracks.get(vid)
+    if tr is None:
+        print(f"  [pin] 轨迹里没有车辆 {vid}", file=sys.stderr)
+        return 1
+    j = onset._index_at(tr, round(float(ts), 3), 0.05)
+    if j is None:
+        print(f"  [pin] 车辆 {vid} 在该时刻没有样本", file=sys.stderr)
+        return 1
+    print(f"  [pin] {vid} t={tr.t[j]:.1f} edge={tr.edge[j]} lane={tr.lane[j]} pos={tr.p[j]:.3f} "
+          f"speed={tr.speed[j]:.3f}（占位判据：pos < {CLEAR_POS} 即「挡住入口」）")
+    return 0
+
+
+def main(argv=None) -> int:
+    ap = argparse.ArgumentParser(description="入口放行探针（T-69A）",
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--col", action="append", default=[], metavar="LABEL=CSV")
+    ap.add_argument("--pin", default=None, help="单点：vid,t（配合单列）")
+    args = ap.parse_args(argv)
+    if not args.col:
+        ap.error("至少给一个 --col LABEL=CSV")
+
+    cols: list[ColStats] = []
+    for spec in args.col:
+        label, _, path = spec.partition("=")
+        try:
+            rows = fc.load(path, extra_cols=("pos", "position"))
+        except OSError as exc:
+            print(f"{label}: 读不到 {path}（{exc}）", file=sys.stderr)
+            return 1
+        if not rows:
+            print(f"{label}: 轨迹为空")
+            return 1
+        has_pos = any(len(r) > 7 and (r[7] is not None or (len(r) > 8 and r[8] is not None)) for r in rows[:5000])
+        if not has_pos:
+            print(f"{label}: 表头既无 pos 也无 position ⇒ 无法判占位", file=sys.stderr)
+            return 3
+        orig = "position" in open(path, encoding="utf-8", errors="replace").readline()
+        st = ColStats(label, orig)
+        for ev in events_of(rows, orig):
+            st.add(ev)
+        fill_deltas(st)
+        print_st(st)
+        if args.pin:
+            tracks, _meta, _dt = onset.read_all(path)
+            return print_pin(args.pin, tracks)
+        cols.append(st)
+
+    if len(cols) < 2:
+        return 0
+    base = next((c for c in cols if c.orig), cols[0])
+    for st in cols:
+        if st is base:
+            continue
+        tag, d = judge(st, base)
+        print(f"\n--- {st.label} vs {base.label} ---")
+        print(f"    H1 闭合率   我们 = {d['H1_share']}   ORIG = {d['H1_share_base']}（阈值 ≥{H1_SHARE}）")
+        print(f"    t_clear15 p50 我们 = {d['ct_ours']}   ORIG = {d['ct_orig']}"
+              f"（H2：ORIG ≤{H2_ORIG_MAX} ∧ 我们 ≥{H2_OURS_MIN}）")
+        print(f"    首样本速度 p50 我们 = {d['sp_ours']}   ORIG = {d['sp_orig']}（H3 阈 {H3_SPEED_GAP} m/s）")
+        print(f"    ⇒ **{tag}**")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
