@@ -1,29 +1,33 @@
 #!/usr/bin/env python
-"""第 5 轮验收对照表：一次把多个轨迹 CSV 的 8 项指标并排打印。
-
-目标（交接文档 §5）：
-
-    rsu_mean_halting      0.10 – 0.13
-    stop_events           350 – 500
-    ramp_speed_ms         >= 9.0
-    merge_speed_ms        11.7 ± 0.5
-    mean_vehicle_count    48.7 ± 3
-    lane_changes          2178 ± 3%
-    inject_edge1          >= 0.619 辆/s（300–3600 s 窗口）
-    mean_reward           −2.5 – −1.5（需另跑端到端，本表不覆盖）
+"""R5 验收 7 项（`traj_diag` 3700 s 产物）—— **双口径并列**（TD-140）。
 
 用法：
-    python tools/r5_accept.py runs/r5/base.csv:默认 runs/r5/g0.csv:g0 ...
+    python tools/r5_accept.py runs/r5/base.csv:默认 runs/r5/g0.csv:g0
+
+口径约定（TD-140，批次 67 落地）
+------------------------------
+两侧对**连接器样本**的 edge 归属相反（原版保留上游 `from_edge`，本实现记下游），
+而区域/RSU 圈都按 edge 过滤 ⇒ 单一列口径会**系统性地奖励「停在进口带」**。
+本工具因此对每份 CSV 同时算两套口径，并按指标选官方口径：
+
+| 口径 | 指标 | 理由 |
+|---|---|---|
+| `geo`（几何分类） | `rsu_mean_halting` | 连接器内停驶必须两侧同口径才可比（TD-140 的核心） |
+| `col`（CSV 列） | `lane_changes` | 几何分类会改写 lane 归属（实测 2178 → 3109），列口径才是真实换道次数 |
+| `col` | `ramp_speed_ms` / `merge_speed_ms` | **目标带本身是列口径下的原版值定的**（几何口径下原版自己也只有 11.18 < 11.2）；改口径必须先重定带，见 TD-142 |
+| 无关 | `stop_events` / `mean_vehicle_count` / `unique_vehicles` / `peak_vehicle_count` / `inject_edge1` | 不经 region 过滤 ⇒ 两套必然相同 |
+
+每行输出形如 `0.131 ✗ [0.131|0.131]`：左侧是**官方口径**值与判定，方括号里是**列口径|几何口径**原始值。
+`--geometry` 保留为**强制全几何**（历史对拍用）；不传时按上表分指标。
 """
 
 from __future__ import annotations
 
 import argparse
-import statistics
 import sys
 from pathlib import Path
 
-from flow_compare import analyse, load, set_force_geometry
+from flow_compare import analyse_dual, load, set_force_geometry
 
 INJECT_T0 = 300.0
 INJECT_T1 = 3600.0
@@ -41,6 +45,14 @@ TARGETS = {
 
 ORDER = list(TARGETS)
 
+# 官方口径（TD-140）：只对「是否受 edge 归属影响」的指标做区分，未列出的走 `col`。
+METRIC_COHORT = {
+    "rsu_mean_halting": "geo",  # 连接器内停驶：两侧 must-be-same + 列口径整块漏计
+}
+
+#: 两套口径**必然相同**的指标（不经 region/edge 过滤）—— 不同即实现有 bug，工具会报 FAIL。
+COHORT_INVARIANT = ("stop_events", "mean_vehicle_count", "unique_vehicles", "peak_vehicle_count")
+
 
 def injection(rows, edge: int = 1) -> float:
     """按 300–3600 s 窗口统计输入路段的注入率（辆/s）。"""
@@ -55,13 +67,28 @@ def injection(rows, edge: int = 1) -> float:
 
 
 def metrics(path: Path) -> dict:
+    """一份轨迹 → `{"col": {...}, "geo": {...}}`（外加口径无关的 `inject_edge1`）。"""
     rows = load(str(path))
-    st = analyse(rows)
-    if "error" in st:
-        raise SystemExit(f"{path}: {st['error']}")
-    st.pop("series", None)
-    st["inject_edge1"] = round(injection(rows), 3)
-    return st
+    both = analyse_dual(rows)
+    for mode in ("col", "geo"):
+        st = both[mode]
+        if "error" in st:
+            raise SystemExit(f"{path}: {st['error']}")
+        st.pop("series", None)
+    both["inject_edge1"] = round(injection(rows), 3)
+    return both
+
+
+def cohort_of(name: str, force_geo: bool) -> str:
+    if force_geo:
+        return "geo"
+    return METRIC_COHORT.get(name, "col")
+
+
+def pick(st: dict, name: str, mode: str) -> float | None:
+    if name == "inject_edge1":
+        return st.get("inject_edge1")
+    return st[mode].get(name)
 
 
 def verdict(name: str, value: float) -> str:
@@ -74,12 +101,13 @@ def verdict(name: str, value: float) -> str:
 
 
 def main(argv=None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+    ap = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("csvs", nargs="+", help="path 或 path:label")
     ap.add_argument("--geometry", action="store_true",
-                    help="忽略轨迹 CSV 的 edge/lane 列，两侧统一用几何分类")
+                    help="强制全部指标走几何口径（历史对拍用；默认按指标分口径，见文件头表）")
     args = ap.parse_args(argv)
-    set_force_geometry(args.geometry)
+    set_force_geometry(False)  # 分口径由 cohort_of 决定，全局开关不再生效
 
     cols: list[tuple[str, dict]] = []
     for item in args.csvs:
@@ -89,7 +117,15 @@ def main(argv=None) -> int:
             raw, label = item, Path(item).stem
         cols.append((label, metrics(Path(raw))))
 
-    head = f"{'metric':20s} {'target':>16s} " + " ".join(f"{lab:>14s}" for lab, _ in cols)
+    # 自检：口径无关的量两套必须相同（不同 ⇒ 我们的分类污染到了无关指标）
+    bad: list[str] = []
+    for lab, st in cols:
+        for name in COHORT_INVARIANT:
+            a, b = st["col"].get(name), st["geo"].get(name)
+            if a is not None and b is not None and a != b:
+                bad.append(f"{lab}.{name}: col={a} geo={b}")
+
+    head = f"{'metric':20s} {'target':>16s} {'coh':>4s} " + " ".join(f"{lab:>22s}" for lab, _ in cols)
     print(head)
     print("-" * len(head))
     for name in ORDER:
@@ -102,18 +138,30 @@ def main(argv=None) -> int:
             tgt = f"<={hi:g}{unit}"
         cells = []
         for _lab, st in cols:
-            v = st.get(name)
+            mode = cohort_of(name, args.geometry)
+            v = pick(st, name, mode)
             if v is None:
-                cells.append(f"{'-':>14s}")
-            else:
-                cells.append(f"{f'{v:g} {verdict(name, v)}':>14s}")
-        print(f"{name:20s} {tgt:>16s} " + " ".join(cells))
+                cells.append(f"{'-':>22s}")
+                continue
+            raw_col, raw_geo = pick(st, name, "col"), pick(st, name, "geo")
+            both = f"[{raw_col:g}|{raw_geo:g}]" if raw_col is not None and raw_geo is not None else ""
+            cells.append(f"{f'{v:g} {verdict(name, v)} {both}':>22s}")
+        print(f"{name:20s} {tgt:>16s} {('geo' if args.geometry else METRIC_COHORT.get(name, 'col')):>4s} "
+              + " ".join(cells))
 
-    # 附加：不在验收表内但用于诊断的几项
-    for name in ("unique_vehicles", "peak_vehicle_count", "rsu_mean_speed_ms", "vsl_speed_ms",
-                 "trip_time_mean_s"):
-        cells = " ".join(f"{st.get(name, '-'):>14}" for _lab, st in cols)
-        print(f"{name:20s} {'(诊断)':>16s} {cells}")
+    for name in ("rsu_mean_speed_ms", "vsl_speed_ms", "trip_time_mean_s",
+                 "rsu_mean_vehicle_count", "merge_mean_vehicle_count", "ramp_mean_vehicle_count"):
+        cells = []
+        for _lab, st in cols:
+            a, b = pick(st, name, "col"), pick(st, name, "geo")
+            cells.append(f"{f'{a:g}|{b:g}':>22s}" if a is not None and b is not None else f"{'-':>22s}")
+        print(f"{name:20s} {'(诊断 col|geo)':>16s} {'-':>4s} " + " ".join(cells))
+
+    if bad:
+        print("\n[口径自检 FAIL] 以下口径无关指标两套不一致（实现 bug，不是数据差异）：")
+        for line in bad:
+            print(f"  - {line}")
+        return 1
     return 0
 
 

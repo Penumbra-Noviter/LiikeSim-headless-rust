@@ -572,7 +572,8 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 |---|---|
 | `tools/flow_compare.py` | 按训练程序的区域口径（vsl/merge/ramp）统计轨迹，输出速度/车辆数/停车/行程时间/换道次数 |
 | `tools/flow_compare.py --geometry` | 忽略轨迹 CSV 自带的 edge/lane 列，强制几何分类（与原版同一口径） |
-| `tools/r5_accept.py` | **验收对照表**：多个轨迹 CSV 的 7 项可测指标与目标带并排打印（带 ✓/✗），支持 `--geometry` |
+| `tools/flow_compare.py::analyse_dual` | **双口径一次算两遍**（TD-140，批次 67）：`col` = 信 CSV 的 `edge/lane` 列、`geo` = 按坐标分类。存在理由：两侧对连接器样本的 edge 归属相反（原版保留上游 `from_edge`、本实现记下游），任何「按 edge 过滤」的指标在单一口径下都在量不同的东西。口径无关量（`unique_vehicles`/`mean_vehicle_count`/`peak`/`stop_events`）两套必须相同，工具据此自检 |
+| `tools/r5_accept.py` | **验收对照表（双口径并列）**：每份 CSV 同时算 `col`/`geo`，每行输出 `官方值 ✓/✗ [列|几何]`。官方口径按指标分配（`METRIC_COHORT`）：`rsu_mean_halting` → `geo`（连接器内停驶必须两侧同口径才可比）；`lane_changes` → `col`（几何会改写 lane 归属，实测 2178→3109）；`ramp`/`merge` → `col`（目标带由列口径下的原版值定，改口径须先重定带，TD-142）。`--geometry` 保留为强制全几何（历史对拍）。口径无关指标两套不一致时打印 `[口径自检 FAIL]` 并 **exit 1** |
 | `tools/accept_error.py` | **多配置排序**：按验收带半宽归一化的越界距离总和打分，支持 `--rewards label=value` 并入端到端奖励 |
 | `tools/collect_episodes.py` | 汇总多个 run 的 `episodes.csv`，出分布（均值/极值/sd） |
 | `tools/dwell_decomp.py` | **停留时间四段分解**（只读，三列对照；ADR-6 第一段 / T-58A）：把每车在网时长按帧分到 `entry`（edge1/5 入口段）/ `travel`（edge2 + edge3 非合流带 + edge4）/ `merge`（edge3 最后 30 m，即 `ZIP_APPROACH_ZONE`）/ `connector`（两侧口径各自判：本实现 `pos<0`+下游 `edge`、原版 `is_transfer=1`+上游 `edge`）四段，**互斥穷尽** ⇒ 四段之和 = 该车在网时长。每列打「秒/车、时间占比、停驶%（帧数）、p10/p50/p90、主/匝道分列、长度、时间占比/里程占比」+ **两份闭合校验**（① 四段和 − dt == 每车 `last−first`；② `ΣW_i == W=L/λ`，`W_i` 按 `T_window/span` 缩放）。`--baseline` 选对照列，`--merge-zone` / `--merge-downstream` 做口径敏感性。⚠ **`W=L/λ` 不是平均停留时间**（λ 只数 edge1 到达、L 含匝道车），见 §8.8。退出码 `0` / `1`（文件、表头、空轨迹）/ `2`（闭合 >5%）。背景与三列实测见 `DEV_LOG.md`〈批次 58〉 |

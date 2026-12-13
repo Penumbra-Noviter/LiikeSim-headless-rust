@@ -260,6 +260,32 @@ def analyse(rows) -> dict:
     }
 
 
+def analyse_dual(rows) -> dict[str, dict]:
+    """同一批行按**两套口径**各算一遍：`col` = 信 CSV 的 `edge/lane` 列，`geo` = 按坐标几何分类。
+
+    # 为什么必须两套（TD-140，2026-12-14 批次 66 实测）
+
+    两侧对**连接器样本**的 edge 归属相反：原版 `is_transfer=1` 保留**上游** `from_edge`（3），
+    本实现记**下游**（4）。而 `RSU_EDGES = (2, 3)`、各区域也按 edge 过滤 ⇒ **任何「按 edge 过滤」
+    的指标在单一口径下都只是在量不同的东西**：同一份本实现轨迹，连接器内停驶在列口径下**整块
+    不计入 RSU 圈**（实测 `rsu_mean_halting` 0.005 vs 几何口径 0.058，**11×**）。
+
+    口径无关的量（`unique_vehicles` / `mean_vehicle_count` / `peak_vehicle_count` / `stop_events`）
+    两套**必然相同**，调用方可据此自检（见 `.scratch/batch67-t67a/falsify.py` 的断言）。
+    `lane_changes` 则**依赖**口径（几何分类会把 lane 归属改写：实测 2178 → 3109）⇒ 换道类指标
+    仍以列口径为准，不可随 halting 一起切。
+    """
+    prev = FORCE_GEOMETRY
+    try:
+        set_force_geometry(False)
+        col = analyse(rows)
+        set_force_geometry(True)
+        geo = analyse(rows)
+    finally:
+        set_force_geometry(prev)
+    return {"col": col, "geo": geo}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("csv")
