@@ -33,6 +33,18 @@
 2. 排队帧 vs 非排队帧上 edge2-lane3 尾部速度之差（耦合强度描述）；
 3. 单车间走廊停留时长分位（验证 Little 定律那条等价关系）。
 
+Q6 入场段亏空：行为差 vs 间隙分布差（批次 53；判据见 spec §3）
+----------------------------------------------------------------
+按**入场首帧的净距**分箱（10–15 / 15–20 / 20–30 / ≥30 m；无前车记 999），箱内比较
+`v_entry`（首帧速度）与 `v_30`（到 `u∈[28,32)` 时的速度）。预注册判据：
+- 可比箱（两侧首帧样本都 ≥30）中**全部**满足 `|Δv_entry| < 1.0 m/s` ⇒ **H-B 分布差**；
+- **≥ 半数**满足 `|Δv_entry| ≥ 1.0 m/s` 且方向一致（我们全更低）⇒ **H-A 行为差**；
+- 可比箱 < 2 ⇒ 样本不足；其余 ⇒ 混合/无法判定。
+`1.0 m/s` 是**分辨率下限**（采样 0.1 s、速度两位小数），不是显著性阈值。
+⚠ 批次 52 的教训：预注册前必须先在现有轨迹上打谓词命中率——本节判据用的「入场首帧」谓词命中率
+两侧 100%（652 / 691 车），「自由车（前方 30 m 无车）」24.8% / 52.8%，均非零；而「停驶队列」谓词
+两侧恒 0，**已禁用**。
+
 用法
 ----
     python tools/ramp_capacity_probe.py runs/b37_stopped_hold.csv:B37 runs/orig_sock_highM/traj.csv:ORIG
@@ -71,6 +83,12 @@ GATE_SHARE = 0.60  # Gate 0 的占比阈值（spec §3.3）
 BAND_M = 30.0  # m，速度分带宽度
 N_BANDS = 5
 CONN_RATIO_TOL = 1.05
+ENTRY_EDGE = 30.0  # m，入场段长度（首帧判据 u <= 此值）
+ENTRY_BUCKETS = ((10.0, 15.0), (15.0, 20.0), (20.0, 30.0), (30.0, 999.0))
+NO_LEADER = 999.0  # m，无前车的哨兵（必落到最后一个箱）
+V30_LO, V30_HI = 28.0, 32.0  # m，`v_30` 的取样窗
+MIN_BUCKET_N = 30  # 箱可比样本地板（spec §3.1）
+BEHAV_DV = 1.0  # m/s，行为差的判定阈值（spec §3.3：分辨率下限，不许事后调）
 
 
 def _q(vals: list[float], q: float) -> float | None:
@@ -165,6 +183,18 @@ def analyse(rows: list[tuple]) -> dict:
     e2l3_n: list[int] = []
     ramp_speed_all: list[float] = []
     corridor_n: list[int] = []
+    # Q6：入场首帧的间隙/速度 + 到 30 m 时的速度（同一批车）
+    entry_gap: dict[str, float] = {}
+    entry_v: dict[str, float] = {}
+    v30: dict[str, list[float]] = defaultdict(list)
+    free_frames = 0
+    veh_frames = 0
+    # 每车**全轨迹首帧**：用来判定「入场 = 源头投放」还是「从上游驶入」
+    first_edge: dict[str, tuple] = {}
+    for r in rows:
+        _t, vid, sp, lane, edge, raw, is_conn = _split_row(r, orig_layout)
+        if vid not in first_edge:
+            first_edge[vid] = (is_conn, edge, raw, sp)
 
     for t in times:
         ramp: list[tuple[float, float, str]] = []   # (u, speed, vid) —— 走廊内
@@ -206,6 +236,18 @@ def analyse(rows: list[tuple]) -> dict:
         if not ramp:
             continue
         corridor_n.append(len(ramp))
+        # Q6：入场首帧的间隙与速度 + 到 30 m 时速度（同一批车）
+        ramp.sort(key=lambda z: z[0])
+        for i, (u, sp, vid) in enumerate(ramp):
+            veh_frames += 1
+            gap_lead = (ramp[i + 1][0] - u - CAR_LEN) if i + 1 < len(ramp) else NO_LEADER
+            if gap_lead > ENTRY_EDGE:
+                free_frames += 1
+            if vid not in entry_gap and u <= ENTRY_EDGE:
+                entry_gap[vid] = min(gap_lead, NO_LEADER)
+                entry_v[vid] = sp
+            if vid in entry_gap and V30_LO <= u < V30_HI:
+                v30[vid].append(sp)
         tail = min(ramp, key=lambda z: z[0])
         if len(e2l3) >= 2:
             e2l3_tail = min(e2l3, key=lambda z: z[0])[1]
@@ -275,8 +317,90 @@ def analyse(rows: list[tuple]) -> dict:
         "dwell": {"n": len(dwell), "p50": _q(dwell, 0.50), "p90": _q(dwell, 0.90),
                   "p99": _q(dwell, 0.99),
                   "mean": (sum(dwell) / len(dwell) if dwell else None)},
+        "entry": {"n_veh": len(entry_gap),
+                  "gap_p50": _q([entry_gap[v] for v in entry_gap if entry_gap[v] < NO_LEADER], 0.50),
+                  "gap_p50_all": _q([entry_gap[v] for v in entry_gap], 0.50),
+                  "v_p50": _q([entry_v[v] for v in entry_v], 0.50),
+                  "v_mean": (sum(entry_v.values()) / len(entry_v) if entry_v else None),
+                  "free_share": _share(free_frames, veh_frames),
+                  "buckets": _entry_buckets(entry_gap, entry_v, v30),
+                  **_spawn_stats(entry_gap, first_edge)},
         "warnings": warn,
     }
+
+
+def _spawn_stats(entry_gap: dict[str, float], first_edge: dict[str, tuple]) -> dict:
+    """入场车里有几成是**源头投放**（全轨迹首帧就在匝道段上，非连接器行）。
+
+    这条决定下一票问「投放初速」还是问「上游驶入」——两者是完全不同的代码路径。
+    """
+    spawn_v, through = [], 0
+    for vid in entry_gap:
+        fe = first_edge.get(vid)
+        if fe is None:
+            continue
+        is_conn, edge, raw, sp = fe
+        if not is_conn and edge == RAMP_EDGE and isinstance(raw, float) and raw >= 0.0:
+            if isinstance(sp, float):
+                spawn_v.append(sp)
+        else:
+            through += 1
+    n = len(spawn_v) + through
+    return {"spawn_n": len(spawn_v), "through_n": through,
+            "spawn_share": _share(len(spawn_v), n),
+            "spawn_v_mean": (sum(spawn_v) / len(spawn_v) if spawn_v else None),
+            "spawn_v_p50": _q(spawn_v, 0.50)}
+
+
+def _entry_buckets(entry_gap: dict[str, float], entry_v: dict[str, float],
+                   v30: dict[str, list[float]]) -> dict[str, dict]:
+    """把入场首帧按净距分箱，给出每箱的 `v_entry` 与 `v_30`（Q6，spec §3.1）。"""
+    out: dict[str, dict] = {}
+    for lo, hi in ENTRY_BUCKETS:
+        vs = [entry_v[v] for v, g in entry_gap.items() if lo <= g < hi]
+        s30 = [sum(v30[v]) / len(v30[v]) for v, g in entry_gap.items()
+               if lo <= g < hi and v30[v]]
+        key = f"{lo:g}-{'inf' if hi >= NO_LEADER else f'{hi:g}'}"
+        out[key] = {"n": len(vs),
+                    "v_entry": (sum(vs) / len(vs) if vs else None),
+                    "n30": len(s30),
+                    "v_30": (sum(s30) / len(s30) if s30 else None)}
+    return out
+
+
+def gate_entry(ours: dict, orig: dict) -> dict:
+    """按预注册判据算 Q6 的 Gate（spec §3）：行为差 vs 间隙分布差。"""
+    bo, br = ours["entry"]["buckets"], orig["entry"]["buckets"]
+    rows: list[dict] = []
+    for key in bo:
+        o, r = bo[key], br[key]
+        delta = None
+        if o["v_entry"] is not None and r["v_entry"] is not None:
+            delta = o["v_entry"] - r["v_entry"]
+        rows.append({"key": key, "n_ours": o["n"], "n_orig": r["n"],
+                     "v_ours": o["v_entry"], "v_orig": r["v_entry"], "delta": delta,
+                     "comparable": o["n"] >= MIN_BUCKET_N and r["n"] >= MIN_BUCKET_N,
+                     "v30_ours": o["v_30"], "v30_orig": r["v_30"]})
+    comp = [x for x in rows if x["comparable"] and x["delta"] is not None]
+    if len(comp) < 2:
+        verdict = f"样本不足（可比箱 {len(comp)} < 2）⇒ 不推进"
+        which = "样本不足"
+    else:
+        big = [x for x in comp if x["delta"] <= -BEHAV_DV]      # 我们更低且超阈值
+        small = [x for x in comp if abs(x["delta"]) < BEHAV_DV]
+        if len(small) == len(comp):
+            verdict = ("分布差（H-B）：同间隙下两侧速度一致 ⇒ 亏空由入场间隙更小造成；"
+                       "下一票必须自带外生锚，否则与 Little 循环")
+            which = "H-B"
+        elif len(big) * 2 >= len(comp):
+            verdict = "行为差（H-A）：同间隙下我们更慢 ⇒ 下一票转同间隙下的跟驰/加速"
+            which = "H-A"
+        else:
+            verdict = "混合/无法判定 ⇒ 如实报每箱数字，方向不推进（登记 TD-131）"
+            which = "混合"
+    return {"which": which, "verdict": verdict, "rows": rows,
+            "n_comparable": len(comp),
+            "n_big": len([x for x in comp if x["delta"] is not None and x["delta"] <= -BEHAV_DV])}
 
 
 def gate0(ours: dict, orig: dict) -> dict:
@@ -336,6 +460,19 @@ def report(label: str, st: dict) -> None:
     print("Q5 单车间走廊停留时长（验证 Little 定律）")
     print(f"  n={dw['n']}  mean={_fmt(dw['mean'])} s  p50={_fmt(dw['p50'])} s"
           f"  p90={_fmt(dw['p90'])} s  p99={_fmt(dw['p99'])} s")
+    en = st["entry"]
+    print("Q6 入场段（批次 53）：入场首帧的间隙/速度，按间隙分箱")
+    print(f"  入场车 n={en['n_veh']}  首帧净距 p50={_fmt(en['gap_p50'])} m（只算有前车的）"
+          f" / {_fmt(en['gap_p50_all'])} m（无前车记 {NO_LEADER:g}）"
+          f"   首帧速度 mean={_fmt(en['v_mean'])} p50={_fmt(en['v_p50'])} m/s"
+          f"   自由车（前方 >{ENTRY_EDGE:g} m 无车）占比={_pct(en['free_share'])}")
+    print(f"  入场车来源：源头投放 {en['spawn_n']}（{_pct(en['spawn_share'])}）"
+          f" / 从上游驶入 {en['through_n']}   投放首速 mean={_fmt(en['spawn_v_mean'])}"
+          f" p50={_fmt(en['spawn_v_p50'])} m/s")
+    print(f"  {'间隙箱':>10s} {'n':>6s} {'v_entry':>8s} {'v_30':>8s} {'n30':>6s}")
+    for key, b in en["buckets"].items():
+        print(f"  {key:>10s} {b['n']:6d} {_fmt(b['v_entry']):>8s} {_fmt(b['v_30']):>8s}"
+              f" {b['n30']:6d}")
     print(f"  [{label}] ramp_v={_fmt(rp['speed_mean'])} q_frames={q['frames']}"
           f" down={_pct(c['down_share'])} local={_pct(c['local_share'])}"
           f" dwell_p50={_fmt(dw['p50'])}")
@@ -429,6 +566,18 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[gate0] H-A={_pct(gt['down'])} (>= {100*GATE_SHARE:.0f}% ?)  "
               f"H-B={_pct(gt['local'])}  其余={_pct(gt['intra'])}  "
               f"排队帧={gt['frames']}  判定={gt['which']}  => {gt['verdict']}")
+        # Q6：入场段亏空（批次 53）
+        ge = gate_entry(ours, orig)
+        print("=== Q6 入场段箱内对比（同一入场间隙下两侧谁更慢）===")
+        print(f"{'间隙箱':>10s} {'n(我们)':>8s} {'n(原版)':>8s} {'v_entry(我们)':>13s}"
+              f" {'v_entry(原版)':>13s} {'Δ':>7s}  {'可比':>4s}")
+        for x in ge["rows"]:
+            mark = "✓" if x["comparable"] else "·"
+            print(f"{x['key']:>10s} {x['n_ours']:8d} {x['n_orig']:8d}"
+                  f" {_fmt(x['v_ours']):>13s} {_fmt(x['v_orig']):>13s}"
+                  f" {_fmt(x['delta']):>7s}  {mark:>4s}")
+        print(f"[gate0-entry] 可比箱={ge['n_comparable']}  其中我们低 ≥{BEHAV_DV:g} m/s 的={ge['n_big']}"
+              f"  判定={ge['which']}  => {ge['verdict']}")
     return 0
 
 
