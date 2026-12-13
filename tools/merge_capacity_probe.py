@@ -19,6 +19,12 @@ merge/ramp 速度、`inject_edge1` 回压与拥堵惩罚四项出带的量（批
   `pos_eff`（到下游路段起点的负里程）：本实现 = `pos`；原版 transfer 行 = `position - conn_len`。
   `conn_len` / `road_len` **从数据反推**（每个生产者、每条 `(from_edge, from_lane)` 的进度上界 /
   每条 edge 的 `pos` 上界）并打印供自校验，不写死进判据。
+  ⚠ **输入必须是完整轨迹**（从 t≈0 跑到结束的全量 dump）。反推依赖「每条连接器上都真的跑过车」：
+  截断/切片/合成 dump 会让某条连接器的进度上界停在 0 或停在半路 ⇒ `conn_len` 偏小 ⇒ 原版
+  `pos_eff = position - conn_len` 被系统性抬高，Q2/Q4 的分母与分布两侧不再可比（最小反例：
+  只含 `position=0` 的 transfer 行 ⇒ `conn_len` 推成 0.0 而真值 30.0）。本工具对此打 `⚠` 警告
+  （`[warn]` 前缀，逐条说明哪条 `(from_edge, from_lane)` 可疑），但**不改变退出码**——
+  完整轨迹不会触发，切片输入的数字请勿与全量数字并排比较。
 - **`s` = 到合流点的剩余距离**（`zipper_constraints` 的定义）：路段车 = `(road_len - pos) +
   conn_len(from_lane)`；连接器/下游车 = `-pos_eff`。
 - **本路网唯一合流点 = `to=(4,2)`，进口 = edge3 的 lane2 / lane3**（`build_merge_points` 按
@@ -35,6 +41,10 @@ merge/ramp 速度、`inject_edge1` 回压与拥堵惩罚四项出带的量（批
 - **Q3 下游回压**：edge4 每帧车辆数（密度 p95）与慢车数（= 排队长度）分位、速度分位；
   **回压是否传到 edge3 末端** = 「edge4 慢车数 `>= 2` 的帧」与「其余帧」上 edge3 末端
   （`pos_eff >= 82`）均速之差 `Δv_end`（负值 = 有回压耦合）。
+- **Q5 逐边密度-速度**：窗口内按 CSV `edge` 列（**连接器样本剔除**）统计每条边的
+  **帧均车数**（= 样本数 / 窗口帧数）、**均速**、**停驶占比**（`speed < 0.5`）。这是
+  `DEV_LOG.md`〈批次 51A〉「同密度下各边慢 1.1–2.0 m/s、匝道车数 1.73× 速度 0.55×」那张表的
+  生产者（评审 P1：该表原先无入库脚本可复现）。
 - **Q4 5 m 双计在运行时的生效面**：离线重建合流队列（按 `s` 升序取**相邻对**，源码
   `entries.windows(2)` 只约束相邻成员）⇒ 每个候选样本上**实际使用的 `gap_extra`**：
   ego 的 `pos_eff < entry_zone(15 m)` 取 `entry_gap_extra = 2.0`，否则 `min_gap_extra = 5.0`
@@ -80,8 +90,11 @@ __all__ = ["analyse", "report", "gate0", "main"]
 
 # ---- 口径常量（全部有出处；改一个就要在 DEV_LOG 记一次预测偏差） ----
 EXTRA_COLS = ("pos", "position", "is_transfer")
-REQUIRED_COLS = ("sim_time", "vehicle_id", "x", "y", "speed")
-T0, T1 = 600.0, 3600.0  # s，Q1 流量窗口（逐位复现 spec §3 的口径）
+# `edge`/`lane` 与位置列**必须在必需列里**：Q1–Q4 全部依赖它们，缺了会走到 `int(None)` 崩溃，
+# 而崩溃的 exit 1 与「空轨迹」撞码（评审 S1/F2 的最小反例：只缺 `edge` ⇒ TypeError + exit 1）。
+REQUIRED_COLS = ("sim_time", "vehicle_id", "x", "y", "speed", "lane", "edge")
+POS_COLS = ("pos", "position")
+T0, T1 = 600.0, 3600.0  # s，Q1 流量窗口（= 本探针口径；**与 r5_accept 的 300–3600 s 不同源**，见 docstring）
 DT = 0.1  # s，采样间隔
 MERGE_TO, MERGE_LANE = 4, 2  # 本路网唯一合流点 to=(4,2)
 APPROACH_LANES = (2, 3)  # 该合流点的进口车道（edge3 的 lane2 / lane3）
@@ -102,6 +115,7 @@ QUEUE_EDGE4_HALT = 2  # 辆，「edge4 有队列」的慢车数门槛（耦合�
 EDGE4_LEN_M = 300.0  # m，密度换算（`road_len(4)` 实测 300.0）
 GATE_EFF_MIN = 10.0  # %，Gate 0 的 Q4 生效面硬前门
 GATE_TIE = 0.05  # 缺口指数并列阈值（预注册）
+CONN_LEN_RATIO_TOL = 1.05  # 同一 from_edge 的兄弟连接器长度比容差（超出 ⇒ 输入疑似截断）
 FLOW_EDGES = (1, 2, 4, 5)
 SPEC_REF = {  # spec §3 的已知量级（本实现, 原版），仅作对表，不参与判据
     "flow34": (2957.0, 3505.0), "flow12": (2186.0, 2687.0), "flow52": (782.0, 827.0),
@@ -188,7 +202,6 @@ def analyse(rows: list[tuple]) -> dict:
     if not rows:
         return {"error": "empty trajectory (no parsable rows)"}
     orig_layout = any(r[8] is not None for r in rows[:2000])
-
     # ---- 第一遍：反推 road_len / conn_len + 连接器 from_lane + 首现流量 ------
     road_len: dict[int, float] = {}
     conn_len: dict[tuple[int, int], float] = {}
@@ -228,6 +241,34 @@ def analyse(rows: list[tuple]) -> dict:
     rl3 = road_len.get(3, 0.0)
     cl34 = {fl: conn_len.get((3, fl), 0.0) for fl in APPROACH_LANES}
 
+    # ---- conn_len 一致性守卫（评审 F1/S5）：反推长度只对「完整轨迹」成立 ----------
+    # 同一 `from_edge` 的兄弟连接器物理等长（本路网实测差 ≤1%）⇒ 比值异常或长度为 0
+    # 都意味着输入被截断/切片/合成，此时 `pos_eff` 换算会系统性偏移，Q2/Q4 两侧不可比。
+    warn: list[str] = []
+    by_from: dict[int, dict[int, float]] = defaultdict(dict)
+    for (fe, fl), v in conn_len.items():
+        by_from[fe][fl] = v
+    for fe, lanes in sorted(by_from.items()):
+        if fe == MERGE_TO:
+            # 本实现布局下 `from_edge` 由「上一路段行」回推；若某车连接器入口帧的 `pos`
+            # 恰好是 0.0（CSV 四舍五入会把 -7e-15 写成 `-0.0000` 并读回 -0.0，`-0.0 < 0`
+            # 为 False ⇒ 被判成路段行），`last_road` 会被污染成合流目标边，
+            # 该车后续连接器样本全部记到 `(MERGE_TO, ·)` 下。真实全量轨迹里 1,700,310 行中
+            # 仅 1 行 `pos==0.0` 落在 edge4（实测），影响 1 辆车的样本、不影响 (3,·) 的最大值。
+            warn.append(f"conn_len 出现 from_edge={MERGE_TO} 的键：某车连接器入口帧 pos 恰为 0.0 "
+                        f"被判成路段行，from_lane 回推被污染（影响面 = 该车连接器样本）")
+        for fl, v in sorted(lanes.items()):
+            if v <= 0.0:
+                warn.append(f"conn_len({fe}->{fl})=0.0：该连接器上没有带正进度的样本，"
+                            f"位置列被当成 0（输入疑似截断/合成）")
+        vals = [v for v in lanes.values() if v > 0.0]
+        if len(vals) >= 2 and min(vals) > 0.0 and max(vals) / min(vals) > CONN_LEN_RATIO_TOL:
+            warn.append(f"conn_len({fe}->*) 兄弟长度比 {max(vals) / min(vals):.3f} > "
+                        f"{CONN_LEN_RATIO_TOL:g}（完整轨迹上应 ≈1.0）："
+                        f"{ {fl: round(v, 3) for fl, v in sorted(lanes.items())} }")
+    if rl3 <= 0.0:
+        warn.append("road_len(3)=0.0：edge3 上没有带非负位置的样本（输入疑似截断/合成）")
+
     # ---- 第二遍：逐帧统计（窗口内） --------------------------------------
     by_t: dict[float, list[tuple]] = defaultdict(list)
     for r in rows:
@@ -251,6 +292,10 @@ def analyse(rows: list[tuple]) -> dict:
     q4_obs: list[float] = []
     q4_dv: list[float] = []
     q4_lane: dict[int, int] = defaultdict(int)
+    # 逐边密度-速度（Q5）：DEV_LOG〈批次 51A〉结论主证据的生产者（评审 P1：原先无入库脚本）
+    edge_n: dict[int, int] = defaultdict(int)
+    edge_v: dict[int, float] = defaultdict(float)
+    edge_halt: dict[int, int] = defaultdict(int)
 
     for t in times:
         approach: list[tuple[str, int, float]] = []
@@ -274,6 +319,10 @@ def analyse(rows: list[tuple]) -> dict:
             pe = raw
             if pe < 0.0 or sp is None:
                 continue
+            edge_n[edge] += 1
+            edge_v[edge] += sp
+            if sp < HALT_SPEED:
+                edge_halt[edge] += 1
             if edge == 3:
                 if pe >= APPROACH_POS_M:
                     approach.append((vid, lane, sp))
@@ -385,6 +434,12 @@ def analyse(rows: list[tuple]) -> dict:
                "dv_p50": _q(q4_dv, 0.50), "dv_p95": _q(q4_dv, 0.95),
                "eff": _share(len(q4_dv), q4_n),
                "eff_lane": dict(sorted(q4_lane.items()))},
+        "q5": {"frames": len(times),
+               "n": {e: edge_n[e] for e in sorted(edge_n)},
+               "count": {e: (edge_n[e] / len(times) if times else None) for e in sorted(edge_n)},
+               "speed": {e: (edge_v[e] / edge_n[e] if edge_n[e] else None) for e in sorted(edge_n)},
+               "halt_share": {e: _share(edge_halt[e], edge_n[e]) for e in sorted(edge_n)}},
+        "warnings": warn,
     }
 
 
@@ -424,6 +479,8 @@ def report(label: str, st: dict) -> None:
           f"  conn_rows={st['conn_rows']} ({_pct(st['conn_share'])})")
     print(f"  反推几何: road_len={g['road_len']}")
     print(f"            conn_len={g['conn_len']}")
+    for w in st["warnings"]:
+        print(f"  [warn] {w}")
     print("Q1 合流点通关")
     print(f"  flow(3,4)={q1['flow34']:7.1f} veh/h   flow(1,2)={q1['flow12']:7.1f}"
           f"   flow(5,2)={q1['flow52']:7.1f}   [edge2 合计={q1['flow_into2']:.1f}"
@@ -468,10 +525,20 @@ def report(label: str, st: dict) -> None:
           f" conn_p95={_fmt(q1['conn_p95'])} wait_halt={_pct(q2['halt_share'])}"
           f" wait_p95={_fmt(q2['run_p95'])} e4_p95={_fmt(q3['count_p95'])}"
           f" e4_v50={_fmt(q3['v50'])} e3end_v50={_fmt(q3['e3end_v50'])} q4_eff={_pct(q4['eff'])}")
+    q5 = st["q5"]
+    print(f"Q5 逐边密度-速度（连接器样本剔除；帧均车数 = 样本数 / 窗口 {q5['frames']} 帧）")
+    for e in sorted(q5["n"]):
+        print(f"  edge{e}: 帧均车数={_fmt(q5['count'][e])}  均速={_fmt(q5['speed'][e])} m/s"
+              f"  停驶={_pct(q5['halt_share'][e])}  样本={q5['n'][e]}")
 
 
 def _split_arg(arg: str) -> tuple[str, str]:
-    """把 `path:label` 拆成 `(path, label)`；不像 label 时原样返回并给空 label。"""
+    """把 `path:label` 拆成 `(path, label)`；不像 label 时原样返回并给空 label。
+
+    路径本身存在的**整体**优先（评审 S6：`D:\\tmp` 曾被当成 `path=D` + `label=\\tmp`）。
+    """
+    if os.path.exists(arg):
+        return arg, ""
     path, sep, label = arg.rpartition(":")
     if sep and path and label and not label.lower().endswith((".csv", ".txt")):
         return path, label
@@ -505,6 +572,17 @@ def main(argv: list[str] | None = None) -> int:
         if missing:
             print(f"{label}: {path} 表头缺必需列 {missing}（现有列={head}）；"
                   f"空文件也会落到这里", file=sys.stderr)
+            return 3
+        pos_cols = [c for c in POS_COLS if c in head]
+        if not pos_cols:
+            # 没有位置列时 `raw` 恒 0 ⇒ road_len/conn_len 全空、Q4 恒 n/a，不伪造数字但必须报错
+            print(f"{label}: {path} 表头缺位置列（`pos` 或 `position` 至少其一；"
+                  f"现有列={head}）", file=sys.stderr)
+            return 3
+        if len(pos_cols) > 1:
+            # 两列同时存在时布局判定会静默按原版读、`pos` 被忽略（评审 F6）
+            print(f"{label}: {path} 表头同时有 {pos_cols}，无法判定布局；只传其中一种",
+                  file=sys.stderr)
             return 3
         try:
             rows = load(path, extra_cols=EXTRA_COLS)
@@ -560,6 +638,20 @@ def main(argv: list[str] | None = None) -> int:
               f"{'✓' if gt['eff_ok'] else '✗'})  G_wait={gt['g_wait']:.3f}"
               f"  G_pass={_fmt(gt['g_pass'], 3)}  G_back={_fmt(gt['g_back'], 3)}"
               f"  主缺口={gt['main']}  => {gt['verdict']}")
+        # Q5 并排：批次 51A「同密度下各边更慢 / 匝道车数 1.73×」那张表的机械产出
+        print("=== Q5 逐边密度-速度并排（帧均车数 / 均速 m/s / 停驶%）===")
+        a, b = stats[0][0], stats[1][0]
+        q5o, q5r = ours["q5"], orig["q5"]
+        print(f"{'edge':6s} {'帧均车数':>20s} {'均速 m/s':>20s} {'停驶%':>18s}")
+        print(f"{'':6s} {a:>9s} {'vs':>3s} {b:>6s}  {a:>9s} {'vs':>3s} {b:>6s}"
+              f"  {a:>7s} {'vs':>3s} {b:>5s}")
+        for e in sorted(set(q5o["n"]) | set(q5r["n"])):
+            co, cr = q5o["count"].get(e), q5r["count"].get(e)
+            so, sr = q5o["speed"].get(e), q5r["speed"].get(e)
+            ho, hr = q5o["halt_share"].get(e), q5r["halt_share"].get(e)
+            print(f"edge{e:<2d} {_fmt(co):>9s} {'vs':>3s} {_fmt(cr):>6s}"
+                  f"  {_fmt(so):>9s} {'vs':>3s} {_fmt(sr):>6s}"
+                  f"  {_pct(ho):>7s} {'vs':>3s} {_pct(hr):>5s}")
     return 0
 
 
