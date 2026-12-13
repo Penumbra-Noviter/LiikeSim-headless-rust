@@ -130,7 +130,47 @@ def analyse(rows: list[tuple]) -> dict:
         "gap": {f"e{e}|g{g}": {"n": len(v), "v": mean(v)}
                 for (e, g), v in sorted(gap_v.items())},
         "cells": {k: {"n": len(v), "v": mean(v)} for k, v in sorted(cells.items())},
+        "residual": _residual(by_t, times, orig_layout),
     }
+
+
+def _residual(by_t: dict, times: list[float], orig_layout: bool) -> dict:
+    """**一步残差**：用上一帧的 `(v, gap, 前车速度)` 按 `_follow` 预测本帧速度，残差 = 实测 − 预测。
+
+    这条是「跟驰公式是否被忠实执行」的最直接判据：若某侧残差的 |中位| ≈ 0，说明该侧的速度链
+    输出的就是跟进公式的结果；若系统性偏离，说明该侧**在公式之外还有别的约束/覆写**。
+    （`_follow` 是 `follow_speed_with_extra` 的逐字复刻，见 `merge_capacity_probe`。）
+    """
+    import merge_capacity_probe as _m  # 局部 import：避免模块级循环依赖
+    prev: dict[str, tuple[float, float, float]] = {}
+    res: dict[int, list[float]] = defaultdict(list)
+    for t in times:
+        lanes: dict[tuple[int, int], list[tuple[float, float, str]]] = defaultdict(list)
+        for r in by_t[t]:
+            vid, sp, lane, edge, pos, is_conn = _split_row(r, orig_layout)
+            if is_conn or pos < 0.0 or sp is None or edge not in EDGES:
+                continue
+            lanes[(edge, lane)].append((pos, sp, vid))
+        for (edge, _lane), vs in lanes.items():
+            vs.sort(key=lambda z: z[0])
+            for i, (pos, sp, vid) in enumerate(vs):
+                if i + 1 >= len(vs):
+                    continue
+                gap = vs[i + 1][0] - pos - CAR_LEN
+                if gap > FREE_GAP:
+                    continue
+                p = prev.get(vid)
+                if p is not None:
+                    res[edge].append(sp - _m._follow(p[0], p[1], p[2], 0.0, 0.1))
+                prev[vid] = (sp, gap, vs[i + 1][1])
+    out = {}
+    for e, v in res.items():
+        if not v:
+            continue
+        a = sorted(abs(x) for x in v)
+        out[e] = {"n": len(v), "mean": sum(v) / len(v),
+                  "abs_med": a[len(a) // 2], "abs_p90": a[min(len(a) - 1, int(0.9 * len(a)))]}
+    return dict(sorted(out.items()))
 
 
 def gate_free(ours: dict, orig: dict) -> dict:
@@ -206,6 +246,11 @@ def report(label: str, st: dict) -> None:
     print(f"  [{label}] " + "  ".join(
         f"e{e}_free={_fmt(st['free'].get(e,{}).get('v'))}"
         f"/foll={_fmt(st['foll'].get(e,{}).get('v'))}" for e in (1, 2, 3)))
+    if st.get("residual"):
+        print("  一步残差（实测 − `_follow` 预测；|中位| ≈ 0 = 速度链输出的就是公式值）")
+        for e, r in st["residual"].items():
+            print(f"    edge{e}: n={r['n']:7d} mean={r['mean']:+.3f}"
+                  f"  |残差| 中位={r['abs_med']:.3f}  p90={r['abs_p90']:.3f}")
 
 
 def _split_arg(arg: str) -> tuple[str, str]:
