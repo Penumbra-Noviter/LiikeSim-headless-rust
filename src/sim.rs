@@ -1795,6 +1795,19 @@ pub struct SimConfig {
     /// `LS_IGNORE_CONN_LEADER`（默认开）：=1 不再把连接器里的车当可见前车。
     /// 诊断：是否把「还在连接器里（pos<0）」的车当作下一路段的可见前车
     pub enable_conn_leader: bool,
+    /// `LS_CONN_LEADER_SAME_CONN`（默认关）：连接器相的「同车道前车」只认**同一条连接器**的车。
+    ///
+    /// **源码对齐项（默认关 = 现行为，开 = 源码字面）**。依据：原版 `VehicleDto.findPredVehicle`
+    /// （`VehicleDto.java:192-223`）对 `isTransfer` 的车先在 `intersectionVehicleNum` 里按
+    /// **`getNextConnection()` 等值**过滤再取 `transferPos` 最近者，找不到才回落到下游车道的头车
+    /// ⇒ 3-2→4-2 与 3-3→4-2 两股车在节点内**互不可见**，跨 lane 冲突只由 zipper 仲裁。
+    ///
+    /// 本实现的车道索引按 `(edge, lane)` 建，两条 3→4 连接器都落在 `(4,2)` ⇒ 连接器内
+    /// 「同车道前车」会把**另一条连接器**的车当成前车（缺口只减半车长、**不减** zip 的 5 m），
+    /// 即跨 lane 冲突被**双重计数**（zipper + 同车道跟驰）。开本开关后这一路只认同连接器的车。
+    ///
+    /// 默认关是为了让默认轨迹逐字节不变（G1 冻结）；是否入默认由 A/B 实测裁决。
+    pub conn_leader_same_conn: bool,
     /// 强制换道减速触发距离（`LS_MAND_SLOW_DIST`，默认 1e9 = 等效全路段）。
     /// 触发距离 = 离路段末端多少米内才礼让减速。
     pub mandatory_slow_distance: f64,
@@ -2029,6 +2042,7 @@ impl SimConfig {
             enable_mandatory_slow: env_flag_default_on(&get, "LS_NO_MANDATORY_SLOW"),
             enable_lookahead: env_flag_default_on(&get, "LS_NO_LOOKAHEAD"),
             enable_conn_leader: env_flag_default_on(&get, "LS_IGNORE_CONN_LEADER"),
+            conn_leader_same_conn: env_flag(&get, "LS_CONN_LEADER_SAME_CONN"),
             mandatory_slow_distance: num("LS_MAND_SLOW_DIST").unwrap_or(1.0e9),
             enable_mandatory_stop: env_flag(&get, "LS_MAND_STOP"),
             zip_extra_gap: num("LS_ZIP_GAP").unwrap_or(ZIP_EXTRA_GAP),
@@ -4331,12 +4345,31 @@ impl Simulator {
         let list = index.get(&(edge, lane))?;
         // 严格全序：第一个 (pos', id') > (pos, me) 的元素即前车
         let key = (pos, me.to_string());
-        let idx = list.partition_point(|x| (x.0, x.1.clone()) <= key);
-        let (_, lid) = list.get(idx)?;
-        if lid == me {
-            return None;
+        let mut idx = list.partition_point(|x| (x.0, x.1.clone()) <= key);
+        // `LS_CONN_LEADER_SAME_CONN`（默认关）：连接器相只认同**一条**连接器的前车。
+        // 源码依据：`VehicleDto.findPredVehicle:192-223` 对 transfer 车先按 `getNextConnection()`
+        // 等值过滤，两股合流车在节点内互不可见（跨 lane 冲突只由 zipper 仲裁）；
+        // 本实现按 `(edge,lane)` 建索引，两条 3→4 连接器都落在 `(4,2)` ⇒ 默认会把另一股车
+        // 当成本车道前车（缺口少减 5 m）⇒ 跨 lane 冲突被双重计数。开关打开后跳过这些候选项。
+        let mine_conn = self.vehicles.get(me).and_then(|v| v.conn);
+        loop {
+            let (_, lid) = list.get(idx)?;
+            if lid == me {
+                return None;
+            }
+            let skip = match (self.cfg.conn_leader_same_conn, mine_conn) {
+                (true, Some(mc)) => match self.vehicles.get(lid).and_then(|o| o.conn) {
+                    Some(oc) => (oc.from_edge, oc.from_lane) != (mc.from_edge, mc.from_lane),
+                    // 下游路段车（`pos > 0`）按源码是**允许**的回落前车，不剔
+                    None => false,
+                },
+                _ => false,
+            };
+            if !skip {
+                return self.vehicles.get(lid);
+            }
+            idx += 1;
         }
-        self.vehicles.get(lid)
     }
 
     /// 跨连接器前车：目标车道里 `pos > -conn_len` 的最近车辆（返回 `(gap, speed, decel)`）。
@@ -7968,13 +8001,14 @@ mod tests {
     #[test]
     fn env_switches_wire_to_correct_polarity() {
         /// 默认关（`.is_ok()` 语义）的开关：未设 ⇒ false，`=1` ⇒ true，`=0` ⇒ false。
-        const DEFAULT_OFF: [&str; 6] = [
+        const DEFAULT_OFF: [&str; 7] = [
             "LS_MAND_STOP",
             "LS_LC_YIELD",
             "LS_LC_PROB",
             "LS_LC_RESET_GAIN",
             "LS_LC_LINE_BOUND",
             "LS_LC_ACCEL_ESCAPE",
+            "LS_CONN_LEADER_SAME_CONN",
         ];
         /// 默认开（`.is_err()` 语义）的开关：未设 ⇒ true，`=1` ⇒ false，`=0` ⇒ true。
         const DEFAULT_ON: [&str; 5] = [
@@ -8349,6 +8383,7 @@ mod tests {
             "LS_NO_MANDATORY_SLOW" => sim.cfg.enable_mandatory_slow,
             "LS_NO_LOOKAHEAD" => sim.cfg.enable_lookahead,
             "LS_IGNORE_CONN_LEADER" => sim.cfg.enable_conn_leader,
+            "LS_CONN_LEADER_SAME_CONN" => sim.cfg.conn_leader_same_conn,
             other => unreachable!("未登记的开关名：{other}"),
         }
     }
@@ -10067,6 +10102,64 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
             "已驶入红灯连接器的车不得进合流组：{out:?}"
         );
         assert!(out.is_empty(), "滤掉红灯后组内只剩 1 辆 ⇒ 整段跳过：{out:?}");
+    }
+
+    /// `LS_CONN_LEADER_SAME_CONN`：连接器相的「同车道前车」只认**同一条**连接器的车。
+    ///
+    /// 构型：`me` 来自连接器 `(1,1)→(3,1)`、进度 10（`pos = -10`）；
+    /// `other` 来自**另一条** `(2,1)→(3,1)`、进度 3（`pos = -3`，更靠近连接器末端）；
+    /// `same` 来自 `me` 的同一条连接器、进度 1（`pos = -1`）。索引键同为 `(3,1)`。
+    ///
+    /// 手算（车长 5 ⇒ 半车长之和 5；同车道跟驰**不减** zip 的 5 m）：
+    /// * 开关关（现行为）：最近前车是 `other` ⇒ `gap = (−3 − −10) − 5 = **2**`；
+    /// * 开关开：`other` 属另一条连接器 ⇒ 跳过 ⇒ 前车变 `same` ⇒ `gap = (−1 − −10) − 5 = **4**`。
+    ///
+    /// **变异判据**：把 `leader_vehicle_in_lane` 里的 `skip` 分支删掉（或恒 `false`），
+    /// 「开」分支会退回 `other`（gap 2）⇒ 断言变红。这保证测试测的是门控本身，不是别的路径。
+    #[test]
+    fn conn_leader_same_conn_hides_the_other_connector() {
+        fn build(on: bool, with_same: bool) -> Simulator {
+            let mut sim = Simulator::new(zipper_gated_net("GG"), 0.1);
+            // 直接改配置，不写进程环境（TD-08：进程级 set_var 会污染并行测试）
+            sim.cfg.conn_leader_same_conn = on;
+            for (id, from_edge, pos) in [("me", 1, -10.0), ("other", 2, -3.0), ("same", 1, -1.0)] {
+                if id == "same" && !with_same {
+                    continue;
+                }
+                put_car(&mut sim, id, 3, 1, pos);
+                let v = sim.vehicles.get_mut(id).expect("车在网");
+                v.conn = Some(Conn { from_edge, from_lane: 1, to_edge: 3, to_lane: 1, len: 10.0 });
+            }
+            sim
+        }
+
+        let off = build(false, true);
+        let (gap_off, ..) = off
+            .leader_in_lane(&off.build_lane_index(), 3, 1, -10.0, "me")
+            .expect("关：跨连接器的 other 应被当作前车");
+        assert!((gap_off - 2.0).abs() < 1e-9, "关：gap 应为 2（other 在 pos=-3），实际 {gap_off}");
+
+        let on = build(true, true);
+        let (gap_on, ..) = on
+            .leader_in_lane(&on.build_lane_index(), 3, 1, -10.0, "me")
+            .expect("开：应看到同连接器的 same");
+        assert!((gap_on - 4.0).abs() < 1e-9, "开：gap 应为 4（same 在 pos=-1），实际 {gap_on}");
+
+        let on_only_other = build(true, false);
+        assert!(
+            on_only_other
+                .leader_in_lane(&on_only_other.build_lane_index(), 3, 1, -10.0, "me")
+                .is_none(),
+            "开：只有另一条连接器的车时不得把它当前车"
+        );
+
+        let off_only_other = build(false, false);
+        assert!(
+            off_only_other
+                .leader_in_lane(&off_only_other.build_lane_index(), 3, 1, -10.0, "me")
+                .is_some(),
+            "关：另一条连接器的车仍是前车（默认行为必须与改动前一致）"
+        );
     }
 
     /// 本路网的**连接器构型**（逐字取自 `runs/highM_decoded.xml`，与

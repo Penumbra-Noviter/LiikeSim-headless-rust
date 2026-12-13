@@ -113,9 +113,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/server.rs` | 2459 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1671 |
-| `src/sim.rs` | 12262 |
+| `src/sim.rs` | 12355 |
 | `src/vehicle_api.rs` | 3581 |
-| **合计** | **40126** |
+| **合计** | **40219** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -452,6 +452,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 | `LS_ZIP_GAP=<m>` | zipper 合流额外间距（默认 5.0 = 源码字面） |
 | `LS_ZIP_ZONE=<m>` | zipper 作用区半径，**以合流点（连接器末端）为原点**（默认 30 = 源码字面） |
 | `LS_CONN_GAP=<m>` | 连接器入口准入：同一连接器尾部车须已推进多少米才准下一辆驶入（默认 0 = 关；实测扫到 24 m 也几乎无影响，因为连接器从未饱和） |
+| `LS_CONN_LEADER_SAME_CONN=<0\|1>` | **连接器相「同车道前车」只认同一条连接器的车**（默认关 = 现行为，开 = 源码字面，`src/sim.rs::leader_vehicle_in_lane`）。源码依据：原版 `VehicleDto.findPredVehicle:192-223` 对 `isTransfer` 车先在 `intersectionVehicleNum` 里按 **`getNextConnection()` 等值**过滤再取 `transferPos` 最近者，找不到才回落到下游车道头车 ⇒ 3-2→4-2 与 3-3→4-2 两股车在节点内**互不可见**（跨 lane 只由 zipper 仲裁）。本实现的车道索引按 `(edge,lane)` 建、两条 3→4 连接器都落在 `(4,2)` ⇒ 默认会把另一股车当同车道前车（缺口只减半车长、不减 zip 5 m），跨 lane 冲突被**双重计数**。**实测判负**：默认档 `stop_events` 427→**474**（靠向原版 493）、`veh` 45.99→46.93，但 halting 0.131→**0.148**、ramp 8.243→**7.813**、merge 10.303→**9.910**、inject 0.602→**0.595**（仍是「速度 vs 密度」二选一前沿）；在源码字面成员集（`LS_ZIP_APPROACH=0`）下**零效果**（stop 52→56、3 车组占比 41.1%→39.4%、`J0` 位置 25.96 m 不变）⇒ 保留作对照，默认关 |
 | `LS_ENTRY_FREE_S=<s>` | 入口门控对新车的豁免窗口（默认 0；**非 0 会重叠投放并打死系统**，已被证伪的推断） |
 | `LS_INIT_GAP_CONSISTENT=<0\|1>` | 投放初速改用**入场跟驰同源**的间距余量（默认关）。开 = 初速不再按余量 0 解出却被余量 2.0 约束。**实测判负**：整跑轨迹与默认逐字节相同（`AD3EBCD6…`），本路网投放序列不改变二分收敛点；保留作对照 |
 | `LS_FOLLOW_LANE_CAP=<0\|1>` | **跟驰分支按车道限速封顶**（默认关）。源码依据：原版 `CalculateSpeed:82` 取 `speedLimit = currentLane.getLane().getSpeed()`（本路网 30.0）→ `:91` 作为 `desSpeed` 传入 `followSpeed` → `:115` Krauss 分支 `Math.min(kraussFollowSpeed, desSpeed)` ⇒ 跟驰**最终**被封顶在车道限速。本实现 `follow_speed_with_extra` 只夹 `vmax_cap = maxSpeedCopy`（XML `maxSpeed` 33.33，`setMaxSpeedCopy` 全库零调用者）。开 = 在 ⓪ `speed_base` 的跟驰出口再 `.min(cap)`（`cap` 即 `lane_speed_cap`，与原版 `speedLimit` 同源；⓪ 是链上唯一会抬速的一站、①–⑧ 只取 min，故 ⓪ 出口封顶等价于全链封顶）。**实测判负**：超速样本确实归零（44,827 → 0，max 33.33 → 30.00，与原版一致），但 ramp 8.243→7.516、merge 10.303→9.542、stop_events 427→548 ⇒ 验收 3/7 → 2/7（下游 edge4 减速经回压传导至合流）；保留作对照 |
@@ -513,7 +514,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 > 诊断导出路径不构造观察者 ⇒ 零额外内存、G1 逐字节不变。
 
 <!-- doc_sync:begin env_switch_count -->
-源码中出现的 `LS_*` 开关名去重后共 **30** 个，本文件登记 **30** 个。
+源码中出现的 `LS_*` 开关名去重后共 **31** 个，本文件登记 **31** 个。
 
 登记完整：源码与文档的开关集合一致。
 <!-- doc_sync:end -->

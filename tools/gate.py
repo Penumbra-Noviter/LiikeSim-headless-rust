@@ -89,7 +89,12 @@ WARNING_MAX = 18
 #: `zip_release_hit` 绑定 537/86/48 次（N=10/15/20），dwell ≥2 s 6.1% → 0.6%（N=10），
 #: 但 halting 0.131 → 0.144/0.150/0.139、stop_events 427 → 512/508/460，e2e `mean_reward`
 #: −7.062 → −7.420、`stop_event_count_sum` 419 → 440。保留作对照。
-LS_SWITCH_COUNT = 30
+#: **30 → 31（2026-12-14，用户批准，批次 65 T-65A）**：新增 `LS_CONN_LEADER_SAME_CONN`
+#: （连接器相「同车道前车」只认同一条连接器的车，**源码对齐项、默认关 = 现行为**）。
+#: 实测判负、未入默认：默认档 stop_events 427 → **474**（靠向原版 493）、veh 45.99 → 46.93，
+#: 但 halting 0.131 → **0.148**、ramp 8.243 → **7.813**、merge 10.303 → **9.910**、inject 0.602 → **0.595**；
+#: 源码字面成员集（`LS_ZIP_APPROACH=0`）下则**零效果**（stop 52 → 56、3 车组占比不变）。保留作对照。
+LS_SWITCH_COUNT = 31
 #: `cargo test --release`（**全部 target 累加**）的 passed 下限。
 #:
 #: **单位必须与判据同口径**（`td-cleanup` 复审 F-04）：判据量的是「所有 `test result:` 行累加」，
