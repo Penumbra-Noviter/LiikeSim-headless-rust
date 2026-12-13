@@ -21,13 +21,19 @@
     Δ           同一 `(edge, lane)` 内相邻两次首现的间隔（秒）
     缺口        当 Δ > ceil(t_clear15)（多等了一整秒）时，**应放行那一秒**该车道头车距 15 m 的差额（米）
 
+**行口径（批次 72 / T-72A 订正）**：`is_transfer=1` 的行一律剔除——原版连接器样本的 `position`
+是**连接器进度**（不是 edge 上的位置），且该车已从车道车辆表移除（`UpdateVehicleLocation:215-232`）。
+混进来会把「已驶离本段、正在过节点」的车当成「紧贴入口的前车」，伪造 `gap < 0`
+（批次 70/71 的 953 条全是这类）。本实现连接器样本记下游 edge + 负 `pos`，本就被挡住。
+
 用法
 ----
     python tools/entry_release.py --col ORIG=runs/orig_sock_highM/traj.csv \
         --col Z5G5=runs/b37_stopped_hold.csv
     python tools/entry_release.py --col Z5G5=runs/b37_stopped_hold.csv --pin 1_2_1,12
+    python tools/entry_release.py --self-test
 
-退出码：`0` 正常 / `1` 空轨迹或读不到 / `3` 表头缺位置列（`pos`/`position` 都没有）。
+退出码：`0` 正常 / `1` 空轨迹、读不到或自检失败 / `3` 表头缺位置列（`pos`/`position` 都没有）。
 """
 
 from __future__ import annotations
@@ -113,15 +119,23 @@ class ColStats:
 def events_of(rows, orig: bool, entry_edge: int = ENTRY_EDGE) -> list[SpawnEvent]:
     """把轨迹切成「edge1 上的投放事件」。
 
-    行元组：`(t, vid, x, y, speed, lane, edge, pos, position)`（`flow_compare.load(extra_cols)`）。
+    行元组：`(t, vid, x, y, speed, lane, edge, pos, position, is_transfer)`（`flow_compare.load(extra_cols)`）。
     两侧位置列不同名：本实现 `pos`（沿车道米）、原版 `position`（**正进度**）。
+
+    **必须剔除 `is_transfer=1` 的行**（批次 72 / T-72A 实测）：原版车进连接器时
+    `setTransfer(true)` + `travelPos=0` + 从 `laneVehicleNum` 移除，而 `edge/lane` 仍记**上游**
+    （`UpdateVehicleLocation.java:215-232`）⇒ 这些行的 `position` 是**连接器进度**（0…~30 m），
+    既不是 edge 上的位置，也不在车道车辆表里。混进来会把「已驶离本段、正在通过节点」的车
+    当成「紧贴入口的前车」，伪造出 `gap < 0` 的紧前车（批次 70/71 的 953 条全是这类）。
+    本实现的连接器样本记下游 edge + 负 `pos`，本就被 `pos <= p0` 挡住；两侧同口径靠这一行。
     """
     by_vid: dict[str, list[tuple[float, int, float, float]]] = defaultdict(list)
     frame_lane: dict[tuple[float, int], list[tuple[float, str]]] = defaultdict(list)
     for r in rows:
         t, vid, _x, _y, sp, lane, edge = r[:7]
         pos = r[7] if len(r) > 7 and r[7] is not None else (r[8] if len(r) > 8 else None)
-        if edge != entry_edge or lane is None or pos is None:
+        tr = r[9] if len(r) > 9 and r[9] is not None else 0.0
+        if edge != entry_edge or lane is None or pos is None or tr:
             continue
         by_vid[vid].append((t, lane, float(pos), sp if sp is not None else 0.0))
         frame_lane[(round(t, 1), lane)].append((float(pos), vid))
@@ -346,6 +360,42 @@ def print_pin(pin: str, tracks: dict) -> int:
     return 0
 
 
+def _self_test() -> int:
+    """机械自检：连接器（`is_transfer=1`）样本**不得**被当成同车道前车。
+
+    合成三帧（行形状 = `fc.load(extra_cols=("pos","position","is_transfer"))` 的 10 元组）：
+      ① t=5 lane1：`L` 已在连接器（`is_transfer=1, position=3.0`）+ 新车 `N`（p0=3.0）
+         ⇒ `N.leader_gap is None`（这就是批次 70/71 的 953 条假紧前车）
+      ② t=7 lane2：真同车道前车 `R`（pos=18.0）+ `N2`（p0=3.0）⇒ gap = 18−3−5 = 10.0
+      ③ t=9 lane2：真同车道前车 `T`（pos=16.0）+ `N3`（p0=3.0）⇒ gap = 8.0（紧前车仍须被看见）
+    """
+    def row(t: float, vid: str, lane: int, pos: float, tr: float) -> tuple:
+        return (t, vid, 0.0, 0.0, 5.0, lane, ENTRY_EDGE, None, pos, tr) if tr else \
+            (t, vid, 0.0, 0.0, 5.0, lane, ENTRY_EDGE, pos, None, 0.0)
+
+    rows = [
+        row(0.0, "L", 1, 0.0, 0.0), row(5.0, "L", 1, 3.76, 1.0),
+        row(5.0, "N", 1, 3.0, 0.0),
+        row(7.0, "R", 2, 18.0, 0.0), row(7.0, "N2", 2, 3.0, 0.0),
+        row(9.0, "T", 2, 16.0, 0.0), row(9.0, "N3", 2, 3.0, 0.0),
+    ]
+    ev = {e.vid: e for e in events_of(rows, orig=True)}
+    cases = [
+        ("转录车不当前车（3.76 m 的连接器车）", ev["N"].leader_gap, None),
+        ("真前车 18 m", ev["N2"].leader_gap, 10.0),
+        ("真紧前车 16 m", ev["N3"].leader_gap, 8.0),
+        ("转录车本身仍是投放事件", ev["L"].leader_gap, None),
+    ]
+    bad = [(name, got, want) for name, got, want in cases if got != want]
+    for name, got, want in cases:
+        print(f"  [{'ok' if got == want else 'FAIL'}] {name}: 实测 {got!r} / 期望 {want!r}")
+    if bad:
+        print(f"[FAIL] 自检失败 {len(bad)}/{len(cases)}", file=sys.stderr)
+        return 1
+    print(f"[ok] 自检通过 {len(cases)}/{len(cases)}")
+    return 0
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="入口放行探针（T-69A）",
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -355,7 +405,11 @@ def main(argv=None) -> int:
                     help="额外按「投放帧前车距」分桶出首速曲线（H-a1/H-a2，T-70A）")
     ap.add_argument("--buckets-strict", action="store_true",
                     help="分桶只取「首样本位置 <1 m」的事件（剔除轨迹采样晚于投放的污染）")
+    ap.add_argument("--self-test", action="store_true",
+                    help="机械自检：连接器样本不得当前车（T-72A）")
     args = ap.parse_args(argv)
+    if args.self_test:
+        return _self_test()
     if not args.col:
         ap.error("至少给一个 --col LABEL=CSV")
     p0_max = 1.0 if args.buckets_strict else None
@@ -364,7 +418,7 @@ def main(argv=None) -> int:
     for spec in args.col:
         label, _, path = spec.partition("=")
         try:
-            rows = fc.load(path, extra_cols=("pos", "position"))
+            rows = fc.load(path, extra_cols=("pos", "position", "is_transfer"))
         except OSError as exc:
             print(f"{label}: 读不到 {path}（{exc}）", file=sys.stderr)
             return 1
