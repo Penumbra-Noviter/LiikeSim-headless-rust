@@ -85,6 +85,9 @@ N_BANDS = 5
 CONN_RATIO_TOL = 1.05
 ENTRY_EDGE = 30.0  # m，入场段长度（首帧判据 u <= 此值）
 ENTRY_BUCKETS = ((10.0, 15.0), (15.0, 20.0), (20.0, 30.0), (30.0, 999.0))
+GAP2D_BUCKETS = ((5.0, 10.0), (10.0, 15.0), (15.0, 20.0), (20.0, 30.0), (30.0, 1e9))
+VLEAD_BUCKETS = ((0.0, 3.0), (3.0, 6.0), (6.0, 9.0), (9.0, 1e9))
+MIN_CELL_2D = 15  # 2-D 格可比地板（spec §7.1）
 NO_LEADER = 999.0  # m，无前车的哨兵（必落到最后一个箱）
 V30_LO, V30_HI = 28.0, 32.0  # m，`v_30` 的取样窗
 MIN_BUCKET_N = 30  # 箱可比样本地板（spec §3.1）
@@ -186,6 +189,7 @@ def analyse(rows: list[tuple]) -> dict:
     # Q6：入场首帧的间隙/速度 + 到 30 m 时的速度（同一批车）
     entry_gap: dict[str, float] = {}
     entry_v: dict[str, float] = {}
+    entry_vlead: dict[str, float] = {}
     v30: dict[str, list[float]] = defaultdict(list)
     free_frames = 0
     veh_frames = 0
@@ -246,6 +250,7 @@ def analyse(rows: list[tuple]) -> dict:
             if vid not in entry_gap and u <= ENTRY_EDGE:
                 entry_gap[vid] = min(gap_lead, NO_LEADER)
                 entry_v[vid] = sp
+                entry_vlead[vid] = ramp[i + 1][1] if i + 1 < len(ramp) else -1.0
             if vid in entry_gap and V30_LO <= u < V30_HI:
                 v30[vid].append(sp)
         tail = min(ramp, key=lambda z: z[0])
@@ -324,9 +329,35 @@ def analyse(rows: list[tuple]) -> dict:
                   "v_mean": (sum(entry_v.values()) / len(entry_v) if entry_v else None),
                   "free_share": _share(free_frames, veh_frames),
                   "buckets": _entry_buckets(entry_gap, entry_v, v30),
+                  "cells2d": _entry_cells2d(entry_gap, entry_v, entry_vlead),
                   **_spawn_stats(entry_gap, first_edge)},
         "warnings": warn,
     }
+
+
+def _entry_cells2d(entry_gap: dict[str, float], entry_v: dict[str, float],
+                   entry_vlead: dict[str, float]) -> dict[str, dict]:
+    """**2-D** 分箱：`(间隙箱 × 前车速度箱)` 上的入场初速。
+
+    为什么需要二维：原版 `calculateSafeInitSpeed` 的初速是 `(间隙, 前车速度)` 的**二元函数**
+    （`VehicleManagement.java:341-380`），只控间隙等于没控变量 —— 同一间隙下前车更慢本来就会
+    算出更低的初速。批次 53 的 1-D 对照因此把「前车速度差」误判成了「行为差」。
+    """
+    out: dict[str, dict] = {}
+    for glo, ghi in GAP2D_BUCKETS:
+        # 「无前车」单独一格：不能因为前车速度取不到就静默丢掉这批样本
+        vals = [entry_v[v] for v, g in entry_gap.items()
+                if glo <= g < ghi and entry_vlead.get(v, -1.0) < 0.0]
+        out[f"g{glo:g}-{'inf' if ghi > 1e8 else f'{ghi:g}'}|无前车"] = {
+            "n": len(vals), "v": (sum(vals) / len(vals) if vals else None)}
+        for vlo, vhi in VLEAD_BUCKETS:
+            vals = [entry_v[v] for v, g in entry_gap.items()
+                    if glo <= g < ghi and v in entry_vlead
+                    and vlo <= entry_vlead[v] < vhi]
+            key = f"g{glo:g}-{'inf' if ghi > 1e8 else f'{ghi:g}'}|v{vlo:g}-{'inf' if vhi > 1e8 else f'{vhi:g}'}"
+            out[key] = {"n": len(vals),
+                        "v": (sum(vals) / len(vals) if vals else None)}
+    return out
 
 
 def _spawn_stats(entry_gap: dict[str, float], first_edge: dict[str, tuple]) -> dict:
@@ -366,6 +397,37 @@ def _entry_buckets(entry_gap: dict[str, float], entry_v: dict[str, float],
                     "n30": len(s30),
                     "v_30": (sum(s30) / len(s30) if s30 else None)}
     return out
+
+
+def gate_entry2d(ours: dict, orig: dict) -> dict:
+    """2-D 对照的 Gate（spec §7.2）：同 (间隙, 前车速度) 下我们是否仍更慢。"""
+    co, cr = ours["entry"]["cells2d"], orig["entry"]["cells2d"]
+    rows: list[dict] = []
+    for key in co:
+        o, r = co[key], cr.get(key, {"n": 0, "v": None})
+        delta = None
+        if o["v"] is not None and r["v"] is not None:
+            delta = o["v"] - r["v"]
+        rows.append({"key": key, "n_ours": o["n"], "n_orig": r["n"],
+                     "v_ours": o["v"], "v_orig": r["v"], "delta": delta,
+                     "comparable": o["n"] >= MIN_CELL_2D and r["n"] >= MIN_CELL_2D})
+    comp = [x for x in rows if x["comparable"] and x["delta"] is not None]
+    big = [x for x in comp if x["delta"] <= -BEHAV_DV]
+    within = [x for x in comp if abs(x["delta"]) < BEHAV_DV]
+    if len(comp) < 2:
+        verdict, which = f"样本不足（可比格 {len(comp)} < 2）⇒ 不推进", "样本不足"
+    elif len(big) * 2 >= len(comp):
+        verdict = "H-公式/行为：同 (间隙, 前车速度) 下我们仍更慢 ⇒ 下一票进 src 查公式本体"
+        which = "H-公式"
+    elif len(within) == len(comp):
+        verdict = ("H-平衡态：初速差完全由前车速度/间隙构成解释 ⇒ 匝道是全网速度水平的下游投影，"
+                   "本方向收口，下一批转边内速度水平")
+        which = "H-平衡态"
+    else:
+        verdict = "混合 ⇒ 如实报每格，方向不推进（例外格单独登记，不当机制）"
+        which = "混合"
+    return {"which": which, "verdict": verdict, "rows": rows,
+            "n_comparable": len(comp), "n_big": len(big), "n_within": len(within)}
 
 
 def gate_entry(ours: dict, orig: dict) -> dict:
@@ -578,6 +640,19 @@ def main(argv: list[str] | None = None) -> int:
                   f" {_fmt(x['delta']):>7s}  {mark:>4s}")
         print(f"[gate0-entry] 可比箱={ge['n_comparable']}  其中我们低 ≥{BEHAV_DV:g} m/s 的={ge['n_big']}"
               f"  判定={ge['which']}  => {ge['verdict']}")
+        # Q7：2-D 对照（间隙 × 前车速度）—— 批次 54 纠正 1-D 对照的变量缺失
+        g2 = gate_entry2d(ours, orig)
+        print("=== Q7 2-D 对照（间隙箱 × 前车速度箱；初速是二元函数，只控间隙等于没控）===")
+        print(f"{'格（间隙|前车速度）':>26s} {'n我们':>6s} {'n原版':>6s} {'v我们':>7s}"
+              f" {'v原版':>7s} {'Δ':>7s}  可比")
+        for x in g2["rows"]:
+            if x["n_ours"] == 0 and x["n_orig"] == 0:
+                continue
+            print(f"{x['key']:>26s} {x['n_ours']:6d} {x['n_orig']:6d}"
+                  f" {_fmt(x['v_ours']):>7s} {_fmt(x['v_orig']):>7s}"
+                  f" {_fmt(x['delta']):>7s}  {'✓' if x['comparable'] else '·'}")
+        print(f"[gate1-2d] 可比格={g2['n_comparable']}  我们低 ≥{BEHAV_DV:g} 的={g2['n_big']}"
+              f"  在阈值内={g2['n_within']}  判定={g2['which']}  => {g2['verdict']}")
     return 0
 
 
