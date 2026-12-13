@@ -902,6 +902,20 @@ sim_stats_fields! {
     /// 「规则零生效」与「生效但指标不动」。纯诊断计数：只影响 `[stats]` 输出，不参与任何
     /// 行为分支 ⇒ 默认轨迹逐字节不变（G1 背书）；且开关默认 0 ⇒ 默认恒 0。
     zip_release_hit: u64,
+    /// 速度链诊断（批次 57）：统计车辆步数（`chain_base_centi` / `chain_final_centi` 的分母）。
+    ///
+    /// 与 `chain_base_centi`、`chain_final_centi`、`chain_cut_steps` 一起回答一个问题：
+    /// **「终值比跟驰公式低约 0.67 m/s」是链上某站压的，还是 ⓪ 基准本身就不是那条公式**。
+    /// 判读：`chain_base_centi / chain_steps / 100` = 基准均速、`chain_final_centi / chain_steps / 100` = 终值均速；
+    /// 两者之差就是整条链（①–⑧ + 停稳覆写）贡献的压低量。**纯计数、不参与任何分支**，
+    /// 默认轨迹逐字节不变（G1 背书），不是开关、不计入 `LS_*`。
+    chain_steps: u64,
+    /// 速度链诊断：⓪ 基准速度之和 ×100（m/s 的百分之一，取整累加）
+    chain_base_centi: u64,
+    /// 速度链诊断：终值速度之和 ×100
+    chain_final_centi: u64,
+    /// 速度链诊断：终值**严格小于**基准的车辆步数（= 链上至少有一站压过速）
+    chain_cut_steps: u64,
 }
 
 /// 需求层诊断：注入成败与顺延积压（只影响诊断输出，不改变仿真语义）。
@@ -3897,6 +3911,7 @@ impl Simulator {
             };
             // ⓪ 基准（唯一会抬高速度的一站）
             let mut speed = self.speed_base(&ctx, &mut stats_delta);
+            let base_speed = speed;
             // ①→④、⑥→⑧：全部只能进一步降速；次序即语义（见函数头的 ⓪–⑧ 契约）
             if let Some(c) = self.cap_lookahead(&ctx, &mut stats_delta) {
                 speed = speed.min(c);
@@ -3937,7 +3952,17 @@ impl Simulator {
             // 本步尚未提交的 `v.speed`，`1..9` 时即使前序各约束允许行驶也强制 nextSpeed=0。
             let mut state = v.clone();
             let stop_hold = state.update_pedestrian_stop_hold();
-            next_speed.insert(id.clone(), if stop_hold { 0.0 } else { speed.max(0.0) });
+            let final_speed = if stop_hold { 0.0 } else { speed.max(0.0) };
+            // 速度链诊断（批次 57）：把「⓪ 基准」与「终值」分别累加，用来回答
+            // 「0.67 m/s 的落差是链上某站压的，还是基准本身就不是这条公式」。
+            // **纯计数、不参与任何分支** ⇒ 默认轨迹逐字节不变（G1 背书）；不是开关。
+            stats_delta.chain_steps += 1;
+            stats_delta.chain_base_centi += (base_speed * 100.0) as u64;
+            stats_delta.chain_final_centi += (final_speed * 100.0) as u64;
+            if final_speed < base_speed - 1e-9 {
+                stats_delta.chain_cut_steps += 1;
+            }
+            next_speed.insert(id.clone(), final_speed);
             if let Some(veh) = self.vehicles.get_mut(id) {
                 veh.ped_stopped_frame_count = state.ped_stopped_frame_count;
             }
@@ -8373,8 +8398,12 @@ mod tests {
             conn_follow_sub_tenth: 30,
             conn_hold_trigger: 31,
             zip_release_hit: 32,
+            chain_steps: 33,
+            chain_base_centi: 34,
+            chain_final_centi: 35,
+            chain_cut_steps: 36,
         };
-        // 32 个互异值（1..=32）⇒ `Debug` 串里字段名与值恰好一一对应，顺序错位即失配。
+        // 36 个互异值（1..=36）⇒ `Debug` 串里字段名与值恰好一一对应，顺序错位即失配。
         assert_eq!(
             format!("{a:?}"),
             "SimStats { veh_steps: 1, mandatory_slow: 2, zip_slow: 3, lookahead_lead: 4, \
@@ -8385,7 +8414,8 @@ lc_nt_both_blocked: 20, lc_nt_dir_not_allowed: 21, lc_line_bound_hit: 22, lc_esc
 lc_esc_start: 24, lc_esc_unsafe: 25, lc_esc_prob_drop: 26, \
 zip_cap_sub_half: 27, zip_cap_sub_tenth: 28, \
 conn_adm_sub_tenth: 29, conn_follow_sub_tenth: 30, conn_hold_trigger: 31, \
-zip_release_hit: 32 }",
+zip_release_hit: 32, chain_steps: 33, chain_base_centi: 34, \
+chain_final_centi: 35, chain_cut_steps: 36 }",
             "字段名/顺序是诊断输出口径：前 26 个字段须与宏化前逐字相同，\
 新字段只能追加在尾部（TD-13）"
         );
@@ -8427,6 +8457,10 @@ zip_release_hit: 32 }",
             conn_follow_sub_tenth: 30,
             conn_hold_trigger: 31,
             zip_release_hit: 32,
+            chain_steps: 33,
+            chain_base_centi: 34,
+            chain_final_centi: 35,
+            chain_cut_steps: 36,
         };
         // 起点全 0，累加一次后每个字段应等于 delta 自身——即「旧版 += 一遍」的期望值。
         let mut acc = SimStats::default();
@@ -8477,6 +8511,10 @@ zip_release_hit: 32 }",
         assert_eq!(acc.conn_follow_sub_tenth, 60);
         assert_eq!(acc.conn_hold_trigger, 62);
         assert_eq!(acc.zip_release_hit, 64);
+        assert_eq!(acc.chain_steps, 66);
+        assert_eq!(acc.chain_base_centi, 68);
+        assert_eq!(acc.chain_final_centi, 70);
+        assert_eq!(acc.chain_cut_steps, 72);
     }
 
     /// `merge_stats` 与 `AddAssign` 同义：`step()` 的汇总口径没在这一层被改写。

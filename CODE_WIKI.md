@@ -113,9 +113,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/server.rs` | 2459 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1671 |
-| `src/sim.rs` | 12224 |
+| `src/sim.rs` | 12262 |
 | `src/vehicle_api.rs` | 3581 |
-| **合计** | **40088** |
+| **合计** | **40126** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -976,7 +976,8 @@ python scripts/doc_sync.py --write    # 重算并写回机械标记
   `lc_start_left/right`、`lc_no_target`、`lc_try_mand/gain`、`lc_nt_mand/gain`、
   `lc_nt_both_blocked`、`lc_nt_dir_not_allowed`、`lc_line_bound_hit`、
   `lc_esc_will/start/unsafe`、`lc_esc_prob_drop`、
-  `zip_cap_sub_half`、`zip_cap_sub_tenth`）
+  `zip_cap_sub_half`、`zip_cap_sub_tenth`、`chain_steps`、`chain_base_centi`、`chain_final_centi`、
+  `chain_cut_steps`）
   都是**每步计数累计**，用于定位瓶颈而非语义。其中
   `zip_cap_sub_half` / `zip_cap_sub_tenth` 是 dwell 深度诊断（2026-12-09）：
   在 `cap_zip` 站内，当 zipper 触发且确实压低速度时，按压后速度分别记 `< 0.5 m/s`（明显减速）
@@ -988,8 +989,13 @@ python scripts/doc_sync.py --write    # 重算并写回机械标记
   **只在 `lane_change_decisions` 这一处计数**（`preferred_change_lane` / `has_safe_change_target`
   两处虽同样接上界，但不计数，避免同一车辆步被记多次）。只有 `LS_LC_LINE_BOUND=1` 时才可能
   非零；开关关闭（默认）时恒为 0。
-- `lc_esc_*` 的口径（逃逸被占用加速车道，`LS_LC_ACCEL_ESCAPE=1` 才可能非零，默认恒 0）：
-  `lc_esc_will` = 逃逸规则把「增益未达阈值、本不愿换道」的车抬成愿意换道的车辆步数
+- `chain_*` 的口径（批次 57，速度链落差归因）：在速度链终点（⑧ 之后、停稳覆写处）累计
+  `chain_steps` = 车辆步分母、`chain_base_centi` = **⓪ 基准**速度之和 ×100、`chain_final_centi` = 终值之和 ×100、
+  `chain_cut_steps` = 终值严格小于基准的车辆步数。判读：`base_sum/steps` 与 `final_sum/steps` 之差
+  就是**整条链（①–⑧ + 停稳覆写）**贡献的压低量。实测该差只有 **0.103 m/s**（14.7% 的步），
+  ⇒ 跟驰落差主要来自 **⓪ 基准里的 `min_gap_extra = 5.0`**（标定项），不在链上任何一站。
+  **纯计数、不改行为**（G1 逐字节背书），非开关。
+- `lc_esc_*` 的口径（逃逸被占用加速车道，`LS_LC_ACCEL_ESCAPE=1` 才可能非零，默认恒 0）：  `lc_esc_will` = 逃逸规则把「增益未达阈值、本不愿换道」的车抬成愿意换道的车辆步数
   （计数点在**意愿判定段**，对应源码 `isWillingToChangeLane:187-191`）；
   `lc_esc_start` = 逃逸选定的目标车道**实际发起**换道的车辆步数（口径同 `lc_start_*`，过闸门+概率）；
   `lc_esc_unsafe` = 逃逸选定的目标车道被**执行闸门**否决的车辆步数。
