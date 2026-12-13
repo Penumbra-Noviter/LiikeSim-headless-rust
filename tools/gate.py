@@ -128,7 +128,7 @@ CORPORA: tuple[str | None, ...] = (
     "tools/golden/m5_obstacles/m5_obstacles.json", "tools/golden/m6_people_nmv/m6_people_nmv.json")
 
 SEGMENTS_FAST = ("build", "warnings", "tests", "doc_sync")
-SEGMENTS_EXTRA = ("g1", "proto_smoke", "corpora", "switches", "deps", "churn")
+SEGMENTS_EXTRA = ("g1", "proto_smoke", "corpora", "bands", "switches", "deps", "churn")
 SEGMENTS_FULL = SEGMENTS_FAST + SEGMENTS_EXTRA
 PASS, FAIL, UNDETERMINED, PARTIAL = "PASS", "FAIL", "无法判定", "部分"
 
@@ -442,6 +442,27 @@ def _corpora(root: Path, tmp: Path, verbose: bool) -> Verdict:
               "；".join(failed) + "：语料是第三方断言，改实现不改语料")
 
 
+def _bands(root: Path, verbose: bool) -> Verdict:
+    """`bands` 段：**目标带与官方口径自洽** —— 原版轨迹在 `r5_accept` 的官方口径下必须每项进带。
+
+    存在理由（TD-142，2026-12-14 批次 68）：`PROJECT_REFERENCE.md` §2.1 的带「来自原版实测」。
+    一旦某指标的**官方口径**变了而带不跟着重锚，就会出现「**原版自己都判 ✗**」的自相矛盾
+    （实测发生过：`merge` 旧带 11.2–12.2，原版几何口径只有 11.183）。这条以前只写在文档里，
+    改带时无人执行；本段把它变成机械判据。缺原版基准轨迹 ⇒ 无法判定（基准文件不应被删除）。
+    """
+    orig = root / "runs" / "orig_sock_highM" / "traj.csv"
+    if not orig.exists():
+        return Verdict("bands", UNDETERMINED, "原版轨迹在官方口径下每项进带（exit 0）",
+                       f"缺 {orig.relative_to(root)}", "基准轨迹被删 ⇒ 无法判定")
+    rc, out = _run([sys.executable, str(root / "tools" / "band_selfcheck.py"), "--orig", str(orig)],
+                   root, verbose)
+    bad = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("[FAIL]")]
+    return _v("bands", rc == 0, "原版轨迹在官方口径下每项进带（exit 0）",
+              f"exit {rc}" + (f"：{' | '.join(bad)}" if bad else ""),
+              "带与口径不自洽：按 TD-142 重锚（半宽/偏移不变，中心改成原版新口径值），"
+              "不要为了让我们的配置通过而放宽带")
+
+
 def _switches(root: Path) -> Verdict:
     """`switches` 段：源码 `LS_*` 去重计数（口径动态加载 `scripts/doc_sync.py` 的 `SWITCH_RE`）。"""
     path = root / "scripts" / "doc_sync.py"
@@ -562,10 +583,12 @@ SELF_CASES = [
     ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL,
      {"PROTO_SMOKE_ASSERTS": 211}),
     ("smoke 无汇总行", judge_smoke(2, "环境失败"), UNDETERMINED),
-    ("switches 30（恰等于）", judge_switches({f"LS_{i}" for i in range(30)}), PASS,
-     {"LS_SWITCH_COUNT": 30}),
-    ("switches 29（少一个）", judge_switches({f"LS_{i}" for i in range(29)}), FAIL,
-     {"LS_SWITCH_COUNT": 30}),
+    ("switches 31（恰等于）", judge_switches({f"LS_{i}" for i in range(31)}), PASS,
+     {"LS_SWITCH_COUNT": 31}),
+    ("switches 30（少一个）", judge_switches({f"LS_{i}" for i in range(30)}), FAIL,
+     {"LS_SWITCH_COUNT": 31}),
+    ("bands 原版全进带", judge_exit("bands", "exit 0", 0, "全部进带：带的定义与官方口径自洽。"), PASS),
+    ("bands 原版出带", judge_exit("bands", "exit 0", 1, "[FAIL] merge_speed_ms geo 原版 = 11.183"), FAIL),
     ("deps 空 diff", judge_deps("", DEP_BASE_COMMIT), PASS),
     ("deps 有 diff", judge_deps("diff --git a/Cargo.toml", DEP_BASE_COMMIT), FAIL),
     ("deps git 不可用", judge_deps(None, DEP_BASE_COMMIT), UNDETERMINED),
@@ -723,6 +746,7 @@ def main(argv: list[str] | None = None) -> int:
         "g1": lambda: _g1(root, tmp, args.verbose, args.expect_g1, args.expect_g1_bytes),
         "proto_smoke": lambda: _proto_smoke(root, tmp, args.verbose),
         "corpora": lambda: _corpora(root, tmp, args.verbose),
+        "bands": lambda: _bands(root, args.verbose),
         "switches": lambda: _switches(root),
         "deps": lambda: _deps(root, args.verbose),
         "churn": lambda: _churn(root, args.verbose, estimate)}

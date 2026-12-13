@@ -33,21 +33,33 @@ INJECT_T0 = 300.0
 INJECT_T1 = 3600.0
 
 # 指标 -> (目标下界, 目标上界, 单位)；None 表示不设界
+#
+# **带的来源**：§2.1「目标带来自原版实测」。TD-142（2026-12-14 批次 68）把两条速度指标也切到
+# **几何口径**后，带必须按**同一规则**重新锚定到原版在新口径下的值，否则带与口径不自洽
+# （旧带 `merge 11.2–12.2` 在几何口径下连**原版自己**都只有 11.183 < 11.2 ⇒ 出带）。
+#
+# 重锚规则（机械、可复核）：**半宽/偏移沿用旧带，中心改成原版在官方口径下的值**；
+# 只动「原版落在自己带外」的那项，其余保持原样（最小改动）。
 TARGETS = {
-    "rsu_mean_halting": (0.10, 0.13, ""),
-    "stop_events": (350, 500, ""),
-    "ramp_speed_ms": (9.0, None, "m/s"),
-    "merge_speed_ms": (11.2, 12.2, "m/s"),
-    "mean_vehicle_count": (45.7, 51.7, "veh"),
-    "lane_changes": (2112.7, 2243.3, ""),
-    "inject_edge1": (0.619, None, "veh/s"),
+    "rsu_mean_halting": (0.10, 0.13, ""),  # 原版 geo 0.110 ∈ [0.10,0.13] ⇒ 无需重锚
+    "stop_events": (350, 500, ""),  # 口径无关（原版 493）
+    "ramp_speed_ms": (9.0, None, "m/s"),  # 原版 geo 9.655 ≥ 9.0 ⇒ 无需重锚
+    # 旧带 11.7±0.5 的中心 11.7 = round(原版**列口径** 11.713)；原版**几何** 11.183 ⇒ 中心 11.2（round）
+    "merge_speed_ms": (10.7, 11.7, "m/s"),
+    "mean_vehicle_count": (45.7, 51.7, "veh"),  # 口径无关（原版 48.653）
+    "lane_changes": (2112.7, 2243.3, ""),  # 仍走列口径（几何会改写 lane 归属）
+    "inject_edge1": (0.619, None, "veh/s"),  # 口径无关（原版 0.726）
 }
 
 ORDER = list(TARGETS)
 
-# 官方口径（TD-140）：只对「是否受 edge 归属影响」的指标做区分，未列出的走 `col`。
+# 官方口径（TD-140/142）：`geo` = 按坐标分类，`col` = 信 CSV 的 edge/lane 列。
+# 切到 `geo` 的都是**按 region 的 edge 过滤**算出来的量；`lane_changes` 必须留 `col`，
+# 因为几何分类会改写 lane 归属（实测 2178 → 3109）。
 METRIC_COHORT = {
-    "rsu_mean_halting": "geo",  # 连接器内停驶：两侧 must-be-same + 列口径整块漏计
+    "rsu_mean_halting": "geo",  # 连接器内停驶：两侧 edge 归属相反，列口径整块漏计
+    "ramp_speed_ms": "geo",
+    "merge_speed_ms": "geo",
 }
 
 #: 两套口径**必然相同**的指标（不经 region/edge 过滤）—— 不同即实现有 bug，工具会报 FAIL。
