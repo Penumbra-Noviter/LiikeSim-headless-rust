@@ -522,13 +522,13 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 
 ## 7. 诊断工具全表
 
-> **工具数口径**（`td-cleanup` D01 收尾实测，勿混用）：`doc_sync` 的 `tools()` 计 **41** =
-> `tools/` **顶层** `*.py`（**40** 个）+ `*.ps1`（1 个），**不含** `tools/shadow/`；
-> 若按「`tools/*.py` **递归**」数则是 **43**（多出的 3 个是
+> **工具数口径**（`td-cleanup` D01 建立，批次 51A 复核更新；勿混用）：`doc_sync` 的 `tools()` 计 **43** =
+> `tools/` **顶层** `*.py`（**42** 个）+ `*.ps1`（1 个），**不含** `tools/shadow/`；
+> 若按「`tools/*.py` **递归**」数则是 **45**（多出的 3 个是
 > `tools/golden/m4_datacapture/derive_corpus.py` / `tools/golden/m5_obstacles/derive_corpus.py` /
 > `tools/golden/m6_people_nmv/derive_corpus.py`，均在 `tools/` 子目录下；
 > `tools/shadow/` 下**没有 `.py`**，只有 `README.md` 与一份 Java 参考实现）。
-> 本文件 §7 登记数与 `doc_sync` 的 **41** 对齐（机械标记见 §7 末）。
+> 本文件 §7 登记数与 `doc_sync` 的 **43** 对齐（机械标记见 §7 末）。
 
 ### 7.0 公共入口（被 §7 其它工具 import，本身不是诊断工具）
 
@@ -602,6 +602,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 | `tools/halt_positions.py` | **停车位置的 10 m 分箱直方图**，区分「车道中间礼让」与「合流点排队」 |
 | `tools/stop_dwell.py` | **停车时长分布**（mean/p50/p90）与停车起点车道，把「停几次」与「每次停多久」分开 |
 | `tools/zip_sustain_probe.py` | **停驶尾巴的帧序归因**（只读，两侧同一几何口径）：`speed<0.1` 切连续停驶段 → 段长分布 + 段内 `>=10/15/20` 帧的 `real_queue`（同车道前方 15 m 有无慢车）与 `gate`（候选合流放行规则的**离线绑定面**）占比 + 直行车道 3-1 的停车段数与释放帧状态；`path:label` 可多传。口径与 `stop_dwell.py` 一致，`edge/lane` 一律走 `flow_compare.classify()`；退出码 `0` / `1`（空轨迹）/ `2`（读不到文件） |
+| `tools/merge_capacity_probe.py` | **合流区通行能力的四问会计**（只读，两侧同口径并排）：Q1 `(3,4)` 出口流量 + 连接器占用时长、Q2 edge3 合流区内（`pos>=82 m`）停驶样本/连续停驶段、Q3 edge4 密度/慢车数/速度与回压耦合、Q4 离线重建合流队列后按 `gap_extra` 分档的净要求间距 + **用 `_follow` 逐字复刻跟驰链算出的「5 m 双计」精确生效面**；末行打 `[gate0]` 判据。`path:label` 多传，**第 1 个=本实现、第 2 个=原版**；加载走 `flow_compare.load(extra_cols=...)`，`conn_len`/`road_len` 从数据反推并打印；退出码 `0` / `1`（空轨迹）/ `2`（读不到）/ `3`（表头缺 `sim_time`/`vehicle_id`/`x`/`y`/`speed`）。背景与实测见 `DEV_LOG.md`〈批次 51A〉 |
 
 ### 7.5 专项探针与端到端
 
@@ -696,7 +697,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 | `tools/gate.py` | **一键门禁（T-004）**：把 `AGENTS.md` §4 的 8 条出口门收成两条命令，**硬常量全部写死在脚本顶部常量里**（不从文档读数字 —— 否则文档漂移时判据跟着漂，等于没判据）。`--fast`（提交前，≈ 30 s）= `cargo build --release` + `^warning:` 计数 + `cargo test --release --lib` + `doc_sync --check` 四段；`--full`（收尾，≈ 10 min）= `--fast` 全部 + G1 轨迹指纹 + `proto_smoke.py` + 5 份语料对拍 + `LS_*` 计数 + `Cargo.toml`/`Cargo.lock` 零 diff + §4 第 8 条变更量核算（含 1000 行硬上限与 1.5× 超预估判定）。**`--fast` 明确不含变更量核算**：那一段读 `git show --numstat HEAD`，而 `--fast` 是提交前跑的 —— 那时该 commit 还不存在（`--help` 里写了这句理由）。**三值退出码契约**：`0` 全 PASS / `1` 有 FAIL（逐段打印 Expected/Actual）/ `2` **无法判定**（缺 `target/release` 产物、缺 `runs/highM_decoded.xml`、缺语料、git 不可用，**以及任一「部分」段**——见下）—— 两值分不开「判过了且不合格」与「压根没判成」，后者是最危险的假绿。**`部分`（PARTIAL）段一律折成 exit 2，不折 0**：`部分` 的定义就是「该段没有完整判成」，折 0 会让「判定从未执行」冒充 PASS。**由此 `--full` 必须带 `--estimate-added <a> --estimate-deleted <b>`**（`a/b` = 票面〈预估变更量〉），否则 `churn` 段的 §4 第 8 条 1.5× 判定无从执行、脚本必然给 exit 2 —— **这是正确行为，不是脚本坏了**（脚本不读文档里的数字，这一档只能由调用方给）。G1 产物（约 84 MB）与冒烟日志/结果目录全写**系统临时目录**、`finally` 删净，脚本**不写 `runs/`**。`--self-test` 用**手写字面量期望值**锁住每个判据的两侧（该红的红、该绿的绿）；它沿用同一套三值退出码，但 `2` 有**两种成因**：① **无法判定**；② **样本过期** —— `SELF_CASES` 每条可选第 4 项 `assumes`（`{常量名: 该样本按哪个值写的}`）里声明的常量当前值已变（如 `TEST_MIN_PASSED` 667→1338、`WARNING_MAX` 18→20），此时样本与常量对不上、判据两侧**根本没被对照**，属「没判成」⇒ exit `2` 并打印 `样本过期：常量 X 已从 a 改为 b，请同步样本字面量（**不是判据失效**）`；`1` 仍是真判据失效（保留原文「判据已不灵敏」），两者同现时 `1` 优先；`assumes` 拼错常量名属**脚本自身有错**，另打 `[BROKEN]` 并 exit `1`（不冒充样本过期，否则会把真失效盖住）。分这两类的理由：TD-112 实测过一次**合法**的常量收紧被自检误报成「判据已不灵敏」，下一个人会照着错诊断去改好好的判据。**新增常量化判据时必须补 `assumes`**（漏声明 ⇒ 该常量下次变更退回误诊）；可失败性注入点 `--expect-g1` / `--expect-g1-bytes` / `--root` / `--only` 不改变聚合语义 |
 
 <!-- doc_sync:begin tools_count -->
-`tools/` 下脚本共 **42** 个，本文件 §7 登记 **42** 个。
+`tools/` 下脚本共 **43** 个，本文件 §7 登记 **43** 个。
 
 登记完整。
 <!-- doc_sync:end -->

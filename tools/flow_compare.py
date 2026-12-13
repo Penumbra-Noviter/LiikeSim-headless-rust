@@ -82,13 +82,19 @@ def classify(x: float, y: float) -> tuple[int, int]:
     return 0, 0
 
 
-def load(path: str):
-    """Yield parsed rows as tuples; auto-detects the optional columns."""
+def load(path: str, extra_cols: tuple[str, ...] = ()):
+    """Yield parsed rows as tuples; auto-detects the optional columns.
+
+    `extra_cols` 里的列按给定顺序**追加到行尾**（该 CSV 没有这一列时填 `None`），
+    让需要 `pos` / `position` / `is_transfer` 等列的只读工具复用**同一个加载口**
+    （不重推第三份 CSV 解析器）。不传时行元组仍是原来的 7 项 ⇒ 既有调用方零影响。
+    """
     with open(path, "r", encoding="utf-8", errors="replace") as fh:
         header = fh.readline().strip().split(",")
         cols = {name: i for i, name in enumerate(header)}
         has_speed = "speed" in cols
         has_lane = "lane" in cols and "edge" in cols
+        extra_idx = [cols.get(name) for name in extra_cols]
         rows = []
         for line in fh:
             if not line.strip():
@@ -110,6 +116,18 @@ def load(path: str):
                 edge = int(parts[cols["edge"]]) if has_lane else None
             else:
                 sp, lane, edge = None, None, None
+            if extra_idx:
+                extras = []
+                for i in extra_idx:
+                    if i is None:
+                        extras.append(None)
+                        continue
+                    try:
+                        extras.append(float(parts[i]))
+                    except (ValueError, IndexError):
+                        extras.append(None)
+                rows.append((t, vid, x, y, sp, lane, edge, *extras))
+                continue
             rows.append((t, vid, x, y, sp, lane, edge))
     return rows
 
