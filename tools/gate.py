@@ -116,7 +116,12 @@ WARNING_MAX = 18
 #: （**默认开**：进入 **`Connection` 型**连接器时清 4 个增益累积器，源码字面
 #: `UpdateVehicleLocation:219-230`；`=1` 关 = 旧默认，逐字节复现旧 G1）。
 #: 批次 79 实测：默认开 ⇒ `lane_changes` 2338→**2135**（进带）、轨迹 5/7→**6/7**，G1 已重冻结。
-LS_SWITCH_COUNT = 33
+#: **33 → 34（2026-12-14，批次 83 T-83A）**：新增 `LS_DEMAND_STACK`（**默认关**：需求侧改成原版
+#: 「对象栈」模型——建栈固定 id/车型/计划秒、每秒 `pop()` LIFO、受阻带身份顺延到下一秒栈顶；
+#: 源码 `VehicleBuilder.java:26-48` / `VehicleManagement.java:65-70,248-253`）。
+#: 批次 83 实测：7 项仍 6/7、`veh` 44.73→**44.618**（零验收收益）⇒ 默认关保留作对照，
+#: 已知差异 `PROJECT_REFERENCE.md` §4 #56。
+LS_SWITCH_COUNT = 34
 #: `cargo test --release`（**全部 target 累加**）的 passed 下限。
 #:
 #: **单位必须与判据同口径**（`td-cleanup` 复审 F-04）：判据量的是「所有 `test result:` 行累加」，
@@ -649,10 +654,10 @@ SELF_CASES = [
     ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL,
      {"PROTO_SMOKE_ASSERTS": 211}),
     ("smoke 无汇总行", judge_smoke(2, "环境失败"), UNDETERMINED),
-    ("switches 33（恰等于）", judge_switches({f"LS_{i}" for i in range(33)}), PASS,
-     {"LS_SWITCH_COUNT": 33}),
-    ("switches 32（少一个）", judge_switches({f"LS_{i}" for i in range(32)}), FAIL,
-     {"LS_SWITCH_COUNT": 33}),
+    ("switches 34（恰等于）", judge_switches({f"LS_{i}" for i in range(34)}), PASS,
+     {"LS_SWITCH_COUNT": 34}),
+    ("switches 33（少一个）", judge_switches({f"LS_{i}" for i in range(33)}), FAIL,
+     {"LS_SWITCH_COUNT": 34}),
     ("bands 原版全进带", judge_exit("bands", "exit 0", 0, "全部进带：带的定义与官方口径自洽。"), PASS),
     ("bands 原版出带", judge_exit("bands", "exit 0", 1, "[FAIL] merge_speed_ms geo 原版 = 11.183"), FAIL),
     # TD-148-③：带定义指纹（防「原版仍进带、但带被单侧放宽」的假绿）

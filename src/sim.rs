@@ -649,11 +649,42 @@ pub struct Bsm {
     pub speed_ms: f64,
 }
 
+/// 预建身份：原版 `VehicleBuilder.produce` 在建栈时就把每辆车 `new` 成 `VehicleDto`，
+/// **id / 车型 / 计划秒在建栈时固定**，之后只做 `Stack.pop()` 与「受阻 push 到下一秒」。
+///
+/// 只在 `LS_DEMAND_STACK` 开时使用（默认关 ⇒ 默认路径仍走 [`DemandSource::buckets`] 的计数模型，
+/// G1 逐字节不变）。源码依据：`F:\rs\decompiled\…\car\builder\VehicleBuilder.java:26-48`，
+/// `…\car\execute\VehicleManagement.java:40-51`（建栈）、`:65-70`（LIFO 弹出）、
+/// `:248-253`（顺延压栈顶）、`…\util\TrafficUtils.java:19-26`（id = `{edge}_{timeStep}_{桶内序号}`）。
+#[derive(Debug, Clone)]
+struct PlannedVehicle {
+    /// 计划入网秒（原版 `timeStep`，= `carInput.startTime + i`）。
+    planned_time: i64,
+    /// 桶内序号 `1..=N`（原版 `TrafficUtils.count`，每个 bucket 前 `set(0)` 复位）。
+    index: u32,
+    /// 建栈时抽定的车型（原版 `VehicleBuilder.produce:29-38`；本路网单车型 ⇒ 恒同一型）。
+    vehicle_type: VehicleType,
+}
+
+/// `LS_DEMAND_STACK` 开时，建栈抽车型所用的派生种子异或常量。
+///
+/// 原版车型抽样是 `new Random()` **每车新建**（JDK 用 `seedUniquifier ^ nanoTime` 播种，
+/// 与泊松流无关、且本身不可复现）。这里用「需求种子 ^ 本常量」派生一条**独立** LCG，
+/// 目的有两个：① 车型序列与泊松车数序列互不扰动，因此开本开关**不改变每秒车数**（可归因）；
+/// ② 不牺牲 `sd = 0` 的确定性（与 [ADR-001](../../PROJECT_REFERENCE.md) 的 `LS_SEED` 口径一致）。
+const DEMAND_STACK_TYPE_SEED_XOR: u64 = 0x6A09_E667_F3BC_C908;
+
 /// 单个需求源：逐秒泊松分桶（`VehicleDistributionControl.possion`）
 struct DemandSource {
     road_no: i32,
     /// 整秒 -> 该秒应放行的车数（泊松采样，多个 carInput 同秒叠加）
     buckets: BTreeMap<i64, u32>,
+    /// `LS_DEMAND_STACK` 开时的「每秒待投清单」——原版 `waitActiveVehicle[edge][time]`
+    /// 的 `Stack<VehicleDto>` 对应物：`Vec::pop()` 天然 LIFO；受阻项 `push` 到下一秒
+    /// `Vec` 尾部（= 栈顶 ⇒ 下一秒最先被 pop）。
+    ///
+    /// 开关关时**恒空**（建栈都不发生，零额外分配）。
+    stacks: BTreeMap<i64, Vec<PlannedVehicle>>,
     /// 上一秒入口受阻而顺延的车数（`waitToDepart`）
     deferred: u32,
     rng: u64,
@@ -726,13 +757,23 @@ fn parse_seed(raw: &str) -> Option<u64> {
     u64::from_str_radix(&cleaned, radix).ok()
 }
 
-/// 由 carInput 构造需求源：λ = volume/(end-start+1)，分桶键 = startTime + 1 ..= endTime
-fn build_demand(inp: &crate::network::CarInput, seed: u64) -> DemandSource {
+/// 由 carInput 构造需求源：λ = volume/(end-start+1)，分桶键 = startTime + 1 ..= endTime + 1
+///
+/// **桶窗口右移 1 秒是源码事实，别「修正」**：原版 `VehicleDistributionControl.possion`
+/// 的循环是 `i in 1..=duration`、`key = startTime + i`（`possion:20,25-33`）⇒ 覆盖
+/// `[startTime+1, endTime+1]`。本实现的 `for i in 1..=n` 与之同构（批次 83 由子代理复核）。
+///
+/// `stack_mode` = `LS_DEMAND_STACK`：开时再走一遍**已抽好的车数**，把每辆车具化成
+/// [`PlannedVehicle`]（建栈时编 id / 抽车型），存进 [`DemandSource::stacks`]。
+/// **车数抽样只走一遍**（与默认路径同一段循环），因此开本开关不改变每秒车数
+/// —— 这让「LIFO/身份」与「需求强度」两个变量可以分开归因。
+fn build_demand(inp: &crate::network::CarInput, seed: u64, stack_mode: bool) -> DemandSource {
     let duration = (inp.end_time - inp.start_time + 1.0).max(1.0);
     let lambda = inp.volume / duration;
     let mut src = DemandSource {
         road_no: inp.road_no,
         buckets: BTreeMap::new(),
+        stacks: BTreeMap::new(),
         deferred: 0,
         rng: seed,
         vehicle_types: inp.vehicle_types.clone(),
@@ -742,6 +783,23 @@ fn build_demand(inp: &crate::network::CarInput, seed: u64) -> DemandSource {
         let k = src.next_poisson(lambda);
         if k > 0 {
             *src.buckets.entry(inp.start_time.round() as i64 + i).or_insert(0) += k;
+        }
+    }
+    if stack_mode {
+        // 第二次遍历只消费**独立的车型随机流**（见 `DEMAND_STACK_TYPE_SEED_XOR` 的说明），
+        // 不碰 `src.rng` ⇒ 车数序列与默认路径逐秒相同。
+        let mut type_rng = seed ^ DEMAND_STACK_TYPE_SEED_XOR;
+        for (&sec, &k) in src.buckets.iter() {
+            let mut list = Vec::with_capacity(k as usize);
+            for idx in 1..=k {
+                let vehicle_type = pick_vehicle_type(&inp.vehicle_types, &mut type_rng);
+                list.push(PlannedVehicle {
+                    planned_time: sec,
+                    index: idx,
+                    vehicle_type,
+                });
+            }
+            src.stacks.insert(sec, list);
         }
     }
     src
@@ -2021,6 +2079,24 @@ pub struct SimConfig {
     /// 因此**翻成默认开**（G1 已按默认路径重冻结，见 `PROJECT_REFERENCE.md` §2.3）；
     /// `LS_NO_LC_RESET_HOP=1` 可逐字节复现旧默认（`DEV_LOG.md`〈批次 79〉的等价性证据）。
     pub lc_reset_hop: bool,
+    /// `LS_DEMAND_STACK`（**默认关**）：需求侧改成原版的「对象栈」模型
+    /// （建栈时固定 id/车型、每秒 `Stack.pop()` LIFO、受阻车带身份顺延到下一秒栈顶）。
+    ///
+    /// 源码依据：`VehicleBuilder.java:26-48`（建栈时就 `new VehicleDto`，id =
+    /// `{edge}_{timeStep}_{桶内序号}`）、`VehicleManagement.java:65-70`（`pop()` LIFO）、
+    /// `:248-253`（`waitToDepart` 把同一对象 push 到 `(time+1)` 栈顶）。
+    ///
+    /// **与默认路径的差别（本路网单车型 ⇒ 只影响可观测身份与顺序，不改车数）**：
+    /// * id 语义：默认 `{路段}_{全局投放计数器}_1` vs 开时 `{路段}_{计划秒}_{桶内序号}`
+    ///   —— 同形异义，按 id 跨轨迹对齐时**开时才是原版语义**；
+    /// * 同秒多车的入网顺序：默认按尝试序，开时后建者先入网（LIFO）；
+    /// * 顺延车保留 id/计划秒（默认只保留计数，重试时重新编 id）。
+    /// 车数抽样只走一遍（车型抽样用独立派生流）⇒ **开关不改变每秒需求车数**，归因可分离。
+    ///
+    /// **默认关的理由**：这是保真对齐项，宏观动力学预期中性（单车型 + 车道抽样分布等价），
+    /// 但 id 文本 / 顺序会改 ⇒ 翻默认必须重冻结 G1 并重跑 7 项验收；批次 83 的 A/B 判据见
+    /// `DEV_LOG.md`〈批次 83〉与 `TECH_DEBT.md` 复核关闭表 TD-145。
+    pub demand_stack: bool,
     /// **主随机源 [`Simulator::rng`] 的初值**（`LS_SEED`，默认 [`DEFAULT_SIM_SEED`] = 旧硬编码常量）。
     ///
     /// **T-003 内核能力**：本实现三个随机源（`Simulator.rng` / `DemandSource.rng` /
@@ -2127,6 +2203,7 @@ impl SimConfig {
             lc_accel_escape: env_flag(&get, "LS_LC_ACCEL_ESCAPE"),
             lc_lane_width: env_flag(&get, "LS_LC_LANE_WIDTH"),
             lc_reset_hop: env_flag_default_on(&get, "LS_NO_LC_RESET_HOP"),
+            demand_stack: env_flag(&get, "LS_DEMAND_STACK"),
             seed: get("LS_SEED").and_then(|s| parse_seed(&s)).unwrap_or(DEFAULT_SIM_SEED),
         }
     }
@@ -2432,10 +2509,11 @@ impl Simulator {
 
     fn rebuild_demands(&mut self) {
         let inputs = self.net.car_inputs.clone();
+        let stack_mode = self.cfg.demand_stack;
         self.demands.clear();
         for (i, inp) in inputs.iter().enumerate() {
             let seed = (inp.road_no as u64) * 2654435761 + 12345 + i as u64;
-            self.demands.push(build_demand(inp, seed));
+            self.demands.push(build_demand(inp, seed, stack_mode));
         }
     }
 
@@ -2692,10 +2770,20 @@ impl Simulator {
 
     /// 整秒放行（`VehicleManagement.activateVehicle`）：
     /// 取该秒分桶的车数 + 上一秒顺延的车数，逐辆尝试投放；入口全受阻则顺延到下一秒。
+    ///
+    /// **两条路径**：
+    /// * `LS_DEMAND_STACK` 关（默认）：计数模型 —— `want = deferred + bucket`，逐辆 `try_spawn`，
+    ///   受阻者只把计数 +1（无身份）。默认路径**逐字节不变**（G1 背书）。
+    /// * `LS_DEMAND_STACK` 开：对象栈 —— 每秒清单 `Vec::pop()`（LIFO），受阻项带身份顺延到
+    ///   下一秒清单尾部（= 栈顶）。见 [`Self::activate_vehicles_stacked`]。
     fn activate_vehicles(&mut self) {
         let sec = self.time.round() as i64;
         let n = self.demands.len();
         for i in 0..n {
+            if self.cfg.demand_stack {
+                self.activate_vehicles_stacked(i, sec);
+                continue;
+            }
             let want = {
                 let src = &mut self.demands[i];
                 let b = src.buckets.remove(&sec).unwrap_or(0);
@@ -2721,6 +2809,80 @@ impl Simulator {
         if deferred_total > self.spawn.deferred_peak {
             self.spawn.deferred_peak = deferred_total;
         }
+    }
+
+    /// `LS_DEMAND_STACK` 开时的整秒放行：原版 `activateVehicle` 的对象栈分支。
+    ///
+    /// 语义（`VehicleManagement.java:65-70, 248-253`）：
+    /// 1. 取该秒清单（原版 `map.get(time)`），**从尾部 pop**（= `Stack.pop()` ⇒ 后建者先入网）；
+    /// 2. 入口受阻 ⇒ 把**同一对象**压到 `(time+1)` 清单**尾部**（= 压栈顶 ⇒ 下一秒优先重试，
+    ///    id / 车型 / 计划秒全部保留）；
+    /// 3. 本秒内不再重试被顺延项（原版 `continue`）。
+    fn activate_vehicles_stacked(&mut self, i: usize, sec: i64) {
+        let road_no = self.demands[i].road_no;
+        let mut stack = self.demands[i].stacks.remove(&sec).unwrap_or_default();
+        self.demands[i].deferred = 0;
+        let mut ok = 0u64;
+        let mut blocked = 0u64;
+        // 先在本地收集顺延项，循环里不再借 `self.demands`（`try_spawn_planned` 要 `&mut self`）。
+        let mut requeue: Vec<PlannedVehicle> = Vec::new();
+        while let Some(pd) = stack.pop() {
+            if self.try_spawn_planned(i, road_no, &pd) {
+                ok += 1;
+            } else {
+                requeue.push(pd);
+                blocked += 1;
+            }
+        }
+        if !requeue.is_empty() {
+            let src = &mut self.demands[i];
+            // 按 pop 顺序 append ⇒ 最后被顺延的那辆落在栈顶（下一秒最先弹出），
+            // 与原版「逐辆 `push` 到同一个 `(time+1)` 栈」的嵌套顺序一致。
+            src.stacks.entry(sec + 1).or_default().extend(requeue);
+            src.deferred = blocked as u32;
+        }
+        let entry = self.spawn.per_road.entry(road_no).or_insert((0, 0));
+        entry.0 += ok;
+        entry.1 += blocked;
+    }
+
+    /// `LS_DEMAND_STACK` 开时的单辆投放：身份（id / 车型 / 计划秒）来自建栈时的
+    /// [`PlannedVehicle`]，这里只抽车道、算初速、写表。返回 `false` = 入口全受阻（顺延）。
+    ///
+    /// id 形态 = `{路段}_{计划秒}_{桶内序号}`（`TrafficUtils.generateVehicleId:19-26`），
+    /// 与默认路径的 `{路段}_{全局序号}_1` **同形异义** —— 开关开时才是原版语义。
+    fn try_spawn_planned(&mut self, _src_idx: usize, road_no: i32, pd: &PlannedVehicle) -> bool {
+        let Some(road) = self.net.roads.get(&road_no).cloned() else { return true };
+        let lane_num = road.lane_num.max(1) as i32;
+        let mut available: Vec<i32> = Vec::new();
+        for cand in 1..=lane_num {
+            if self.lane_open(road_no, cand) && self.entry_clear(road_no, cand) {
+                available.push(cand);
+            }
+        }
+        if available.is_empty() {
+            return false;
+        }
+        // 车道抽样分布等价于原版 `Collections.shuffle(lanes)` 取 `[0]`（均匀），具体取值不同：
+        // 原版无参 shuffle 用 JDK 内部静态 Random（不可复现），这里用主随机源的一条 draw
+        // （与默认路径同一种「每次成功投放消耗一次」的形态，但不承诺与之同流）。
+        let mut seed = self.rng;
+        let pick = (lcg(&mut seed) * available.len() as f64).floor() as usize;
+        let lane = available[pick.min(available.len() - 1)];
+        self.rng = seed;
+
+        let params = VehicleParams::from_type(&pd.vehicle_type);
+        let speed = self.safe_init_speed(road_no, lane, &params);
+        // id 撞名面：`addVehicle` 允许任意 id，可能正好占住未来某个 `{路段}_{秒}_{k}`。
+        // 原版不校验（`vehicleMap.put` 会静默覆盖）；本实现把序号顺延到下一个空位
+        // （只在撞名时偏离形态，正常路径逐位等于原版）。
+        let mut index = pd.index;
+        let mut id = format!("{}_{}_{}", road_no, pd.planned_time, index);
+        while self.vehicles.contains_key(&id) {
+            index += 1;
+            id = format!("{}_{}_{}", road_no, pd.planned_time, index);
+        }
+        self.commit_natural_spawn(road_no, id, lane, params, speed)
     }
 
     /// 当前仍因入口受阻而顺延的车辆总数（诊断用）。
@@ -2768,6 +2930,19 @@ impl Simulator {
             id = format!("{}_{}_1", road_no, self.next_id);
             self.next_id += 1;
         }
+        self.commit_natural_spawn(road_no, id, lane, params, speed)
+    }
+
+    /// 自然投放车的**公共落地段**（两条需求路径共用）：写 `vehicles` / 出发增量 /
+    /// 「曾出现」统计 / `timeEntranceVehicleCount`。返回 `true`（调用方语义：已入网）。
+    fn commit_natural_spawn(
+        &mut self,
+        road_no: i32,
+        id: String,
+        lane: i32,
+        params: VehicleParams,
+        speed: f64,
+    ) -> bool {
         let route = self.route_for(road_no);
         self.vehicles.insert(id.clone(), Vehicle {
             id: id.clone(),
@@ -8072,7 +8247,7 @@ mod tests {
     #[test]
     fn env_switches_wire_to_correct_polarity() {
         /// 默认关（`.is_ok()` 语义）的开关：未设 ⇒ false，`=1` ⇒ true，`=0` ⇒ false。
-        const DEFAULT_OFF: [&str; 9] = [
+        const DEFAULT_OFF: [&str; 10] = [
             "LS_MAND_STOP",
             "LS_LC_YIELD",
             "LS_LC_PROB",
@@ -8082,6 +8257,7 @@ mod tests {
             "LS_CONN_LEADER_SAME_CONN",
             "LS_MANDATORY_SLOW",
             "LS_LC_LANE_WIDTH",
+            "LS_DEMAND_STACK",
         ];
         /// 默认开（`.is_err()` 语义）的开关：未设 ⇒ true，`=1` ⇒ false，`=0` ⇒ true。
         const DEFAULT_ON: [&str; 5] = [
@@ -8542,6 +8718,7 @@ mod tests {
             "LS_CONN_LEADER_SAME_CONN" => sim.cfg.conn_leader_same_conn,
             "LS_LC_LANE_WIDTH" => sim.cfg.lc_lane_width,
             "LS_NO_LC_RESET_HOP" => sim.cfg.lc_reset_hop,
+            "LS_DEMAND_STACK" => sim.cfg.demand_stack,
             other => unreachable!("未登记的开关名：{other}"),
         }
     }
@@ -10851,6 +11028,122 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
             assert!(sim.time_vehicle_speed_accel(edge).is_empty(), "edge {edge}");
             assert_eq!(sim.edge_time_stats(edge), None, "edge {edge} 无记录");
         }
+    }
+
+    /// `LS_DEMAND_STACK`：建栈时把每秒车数具化成**身份清单**，但**不改变每秒车数**
+    /// （车数只抽一遍、车型用独立派生流）—— 这是「LIFO/身份」与「需求强度」可分离归因的前提。
+    #[test]
+    fn demand_stack_builds_identity_without_changing_bucket_counts() {
+        let off = Simulator::new(short_two_edge_net_with_demand(220.0), 0.1);
+        let on = Simulator::new_with_config(
+            short_two_edge_net_with_demand(220.0),
+            0.1,
+            &config_with(&[("LS_DEMAND_STACK", Some("1"))]),
+        );
+        let off_buckets: Vec<(i64, u32)> =
+            off.demands[0].buckets.iter().map(|(k, v)| (*k, *v)).collect();
+        let on_buckets: Vec<(i64, u32)> =
+            on.demands[0].buckets.iter().map(|(k, v)| (*k, *v)).collect();
+        assert_eq!(off_buckets, on_buckets, "开关不得改变每秒车数（归因必须可分）");
+        assert!(off.demands[0].stacks.is_empty(), "默认关 ⇒ 不建身份清单");
+        assert!(!on_buckets.is_empty(), "前置：样本须有需求");
+        for (sec, list) in &on.demands[0].stacks {
+            assert_eq!(
+                list.len() as u32,
+                on.demands[0].buckets[sec],
+                "清单长度必须等于该秒桶车数"
+            );
+            for (j, pd) in list.iter().enumerate() {
+                assert_eq!(pd.planned_time, *sec, "计划秒 == 桶键");
+                assert_eq!(pd.index, j as u32 + 1, "桶内序号从 1 连续（原版 count.set(0) 复位）");
+            }
+        }
+        assert!(
+            on_buckets.iter().any(|(_, k)| *k >= 2),
+            "样本须含多车桶（否则 LIFO/逆序类断言没有判别力）"
+        );
+    }
+
+    /// `LS_DEMAND_STACK`：LIFO 弹出 + 受阻车**带身份**顺延到下一秒栈顶，id 保留计划秒。
+    ///
+    /// 可失败点（任一写法错就会红）：① 顺延只记计数不搬对象 ⇒ 下一秒清单空；
+    /// ② 用 FIFO（`remove(0)`）⇒ 入网顺序变成 `1_5_1` 在前；③ 顺延时重建 id ⇒ 得到 `1_6_*`。
+    #[test]
+    fn demand_stack_pops_lifo_and_requeues_identity_to_next_second() {
+        let mut sim = Simulator::new_with_config(
+            short_two_edge_net_with_demand(0.0),
+            0.1,
+            &config_with(&[("LS_DEMAND_STACK", Some("1"))]),
+        );
+        let vt = VehicleType::default();
+        sim.demands[0].stacks.insert(
+            5,
+            vec![
+                PlannedVehicle { planned_time: 5, index: 1, vehicle_type: vt.clone() },
+                PlannedVehicle { planned_time: 5, index: 2, vehicle_type: vt.clone() },
+            ],
+        );
+        sim.time = 5.0;
+        // 入口全阻：两条车道各摆一辆 0 m 的车（`entry_clear` 对它们恒 false）
+        let params = VehicleParams::from_type(&vt);
+        for lane in [1, 2] {
+            sim.insert_external_vehicle(
+                &format!("blk_{lane}"),
+                &params,
+                Landing::on_road(1, lane, 0.0),
+            );
+        }
+        sim.activate_vehicles();
+        assert_eq!(sim.deferred_total(), 2, "入口全阻 ⇒ 两辆都顺延（不得丢弃）");
+        let requeued = sim.demands[0].stacks.get(&6).cloned().unwrap_or_default();
+        assert_eq!(requeued.len(), 2, "顺延项必须是下一秒清单里的**对象**");
+        assert!(
+            sim.demands[0].stacks.get(&5).is_none()
+                || sim.demands[0].stacks.get(&5).is_some_and(|s| s.is_empty()),
+            "本秒清单必须已取空"
+        );
+        assert_eq!(
+            requeued.last().unwrap().index,
+            1,
+            "最后被顺延者（本秒最后 pop 的 k=1）位于栈顶：原版逐辆 push 后栈顶是最低序号"
+        );
+
+        // 解除阻挡后同一批车在下一秒入网：先 index 1、后 index 2（顺延栈顶先出），
+        // 且 id 保留计划秒 5（不是实际入网的 6）
+        sim.vehicles.retain(|id, _| !id.starts_with("blk_"));
+        sim.time = 6.0;
+        let before = sim.departed_tick.len();
+        sim.activate_vehicles();
+        let spawned: Vec<String> = sim.departed_tick[before..].to_vec();
+        assert_eq!(spawned.len(), 2, "两辆都应入网");
+        assert_eq!(spawned[0], "1_5_1", "顺延压栈顶：k=1 先出（原版 264:65 同向）");
+        assert_eq!(spawned[1], "1_5_2", "同一秒内后入网的是 k=2");
+        assert_eq!(sim.deferred_total(), 0, "解除阻挡后不得残留顺延计数");
+    }
+
+    /// `LS_DEMAND_STACK` 的 id 撞名守卫：外部车已占住 `{edge}_{秒}_{k}` 时序号顺延，
+    /// 不静默覆盖在网车（原版 `vehicleMap.put` 会覆盖；本实现只在撞名时偏离形态）。
+    #[test]
+    fn demand_stack_id_collision_bumps_bucket_index() {
+        let mut sim = Simulator::new_with_config(
+            short_two_edge_net_with_demand(0.0),
+            0.1,
+            &config_with(&[("LS_DEMAND_STACK", Some("1"))]),
+        );
+        let vt = VehicleType::default();
+        let params = VehicleParams::from_type(&vt);
+        sim.insert_external_vehicle("1_5_2", &params, Landing::on_road(2, 1, 0.0));
+        sim.demands[0].stacks.insert(
+            5,
+            vec![PlannedVehicle { planned_time: 5, index: 2, vehicle_type: vt }],
+        );
+        sim.time = 5.0;
+        let before = sim.departed_tick.len();
+        sim.activate_vehicles();
+        let spawned: Vec<String> = sim.departed_tick[before..].to_vec();
+        assert_eq!(spawned.len(), 1);
+        assert_eq!(spawned[0], "1_5_3", "撞名 ⇒ 序号顺延到下一个空位，不覆盖外部车");
+        assert!(sim.vehicles.contains_key("1_5_2"), "外部车必须仍在网");
     }
 
     /// AC5：投放 1 辆 ⇒ 该边该桶计数 1；再投放 1 辆 ⇒ 2；不同边各自独立。
