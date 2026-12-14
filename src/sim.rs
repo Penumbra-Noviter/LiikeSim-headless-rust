@@ -806,6 +806,19 @@ fn build_demand(
     stack_mode: bool,
     lambda_2dp: bool,
 ) -> DemandSource {
+    // 原版 `endTime < startTime` 时**不造车**（`duration = endTime - startTime + 1 <= 0`，
+    // `possion` 循环 `i in 1..=duration` 不执行 ⇒ 零桶）。本实现原 `.max(1.0)` 会夹成
+    // 1 s ⇒ 多造 1 桶车（#64 第 4 子项）。直接按源码语义：end < start ⇒ 空需求源。
+    if inp.end_time < inp.start_time {
+        return DemandSource {
+            road_no: inp.road_no,
+            buckets: std::collections::BTreeMap::new(),
+            stacks: std::collections::BTreeMap::new(),
+            deferred: 0,
+            rng: seed,
+            vehicle_types: inp.vehicle_types.clone(),
+        };
+    }
     let duration = (inp.end_time - inp.start_time + 1.0).max(1.0);
     let lambda = demand_lambda(inp.volume, duration, lambda_2dp);
     let mut src = DemandSource {
