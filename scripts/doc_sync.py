@@ -76,7 +76,7 @@ DOCS = (
     "TECH_DEBT.md",
     "AGENTS.md",
     "DOCUMENTATION_STANDARDS.md",
-    # devlog/ 8（含 INDEX）
+    # devlog/ 8（含 INDEX；2026-12-10 年代归档）
     "devlog/INDEX.md",
     "devlog/2026-11-calibration-rounds.md",
     "devlog/2026-11-m1-m2.md",
@@ -85,6 +85,13 @@ DOCS = (
     "devlog/2026-12-m5-m6.md",
     "devlog/2026-12-t002-diagnostics.md",
     "devlog/2026-12-t801-cleanup2.md",
+    # devlog/ 批次分卷 6 份（批次 85 分卷：DEV_LOG 批次 74 及更早）
+    "devlog/2026-12-batches74-62.md",
+    "devlog/2026-12-batches61-51.md",
+    "devlog/2026-12-batches51-40.md",
+    "devlog/2026-12-batches39-34.md",
+    "devlog/2026-12-batches32-28.md",
+    "devlog/2026-12-batches27-24.md",
     # reference/ 1
     "reference/known-differences.md",
     # wiki/ 2（test-list.md 见上方标记区边界说明）
