@@ -113,9 +113,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/server.rs` | 2459 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1671 |
-| `src/sim.rs` | 12901 |
+| `src/sim.rs` | 12963 |
 | `src/vehicle_api.rs` | 3581 |
-| **合计** | **40765** |
+| **合计** | **40827** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -228,7 +228,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 
     | 谓词 | 该查什么 | 消费点 | 源码依据 |
     |---|---|---|---|
-    | `lane_open(edge, lane)` | **只查开闭** | 出发车道选择、换道方向的**当前**车道 | `LaneDto.isAvailableDepartureForVehicle:90-103`；`LC2013ModelImpl.isAllowLeftLaneChange:1232-1238` 传给 `isLeftLaneChangeAllowed:113-126` 的是**当前**车道 |
+    | `lane_open(edge, lane)` | **只查开闭** | 出发车道选择、换道方向的**当前**车道（`preferred_change_lane` + 主决策链 `lc_forced_intent` / `has_safe_change_target`，后者 TD-150 补接） | `LaneDto.isAvailableDepartureForVehicle:90-103`；`LC2013ModelImpl.isAllowLeftLaneChange:1232-1238` 传给 `isLeftLaneChangeAllowed:113-126` 的是**当前**车道 |
     | `change_target_admissible(edge, lane, type_id)` | **只查限行** | 换道目标限定 | `LC2013ModelImpl.getTargetLane:324-500` 只调 `isVehicleTypeAllowed:1240-1245`，**根本不查**目标车道 `isAvailable` |
     | `hop_admissible(edge, lane, type_id)` | **开闭 + 限行都查**（= 前两者之**组合**，不重写任一判定） | 下一跳连接器过滤 | `Init.initConnection:212` 剔除关闭车道的连接器 + `randomRoute:459-494` 的 `isAvailableForVehicleWithType:109-111` |
 

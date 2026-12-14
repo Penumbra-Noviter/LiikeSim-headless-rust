@@ -3161,7 +3161,8 @@ impl Simulator {
     /// 「能不能**从**这条车道开出去」—— **只看开闭**，不看限行。
     ///
     /// 消费点：出发车道选择（[`Self::try_spawn`]）、换道方向的**当前车道**
-    /// （[`Self::preferred_change_lane`] 传 `lane_change_allowance` 前）。
+    /// （[`Self::preferred_change_lane`] 与主决策链 `lc_forced_intent` /
+    /// `has_safe_change_target` 传 `lane_change_allowance` 前，TD-150）。
     ///
     /// 源码依据（两条都只看 `isAvailable`，**不查** `disallowedVehicleTypeNoList`）：
     /// - `LaneDto.isAvailableDepartureForVehicle:90-103`：`!isAvailable() || isEmergencyLane()`
@@ -5043,8 +5044,16 @@ impl Simulator {
         if allow.blocked_by_road_bound {
             stats_delta.lc_line_bound_hit += 1;
         }
-        let left_ok = allow.left_ok;
-        let right_ok = allow.right_ok;
+        // **TD-150**（批次 86 审计 C3）：当前车道被关闭 / 是应急车道时，两个方向全封。
+        // 源码 `LaneDto.isLeftLaneChangeAllowed:113-126` / `isRightLaneChangeAllowed` 的第一段：
+        // `if (this.lane.isEmergencyLane() || !this.lane.isAvailable()) return false;`，
+        // 调用方 `LC2013ModelImpl.isAllowLeftLaneChange:1232-1243` 传的是**当前车道**。
+        // T-306 曾把这条闸门只接到 `preferred_change_lane`（adjustSpeed 路径），主决策链漏了
+        // ⇒ `setLaneState` 关掉本车道后，主路径仍允许换出（审计实测缺口的唯一非零绑定面）。
+        // 默认路径：无覆盖层 ⇒ `lane_open` 恒 `true` ⇒ 短路求值不改变任何判定（轨迹逐字节不变）。
+        let cur_open = self.lane_open(v.edge, v.lane);
+        let left_ok = allow.left_ok && cur_open;
+        let right_ok = allow.right_ok && cur_open;
 
         // --- 目标车道钩子（`setSingleVehicleTargetLane` 写的 `final_target_lane`）---
         //
@@ -5426,8 +5435,10 @@ impl Simulator {
         // 方向可用性只由 S3 一处判定；位置边界只在 `LS_LC_LINE_BOUND=1` 时传入路段长度
         // （此处不计数：命中量只在 `lane_change_decisions` 记，避免三处重复计数）
         let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, self.cfg.lc_line_bound.then_some(road.length));
-        let left_safe = allow.left_ok && self.is_safe_for_target(v, v.edge, v.lane - 1, index);
-        let right_safe = allow.right_ok && self.is_safe_for_target(v, v.edge, v.lane + 1, index);
+        // TD-150：当前车道关闭 ⇒ 没有可用的换道目标（与主决策链同一道源码闸门）。
+        let cur_open = self.lane_open(v.edge, v.lane);
+        let left_safe = cur_open && allow.left_ok && self.is_safe_for_target(v, v.edge, v.lane - 1, index);
+        let right_safe = cur_open && allow.right_ok && self.is_safe_for_target(v, v.edge, v.lane + 1, index);
         left_safe || right_safe
     }
 
@@ -11785,6 +11796,57 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         assert_eq!(
             closed_pick, None,
             "当前车道关闭 ⇒ 两侧都不可换（LaneDto.isLeftLaneChangeAllowed:114 判的是当前车道），实得 {closed_pick:?}"
+        );
+    }
+
+    /// **TD-150**：主决策链（`lc_forced_intent`）也必须在当前车道被关闭时封死两个方向。
+    ///
+    /// T-306 只把「当前车道开闭」接到 `preferred_change_lane`（adjustSpeed 路径）上，
+    /// 主决策链漏了 ⇒ `setLaneState` 关掉本车道后仍能换出（批次 86 审计 C3）。
+    ///
+    /// 判据是**确定性计数**，不依赖概率闸门的 50% 抛硬币：
+    /// - 对照组（车道开放）：强制钩子进入目标选择且**不**落「两侧方向都不可用」；
+    /// - 关闭组：进入目标选择的步数 = 「两侧方向都不可用」的步数（每一步都无目标），且车没换道。
+    /// 未接线时关闭组的 `lc_nt_mand` 恒 0（目标照常选出） ⇒ 本测试必红。
+    #[test]
+    fn closed_current_lane_blocks_lane_change_decision() {
+        // 对照组：未关车道 ⇒ 目标选择选得出（`lc_nt_mand` 是「两侧方向都不可用」，应为 0）
+        let mut open = Simulator::new(three_lane_net(), 0.1);
+        put_car(&mut open, "v1", 1, 1, 100.0);
+        open.vehicles.get_mut("v1").expect("车在网").final_target_lane = Some(3);
+        for _ in 0..5 {
+            open.step();
+        }
+        assert!(
+            open.stats.lc_try_mand > 0,
+            "前置对照失败：强制钩子应进入目标选择，否则本断言不具证伪力"
+        );
+        assert_eq!(
+            open.stats.lc_nt_mand, 0,
+            "对照组：邻道方向可用 ⇒ 不得落「两侧方向都不可用」"
+        );
+
+        // 关闭当前车道 ⇒ 主决策链每步都「无目标」，车留在原车道
+        let mut closed = Simulator::new(three_lane_net(), 0.1);
+        put_car(&mut closed, "v1", 1, 1, 100.0);
+        closed.vehicles.get_mut("v1").expect("车在网").final_target_lane = Some(3);
+        closed.lanes.set_open(1, 1, false);
+        for _ in 0..5 {
+            closed.step();
+        }
+        assert!(
+            closed.stats.lc_try_mand > 0,
+            "前置：关闭车道不改变「进入目标选择」这一步（意愿仍被点亮）"
+        );
+        assert_eq!(
+            closed.stats.lc_nt_mand, closed.stats.lc_try_mand,
+            "当前车道关闭 ⇒ 每次目标选择都必须落到「两侧方向都不可用」（LaneDto 第一道闸），\
+             实得 lc_nt_mand={} / lc_try_mand={}",
+            closed.stats.lc_nt_mand, closed.stats.lc_try_mand
+        );
+        assert_eq!(
+            closed.vehicles["v1"].lane, 1,
+            "当前车道关闭 ⇒ 车不得换道（仍在 lane1）"
         );
     }
 
