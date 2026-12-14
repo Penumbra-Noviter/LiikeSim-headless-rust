@@ -2050,12 +2050,17 @@ pub struct SimConfig {
     pub lc_yield_gap_extra: Option<f64>,
     /// `LS_LC_PROB`（默认关）：=1 用源码字面换道概率公式。
     /// 用源码字面公式 `calculateLaneChangeProbability`（`LS_LC_PROB=1` 打开）。默认关：本实现
-    /// 此前用近似式 `0.5·min(gap_leader/20,1)+0.5`（恒 ≥ 0.5）。原版公式是
+    /// 的闸门是 **`(0.5·min(gap_leader/20,1)).max(0.5)` —— 对任意 gap 恒等于 0.5**（值域 ≤0.5，
+    /// `.max(0.5)` 后是常数）⇒ 与 gap 无关、每步一次 50% 抛硬币。**这是有意标定，不是笔误**：
+    /// 历史注释曾把它写成 `0.5·min(gap/20,1)+0.5`（加号，值域 [0.5,1]），与代码不符，已于批次 86
+    /// 订正（`PROJECT_REFERENCE.md` §4 #6）。原版公式是
     /// `max(0.5, (1−f)·exp(gap_follower − v_follower) + f·gap_leader/gap2pred)`，
     /// 其中 `f = factorDrivingStyle = 0.8`（源码常量，见 `LC_FACTOR_DRIVING_STYLE`）。
     /// 两者形状完全不同：原版在「目标车道后有紧贴的后车」时把概率抬高（该后车已让出空间），
     /// 在本实现里没有任何对应项。这是 `DEV_LOG.md` §7.3「源码缺口②：换道概率公式」那条候选
     /// （已按源码实现并实测判负：`LS_LC_PROB=1` 默认关且不建议开，见 §7.8 否证清单）。
+    /// ⚠ **不要把默认公式「修对成斜坡」**：非强制发起会翻倍，`lane_changes` 估 ≈+390 直接顶穿
+    /// 带上限 2243（批次 86 审计 C1，见 `DEV_LOG.md`〈批次 86〉）。
     pub lc_prob_source: bool,
     /// `LS_LC_RESET_GAIN`（默认关）：=1 换道完成时归零四个增益累积器。
     /// 原版 `initAllParameter`（`LS_LC_RESET_GAIN=1` 打开）。默认关：本实现此前从不重置，

@@ -2,7 +2,8 @@
 
 > 2026-12-10 自 `PROJECT_REFERENCE.md` §4 分卷而来，**条目正文逐字保留、编号 #1–#54 不变**；
 > **批次 76 追加 #55**（换道横向完成阈值）；**批次 83 追加 #56**（自然投放车 id 语义）；
-> **批次 84 追加 #57**（需求强度 λ 的精度）。
+> **批次 84 追加 #57**（需求强度 λ 的精度）；**批次 86 追加 #58–#63**（全道不可行驶终止、VSL 区宽度、
+> `rand` 乘子、合流队列下游收录、安全闸门减速取源、投放初速封顶）。
 > 索引（编号 + 标题）留在 `PROJECT_REFERENCE.md` §4；本文件是详情，按 `#N` 或关键词检索。
 > 代码与文档里的「`PROJECT_REFERENCE.md` §4 #N」引用以 §4 索引表的编号为准。
 
@@ -295,6 +296,11 @@
 6. **换道增益累积器不重置 + 换道概率用近似式**：两处源码缺口都已实现
    （`LS_LC_RESET_GAIN` / `LS_LC_PROB`），但因收益不足或叠加会崩，**均默认关闭**。
    详见 `DEV_LOG.md` 第 7 轮 7.2–7.3。
+   **批次 86 订正（口径）**：默认关时的概率闸门 `(0.5·min(gap_leader/20,1)).max(0.5)`
+   **对任意 gap 恒等于 0.5**（值域 ≤0.5，max 后是常数）⇒ 是「每步 50% 抛硬币」，不是
+   历史注释写的 `0.5·min(gap/20,1)+0.5` 斜坡。**这是有意标定，不要按注释「修对」**：
+   非强制发起会翻倍、`lane_changes` 估 ≈+390 顶穿上限 2243（审计 C1，见 `DEV_LOG.md`〈批次 86〉）。
+   源码式（`LS_LC_PROB=1`）与默认式的形状差同上不变。
    **批次 77 补充（「不重置」的第二种形态，2026-12-14）**：原版 `UpdateVehicleLocation:219-230`
    在进入 **`Connection` 型**连接器时调 `initAllParameter` 清 4 个增益（`RdConnection` 只清换道状态），
    本实现两种换段都只清 `veh.change`（`sim.rs:4140` 附近）⇒ 增益带着走。实测后果：`edge4 2→1`
@@ -838,6 +844,47 @@
     （实现见 `sim.rs::demand_lambda`）。**实测未入默认（批次 84）**：7 项仍 **6/7**，
     `veh` 44.73→**44.889**（仍差 0.81），但 `lane_changes` 余量 22→**7**、ramp 9.646→**9.482**
     ⇒ 保真正确却换薄护栏，按「不为凑单一指标牺牲其它护栏」留默认关；完整表见 `DEV_LOG.md`〈批次 84〉。
+
+58. **全部车道不可行驶时：原版抛异常终止仿真，本实现把车顺延**（协议场景可达，默认路网不可达）。
+    源码 `VehicleManagement.java:229-246` 的 `getAvailableDepartureLaneDto`：只要**没有任何一条车道**
+    是「可用且非应急」（`!isAvailable() || isEmergencyLane()` 全命中）就 `throw new Exception("路段{edgeId}
+    没有可以行驶的车道")`；该异常由 `SimulationScene.simulationStep:123-128` 捕获并 `end()` ⇒ **仿真终止**。
+    本实现 `try_spawn` 对「无可用出发车道」统一返回 `false`（计入顺延），**不终止**。
+    差异只在「用 `setLaneState` 把某条边全部车道关掉」时显形（默认路网 5 条边都有开车道）⇒ 默认轨迹逐字节不变。
+    本实现的选择是**有意更安全**（一个协议命令不应打死服务端）；批 86 审计（`DEV_LOG.md`〈批次 86〉）确认后登记。
+
+59. **VSL 控制区的横向覆盖：原版是「edge3 整幅 + 3.5 m × 100 m 上游带」，本实现按 edge/pos 判、上游三车道全宽**。
+    源码依据 `VehicleInterface:42-63,:150-171` 与 `LiikeSimVslZoneProvider:44-48`：限速区实际只覆盖
+    edge3 整幅与 edge2 **lane3 后段**一条 3.5 m 宽的带；本实现 `build_vsl_zone`/`in_vsl_zone`
+    （`src/sim.rs:2495-2524,3530-3539`）按 `(edge, pos)` 判、上游按**整条边三车道**全宽。
+    绑定（批次 86 只读统计 `runs/b84_default.csv`）：自由流帧 **94,226 vs 源 ≈2.4 万**（约 3.9×）、
+    区内容量 196,057 vs 67,529（≥2.9×）。**只压自由流** ⇒ 生效时把主线 lane1/2 也压慢，动作杠杆大于原版。
+    **但 `traj_diag` 不调用 VSL ⇒ 7 项轨迹零影响**，收益只可能在 e2e（ADR-11 已拍板维持）⇒ 只登记、不动默认。
+
+60. **缺原版 `rand ∈ [0.99, 1.01]` 的速度乘子（`isSpeedAdjusted` 车步）**。
+    源码 `CalculateSpeed.java:53-56` 对全体非自驾车算 `rand`、`:102-105` 在 `isSpeedAdjusted` 分支
+    用 `min(rand * nextSpeed, adjustment)`；本实现 ②③ 站只取 `min`。绑定 ≈ **5% vehicle-steps**
+    （换道执行期 2157 起手 × 38 帧），幅度 ≤±1%，但引入即**破 `sd = 0`**（需确定性 RNG 且会改默认轨迹）
+    ⇒ 登记为有意取舍，不实现。附带记账：`devlog/2026-11-calibration-rounds.md:143` 引该行时漏了 `rand *`
+    （全库 grep `0.99`/`Math.random` 零命中），是唯一一处引文与源码不一致。
+
+61. **合流队列收录「已落地下游 0–30 m 的车」——本实现比源码宽**（批次 34 判负，仅补记账）。
+    源码 `VehicleFollower.java:110-123` 只收**节点内**车 + 进口车道尾车；本实现 `zipper_constraints`
+    （`src/sim.rs:4886-4902`）额外把「已落地下游 0–30 m」的车也当合流前车。批次 34 探针 F 实测判负
+    （`LS_ZIP_APPROACH=0` 等价改写时停车 384→425、merge 11.27→11.05 破护栏）⇒ 保留现状。
+    ⚠ 由此 `CODE_WIKI.md` §6.2 里 `LS_ZIP_ZONE` 的「默认 30 = 源码字面」只对**上游半边**成立；
+    下游 0–30 m 的收录是本实现的偏离（README 层措辞已订正）。
+
+62. **换道安全闸门前车侧的减速能力取「前车」`maxDecel`（源码取本车）**（单车型零绑定，latent）。
+    源码 `LC2013ModelImpl.java:659-681`：仅前车/双车分支的 `max(ego.speed − accel2speed(ego.maxDecel) −
+    leader.speed, 10)` 用的是 **ego** 的减速能力，只有「仅后车」分支用目标后车自己的。
+    本实现 `is_safe_for_target`（`src/sim.rs:5399-5414`）前车侧传的是前车 `maxDecel`。
+    本路网 `carInput` 全为单车型（`maxDecel=9.0`）⇒ **两种取法数值恒等、零绑定**；异构车型路网才分叉（<1 m）。
+
+63. **投放初速未按车道限速封顶（源码 `desSpeed=30`）**。源码 `VehicleManagement.java:359-360`
+    的 `desSpeed = laneDto.getLane().getSpeed()` 进 `CalculateSpeed:115` 的 `min`；本实现
+    `safe_init_speed`（`src/sim.rs:3252`）的二分上界是 `max(30, pred.speed)`，投放瞬间可到 33.33。
+    频率极低（只在前车 >30 m/s 时），方向不可测 ⇒ 登记不实现（与 #60 同属「速度上限」族）。
 
 > **M4 的 7 条已知差异逐条处置**（`CONSENSUS.md` §7 的 G1–G7；T-418 AC5）。**逐条给判定**，
 > 可观测的登记、不可观测的写明理由；本节不重复 `CODE_WIKI.md` 的数字。

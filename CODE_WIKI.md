@@ -113,9 +113,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/server.rs` | 2459 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1671 |
-| `src/sim.rs` | 12896 |
+| `src/sim.rs` | 12901 |
 | `src/vehicle_api.rs` | 3581 |
-| **合计** | **40760** |
+| **合计** | **40765** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -451,7 +451,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 | 开关 | 作用 |
 |---|---|
 | `LS_ZIP_GAP=<m>` | zipper 合流额外间距（默认 5.0 = 源码字面） |
-| `LS_ZIP_ZONE=<m>` | zipper 作用区半径，**以合流点（连接器末端）为原点**（默认 30 = 源码字面） |
+| `LS_ZIP_ZONE=<m>` | zipper 作用区半径，**以合流点（连接器末端）为原点**（默认 30）。⚠ **「源码字面」只对上游半边成立**：源码 `VehicleFollower:110-123` 的队列只收节点内车 + 进口尾车；「已落地下游 0–30 m」的收录是本实现的偏离（`PROJECT_REFERENCE.md` §4 **#61**，批次 34 判负仅补记账） |
 | `LS_CONN_GAP=<m>` | 连接器入口准入：同一连接器尾部车须已推进多少米才准下一辆驶入（默认 0 = 关；实测扫到 24 m 也几乎无影响，因为连接器从未饱和） |
 | `LS_CONN_LEADER_SAME_CONN=<0\|1>` | **连接器相「同车道前车」只认同一条连接器的车**（默认关 = 现行为，开 = 源码字面，`src/sim.rs::leader_vehicle_in_lane`）。源码依据：原版 `VehicleDto.findPredVehicle:192-223` 对 `isTransfer` 车先在 `intersectionVehicleNum` 里按 **`getNextConnection()` 等值**过滤再取 `transferPos` 最近者，找不到才回落到下游车道头车 ⇒ 3-2→4-2 与 3-3→4-2 两股车在节点内**互不可见**（跨 lane 只由 zipper 仲裁）。本实现的车道索引按 `(edge,lane)` 建、两条 3→4 连接器都落在 `(4,2)` ⇒ 默认会把另一股车当同车道前车（缺口只减半车长、不减 zip 5 m），跨 lane 冲突被**双重计数**。**实测判负**：默认档 `stop_events` 427→**474**（靠向原版 493）、`veh` 45.99→46.93，但 halting 0.131→**0.148**、ramp 8.243→**7.813**、merge 10.303→**9.910**、inject 0.602→**0.595**（仍是「速度 vs 密度」二选一前沿）；在源码字面成员集（`LS_ZIP_APPROACH=0`）下**零效果**（stop 52→56、3 车组占比 41.1%→39.4%、`J0` 位置 25.96 m 不变）⇒ 保留作对照，默认关 |
 | `LS_ENTRY_FREE_S=<s>` | 入口门控对新车的豁免窗口（默认 0；**非 0 会重叠投放并打死系统**，已被证伪的推断） |
@@ -466,7 +466,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 | `LS_LC_YIELD=1` | 打开换道执行期「目标车道后车让行」（`calculateFollowerSpeedWhenChangingLane`）。实测绑定率仅 1.9%、验收 5/8→4/8 |
 | `LS_LC_YIELD_GAP=<m>` | 上述机制的跟驰安全间距余量覆盖（默认沿用位置相关余量；**`=0` = 源码口径**，只减 XML `minGap`） |
 | `LS_LC_RESET_GAIN=1` | 换道完成时把四个增益累积器归零（原版 `executeLaneChange` → `initAllParameter`）。实测归一化误差 4.77→4.30，方向对但幅度不够 |
-| `LS_LC_PROB=1` | 换道概率改用源码 `calculateLaneChangeProbability`。**与 `LS_LC_RESET_GAIN` 同开会把系统打死**，两者不可同开；完整数字见 `DEV_LOG.md` 第 7 轮 §7.7 |
+| `LS_LC_PROB=1` | 换道概率改用源码 `calculateLaneChangeProbability`。**与 `LS_LC_RESET_GAIN` 同开会把系统打死**，两者不可同开；完整数字见 `DEV_LOG.md` 第 7 轮 §7.7。⚠ **默认（关）的概率闸门实际是常数 0.5**（`(0.5·min(gap/20,1)).max(0.5)` 值域 ≤0.5，max 后恒 0.5 ⇒ gap 项空转），不是注释里写的 `+0.5` 斜坡；「按注释把公式修对」会让非强制发起翻倍、`lane_changes` 估 ≈+390 顶穿上限 ⇒ 现状是有意标定，改前先看 `PROJECT_REFERENCE.md` §4 **#6** 与 `DEV_LOG.md`〈批次 86〉 |
 | `LS_LC_LINE_BOUND=1` | 补源码 `LaneDto.isLeftLaneChangeAllowed:117-119` 的**位置边界**：`pos ∉ [0, 路段长度]` 时左右两个方向都判禁换。本路网实测**不是死规则**（确有命中）；但开关打开后 `merge_speed_ms` 与 `inject_edge1` 两项由 ✓ 变 ✗ → **判负、不入默认**；完整数字见 `DEV_LOG.md` T-001e 节 |
 | `LS_LC_ACCEL_ESCAPE=1` | 补源码「逃离被占用加速车道」：相邻车道是加速车道且有车 → 无条件想换到该加速车道的**另一侧**，并同时把该车抬成「愿意换道」（源码 `getTargetLane:564-574` + `isWillingToChangeLane:187-191`）。规则本身**不做安全判定**（安全性仍只在执行闸门）。本路网实测**空转**（逃逸尝试被安全判定否决占绝对多数）→ **判负、不入默认**；完整数字见 `DEV_LOG.md` T-001f 节 |
 | `LS_LC_LANE_WIDTH=1` | 换道横向完成阈值改用**单车道宽 3.5 m**（源码字面：`LC2013ModelImpl.java:1067` 的 `currentLane.getRoad().getWidth()`，`sprite/Road` 每车道一个、宽度 = `<lane width>`）。默认关 = **路幅宽**（`<route width>`，2 车道 7.0 / 3 车道 10.5 ⇒ 横向要走两个车道宽，换道时长 2.65 s → 3.57/3.80 s）。**实测判负、不入默认**：当前 62.5% 的换道起手在跨路段时被清掉（只 808/2157 跑完），时长压短会让更多跑完，`lane_changes` 2338 → **2576**（离带上限 2243 更远）；同时 halting 0.109→**0.056**、stop 405→**214**、merge 10.928→**12.173**、veh 45.497→**42.548** ⇒ **2/7**。保留作对照；详见 `DEV_LOG.md`〈批次 76〉与 `TECH_DEBT.md` 复核关闭表 TD-147 |
