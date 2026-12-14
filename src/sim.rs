@@ -2000,6 +2000,11 @@ pub struct SimConfig {
     /// 入口占用判据把 transfer 车（`conn = Some`，仍在连接器内）算作同车道前车）。
     /// 开 = 把 transfer 车从占位过滤中排除（Prototype 对拍：缺陷成真，绑定率 23.9%）。
     pub entry_clear_exclude_transfer: bool,
+    /// `LS_ENTRY_CLEAR_TYPE_LEN`（**默认关**）：入口判据 `entry_clear` 的新车长从硬编码 5.0
+    /// 改为**实际投放车型**的 `length`（原版 `isAvailableDepartureForVehicle` 用的是已绑定车型）。
+    /// 默认关 = 硬编码 5.0（现行为）⇒ 默认路径逐字节不变（G1 背书）；开时先抽车型再判入口。
+    /// #64 第 3 子项；默认路网全车型 length=5.0 ⇒ 绑定 0。
+    pub entry_clear_type_len: bool,
     /// **投放初速与入场跟驰的余量一致性**（`LS_INIT_GAP_CONSISTENT`，布尔，**默认关 = 现行为**）。
     ///
     /// 背景：`safe_init_speed` 刻意用 `gap_extra = 0.0`（对齐原版 `calculateSafeInitSpeed`
@@ -2263,6 +2268,7 @@ impl SimConfig {
             entry_clear_exclude_transfer: std::env::var("LS_ENTRY_CLEAR_EXCLUDE_TRANSFER")
                 .map(|v| v != "0" && !v.is_empty())
                 .unwrap_or(false),
+            entry_clear_type_len: env_flag(&get, "LS_ENTRY_CLEAR_TYPE_LEN"),
             init_gap_consistent: std::env::var("LS_INIT_GAP_CONSISTENT")
                 .map(|v| v != "0" && !v.is_empty())
                 .unwrap_or(false),
@@ -2962,7 +2968,8 @@ impl Simulator {
         let lane_num = road.lane_num.max(1) as i32;
         let mut available: Vec<i32> = Vec::new();
         for cand in 1..=lane_num {
-            if self.lane_open(road_no, cand) && self.entry_clear(road_no, cand) {
+            let new_len = if self.cfg.entry_clear_type_len { pd.vehicle_type.length } else { 5.0 };
+            if self.lane_open(road_no, cand) && self.entry_clear(road_no, cand, new_len) {
                 available.push(cand);
             }
         }
@@ -3006,24 +3013,39 @@ impl Simulator {
         // 源码 `LaneDto.isAvailableDepartureForVehicle:90-103` 只看 `isAvailable` +
         // `isEmergencyLane`，故原版「有限行也可能从受限车道出生」）。
         //
+        let types = self.demands[src_idx].vehicle_types.clone();
+
+        // #64 第 3 子项：入口判据新车长。默认 5.0（硬编码现行为，LS_ENTRY_CLEAR_TYPE_LEN 关）；
+        // 开关开时先抽车型、用其 length，与原版 isAvailableDepartureForVehicle（VehicleDto
+        // 已绑定车型）同构。抽车型提前 ⇒ RNG 顺序与默认路径不同，仅开关开时生效。
+        let (picked_type, seed_after_type) = if self.cfg.entry_clear_type_len {
+            let mut s = self.rng;
+            let vt = pick_vehicle_type(&types, &mut s);
+            (Some(vt), s)
+        } else {
+            (None, self.rng)
+        };
+        let new_len = picked_type.as_ref().map(|t| t.length).unwrap_or(5.0);
+
         // 这里**不需要** `type_id`，因此车型抽样仍留在原位置（下方 `pick_vehicle_type`），
-        // `lcg` 调用次数与顺序与加闸门前逐位相同 ⇒ RNG 顺序天然不变（票面 AC5）。
+        // `lcg` 调用次数与顺序与加闸门前逐位相同 ⇒ RNG 顺序天然不变（票面 AC5）——
+        // 仅在 `LS_ENTRY_CLEAR_TYPE_LEN` 开时提前抽车型，改变 RNG 顺序。
         let mut available: Vec<i32> = Vec::new();
         for cand in 1..=lane_num {
-            if self.lane_open(road_no, cand) && self.entry_clear(road_no, cand) {
+            if self.lane_open(road_no, cand) && self.entry_clear(road_no, cand, new_len) {
                 available.push(cand);
             }
         }
         if available.is_empty() {
             return false;
         }
-        let mut seed = self.rng ^ (self.next_id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let mut seed = seed_after_type ^ (self.next_id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
         let pick = (lcg(&mut seed) * available.len() as f64).floor() as usize;
         let lane = available[pick.min(available.len() - 1)];
         self.rng = seed;
 
-        let types = self.demands[src_idx].vehicle_types.clone();
-        let params = VehicleParams::from_type(&pick_vehicle_type(&types, &mut seed));
+        let vt = picked_type.unwrap_or_else(|| pick_vehicle_type(&types, &mut self.rng));
+        let params = VehicleParams::from_type(&vt);
         let speed = self.safe_init_speed(road_no, lane, &params);
         // 生成 id：`{路段}_{序号}_1`。**跳过已被外部投放占用的名字**——`addVehicle` /
         // `addVehicleXY` 允许任意 id，若正好撞上生成器下一个名字（典型：`start` 后立刻
@@ -3278,8 +3300,11 @@ impl Simulator {
     /// （早期曾误把连接器里程当入口里程，据此加过 `entry_free_s` 豁免窗口，
     /// 实测会导致同车道重叠投放并打死系统——负结论见 `DEV_LOG.md` §4.6 的
     /// 「⚠ 被证伪的推断（勿重犯）」。）
-    fn entry_clear(&self, edge: i32, lane: i32) -> bool {
-        let new_len = 5.0;
+    ///
+    /// `new_len` = 即将投放的新车长度。原版 `isAvailableDepartureForVehicle` 用的是
+    /// **实际投放车辆**的 `vehicleType.length`（`VehicleDto` 已在 `buildVehicle` 时绑定车型）；
+    /// 本实现默认用硬编码 `5.0`（`LS_ENTRY_CLEAR_TYPE_LEN` 关 = 现行为），开时用真实车型长度。
+    fn entry_clear(&self, edge: i32, lane: i32, new_len: f64) -> bool {
         !self.vehicles.values().any(|v| {
             if v.edge != edge || v.lane != lane {
                 return false;
@@ -8549,7 +8574,7 @@ mod tests {
     #[test]
     fn env_switches_wire_to_correct_polarity() {
         /// 默认关（`.is_ok()` 语义）的开关：未设 ⇒ false，`=1` ⇒ true，`=0` ⇒ false。
-        const DEFAULT_OFF: [&str; 13] = [
+        const DEFAULT_OFF: [&str; 14] = [
             "LS_MAND_STOP",
             "LS_LC_YIELD",
             "LS_LC_PROB",
@@ -8562,6 +8587,7 @@ mod tests {
             "LS_DEMAND_STACK",
             "LS_DEMAND_LAMBDA_2DP",
             "LS_DEMAND_MERGE_CARINPUT",
+            "LS_ENTRY_CLEAR_TYPE_LEN",
             "LS_SPAWN_HOLD_FREEZE",
         ];
         /// 默认开（`.is_err()` 语义）的开关：未设 ⇒ true，`=1` ⇒ false，`=0` ⇒ true。
@@ -9026,6 +9052,7 @@ mod tests {
             "LS_DEMAND_STACK" => sim.cfg.demand_stack,
             "LS_DEMAND_LAMBDA_2DP" => sim.cfg.demand_lambda_2dp,
             "LS_DEMAND_MERGE_CARINPUT" => sim.cfg.demand_merge_carinput,
+            "LS_ENTRY_CLEAR_TYPE_LEN" => sim.cfg.entry_clear_type_len,
             "LS_SPAWN_HOLD_FREEZE" => sim.cfg.spawn_hold_freeze,
             other => unreachable!("未登记的开关名：{other}"),
         }
