@@ -483,8 +483,34 @@ fn dispatch(req: &str, state: &ServerState) -> String {
             "0.016666666666666666".to_string()
         }
         "setRsuSpeedLimit" => {
-            let kmh = params.get("speedLimitKmh").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            state.sim.lock().unwrap().set_rsu_speed_limit(kmh);
+            // 协议保真（批次 91 / TD-152，源码 `ClientRequest.java:298-321` +
+            // `CommunicationInterface.java:27-37` + `RSUAppLayer.java:104-112`）：
+            // 成功串 `设置RSU目标限速成功`；失败串 `设置RSU目标限速失败：{原因}`，原因三条：
+            //   `RSU does not exist or is inactive: {id}` / `speedLimitKmh must be finite and non-negative`
+            //   / `RSU has no VSL control zone: {id}`。**提交只记目标**，广播记账在 1 s 相位。
+            let rsu_id = params.get("rsuId").and_then(|v| v.as_str()).unwrap_or("");
+            let kmh = params.get("speedLimitKmh").and_then(|v| v.as_f64());
+            let fail = |msg: String| format!("设置RSU目标限速失败：{msg}");
+            let Some(kmh) = kmh else {
+                return fail("speedLimitKmh must be finite and non-negative".to_string());
+            };
+            if !kmh.is_finite() || kmh < 0.0 {
+                return fail("speedLimitKmh must be finite and non-negative".to_string());
+            }
+            let mut sim = state.sim.lock().unwrap();
+            let rsu_ok = sim
+                .net
+                .rsu
+                .as_ref()
+                .map(|r| r.enabled && r.name == rsu_id)
+                .unwrap_or(false);
+            if !rsu_ok {
+                return fail(format!("RSU does not exist or is inactive: {rsu_id}"));
+            }
+            if !sim.has_vsl_zone() {
+                return fail(format!("RSU has no VSL control zone: {rsu_id}"));
+            }
+            sim.set_rsu_speed_limit(kmh);
             "设置RSU目标限速成功".to_string()
         }
         "getRsuReceivedBsms" => handle_get_bsms(&params, state),
@@ -719,6 +745,33 @@ mod tests {
             enabled: true,
         });
         net
+    }
+
+    /// **批次 91 / TD-152**：`setRsuSpeedLimit` 的三条失败串（源码 `ClientRequest.java:298-321` 把
+    /// `IllegalArgumentException/IllegalStateException` 包成 `设置RSU目标限速失败：{msg}`）。
+    #[test]
+    fn set_rsu_speed_limit_validates_parameters_and_rsu() {
+        let (state, _tmp) = state_and_dir_with(net_with_rsu());
+        // ① 缺 speedLimitKmh / 负数 ⇒ 同一条原版文案
+        for params in [r#"{"rsuId":"RSU_1"}"#, r#"{"rsuId":"RSU_1","speedLimitKmh":-1}"#] {
+            let resp = ask(&state, "setRsuSpeedLimit", params);
+            assert_eq!(
+                resp, "设置RSU目标限速失败：speedLimitKmh must be finite and non-negative",
+                "非法限速必须回原版文案（参数 {params}），实得 {resp}"
+            );
+        }
+        // ② 未知/停用 RSU
+        let resp = ask(&state, "setRsuSpeedLimit", r#"{"rsuId":"RSU_9","speedLimitKmh":60}"#);
+        assert_eq!(
+            resp, "设置RSU目标限速失败：RSU does not exist or is inactive: RSU_9",
+            "未知 RSU 必须回原版文案，实得 {resp}"
+        );
+        // ③ 无 VSL 控制区（本测试网只有 RSU、没有加速车道）
+        let resp = ask(&state, "setRsuSpeedLimit", r#"{"rsuId":"RSU_1","speedLimitKmh":60}"#);
+        assert_eq!(
+            resp, "设置RSU目标限速失败：RSU has no VSL control zone: RSU_1",
+            "无 VSL 区必须回原版文案，实得 {resp}"
+        );
     }
 
     /// **批次 90 / TD-151**：`getRsuReceivedBsms` 的 id 校验（源码 `CommunicationInterface.java:31-37`）。

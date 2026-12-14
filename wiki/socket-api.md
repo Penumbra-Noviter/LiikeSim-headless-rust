@@ -36,8 +36,14 @@
 > `rsuId` 未知/停用 ⇒ `RSU does not exist or is inactive: {id}`；`afterSequence` 越界（> 已发出最后一条）⇒
 > `Invalid BSM cursor; reset afterSequence to 0 for a new simulation`；`firstAvailableSequence` = 缓存头、
 > `truncated` = `afterSequence < firstSequence − 1`。`vxMs/vyMs/headingRad` 由**链速 × 车道纵向角**派生
-> （原版是帧间位移差分）、`speedMs` = 链速 ⇒ 已知差异 `PROJECT_REFERENCE.md` §4 **#65**；
-> `setRsuSpeedLimit` 的校验与广播记账时机另立 **TD-152**。
+> （原版是帧间位移差分）、`speedMs` = 链速 ⇒ 已知差异 `PROJECT_REFERENCE.md` §4 **#65**。
+>
+> **`setRsuSpeedLimit` 的校验与广播记账（批次 91 / TD-152，源码 `ClientRequest.java:298-321` +
+> `CommunicationInterface.java:27-37` + `RSUAppLayer.java:104-112,122-131`）**：成功串
+> `设置RSU目标限速成功`；失败串 `设置RSU目标限速失败：{原因}`，原因三条——
+> `RSU does not exist or is inactive: {id}` / `speedLimitKmh must be finite and non-negative` /
+> `RSU has no VSL control zone: {id}`。**提交只记目标**，`hasBroadcast`/`lastBroadcastTimeSeconds`
+> 在 1 s 广播相位推进（训练侧自检因此有真实观测意义）；**`speedLimitKmh = 0` 是合法目标**。
 
 ### 2.2 M1 新增 23 条（`src/vehicle_api.rs::dispatch`，唯一入口）
 

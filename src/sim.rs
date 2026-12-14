@@ -1169,8 +1169,14 @@ pub struct Simulator {
     pub dt: f64,
     pub vehicles: HashMap<String, Vehicle>,
     next_id: u64,
-    rsu_speed_limit_kmh: f64,
+    /// VSL 目标限速（km/h）。`None` = 从未提交；`Some(0.0)` 是**合法目标**
+    /// （原版 `RSUAppLayer.java:104-112` 允许 0，`setTargetSpeedLimitKmh` 只拒负数/非有限）。
+    rsu_speed_limit_kmh: Option<f64>,
+    /// 是否已至少广播过一次（原版 `lastBroadcastSpeedLimitKmh != null`）。
     rsu_has_broadcast: bool,
+    /// 上一次广播的限速值（原版 `lastBroadcastSpeedLimitKmh`，`updateAndBroadcastVsl:128` 写）。
+    rsu_last_broadcast_kmh: Option<f64>,
+    /// 上一次广播的仿真时刻。
     last_broadcast_time: f64,
     pub bsms: Vec<Bsm>,
     pub next_bsm_seq: u64,
@@ -2462,8 +2468,9 @@ impl Simulator {
             dt,
             vehicles: HashMap::new(),
             next_id: 0,
-            rsu_speed_limit_kmh: 0.0,
+            rsu_speed_limit_kmh: None,
             rsu_has_broadcast: false,
+            rsu_last_broadcast_kmh: None,
             last_broadcast_time: 0.0,
             bsms: Vec::new(),
             next_bsm_seq: 0,
@@ -2610,8 +2617,9 @@ impl Simulator {
         self.bsms.clear();
         self.next_bsm_seq = 0;
         self.bsm_first_seq = 1;
-        self.rsu_speed_limit_kmh = 0.0;
+        self.rsu_speed_limit_kmh = None;
         self.rsu_has_broadcast = false;
+        self.rsu_last_broadcast_kmh = None;
         self.last_broadcast_time = 0.0;
         self.rng = self.cfg.seed;
         self.spawn = SpawnStats::default();
@@ -3571,10 +3579,11 @@ impl Simulator {
     /// 而 `OBUAppLayer.checkAndClearExpiredVsl` 挂在 10 Hz 的 BSM 定时器上（clear 机会是
     /// apply 的 10 倍）。这个不对称正是原版「限速只有约 20% 时间真正生效」的原因。
     fn update_vsl_switch(&mut self) {
-        if self.rsu_speed_limit_kmh <= 0.0 {
+        // `None` = 从未提交目标（原版 `targetSpeedLimitKmh == null`）；`Some(0.0)` 是**合法目标**。
+        let Some(target_kmh) = self.rsu_speed_limit_kmh else {
             return;
-        }
-        let limit_ms = self.rsu_speed_limit_kmh / 3.6;
+        };
+        let limit_ms = target_kmh / 3.6;
         let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
         ids.sort();
         // clear：每步（10 Hz）检查已在区外的车
@@ -3606,6 +3615,12 @@ impl Simulator {
         for t in applies {
             self.type_max_speed.insert(t, limit_ms);
         }
+        // 广播记账（批次 91 / TD-152）：原版 `updateAndBroadcastVsl:122-131` **只在 1 s 广播相位**
+        // 写 `lastBroadcastSpeedLimitKmh/lastBroadcastTimeSeconds`；提交本身不置位
+        // ⇒ 训练侧「RSU 已广播本次限速 / 广播时间已推进」的自检有真实观测意义。
+        self.rsu_has_broadcast = true;
+        self.rsu_last_broadcast_kmh = Some(target_kmh);
+        self.last_broadcast_time = self.current_time();
     }
 
     /// 下一跳：(to_edge, to_lane, conn_len)。车道无法直达时按目标路段兜底选最接近的车道。
@@ -5728,18 +5743,27 @@ impl Simulator {
         }
     }
 
+    /// 提交 VSL 目标限速（**只记目标，不记账广播**——原版 `RSUAppLayer.java:104-112` 只写
+    /// `targetSpeedLimitKmh`，广播记账发生在 1 s 相位的 `updateAndBroadcastVsl:122-131`）。
     pub fn set_rsu_speed_limit(&mut self, kmh: f64) {
-        self.rsu_speed_limit_kmh = kmh;
-        self.rsu_has_broadcast = true;
-        self.last_broadcast_time = self.time;
+        self.rsu_speed_limit_kmh = Some(kmh);
     }
 
+    /// 是否有 VSL 控制区（原版 `zoneProvider.isVslEnabled()`）：无区时 `setRsuSpeedLimit` 必须失败。
+    pub fn has_vsl_zone(&self) -> bool {
+        !self.vsl_zone_edges.is_empty() || !self.vsl_upstream.is_empty()
+    }
+
+    /// 读 RSU 状态：`(hasTarget, targetKmh, hasBroadcast, lastBroadcastKmh, lastBroadcastTime)`。
+    ///
+    /// `hasTarget` 用 `Option::is_some`（原版 `targetSpeedLimitKmh != null`）——`0 km/h` 是
+    /// **合法目标**，不能像旧实现那样用 `> 0.0` 当「未提交」。
     pub fn rsu_status(&self) -> (bool, f64, bool, f64, f64) {
         (
-            self.rsu_speed_limit_kmh > 0.0,
-            self.rsu_speed_limit_kmh,
+            self.rsu_speed_limit_kmh.is_some(),
+            self.rsu_speed_limit_kmh.unwrap_or(0.0),
             self.rsu_has_broadcast,
-            self.rsu_speed_limit_kmh,
+            self.rsu_last_broadcast_kmh.unwrap_or(0.0),
             self.last_broadcast_time,
         )
     }
@@ -7730,6 +7754,46 @@ mod tests {
         assert!(b.accel.is_finite(), "accel 必须有限");
         assert_eq!(sim.last_bsm_sequence(), b.sequence);
         assert_eq!(sim.first_available_bsm_sequence(), 1);
+    }
+
+    /// **批次 91 / TD-152**：`setRsuSpeedLimit` 只记目标，广播记账延到 1 s 相位（源码
+    /// `RSUAppLayer.java:104-112` 只写 `targetSpeedLimitKmh`；`:122-131` 在周期任务里写
+    /// `lastBroadcastSpeedLimitKmh/lastBroadcastTimeSeconds`），且 `0 km/h` 是**合法目标**。
+    #[test]
+    fn rsu_speed_limit_broadcast_is_deferred_to_whole_second_phase() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 1, 0.0), 0.1);
+        // 本网没有加速车道 ⇒ 手工声明 VSL 控制区（原版 `zoneProvider.isVslEnabled()`）
+        sim.vsl_zone_edges = vec![1];
+        assert_eq!(sim.rsu_status().0, false, "前置：未提交时 hasTarget=false");
+
+        sim.set_rsu_speed_limit(60.0);
+        let (has_target, target, has_bcast, last, t) = sim.rsu_status();
+        assert!(has_target && (target - 60.0).abs() < 1e-12, "目标必须立即记下");
+        assert!(!has_bcast && last == 0.0 && t == 0.0, "提交本身**不得**置广播记账");
+
+        // 前 9 步（0.1–0.9 s）不得广播
+        for _ in 0..9 {
+            sim.step();
+        }
+        assert_eq!(sim.rsu_status().2, false, "0.9 s 时仍未到广播相位");
+        // 第 10 步跨整秒 ⇒ 广播记账
+        sim.step();
+        let (_, _, has_bcast, last, t) = sim.rsu_status();
+        assert!(has_bcast, "整秒相位必须广播");
+        assert!((last - 60.0).abs() < 1e-12, "lastBroadcast 应为 60，实得 {last}");
+        assert!((t - 1.0).abs() < 1e-9, "lastBroadcastTime 应为 1.0，实得 {t}");
+
+        // 0 km/h 是合法目标（不是「未提交」）
+        sim.set_rsu_speed_limit(0.0);
+        let (has_target, target, ..) = sim.rsu_status();
+        assert!(has_target, "0 km/h 必须仍是「已提交」");
+        assert_eq!(target, 0.0);
+
+        // reset 清空目标与广播记账
+        sim.reset();
+        let (has_target, target, has_bcast, last, t) = sim.rsu_status();
+        assert!(!has_target && target == 0.0 && !has_bcast && last == 0.0 && t == 0.0,
+                "reset 后 RSU 状态必须回到未提交");
     }
 
     /// **`LS_SPAWN_HOLD_STEPS` 的落点钉死（值域端点表，含坏输入）**。

@@ -110,12 +110,12 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/result.rs` | 602 |
 | `src/result_api.rs` | 1288 |
 | `src/road_api.rs` | 1964 |
-| `src/server.rs` | 2565 |
+| `src/server.rs` | 2618 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1671 |
-| `src/sim.rs` | 13109 |
+| `src/sim.rs` | 13173 |
 | `src/vehicle_api.rs` | 3581 |
-| **合计** | **41079** |
+| **合计** | **41196** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -381,6 +381,11 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 5. **进区 apply、出区 clear 的共享开关**：RSU 每 1 s 广播 `VSL_UPSTREAM:<kmh>:<start>:<end>`，
    而 `OBUAppLayer.checkAndClearExpiredVsl` 挂在 **10 Hz** 的 BSM 定时器上。
    apply 机会是 clear 的 1/10，所以这个共享值大部分时间是「已复原」状态。
+   **提交与广播是两件事（批次 91 / TD-152）**：`setRsuSpeedLimit` 只写 `targetSpeedLimitKmh`
+   （源码 `RSUAppLayer.java:104-112`），`lastBroadcastSpeedLimitKmh/lastBroadcastTimeSeconds`
+   只在 1 s 周期的 `updateAndBroadcastVsl:122-131` 写 ⇒ 本实现 `set_rsu_speed_limit` 只记账目标，
+   `update_vsl_switch` 在整秒相位置 `rsu_has_broadcast` 并推进时间。**`targetSpeedLimitKmh = 0`
+   是合法目标**（`is_some` 判「已提交」，不是 `> 0`）。
 6. **没有**密度反算控制器、**没有**限幅、**没有**变化率限制：`VSL.rhoTarget`、`speedGain`、
    `baseFreeKmh`、`minSpeedLimitKmh`、`maxSpeedLimitKmh`、`maxSpeedChangeKmhPerSecond`、
    `baseMinKmh`、`densityFilterTimeConstant` 这些键在**字节码里 0 个引用类**（死配置）。
