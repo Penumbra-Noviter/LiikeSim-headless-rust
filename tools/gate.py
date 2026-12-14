@@ -318,9 +318,26 @@ def parse_numstat(text: str) -> list[tuple[int, int, str]]:
     return rows
 
 
+#: `git diff --color-moved=blocks` 判为「搬移」的行前缀色（本脚本用 `-c` 强制成 magenta/cyan，
+#: 不依赖用户配色；见 [`_moved_lines`]）。搬移行两侧都染同一个色，故按 `+`/`-` 分别计数。
+_MOVED_LINE_RE = re.compile(r"^\x1b\[(?:1;)?(?:35|36)m([+-])")
+
+
+def count_moved_lines(diff_text: str) -> tuple[int, int]:
+    """从 `git diff --color=always --color-moved=blocks` 的文本里数搬移行 → (新增侧, 删除侧)。
+
+    **只认 `--color-moved` 真给的染色**，不做内容交集之类的近似：内容相同的「复制」若在 diff 里
+    没有成对的删除侧，git 不会染色 ⇒ 复制不会被当搬移（这是本判据的安全方向）。
+    """
+    added = sum(1 for ln in diff_text.splitlines() if (m := _MOVED_LINE_RE.match(ln)) and m.group(1) == "+")
+    deleted = sum(1 for ln in diff_text.splitlines() if (m := _MOVED_LINE_RE.match(ln)) and m.group(1) == "-")
+    return added, deleted
+
+
 def judge_churn(added: int, deleted: int, mech_added: int, mech_deleted: int,
-                estimate: tuple[int, int] | None, binaries: Sequence[str] = ()) -> Verdict:
-    """§4 第 8 条：人写逻辑行（Σ增+Σ删−机械）≤ [`HUMAN_LINE_MAX`]，且**人写侧**不超预估 [`ESTIMATE_RATIO`]×。
+                estimate: tuple[int, int] | None, binaries: Sequence[str] = (),
+                moved: tuple[int, int] = (0, 0)) -> Verdict:
+    """§4 第 8 条：人写逻辑行（Σ增+Σ删−机械−**搬移**）≤ [`HUMAN_LINE_MAX`]，且人写侧不超预估 [`ESTIMATE_RATIO`]×。
 
     **口径：机械行两侧各自扣除，1.5× 比值也判在扣除后的人写侧**（`td-cleanup` 修复轮，D01-fix）。
     旧实现在这里只用 `human` 判 1000 行上限，1.5× 却判在**原始** `added`/`deleted` 上 ⇒
@@ -330,14 +347,20 @@ def judge_churn(added: int, deleted: int, mech_added: int, mech_deleted: int,
     而按 §4 口径 ① 人写仅 47 ≤ 57 ⇒ 应 PASS。§4 原文「变更量**扣掉** ② 之后的数字」是同一个分母，
     预估 `+a/−b` 也是人写口径 ⇒ 两侧必须同口径比。
 
+    **`moved`**（批次 85）：`git --color-moved=blocks` 判定的搬移行数 → (新增侧, 删除侧)，
+    按侧扣除后才是「人写」。这是 §4 第 8 条〈机械性搬移例外〉的**机械化落点**：整块搬移不计人写，
+    但搬移里夹的新增/删除仍计（染色只覆盖真正被搬的块）。**复制不算搬移**（无删除侧即不染色）。
+
     `estimate` 为空时只判 1000 行上限、跳过超预估判定 ⇒ 状态 `部分`（既不是完整 PASS 也不判 FAIL：票面
     预估在派单 prompt 或票面文件里，脚本**不读文档里的数字**）。
     """
-    # 机械行的单侧扣除不得把某侧压成负数（标记块整段重写时理论上可能出现单侧倒挂）⇒ 夹到 0。
-    human_added = max(added - mech_added, 0)
-    human_deleted = max(deleted - mech_deleted, 0)
+    moved_added, moved_deleted = moved
+    # 单侧扣除不得把某侧压成负数（机械块/搬移块整段重写时理论上可能出现单侧倒挂）⇒ 夹到 0。
+    human_added = max(added - mech_added - moved_added, 0)
+    human_deleted = max(deleted - mech_deleted - moved_deleted, 0)
     human = human_added + human_deleted
-    actual = (f"+{added}/−{deleted}，机械 +{mech_added}/−{mech_deleted} ⇒ "
+    actual = (f"+{added}/−{deleted}，机械 +{mech_added}/−{mech_deleted}，"
+              f"搬移 +{moved_added}/−{moved_deleted} ⇒ "
               f"人写 +{human_added}/−{human_deleted} = {human}")
     if binaries:
         actual += f"；二进制（按 0 计）: {', '.join(binaries)}"  # §4 第 8 条：必须具名列出
@@ -570,6 +593,23 @@ def _regions(text: str) -> str:
     return "\n".join(out)
 
 
+def _moved_lines(root: Path, verbose: bool) -> tuple[int, int]:
+    """`git --color-moved=blocks` 判定的搬移行 → (新增侧, 删除侧)；不可用/失败返回 `(0, 0)`。
+
+    失败时**不静默放松**：返回 0 等于「没有搬移」，方向更严（纯搬移票会照旧判超限）。
+    颜色用 `-c` 强制成 magenta/cyan，避免用户 `color.*` 配置让 [`count_moved_lines`] 认不出。
+    """
+    rc, out = _run(
+        ["git", "-c", "color.ui=always",
+         "-c", "color.diff.newMoved=magenta", "-c", "color.diff.oldMoved=magenta",
+         "-c", "color.diff.newMovedAlternate=cyan", "-c", "color.diff.oldMovedAlternate=cyan",
+         "show", "--color-moved=blocks", "--color-moved-ws=no", "--format=", "HEAD"],
+        root, verbose)
+    if rc != 0:
+        return (0, 0)
+    return count_moved_lines(out)
+
+
 def _churn(root: Path, verbose: bool, estimate: tuple[int, int] | None) -> Verdict:
     """`churn` 段：`git show --numstat --format= HEAD` + 机械行扣除 ⇒ [`judge_churn`]。
 
@@ -608,7 +648,8 @@ def _churn(root: Path, verbose: bool, estimate: tuple[int, int] | None) -> Verdi
         mech_deleted += sum(1 for ln in delta if ln[:1] == "-")
     return judge_churn(sum(r[0] for r in rows), sum(r[1] for r in rows),
                        mech_added, mech_deleted, estimate,
-                       [p for a, d, p in rows if (a, d) == (0, 0)])
+                       [p for a, d, p in rows if (a, d) == (0, 0)],
+                       _moved_lines(root, verbose))
 
 # ---------------------------------------------------------------- 自检
 
@@ -623,6 +664,19 @@ def _churn(root: Path, verbose: bool, estimate: tuple[int, int] | None) -> Verdi
 #: **新增常量化判据时必须补 `assumes`**：漏声明 ⇒ 该常量下一次变更会退回误诊。
 #: `assumes` 的值类型用 `float`（`ESTIMATE_RATIO` 是 1.5）；整数常量照写整数即可。
 #: 判据是「与**声明值**比」，不是与当前常量比（后者恒等 ⇒ 永不触发，票面〈可失败性说明〉第一条）。
+def _judge_moved_parse() -> Verdict:
+    """自检样本：`count_moved_lines` 只认 `--color-moved` 的染色，不把普通增删/复制当搬移。"""
+    sample = ("\x1b[35m+搬移行\x1b[m\n"
+              "\x1b[35m-搬移行\x1b[m\n"
+              "\x1b[32m+新增行\x1b[m\n"
+              "\x1b[31m-删除行\x1b[m\n"
+              "\x1b[36m+交替块\x1b[m\n"
+              "+无染色行\n")
+    got = count_moved_lines(sample)
+    return _v("moved_parse", got == (2, 1), "搬移行 (2,1)", f"({got[0]},{got[1]})",
+              "magenta/cyan 的两侧计数；绿色新增、红色删除、无染色行都不计")
+
+
 SELF_CASES = [
     ("warning 16 ≤ 18", judge_warnings(16), PASS, {"WARNING_MAX": 18}),
     ("warning 19 超限", judge_warnings(19), FAIL, {"WARNING_MAX": 18}),
@@ -678,6 +732,16 @@ SELF_CASES = [
      {"ESTIMATE_RATIO": 1.5}),
     ("churn 恰 1.5× 边界", judge_churn(495, 0, 0, 0, (330, 5)), PASS,
      {"ESTIMATE_RATIO": 1.5, "HUMAN_LINE_MAX": 1000}),
+    # ---- 批次 85：§4 第 8 条〈机械性搬移例外〉的机械化判据（`--color-moved=blocks`）
+    ("moved 解析只认 color-moved 染色", _judge_moved_parse(), PASS),
+    ("churn 纯搬移不计人写（1200/1200 全搬移）",
+     judge_churn(1200, 1200, 0, 0, (10, 10), moved=(1200, 1200)), PASS,
+     {"HUMAN_LINE_MAX": 1000, "ESTIMATE_RATIO": 1.5}),
+    ("churn 搬移夹带真实新增（人写 1001）必须红",
+     judge_churn(2201, 1200, 0, 0, None, moved=(1200, 1200)), FAIL,
+     {"HUMAN_LINE_MAX": 1000}),
+    ("churn 只有新增侧（复制）不算搬移必须红",
+     judge_churn(1200, 0, 0, 0, None, moved=(0, 0)), FAIL, {"HUMAN_LINE_MAX": 1000}),
     # ---- `td-cleanup` D01-fix：机械行**两侧各自**扣除，1.5× 判在扣除后的人写侧。
     # 上一对用的是真实事故数据（D06：`CODE_WIKI.md` 的 `test_list` 随 `sim.rs` 位移，
     # 标记块内 169 增/168 删全属机械行）：不拆侧就报「新增 +216 > 1.5×38」假红，拆侧后应 PASS。
