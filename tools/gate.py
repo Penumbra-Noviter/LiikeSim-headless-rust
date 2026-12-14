@@ -67,8 +67,8 @@ __all__ = [
 #: 降为**历史坐标**（`runs/r5/final.csv` 仍是 TD-38 前的旧基线，勿删勿改）。
 #: **回退装置**：`LS_SPAWN_HOLD_STEPS=0` 的产物仍是旧值 `DE7EDADA…34AD9A79` / 88,407,979 B
 #: （逐字节等于 `runs/td119_r1.csv`）—— 这一条证明本批改动面**恰为默认值**。
-G1_SHA256 = "AD3EBCD6E59857CA0F9A1167D4D37745457D1CAC285E850615FFDE924BBA419F"
-G1_BYTES = 92_067_813
+G1_SHA256 = "18B5C1DABC75E1B6FDAF98A30EA4654F61B43907331066B98327CF8B8F8BB698"
+G1_BYTES = 91_195_250
 G1_NET, G1_SECONDS = "runs/highM_decoded.xml", 3700
 
 #: `^warning:` 上限 **18 —— 这是上限，不是目标值**。2026-12-06 实测 **16**（票 16 删 `FollowingModel` /

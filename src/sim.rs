@@ -1170,10 +1170,16 @@ const BSM_CAP: usize = 100_000;
 /// 显示原版的实际平衡间距约为 `2*v + 5` m，比源码公式给出的 `2*v + 2.5` 更宽松；
 /// 且原版在同等流量下保持稳定，不会出现走走停停。
 ///
-/// 因此这里给安全间距加 5 m 标定余量，使宏观行为（在网车辆数、区域速度、
-/// 停车事件数）与原版对齐：highM 下平均在网 42.2 辆（原版 42.5）、
-/// 停车事件 158 次（原版 153）。可用 `LS_MIN_GAP_EXTRA=<m>` 覆盖后重测。
-const DEFAULT_MIN_GAP_EXTRA: f64 = 5.0;
+/// 因此这里给安全间距加标定余量，使宏观行为（在网车辆数、区域速度、
+/// 停车事件数）与原版对齐。可用 `LS_MIN_GAP_EXTRA=<m>` 覆盖后重测。
+///
+/// **值的历史**（两次都是「补偿对象变了才重标定」，不是随手调参）：
+/// 1. 2026-11-25：设为 **5.0**。当时的补偿对象是「源码字面间距下本实现落进拥堵分支」。
+/// 2. 2026-12-14 批次 75：改为 **3.5**。`adjustSpeed` 复刻被证明是原版死代码（零调用点）
+///    并默认关闭后，它原先压住的速度回来了，5.0 变成过度补偿（在网 43.27，出带下界 45.7）。
+///    重扫（`PROJECT_REFERENCE.md` §3.1 表 B）显示 2.5–3.5 区间都能到 5/7，取 3.5 是因为
+///    `halting/stop/ramp/merge/inject` 五项的**余量最大**（不是单点撞带）。
+const DEFAULT_MIN_GAP_EXTRA: f64 = 3.5;
 
 /// 入口门控对新投放车辆的豁免窗口（秒）。**默认 0（关闭），勿开启**。
 ///
@@ -1788,7 +1794,15 @@ pub struct SimConfig {
     pub enable_zip: bool,
     /// `LS_NO_LC`（默认开）：=1 关闭换道模块
     pub enable_lc: bool,
-    /// `LS_NO_MANDATORY_SLOW`（默认开）：=1 关闭强制换道礼让减速
+    /// `LS_MANDATORY_SLOW`（**默认关**，批次 75 翻转）：=1 开启强制换道礼让减速。
+    ///
+    /// **为什么默认关**：原版 `LC2013ModelImpl.adjustSpeed`
+    /// （`F:\rs\decompiled\com\nj\simapp\simulation\car\lcmodels\Impl\LC2013ModelImpl.java:803`）
+    /// 在全部 823 个反编译 `.java` 里**只有定义、零调用点** ⇒ 死代码。本实现曾把它当「源码行为」
+    /// 复刻并默认开启，实际是一条**自造机制**（`PROJECT_REFERENCE.md` §4 #4）。
+    /// 实测代价（批次 75）：它把加速车道（edge3 lane3）压成 10.0 m/s 的众数
+    /// （该道样本 5.1% 恰在 10.0；关掉后 10.0 退出前五），ramp 8.041→10.24、merge 10.303→11.676。
+    /// 开关名随默认值一起翻转（`LS_NO_*` 形态只适用于「默认开」的机制）；`LS_*` 总数不变。
     pub enable_mandatory_slow: bool,
     /// `LS_NO_LOOKAHEAD`（默认开）：=1 关闭跨连接器前视
     pub enable_lookahead: bool,
@@ -2039,7 +2053,7 @@ impl SimConfig {
             min_gap_extra: num("LS_MIN_GAP_EXTRA").unwrap_or(DEFAULT_MIN_GAP_EXTRA),
             enable_zip: env_flag_default_on(&get, "LS_NO_ZIP"),
             enable_lc: env_flag_default_on(&get, "LS_NO_LC"),
-            enable_mandatory_slow: env_flag_default_on(&get, "LS_NO_MANDATORY_SLOW"),
+            enable_mandatory_slow: env_flag(&get, "LS_MANDATORY_SLOW"),
             enable_lookahead: env_flag_default_on(&get, "LS_NO_LOOKAHEAD"),
             enable_conn_leader: env_flag_default_on(&get, "LS_IGNORE_CONN_LEADER"),
             conn_leader_same_conn: env_flag(&get, "LS_CONN_LEADER_SAME_CONN"),
@@ -8001,7 +8015,7 @@ mod tests {
     #[test]
     fn env_switches_wire_to_correct_polarity() {
         /// 默认关（`.is_ok()` 语义）的开关：未设 ⇒ false，`=1` ⇒ true，`=0` ⇒ false。
-        const DEFAULT_OFF: [&str; 7] = [
+        const DEFAULT_OFF: [&str; 8] = [
             "LS_MAND_STOP",
             "LS_LC_YIELD",
             "LS_LC_PROB",
@@ -8009,12 +8023,12 @@ mod tests {
             "LS_LC_LINE_BOUND",
             "LS_LC_ACCEL_ESCAPE",
             "LS_CONN_LEADER_SAME_CONN",
+            "LS_MANDATORY_SLOW",
         ];
         /// 默认开（`.is_err()` 语义）的开关：未设 ⇒ true，`=1` ⇒ false，`=0` ⇒ true。
-        const DEFAULT_ON: [&str; 5] = [
+        const DEFAULT_ON: [&str; 4] = [
             "LS_NO_ZIP",
             "LS_NO_LC",
-            "LS_NO_MANDATORY_SLOW",
             "LS_NO_LOOKAHEAD",
             "LS_IGNORE_CONN_LEADER",
         ];
@@ -8380,7 +8394,7 @@ mod tests {
             "LS_LC_ACCEL_ESCAPE" => sim.cfg.lc_accel_escape,
             "LS_NO_ZIP" => sim.cfg.enable_zip,
             "LS_NO_LC" => sim.cfg.enable_lc,
-            "LS_NO_MANDATORY_SLOW" => sim.cfg.enable_mandatory_slow,
+            "LS_MANDATORY_SLOW" => sim.cfg.enable_mandatory_slow,
             "LS_NO_LOOKAHEAD" => sim.cfg.enable_lookahead,
             "LS_IGNORE_CONN_LEADER" => sim.cfg.enable_conn_leader,
             "LS_CONN_LEADER_SAME_CONN" => sim.cfg.conn_leader_same_conn,

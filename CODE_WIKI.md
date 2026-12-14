@@ -113,9 +113,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/server.rs` | 2459 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1671 |
-| `src/sim.rs` | 12355 |
+| `src/sim.rs` | 12369 |
 | `src/vehicle_api.rs` | 3581 |
-| **合计** | **40219** |
+| **合计** | **40233** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -437,13 +437,14 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 
 | 开关 | 作用 |
 |---|---|
-| `LS_MIN_GAP_EXTRA=<m>` | 跟驰安全间距余量（默认 5.0）。来历与取舍见 PROJECT_REFERENCE「标定参数」 |
+| `LS_MIN_GAP_EXTRA=<m>` | 跟驰安全间距余量（默认 **3.5**；批次 75 前是 5.0）。来历、两次变化的补偿对象与当前码基重扫表见 `PROJECT_REFERENCE.md` §3.1 |
 | `LS_ENTRY_GAP=<m>` | 入口区（< `LS_ENTRY_ZONE`）内的跟驰安全间距余量（默认 2.0） |
 | `LS_ENTRY_ZONE=<m>` | 入口区长度（默认 15 = 原版 `isAvailableDepartureForVehicle` 门槛） |
-| `LS_ZIP_APPROACH=<m>` | 标定项：进口车道「到路段末端」多少米内的车也纳入合流队列（默认 30；**`=0` 为源码字面口径**，会使停车 277→112、奖励 −1.93→−0.92） |
-| `LS_ZIP_KRAUSS_EXTRA=<m>` | 合流队列跟车时的 Krauss 间距余量（默认 = `min_gap_extra` = 5；**设为 0 即原版口径 7.5 m**，停车 384→18） |
+| `LS_ZIP_APPROACH=<m>` | 标定项：进口车道「到路段末端」多少米内的车也纳入合流队列（默认 30；**`=0` 为源码字面口径**，会使停车 277→112、奖励 −1.93→−0.92［第 5–7 轮历史值；B37 后默认 427 / `AP0` 55，见 `PROJECT_REFERENCE.md` §2.2］） |
+| `LS_ZIP_KRAUSS_EXTRA=<m>` | 合流队列跟车时的 Krauss 间距余量（默认 **跟随 `min_gap_extra`，当前 3.5**；**设为 0 即原版口径 7.5 m**，停车 384→18［B37 前历史值］） |
 | `LS_ZIP_RELEASE_FRAMES=<n>` | **合流站放行的停驶帧数门槛**（默认 0 = 关 = 现行为）。`> 0` 时速度链 ④ `cap_zip` 对「已连续停驶 `≥ n` 帧 **且** 合流虚拟前车当前速度 `> 0`」的车不再输出合流跟驰值（常为 0），改输出 `min(链上当前速度, 虚拟前车速度)`；伙伴停着（真队列）时行为不变。停驶帧数**复用** `Vehicle::ped_stopped_frame_count`（原版停稳计时器，合流站读到的是**上一帧结算后**的值），不新增逐车字段；命中量记 `SimStats::zip_release_hit`。**标定项**（原版合流约束无帧数上限）。**实测判负**：绑定 537/86/48 次（N=10/15/20），dwell ≥2 s 6.1%→0.6%（N=10）——尾巴确实变短，但 halting 0.131→0.144/0.150/0.139、stop_events 427→512/508/460、ramp/merge 同时下降，e2e `mean_reward` −7.062→−7.420、`stop_event_count_sum` 419→440 ⇒ 放行把车送进合流区再停一次，净增停车次数；保留作对照 |
-| `LS_MAND_SLOW_DIST=<m>` | 强制换道礼让减速的触发距离（默认无限远 = 全程生效） |
+| `LS_MANDATORY_SLOW=1` | **开启**强制换道礼让减速（`adjustSpeed` 复刻）。**默认关**（批次 75 翻转）。原版 `LC2013ModelImpl.adjustSpeed`（`F:\rs\decompiled\…\lcmodels\Impl\LC2013ModelImpl.java:803`）在 823 个反编译 `.java` 里**只有定义、零调用点** ⇒ 死代码；旧默认开属于自造机制（`PROJECT_REFERENCE.md` §4 #4 / ADR-10）。`=1` 可逐项复现旧行为（ramp 8.041 / merge 10.502 / stop 427）。开关旧名 `LS_NO_MANDATORY_SLOW` 已随默认值翻转而改名，`LS_*` 计数不变 |
+| `LS_MAND_SLOW_DIST=<m>` | 上述减速的触发距离（默认 `1e9` = 等效全路段；只在 `LS_MANDATORY_SLOW=1` 下有意义） |
 
 ### 6.2 源码字面口径（保持默认即当前行为，`=0`/开关可切到别处）
 
@@ -477,7 +478,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 | `LS_SEED=<n>` | **仿真核可控随机种子**（T-003 / ADR-001 方案 B，默认 = 旧硬编码常量 `0x5DEE_CE66_D0F1_1234`）。仅接管 `Simulator.rng`（**不动** `obstacle_rng` / `DemandSource.rng`，两者独立性是 ADR-001 明确保留的不变量）。取值支持十进制与 `0x`/`0X` 十六进制（`u64` 全域值域，`_` 分隔符剔除，不像 `num` 的 f64 路径会在 >2^53 丢精度）；**未设或非法值均落回默认** ⇒ 默认轨迹逐字节不变（G1 由 `gate.py --full` 的 g1 段背书）。用途：对拍复现、随机性敏感度回归、故障种子归档 |
 | `LS_CONN_HOLD=<s>` / `LS_CONN_HOLD_GAP=<m>` | 连接器驻留实验（默认 0 = 关）：进连接器后头 `<s>` 秒内若到下游车道头车总距 < `<m>` 则速度置 0。用来量「硬编码原版 1 s 驻留」的代价——实测形状不对（停车超原版 4–13 倍） |
 | `LS_MAND_STOP=1` | 强制换道改用源码字面硬停车（会匝道死锁，仅用于对照） |
-| `LS_NO_MANDATORY_SLOW=1` | 关闭强制换道礼让减速（见 PROJECT_REFERENCE「已知差异」第 4 条） |
+| `LS_NO_MANDATORY_SLOW=1` | ~~关闭强制换道礼让减速~~ → **已改名为 `LS_MANDATORY_SLOW`（默认关）**，见 §6.1。旧名不再被读取 |
 | `LS_NO_LC=1` / `LS_NO_ZIP=1` / `LS_NO_LOOKAHEAD=1` / `LS_IGNORE_CONN_LEADER=1` | 分别关闭换道 / zipper 合流 / 跨连接器前视 / 把连接器内车辆当前车 |
 
 > **M2（信号族）同样没有新增任何开关，计数仍是 25**：7 条命令的触发面同样是**协议调用本身**，
@@ -516,7 +517,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 <!-- doc_sync:begin env_switch_count -->
 源码中出现的 `LS_*` 开关名去重后共 **31** 个，本文件登记 **31** 个。
 
-登记完整：源码与文档的开关集合一致。
+**文档有、源码无（疑似过时）**：`LS_NO_MANDATORY_SLOW`
 <!-- doc_sync:end -->
 
 ---
