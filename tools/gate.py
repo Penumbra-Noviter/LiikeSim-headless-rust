@@ -133,7 +133,7 @@ WARNING_MAX = 18
 #: 批次 88 实测：7 项仍 6/7，`stop` 400→**392**、ramp 9.646→**9.793**、merge 11.311→**11.356**、
 #: `lane_changes` 2135→**2145**（余量 22→32）、inject 0.644→0.645；`veh` 44.73→**44.603**（本已 ✗）。
 #: G1 已重冻结（`3636575E…` → `447232A8…` / 89,437,420 B）。
-LS_SWITCH_COUNT = 37
+LS_SWITCH_COUNT = 38
 #: `cargo test --release`（**全部 target 累加**）的 passed 下限。
 #:
 #: **单位必须与判据同口径**（`td-cleanup` 复审 F-04）：判据量的是「所有 `test result:` 行累加」，
@@ -720,10 +720,10 @@ SELF_CASES = [
     ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL,
      {"PROTO_SMOKE_ASSERTS": 211}),
     ("smoke 无汇总行", judge_smoke(2, "环境失败"), UNDETERMINED),
-    ("switches 37（恰等于）", judge_switches({f"LS_{i}" for i in range(37)}), PASS,
-     {"LS_SWITCH_COUNT": 37}),
+    ("switches 38（恰等于）", judge_switches({f"LS_{i}" for i in range(38)}), PASS,
+     {"LS_SWITCH_COUNT": 38}),
     ("switches 35（少一个）", judge_switches({f"LS_{i}" for i in range(35)}), FAIL,
-     {"LS_SWITCH_COUNT": 37}),
+     {"LS_SWITCH_COUNT": 38}),
     ("bands 原版全进带", judge_exit("bands", "exit 0", 0, "全部进带：带的定义与官方口径自洽。"), PASS),
     ("bands 原版出带", judge_exit("bands", "exit 0", 1, "[FAIL] merge_speed_ms geo 原版 = 11.183"), FAIL),
     # TD-148-③：带定义指纹（防「原版仍进带、但带被单侧放宽」的假绿）

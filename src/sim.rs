@@ -2166,6 +2166,17 @@ pub struct SimConfig {
     /// （精确值 0.48613 / 0.91616 / 0.48079 / 0.16648 / 0.27762 / 0.16465）⇒ 期望需求 ≈ +0.4%。
     /// 批次 84 的 A/B 判读见 `DEV_LOG.md`〈批次 84〉；实现见 [`demand_lambda`]。
     pub demand_lambda_2dp: bool,
+    /// `LS_DEMAND_MERGE_CARINPUT`（**默认关**）：同边多条 `carInput` 的车型表按源码语义
+    /// 「最后一个覆盖整边」——把同一 `road_no` 上的所有 `carInput` 合并成一条需求源，
+    /// 车型表取**最后一条** `carInput` 的 `vehicle_types`（源码 `Init.calculateVehicleDistribution`
+    /// 循环里 `buildVehicle(edge, carInput.getVehicleTypeHashMap())` 每次 `put(edge, ...)` 覆盖）。
+    ///
+    /// 默认关 = 本实现的 per-carInput 车型表（每条 `carInput` 独立建栈、各用各的车型）⇒
+    /// **默认路径逐字节不变**（G1 背书）。开 = 源码字面口径：同一边上多条 `carInput` 的车辆
+    /// 全部按最后一条的车型抽样（ counts 仍按各 `carInput` 的 λ 累加，与源码 `possion` 同构）。
+    /// 批次 98 的调查与结论见 `DEV_LOG.md`〈批次 98〉。
+    /// ** latent 差异 #64 第 2 子项**；默认路网 3 条 road-1 `carInput` 全用同一车型 ⇒ 绑定 0。
+    pub demand_merge_carinput: bool,
     /// **主随机源 [`Simulator::rng`] 的初值**（`LS_SEED`，默认 [`DEFAULT_SIM_SEED`] = 旧硬编码常量）。
     ///
     /// **T-003 内核能力**：本实现三个随机源（`Simulator.rng` / `DemandSource.rng` /
@@ -2278,6 +2289,7 @@ impl SimConfig {
             lc_reset_hop: env_flag_default_on(&get, "LS_NO_LC_RESET_HOP"),
             demand_stack: env_flag(&get, "LS_DEMAND_STACK"),
             demand_lambda_2dp: env_flag(&get, "LS_DEMAND_LAMBDA_2DP"),
+            demand_merge_carinput: env_flag(&get, "LS_DEMAND_MERGE_CARINPUT"),
             seed: get("LS_SEED").and_then(|s| parse_seed(&s)).unwrap_or(DEFAULT_SIM_SEED),
         }
     }
@@ -2583,9 +2595,25 @@ impl Simulator {
     }
 
     fn rebuild_demands(&mut self) {
-        let inputs = self.net.car_inputs.clone();
+        let mut inputs = self.net.car_inputs.clone();
         let stack_mode = self.cfg.demand_stack;
         let lambda_2dp = self.cfg.demand_lambda_2dp;
+        let merge_carinput = self.cfg.demand_merge_carinput;
+        // 源码 `Init.calculateVehicleDistribution`：counts 按 carInput 累加（possion 同 key 相加），
+        // 但 buildVehicle(edge, carInput.vehicleTypeHashMap) 每次 put(edge, ...) 覆盖 ⇒
+        // 同边上所有车辆最终按**最后一条** carInput 的车型表抽样。`merge_carinput` 开时复刻该语义。
+        if merge_carinput {
+            let mut last_types_by_road: std::collections::HashMap<i32, Vec<crate::network::VehicleType>> =
+                std::collections::HashMap::new();
+            for inp in &inputs {
+                last_types_by_road.insert(inp.road_no, inp.vehicle_types.clone());
+            }
+            for inp in &mut inputs {
+                if let Some(t) = last_types_by_road.get(&inp.road_no) {
+                    inp.vehicle_types = t.clone();
+                }
+            }
+        }
         self.demands.clear();
         for (i, inp) in inputs.iter().enumerate() {
             let seed = (inp.road_no as u64) * 2654435761 + 12345 + i as u64;
@@ -8521,7 +8549,7 @@ mod tests {
     #[test]
     fn env_switches_wire_to_correct_polarity() {
         /// 默认关（`.is_ok()` 语义）的开关：未设 ⇒ false，`=1` ⇒ true，`=0` ⇒ false。
-        const DEFAULT_OFF: [&str; 12] = [
+        const DEFAULT_OFF: [&str; 13] = [
             "LS_MAND_STOP",
             "LS_LC_YIELD",
             "LS_LC_PROB",
@@ -8533,6 +8561,7 @@ mod tests {
             "LS_LC_LANE_WIDTH",
             "LS_DEMAND_STACK",
             "LS_DEMAND_LAMBDA_2DP",
+            "LS_DEMAND_MERGE_CARINPUT",
             "LS_SPAWN_HOLD_FREEZE",
         ];
         /// 默认开（`.is_err()` 语义）的开关：未设 ⇒ true，`=1` ⇒ false，`=0` ⇒ true。
@@ -8996,6 +9025,7 @@ mod tests {
             "LS_NO_LC_RESET_HOP" => sim.cfg.lc_reset_hop,
             "LS_DEMAND_STACK" => sim.cfg.demand_stack,
             "LS_DEMAND_LAMBDA_2DP" => sim.cfg.demand_lambda_2dp,
+            "LS_DEMAND_MERGE_CARINPUT" => sim.cfg.demand_merge_carinput,
             "LS_SPAWN_HOLD_FREEZE" => sim.cfg.spawn_hold_freeze,
             other => unreachable!("未登记的开关名：{other}"),
         }
