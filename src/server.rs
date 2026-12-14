@@ -533,18 +533,51 @@ const MAX_BSM_PER_RESPONSE: usize = 2000;
 
 /// getRsuReceivedBsms：返回符合 Python 端契约的 dict。
 /// 需要的字段：rsuId, lastEventTimeSeconds, firstAvailableSequence, nextSequence,
-/// truncated, messages[list of {sequence,vehicleId,generationTimeSeconds,receiveTimeSeconds,x,y,speedMs}],
+/// truncated, messages[list of {sequence,vehicleId,generationTimeSeconds,receiveTimeSeconds,x,y,
+/// vxMs,vyMs,speedMs,headingRad,accelerationMs2}],
 /// hasTargetSpeedLimit, targetSpeedLimitKmh, hasBroadcast, lastBroadcastSpeedLimitKmh, lastBroadcastTimeSeconds
+///
+/// **协议保真（批次 90 / TD-151，源码 `CommunicationInterface.java:31-37` +
+/// `RSUAppLayer.java:67-102` + `ReceivedBsmRecord.java:14,41-56`）**：
+/// - `rsuId` 未知/停用 ⇒ 原版错误串 `RSU does not exist or is inactive: {id}`；
+/// - `afterSequence` 越界（> 已发出的最后一条）⇒ 原版错误串
+///   `Invalid BSM cursor; reset afterSequence to 0 for a new simulation`；
+/// - `attributes` 非列表 ⇒ `attributes不是列表类型`；未知属性 ⇒ `未知BSM属性：{a}`；
+/// - `firstAvailableSequence` / `truncated` 按缓存头算（不再恒 1 / 恒 false）。
 fn handle_get_bsms(params: &serde_json::Value, state: &ServerState) -> String {
+    // 原版 11 项属性（`ReceivedBsmRecord.java:14`）。
+    const BSM_ATTRS: [&str; 11] = [
+        "sequence", "vehicleId", "generationTimeSeconds", "receiveTimeSeconds", "x", "y",
+        "vxMs", "vyMs", "speedMs", "headingRad", "accelerationMs2",
+    ];
     let rsu_id = params.get("rsuId").and_then(|v| v.as_str()).unwrap_or("RSU_1").to_string();
+    let sim = state.sim.lock().unwrap();
+    let rsu_ok = sim
+        .net
+        .rsu
+        .as_ref()
+        .map(|r| r.enabled && r.name == rsu_id)
+        .unwrap_or(false);
+    if !rsu_ok {
+        return format!("RSU does not exist or is inactive: {rsu_id}");
+    }
     let after = params.get("afterSequence").and_then(|v| v.as_u64()).unwrap_or(0);
-    let attributes: Vec<String> = params.get("attributes")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
+    if after > sim.last_bsm_sequence() {
+        return "Invalid BSM cursor; reset afterSequence to 0 for a new simulation".to_string();
+    }
+    let attributes: Vec<String> = match params.get("attributes") {
+        None => Vec::new(),
+        Some(v) => match v.as_array() {
+            None => return "attributes不是列表类型".to_string(),
+            Some(arr) => arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
+        },
+    };
+    if let Some(bad) = attributes.iter().find(|a| !BSM_ATTRS.contains(&a.as_str())) {
+        return format!("未知BSM属性：{bad}");
+    }
     let wants = |field: &str| attributes.is_empty() || attributes.iter().any(|a| a == field);
 
-    let sim = state.sim.lock().unwrap();
+    let first_available = sim.first_available_bsm_sequence();
     let mut msgs: Vec<serde_json::Value> = Vec::new();
     let mut last_seq = after;
     for b in sim.bsms_after(after) {
@@ -555,7 +588,11 @@ fn handle_get_bsms(params: &serde_json::Value, state: &ServerState) -> String {
         if wants("receiveTimeSeconds") { m.insert("receiveTimeSeconds".into(), b.receive_time.into()); }
         if wants("x") { m.insert("x".into(), b.x.into()); }
         if wants("y") { m.insert("y".into(), b.y.into()); }
+        if wants("vxMs") { m.insert("vxMs".into(), b.vx.into()); }
+        if wants("vyMs") { m.insert("vyMs".into(), b.vy.into()); }
         if wants("speedMs") { m.insert("speedMs".into(), b.speed_ms.into()); }
+        if wants("headingRad") { m.insert("headingRad".into(), b.heading.into()); }
+        if wants("accelerationMs2") { m.insert("accelerationMs2".into(), b.accel.into()); }
         last_seq = b.sequence;
         msgs.push(serde_json::Value::Object(m));
         if msgs.len() >= MAX_BSM_PER_RESPONSE {
@@ -569,11 +606,10 @@ fn handle_get_bsms(params: &serde_json::Value, state: &ServerState) -> String {
     let mut out = serde_json::Map::new();
     out.insert("rsuId".into(), rsu_id.into());
     out.insert("lastEventTimeSeconds".into(), sim.current_time().into());
-    out.insert("firstAvailableSequence".into(), 1.into());
+    out.insert("firstAvailableSequence".into(), first_available.into());
     out.insert("nextSequence".into(), next_seq.into());
-    // truncated = 未读 BSM 已被缓存淘汰（Python 端遇 true 直接报错）。
-    // 这里不做淘汰，始终 false。
-    out.insert("truncated".into(), false.into());
+    // truncated = 请求起点之前的记录已被缓存淘汰（原版 `afterSequence < firstSequence - 1`）
+    out.insert("truncated".into(), (after + 1 < first_available).into());
     out.insert("messages".into(), serde_json::Value::Array(msgs));
     out.insert("hasTargetSpeedLimit".into(), has_target.into());
     if has_target {
@@ -668,6 +704,76 @@ mod tests {
             &format!(r#"{{"clientRequestFunction":"{func}","clientRequestParameter":{params}}}"#),
             state,
         )
+    }
+
+    /// 带一个 RSU 的空路网（RSU 命令不需要车流即可验证协议面）。
+    fn net_with_rsu() -> Network {
+        let mut net = Network::default();
+        net.rsu = Some(crate::network::Rsu {
+            name: "RSU_1".to_string(),
+            rsu_no: 1,
+            x: 0.0,
+            y: 0.0,
+            radius: 1000.0,
+            road_no: 1,
+            enabled: true,
+        });
+        net
+    }
+
+    /// **批次 90 / TD-151**：`getRsuReceivedBsms` 的 id 校验（源码 `CommunicationInterface.java:31-37`）。
+    #[test]
+    fn bsm_unknown_rsu_id_reports_original_error() {
+        let (state, _tmp) = state_and_dir_with(net_with_rsu());
+        let resp = ask(&state, "getRsuReceivedBsms", r#"{"rsuId":"RSU_9","afterSequence":0}"#);
+        assert_eq!(
+            resp, "RSU does not exist or is inactive: RSU_9",
+            "未知 RSU id 必须回原版错误串，实得 {resp}"
+        );
+    }
+
+    /// **批次 90 / TD-151**：游标越界（源码 `RSUAppLayer.java:67-102`）。
+    #[test]
+    fn bsm_cursor_beyond_last_sequence_reports_invalid_cursor() {
+        let (state, _tmp) = state_and_dir_with(net_with_rsu());
+        let resp = ask(&state, "getRsuReceivedBsms", r#"{"rsuId":"RSU_1","afterSequence":5}"#);
+        assert_eq!(
+            resp, "Invalid BSM cursor; reset afterSequence to 0 for a new simulation",
+            "越界游标必须回原版错误串，实得 {resp}"
+        );
+    }
+
+    /// **批次 90 / TD-151**：`attributes` 非列表 / 未知属性的两条错误串
+    /// （源码 `ReceivedBsmRecord.java:41-56`），以及 `firstAvailableSequence` / `truncated` 的真实口径。
+    #[test]
+    fn bsm_attribute_validation_and_empty_buffer_fields() {
+        let (state, _tmp) = state_and_dir_with(net_with_rsu());
+        let resp = ask(&state, "getRsuReceivedBsms", r#"{"rsuId":"RSU_1","attributes":"x"}"#);
+        assert_eq!(resp, "attributes不是列表类型", "非列表 attributes，实得 {resp}");
+        let resp = ask(&state, "getRsuReceivedBsms", r#"{"rsuId":"RSU_1","attributes":["nope"]}"#);
+        assert_eq!(resp, "未知BSM属性：nope", "未知属性，实得 {resp}");
+
+        // 空缓存：firstAvailableSequence = lastSequence + 1 = 1，truncated = false
+        let resp = ask(&state, "getRsuReceivedBsms", r#"{"rsuId":"RSU_1","afterSequence":0}"#);
+        let v: serde_json::Value = serde_json::from_str(&resp).expect("合法 JSON");
+        assert_eq!(v["firstAvailableSequence"], 1, "空缓存 firstAvailableSequence，实得 {resp}");
+        assert_eq!(v["truncated"], false, "空缓存 truncated 必须 false，实得 {resp}");
+        assert_eq!(v["messages"].as_array().map(|a| a.len()), Some(0), "空缓存无消息，实得 {resp}");
+
+        // 缓存已淘汰到序号 5（模拟：已发出 10 条、前 4 条被淘汰）⇒ firstAvailableSequence=5，
+        // truncated = (after + 1 < 5)
+        {
+            let mut sim = state.sim.lock().unwrap();
+            sim.next_bsm_seq = 10;
+            sim.bsm_first_seq = 5;
+        }
+        let resp = ask(&state, "getRsuReceivedBsms", r#"{"rsuId":"RSU_1","afterSequence":2}"#);
+        let v: serde_json::Value = serde_json::from_str(&resp).expect("合法 JSON");
+        assert_eq!(v["firstAvailableSequence"], 5, "淘汰后 firstAvailableSequence，实得 {resp}");
+        assert_eq!(v["truncated"], true, "after=2 < first-1 ⇒ truncated 必须 true，实得 {resp}");
+        let resp = ask(&state, "getRsuReceivedBsms", r#"{"rsuId":"RSU_1","afterSequence":4}"#);
+        let v: serde_json::Value = serde_json::from_str(&resp).expect("合法 JSON");
+        assert_eq!(v["truncated"], false, "after=4 = first-1 ⇒ truncated 必须 false，实得 {resp}");
     }
 
     /// T-204 验收 5：`getTrafficLightIdList` 经 `server::dispatch` 端到端可答，

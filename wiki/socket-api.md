@@ -29,6 +29,16 @@
 `setRsuSpeedLimit`、`getRsuReceivedBsms`、`getAllVehiclesInfo`、`getSingleVehicleInfo`、
 `getVehicleCount`、`getVehicleIdList`、`getEdgeIdList`、`getSingleEdgeInfo`
 
+> **`getRsuReceivedBsms` 的 BSM 属性集与错误面（批次 90 / TD-151，源码 `ReceivedBsmRecord.java:14,41-56` +
+> `RSUAppLayer.java:67-102` + `CommunicationInterface.java:31-37`）**：11 项属性（`sequence` / `vehicleId` /
+> `generationTimeSeconds` / `receiveTimeSeconds` / `x` / `y` / `vxMs` / `vyMs` / `speedMs` / `headingRad` /
+> `accelerationMs2`）；`attributes` 非列表 ⇒ `attributes不是列表类型`、未知键 ⇒ `未知BSM属性：{a}`；
+> `rsuId` 未知/停用 ⇒ `RSU does not exist or is inactive: {id}`；`afterSequence` 越界（> 已发出最后一条）⇒
+> `Invalid BSM cursor; reset afterSequence to 0 for a new simulation`；`firstAvailableSequence` = 缓存头、
+> `truncated` = `afterSequence < firstSequence − 1`。`vxMs/vyMs/headingRad` 由**链速 × 车道纵向角**派生
+> （原版是帧间位移差分）、`speedMs` = 链速 ⇒ 已知差异 `PROJECT_REFERENCE.md` §4 **#65**；
+> `setRsuSpeedLimit` 的校验与广播记账时机另立 **TD-152**。
+
 ### 2.2 M1 新增 23 条（`src/vehicle_api.rs::dispatch`，唯一入口）
 
 **写入 10 条**：`setSingleVehicleSpeed`、`setMultipleVehiclesSpeed`、

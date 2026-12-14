@@ -903,8 +903,11 @@
     - **VSL 目标「变化」不向已在区车重施**：源码 `OBUAppLayer.java:53-58` 每 1 s 广播按「值变化」重施；
       本实现 `vsl_latched` 是布尔、只出区清零 ⇒ 目标从 108 改 60 时已在区车保持旧 latch，靠进出区事件
       （≈0.3–1 s，稀疏时可达数秒）才生效。属**亚秒迟滞**，只在 e2e 可见（ADR-11 已拍板维持）⇒ 只登记。
-    - **BSM `speedMs` = 纵向链速**（`src/sim.rs:5645`），原版是位移差分 `hypot(Δx,Δy)/dt`
+    - **BSM `speedMs` = 纵向链速**（`src/sim.rs` 的 `emit_bsms`），原版是位移差分 `hypot(Δx,Δy)/dt`
       （`VehicleDto.java:128-138`）⇒ 换道执行期样本高 1–2%；停驶时两者同为 0，`stop_speed_threshold` 不受影响。
+      **批次 90 补全属性集后**：`vxMs/vyMs` = 链速 × `cos/sin(车道纵向角)`、`headingRad` = 折线纵向角
+      （多段折线在段交界处是段角、非位移角；连接器内无形状点按首段兜底）⇒ 这 3 项是**近似**，
+      与 `speedMs` 同源（`hypot(vx,vy) == speedMs` 恒成立）。
 
 > **M4 的 7 条已知差异逐条处置**（`CONSENSUS.md` §7 的 G1–G7；T-418 AC5）。**逐条给判定**，
 > 可观测的登记、不可观测的写明理由；本节不重复 `CODE_WIKI.md` 的数字。

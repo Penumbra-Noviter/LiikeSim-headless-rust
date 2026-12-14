@@ -639,7 +639,8 @@ fn interpolate(road: &Road, pos: f64, lane: i32) -> (f64, f64) {
     })
 }
 
-/// RSU 收到的 BSM
+/// RSU 收到的 BSM（字段集对齐原版 `ReceivedBsmRecord.java:14` 的 11 项属性，
+/// 批次 90 / TD-151：`vx/vy/heading/accel` 由纵向链条派生，见 [`Self::emit_bsms`] 的注释）。
 #[derive(Debug, Clone)]
 pub struct Bsm {
     pub sequence: u64,
@@ -648,7 +649,16 @@ pub struct Bsm {
     pub receive_time: f64,
     pub x: f64,
     pub y: f64,
+    /// 纵向链速（原版是位移差分 `hypot(Δx,Δy)/dt`，本实现取链速——已知差异 #65）
     pub speed_ms: f64,
+    /// 速度矢量 x 分量（`speed·cos(heading)`；heading 是**本车道纵向角**的近似，见 `emit_bsms`）
+    pub vx: f64,
+    /// 速度矢量 y 分量
+    pub vy: f64,
+    /// 航向角（弧度，`atan2(dy_seg, dx_seg)`，路段折线方向）
+    pub heading: f64,
+    /// 车辆加速度（`Vehicle::accel`，与 `getAllVehiclesInfo` 的 `acceleration` 同源）
+    pub accel: f64,
 }
 
 /// 预建身份：原版 `VehicleBuilder.produce` 在建栈时就把每辆车 `new` 成 `VehicleDto`，
@@ -5654,14 +5664,25 @@ impl Simulator {
         let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
         ids.sort();
         for id in ids {
-            let (x, y, speed) = {
+            let (x, y, speed, accel, edge, pos) = {
                 let Some(veh) = self.vehicles.get(&id) else { continue };
                 let (x, y) = veh.x_y(&self.net);
-                (x, y, veh.speed)
+                (x, y, veh.speed, veh.accel, veh.edge, veh.pos)
             };
             let dx = x - rsu.x;
             let dy = y - rsu.y;
             if dx * dx + dy * dy <= rsu.radius * rsu.radius {
+                // 航向 = 本车所在路段折线的纵向角（`geom::segment_longitudinal_radian`）。
+                // 这在单段直线上与真实位移方向一致；多段折线在段交界处是**段角**而非位移角
+                // （原版 `VehicleDto.setCurrentPoint` 用相邻帧坐标差 ⇒ 位移角）。
+                // 本路网 5 条路全为单段直线 ⇒ 两口径不可判别（U1）；连接器内没有形状点，
+                // 按首段方向兜底（U2）。见 `geom.rs::segment_longitudinal_radian` 的 U1/U2 注记。
+                let heading = self
+                    .net
+                    .roads
+                    .get(&edge)
+                    .map(|road| crate::geom::segment_longitudinal_radian(road, pos))
+                    .unwrap_or(0.0);
                 self.next_bsm_seq += 1;
                 self.bsms.push(Bsm {
                     sequence: self.next_bsm_seq,
@@ -5671,6 +5692,10 @@ impl Simulator {
                     x,
                     y,
                     speed_ms: speed,
+                    vx: speed * heading.cos(),
+                    vy: speed * heading.sin(),
+                    heading,
+                    accel,
                 });
             }
         }
@@ -5679,6 +5704,16 @@ impl Simulator {
 
     pub fn bsms_after(&self, after: u64) -> Vec<&Bsm> {
         self.bsms.iter().filter(|b| b.sequence > after).collect()
+    }
+
+    /// 已发出的最后一条 BSM 序号（原版 `lastSequence`）；用于 `getRsuReceivedBsms` 的游标校验。
+    pub fn last_bsm_sequence(&self) -> u64 {
+        self.next_bsm_seq
+    }
+
+    /// 仍可读取的最早 BSM 序号（原版 `firstAvailableSequence`；空缓存时 = `lastSequence + 1`）。
+    pub fn first_available_bsm_sequence(&self) -> u64 {
+        self.bsm_first_seq
     }
 
     /// 按上限淘汰最旧的 BSM（原版 RSU 缓存 100000 条，docs/06）。
@@ -7664,6 +7699,37 @@ mod tests {
             frozen, 20.0,
             "回退装置（LS_SPAWN_HOLD_FREEZE=1）：冻结态速度必须恒等于投放初速，实得 {frozen}"
         );
+    }
+
+    /// **批次 90 / TD-151**：BSM 必须带全原版 11 项属性（`ReceivedBsmRecord.java:14`），
+    /// 且 `hypot(vx,vy) == speedMs`（本实现 vx/vy 由链速 × 车道纵向角派生）。
+    #[test]
+    fn bsm_carries_source_attribute_set() {
+        let mut net = straight_net(1, 300.0, 1, 0.0);
+        net.rsu = Some(crate::network::Rsu {
+            name: "RSU_1".to_string(),
+            rsu_no: 1,
+            x: 0.0,
+            y: 0.0,
+            radius: 1.0e9,
+            road_no: 1,
+            enabled: true,
+        });
+        let mut sim = Simulator::new(net, 0.1);
+        assert!(sim.try_spawn(0, 1), "前置：投放应成功");
+        sim.step();
+        let b = sim.bsms.last().expect("step 后应至少有一条 BSM");
+        assert!(b.speed_ms > 0.0, "BSM speed 应 > 0，实得 {}", b.speed_ms);
+        assert!(
+            (b.vx.hypot(b.vy) - b.speed_ms).abs() < 1e-9,
+            "vx/vy 必须与 speedMs 自洽：hypot={} speed={}",
+            b.vx.hypot(b.vy),
+            b.speed_ms
+        );
+        assert!(b.heading.is_finite(), "heading 必须有限");
+        assert!(b.accel.is_finite(), "accel 必须有限");
+        assert_eq!(sim.last_bsm_sequence(), b.sequence);
+        assert_eq!(sim.first_available_bsm_sequence(), 1);
     }
 
     /// **`LS_SPAWN_HOLD_STEPS` 的落点钉死（值域端点表，含坏输入）**。
