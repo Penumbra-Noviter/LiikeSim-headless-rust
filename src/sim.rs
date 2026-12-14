@@ -308,7 +308,9 @@ pub enum RouteEdge {
 ///   `INJECT_SPAWN_HOLD_STEPS`。
 ///
 /// 判别位只回答「这辆车属于哪一类」，**不改变保持期机理本身**：两类车共用
-/// `update_vehicles` 的同一条保持期分支（`steps() > 0` ⇒ 本步不加速、只按当前速度推进）。
+/// `update_vehicles` 的同一条保持期分支（`steps() > 0` ⇒ 本步**只禁加速、允许减速**，
+/// 源码 `VehicleFollower:83-84` 的 `if (cap < nextSpeed)`；`LS_SPAWN_HOLD_FREEZE=1`
+/// 可退回旧「速度冻结」语义）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnHold {
     /// 自然投放车（含 `road_api` / `signal_api` / `vehicle_api` 的「直接摆车」：
@@ -2022,8 +2024,7 @@ pub struct SimConfig {
     /// （`LS_SPAWN_HOLD_STEPS`，**默认 `INJECT_SPAWN_HOLD_STEPS` = 4 = 源码事实**；`=0` 是显式关闭）。
     ///
     /// 单位：仿真步。生效点是 `update_vehicles` 里外部注入车与自然投放车**共用**的那一条保持期
-    /// 分支（`spawn_hold.steps() > 0` ⇒ 本步不加速、只按当前速度推进，见
-    /// `Vehicle::spawn_hold`）。
+    /// 分支（`spawn_hold.steps() > 0` ⇒ 本步**只禁加速**，见 `Vehicle::spawn_hold`）。
     /// **两侧共用同一常量** `INJECT_SPAWN_HOLD_STEPS`，让「原版事实 4 步」只有一个来源。
     ///
     /// **为什么默认 4（源码事实，不是实验项）**：原版 `PedestrianYieldAdvisorImpl.java:43-50` 的
@@ -2036,6 +2037,15 @@ pub struct SimConfig {
     /// `=0` 的关闭语义是**回退装置**：`LS_SPAWN_HOLD_STEPS=0` 的轨迹须逐字节等于旧 G1
     /// （`runs/td119_r1.csv`），用来证明本批改动面恰为「默认值」。
     pub spawn_hold_steps: u8,
+    /// `LS_SPAWN_HOLD_FREEZE`（**默认关**）：=1 把保持期退回旧「速度冻结」语义（A/B 回退装置）。
+    ///
+    /// **源码语义（批次 88 审计 m5m6-A）**：`PedestrianYieldAdvisorImpl.java:44-50` 在
+    /// `clearFrameCount < 5` 时返回**当前速度**，消费点 `VehicleFollower.java:83-84` 是
+    /// `if (cap < nextSpeed) nextSpeed = cap` ⇒ **只禁加速、允许减速**。
+    /// 旧实现直接 `next_speed = v.speed` 并把整条速度链短路，头 4 步连刹车都不允许——
+    /// 原版实测 **4.94%** 的车在这 4 步净减速（median −0.40 m/s、p10 −1.31）。
+    /// 本开关只为逐字节对照保留；默认关 = 源码语义（保持期照跑速度链、终值取 `min(链, 当前速度)`）。
+    pub spawn_hold_freeze: bool,
     /// `LS_LC_YIELD`（默认关）：=1 打开换道执行期后车让行。
     /// 机制出处 `LC2013ModelImpl.calculateFollowerSpeedWhenChangingLane`。**默认关闭**：机制已按
     /// 源码复刻且实测能生效（946 车辆步 = 换道执行步的 1.9%），但对验收是净负收益——8 项验收
@@ -2234,6 +2244,7 @@ impl SimConfig {
             spawn_hold_steps: num("LS_SPAWN_HOLD_STEPS")
                 .map(|v| v.max(0.0).min(255.0).round() as u8)
                 .unwrap_or(INJECT_SPAWN_HOLD_STEPS),
+            spawn_hold_freeze: env_flag(&get, "LS_SPAWN_HOLD_FREEZE"),
             enable_lc_yield: env_flag(&get, "LS_LC_YIELD"),
             lc_yield_gap_extra: num("LS_LC_YIELD_GAP"),
             lc_prob_source: env_flag(&get, "LS_LC_PROB"),
@@ -4088,6 +4099,8 @@ impl Simulator {
                 None => continue,
             };
             stats_delta.veh_steps += 1;
+            // 保持期「不超当前速度」的 cap（源码语义，见下方保持期分支）；`None` = 无保持期。
+            let mut hold_cap: Option<f64> = None;
             if v.change.is_some() {
                 stats_delta.dual_occupy += 1;
             }
@@ -4123,20 +4136,30 @@ impl Simulator {
                 continue;
             }
             // 启动保持期（TD-16 外部注入车 + TD-78 自然投放车，**两侧共用同一分支与同一常量**）：
-            // 原版前 4 步 `speed` 恒等于当前速度、`acceleration` 恒 0，第 5 步才起加速。
-            // **位置照常按当前速度推进**——位移循环读的是 `next_speed` 里的这一项，所以这里只写
-            // 「不加速」的那个速度，不动位移口径。
+            // 源码 `PedestrianYieldAdvisorImpl:44-50` 返回**当前速度**，消费点
+            // `VehicleFollower:83-84` 是 `if (cap < nextSpeed) nextSpeed = cap`
+            // ⇒ **只禁加速、允许减速**（批次 88 审计 m5m6-A）。
+            // 旧实现（`LS_SPAWN_HOLD_FREEZE=1` 可复现）直接 `next_speed = v.speed` 并把整条
+            // 速度链短路 ⇒ 头 4 步连刹车都不允许；原版 4.94% 的车在这 4 步净减速（median −0.40 m/s）。
             // 自然投放车默认**也**进入本分支（`spawn_hold_steps` 默认 = `INJECT_SPAWN_HOLD_STEPS`）；
             // 只有 `LS_SPAWN_HOLD_STEPS=0` 的显式关闭跑法才会跳过。
             if v.spawn_hold.steps() > 0 {
                 let mut state = v.clone();
                 let stop_hold = state.update_pedestrian_stop_hold();
-                next_speed.insert(id.clone(), if stop_hold { 0.0 } else { v.speed.max(0.0) });
+                if self.cfg.spawn_hold_freeze {
+                    next_speed.insert(id.clone(), if stop_hold { 0.0 } else { v.speed.max(0.0) });
+                    if let Some(veh) = self.vehicles.get_mut(id) {
+                        veh.spawn_hold.decrement();
+                        veh.ped_stopped_frame_count = state.ped_stopped_frame_count;
+                    }
+                    continue;
+                }
+                // 源码语义：照跑整条速度链，只在末尾把结果压到「不超过当前速度」。
+                // 行人停稳计时器仍由下方链尾统一更新（此处不重复写回，避免用旧快照覆盖）。
+                hold_cap = Some(v.speed.max(0.0));
                 if let Some(veh) = self.vehicles.get_mut(id) {
                     veh.spawn_hold.decrement();
-                    veh.ped_stopped_frame_count = state.ped_stopped_frame_count;
                 }
-                continue;
             }
             let cap = self.lane_speed_cap(v.edge, v.lane, &params);
             // 前车：连接器相位与路段相位口径不同
@@ -4225,6 +4248,11 @@ impl Simulator {
             }
             // 原版 `yieldToPedestrians` 是 Krauss / zipper 之后的最后速度覆写：计数读取
             // 本步尚未提交的 `v.speed`，`1..9` 时即使前序各约束允许行驶也强制 nextSpeed=0。
+            // 保持期（源码语义）的「不超当前速度」在行人覆写**之前**生效（源码里 cap 在
+            // `followSpeed` 内部返回、`yieldToPedestrians` 在其后）。
+            if let Some(c) = hold_cap {
+                speed = speed.min(c);
+            }
             let mut state = v.clone();
             let stop_hold = state.update_pedestrian_stop_hold();
             let final_speed = if stop_hold { 0.0 } else { speed.max(0.0) };
@@ -7588,6 +7616,56 @@ mod tests {
         assert_ne!(h4[5], h4[0], "保持期应只有 4 步，第 5 步必须恢复动力学：{h4:?}");
     }
 
+    /// **`LS_SPAWN_HOLD_FREEZE`（批次 88）**：保持期「只禁加速」= 源码语义，**允许刹车**。
+    ///
+    /// 源码 `PedestrianYieldAdvisorImpl:44-50` 返回当前速度作 **cap**，
+    /// `VehicleFollower:83-84` 的 `if (cap < nextSpeed) nextSpeed = cap` ⇒ 要减速时链速原样保留。
+    /// 旧实现（冻结）把整条速度链短路 ⇒ 头 4 步连刹车都不允许。
+    ///
+    /// 三段断言各锁一件事（缺任一段都有实现变体能整段通过）：
+    /// 1. **cap 生效**：自由流下车速不许越过当前速度（删掉 cap 时这一段必红）；
+    /// 2. **允许减速**：前车 5 m/s、间距 15 m ⇒ 一步后必须低于投放初速（冻结语义时这一段必红）；
+    /// 3. **回退装置**：`spawn_hold_freeze` 下速度恒等于投放初速。
+    #[test]
+    fn spawn_hold_limits_acceleration_but_allows_braking() {
+        /// 一步后的速度；`leader` = 可选的前车（pos 130、5 m/s），本车 pos 115、初速 20。
+        fn speed_after_one_step(freeze: bool, with_leader: bool) -> f64 {
+            let mut sim = Simulator::new(straight_net(1, 300.0, 1, 0.0), 0.1);
+            put_car(&mut sim, "v", 1, 1, 115.0);
+            sim.vehicles.get_mut("v").expect("车在网").spawn_hold = SpawnHold::NaturalSpawn(4);
+            if with_leader {
+                put_car(&mut sim, "lead", 1, 1, 130.0);
+                let lead = sim.vehicles.get_mut("lead").expect("前车在网");
+                lead.speed = 5.0;
+                lead.last_speed = 5.0;
+            }
+            sim.cfg.spawn_hold_freeze = freeze;
+            sim.step();
+            sim.vehicles["v"].speed
+        }
+
+        // 1) cap 生效：自由流（无前车）想加速，但保持期不许越过当前速度
+        let capped = speed_after_one_step(false, false);
+        assert_eq!(
+            capped, 20.0,
+            "保持期只禁加速：自由流下速度必须被压在当前速度，实得 {capped}"
+        );
+
+        // 2) 允许减速：跟驰链要刹车时必须放行
+        let braking = speed_after_one_step(false, true);
+        assert!(
+            braking < 20.0 - 1e-9,
+            "保持期允许减速：跟驰链要刹车时必须降低，实得 {braking}"
+        );
+
+        // 3) 回退装置：冻结语义下速度恒等于投放初速
+        let frozen = speed_after_one_step(true, true);
+        assert_eq!(
+            frozen, 20.0,
+            "回退装置（LS_SPAWN_HOLD_FREEZE=1）：冻结态速度必须恒等于投放初速，实得 {frozen}"
+        );
+    }
+
     /// **`LS_SPAWN_HOLD_STEPS` 的落点钉死（值域端点表，含坏输入）**。
     ///
     /// 为什么需要这条：上面那条行为测试只覆盖 `0` / `2` / `4` 三个**合法**取值，而解析式
@@ -8300,7 +8378,7 @@ mod tests {
     #[test]
     fn env_switches_wire_to_correct_polarity() {
         /// 默认关（`.is_ok()` 语义）的开关：未设 ⇒ false，`=1` ⇒ true，`=0` ⇒ false。
-        const DEFAULT_OFF: [&str; 11] = [
+        const DEFAULT_OFF: [&str; 12] = [
             "LS_MAND_STOP",
             "LS_LC_YIELD",
             "LS_LC_PROB",
@@ -8312,6 +8390,7 @@ mod tests {
             "LS_LC_LANE_WIDTH",
             "LS_DEMAND_STACK",
             "LS_DEMAND_LAMBDA_2DP",
+            "LS_SPAWN_HOLD_FREEZE",
         ];
         /// 默认开（`.is_err()` 语义）的开关：未设 ⇒ true，`=1` ⇒ false，`=0` ⇒ true。
         const DEFAULT_ON: [&str; 5] = [
@@ -8774,6 +8853,7 @@ mod tests {
             "LS_NO_LC_RESET_HOP" => sim.cfg.lc_reset_hop,
             "LS_DEMAND_STACK" => sim.cfg.demand_stack,
             "LS_DEMAND_LAMBDA_2DP" => sim.cfg.demand_lambda_2dp,
+            "LS_SPAWN_HOLD_FREEZE" => sim.cfg.spawn_hold_freeze,
             other => unreachable!("未登记的开关名：{other}"),
         }
     }

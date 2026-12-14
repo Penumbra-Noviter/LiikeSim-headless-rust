@@ -68,13 +68,16 @@ __all__ = [
 #: **回退装置**：`LS_SPAWN_HOLD_STEPS=0` 的产物仍是旧值 `DE7EDADA…34AD9A79` / 88,407,979 B
 #: （逐字节等于 `runs/td119_r1.csv`）—— 这一条证明本批改动面**恰为默认值**。
 #:
-#: **2026-12-14 重冻结（批次 79 / T-79A）**：`LS_NO_LC_RESET_HOP` **默认开**（进入 `Connection` 型
-#: 连接器时清 4 个换道增益，源码 `UpdateVehicleLocation:219-230`）⇒ 默认轨迹按预期改变。新值 =
-#: 两次独立 `traj_diag` 逐字节同值（`runs/b79_default_r1.csv` / `_r2.csv`）；**回退装置**
-#: `LS_NO_LC_RESET_HOP=1` 的产物（`runs/b79_off.csv`）逐字节等于旧值 `18B5C1DA…` / 91,195,250 B
-#: ⇒ 本条证明改动面**恰为「默认值 + 清增益」**、无夹带。旧值降为历史坐标。
-G1_SHA256 = "3636575EC8331DDCC9961D70B049CBA180B2765AB3F101B0C0090EFE630CFC9C"
-G1_BYTES = 89_688_985
+#: **2026-12-14 重冻结（批次 88 / T-88A）**：保持期从「速度冻结」改成**源码语义**——照跑速度链、
+#: 终值取 `min(链, 当前速度)`（只禁加速、允许减速；源码 `VehicleFollower:83-84` 的 `if (cap < nextSpeed)`）
+#: ⇒ 默认轨迹按预期改变。新值 = 两次独立 `traj_diag` 逐字节同值（`runs/b88_default_r1.csv` / `_r2.csv`）；
+#: **回退装置** `LS_SPAWN_HOLD_FREEZE=1`（`runs/b88_freeze.csv`）逐字节等于旧值
+#: `3636575E…630CFC9C` / 89,688,985 B ⇒ 本条证明改动面**恰为「保持期语义」**、无夹带。旧值降为历史坐标。
+#: **2026-12-14 上一次重冻结（批次 79 / T-79A）**：`LS_NO_LC_RESET_HOP` **默认开**（进入 `Connection` 型
+#: 连接器时清 4 个换道增益，源码 `UpdateVehicleLocation:219-230`）⇒ 新值当时 = 两次独立跑同值；回退装置
+#: `LS_NO_LC_RESET_HOP=1` 的产物（`runs/b79_off.csv`）逐字节等于更早的 `18B5C1DA…` / 91,195,250 B。
+G1_SHA256 = "447232A8E869E9EF03A76674C119223303E93D9254E70B9DE29FD424AB920EAB"
+G1_BYTES = 89_437_420
 G1_NET, G1_SECONDS = "runs/highM_decoded.xml", 3700
 
 #: `bands` 段的**带定义指纹**：`r5_accept.bands_fingerprint()` = 目标带边界 + 指标口径分配的内容哈希
@@ -125,7 +128,12 @@ WARNING_MAX = 18
 #: 取 2 位小数——`CommonUtils.divideTwoDecimal` = float 除法 + `DecimalFormat("0.00")`；
 #: 本路网期望需求 +0.4%）。批次 84 实测：7 项仍 6/7，`veh` 44.73→**44.889**（仍 ✗），
 #: 但 `lane_changes` 余量 22→**7**、ramp 9.646→**9.482** ⇒ 默认关保留作对照，已知差异 §4 #57。
-LS_SWITCH_COUNT = 35
+#: **35 → 36（2026-12-14，批次 88 T-88A）**：新增 `LS_SPAWN_HOLD_FREEZE`（**默认关** = 源码语义：
+#: 保持期只禁加速、允许减速；`=1` 复现旧「速度冻结」行为，是逐字节回退装置）。
+#: 批次 88 实测：7 项仍 6/7，`stop` 400→**392**、ramp 9.646→**9.793**、merge 11.311→**11.356**、
+#: `lane_changes` 2135→**2145**（余量 22→32）、inject 0.644→0.645；`veh` 44.73→**44.603**（本已 ✗）。
+#: G1 已重冻结（`3636575E…` → `447232A8…` / 89,437,420 B）。
+LS_SWITCH_COUNT = 36
 #: `cargo test --release`（**全部 target 累加**）的 passed 下限。
 #:
 #: **单位必须与判据同口径**（`td-cleanup` 复审 F-04）：判据量的是「所有 `test result:` 行累加」，
@@ -712,10 +720,10 @@ SELF_CASES = [
     ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL,
      {"PROTO_SMOKE_ASSERTS": 211}),
     ("smoke 无汇总行", judge_smoke(2, "环境失败"), UNDETERMINED),
-    ("switches 35（恰等于）", judge_switches({f"LS_{i}" for i in range(35)}), PASS,
-     {"LS_SWITCH_COUNT": 35}),
-    ("switches 34（少一个）", judge_switches({f"LS_{i}" for i in range(34)}), FAIL,
-     {"LS_SWITCH_COUNT": 35}),
+    ("switches 36（恰等于）", judge_switches({f"LS_{i}" for i in range(36)}), PASS,
+     {"LS_SWITCH_COUNT": 36}),
+    ("switches 35（少一个）", judge_switches({f"LS_{i}" for i in range(35)}), FAIL,
+     {"LS_SWITCH_COUNT": 36}),
     ("bands 原版全进带", judge_exit("bands", "exit 0", 0, "全部进带：带的定义与官方口径自洽。"), PASS),
     ("bands 原版出带", judge_exit("bands", "exit 0", 1, "[FAIL] merge_speed_ms geo 原版 = 11.183"), FAIL),
     # TD-148-③：带定义指纹（防「原版仍进带、但带被单侧放宽」的假绿）
