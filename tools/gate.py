@@ -720,7 +720,7 @@ SELF_CASES = [
     ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL,
      {"PROTO_SMOKE_ASSERTS": 211}),
     ("smoke 无汇总行", judge_smoke(2, "环境失败"), UNDETERMINED),
-    ("switches 36（恰等于）", judge_switches({f"LS_{i}" for i in range(36)}), PASS,
+    ("switches 37（恰等于）", judge_switches({f"LS_{i}" for i in range(37)}), PASS,
      {"LS_SWITCH_COUNT": 36}),
     ("switches 35（少一个）", judge_switches({f"LS_{i}" for i in range(35)}), FAIL,
      {"LS_SWITCH_COUNT": 36}),

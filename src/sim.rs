@@ -1996,6 +1996,10 @@ pub struct SimConfig {
     /// 单位秒。原版 transfer 态实测 ≈2 s（见 `entry_clear`）。`LS_ENTRY_FREE_S=0` 可恢复
     /// 严格门控做对照。
     pub entry_free_s: f64,
+    /// **连接器相位占位**（`LS_ENTRY_CLEAR_EXCLUDE_TRANSFER`，布尔，**默认关 = 现行为**：
+    /// 入口占用判据把 transfer 车（`conn = Some`，仍在连接器内）算作同车道前车）。
+    /// 开 = 把 transfer 车从占位过滤中排除（Prototype 对拍：缺陷成真，绑定率 23.9%）。
+    pub entry_clear_exclude_transfer: bool,
     /// **投放初速与入场跟驰的余量一致性**（`LS_INIT_GAP_CONSISTENT`，布尔，**默认关 = 现行为**）。
     ///
     /// 背景：`safe_init_speed` 刻意用 `gap_extra = 0.0`（对齐原版 `calculateSafeInitSpeed`
@@ -2245,6 +2249,9 @@ impl SimConfig {
                 .map(|v| v.max(0.0).min(255.0).round() as u8)
                 .unwrap_or(0),
             entry_free_s: num("LS_ENTRY_FREE_S").unwrap_or(DEFAULT_ENTRY_FREE_S),
+            entry_clear_exclude_transfer: std::env::var("LS_ENTRY_CLEAR_EXCLUDE_TRANSFER")
+                .map(|v| v != "0" && !v.is_empty())
+                .unwrap_or(false),
             init_gap_consistent: std::env::var("LS_INIT_GAP_CONSISTENT")
                 .map(|v| v != "0" && !v.is_empty())
                 .unwrap_or(false),
@@ -3247,6 +3254,12 @@ impl Simulator {
         let new_len = 5.0;
         !self.vehicles.values().any(|v| {
             if v.edge != edge || v.lane != lane {
+                return false;
+            }
+            // #64：连接器相位占位。transfer 车（conn = Some）仍挂在连接器内、
+            // pos 为负；默认把它们算作同车道前车（现行为）。开关开时把它们排除，
+            // 避免需求投放被错误阻塞（Prototype 对拍：绑定率 23.9%）。
+            if self.cfg.entry_clear_exclude_transfer && v.conn.is_some() {
                 return false;
             }
             if self.time - v.edge_enter_time < self.cfg.entry_free_s {
