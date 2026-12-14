@@ -24,6 +24,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import json
 import sys
 from pathlib import Path
 
@@ -110,6 +112,27 @@ def verdict(name: str, value: float) -> str:
     if hi is not None and value > hi:
         return "✗"
     return "✓"
+
+
+def bands_fingerprint() -> str:
+    """目标带 + 官方口径分配的**内容指纹**（供 `gate.py` 防「把带放宽」）。
+
+    TD-148-③（批次 77）：`band_selfcheck.py` 只防「原版自己出带」，不防有人为了让我们通过而
+    **单侧放宽带** —— 那会让原版仍然进带、门禁仍绿。指纹把「带 + 口径分配」变成一份可比的字面量：
+    合法重锚（如 TD-142）必须同时更新 `gate.py::BANDS_FINGERPRINT`，否则 `gate --full` 判 FAIL。
+
+    口径与顺序固定（`ORDER`），值用 JSON 的确定性文本：只改注释/叙述不影响指纹；
+    改任何边界值/单位/口径归属都会变。
+    """
+    payload = json.dumps(
+        {
+            "targets": [[k, TARGETS[k][0], TARGETS[k][1], TARGETS[k][2]] for k in ORDER],
+            "cohort": [[k, METRIC_COHORT.get(k, "col")] for k in ORDER],
+        },
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
 def main(argv=None) -> int:

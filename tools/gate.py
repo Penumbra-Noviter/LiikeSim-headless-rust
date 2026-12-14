@@ -6,7 +6,7 @@
 否则文档漂移时判据跟着漂，等于没判据。
 
 `--fast`（提交前 ≈30 s）= build → warnings → tests → doc_sync；`--full`（收尾 ≈10 min）= `--fast` 四段
-+ g1 → proto_smoke → corpora → switches → deps → churn。**`--fast` 明确不含变更量核算**：`churn` 读
++ g1 → proto_smoke → corpora → bands → self_test → switches → deps → churn。**`--fast` 明确不含变更量核算**：`churn` 读
 `git show --numstat HEAD`（**本票 commit**），而 `--fast` 是**提交前**跑的 —— 那时该 commit 还不存在，
 读到的是上一票的改动面，只会得到「看起来核算过」的假绿（`AGENTS.md` §4 第 8 条末段要求的分工）。
 
@@ -70,6 +70,13 @@ __all__ = [
 G1_SHA256 = "18B5C1DABC75E1B6FDAF98A30EA4654F61B43907331066B98327CF8B8F8BB698"
 G1_BYTES = 91_195_250
 G1_NET, G1_SECONDS = "runs/highM_decoded.xml", 3700
+
+#: `bands` 段的**带定义指纹**：`r5_accept.bands_fingerprint()` = 目标带边界 + 指标口径分配的内容哈希
+#: （TD-148-③，2026-12-14 批次 77）。`band_selfcheck.py` 只防「原版自己出带」，防不住「为了让我们的
+#: 配置通过而单侧放宽带」——那种情况下原版仍进带、门禁仍绿。指纹让任何带改动都必须同步改这里：
+#: 合法重锚（如 TD-142 的 merge 10.7–11.7）会同时更新两处；只为放水的改动会因指纹未同步而 FAIL。
+#: 计算：`python -c "import sys;sys.path.insert(0,'tools');import r5_accept as r;print(r.bands_fingerprint())"`
+BANDS_FINGERPRINT = "024c5c7c0b669faa66ebbbadc950d53d5e02e3800f3ca5bcf4b542318b605e93"
 
 #: `^warning:` 上限 **18 —— 这是上限，不是目标值**。2026-12-06 实测 **16**（票 16 删 `FollowingModel` /
 #: `debug_backlog` / `debug_arrival` 死代码降了 2，余量 0 → 2），仍写 18。理由抄 `AGENTS.md` §4 第 7 条
@@ -135,7 +142,7 @@ CORPORA: tuple[str | None, ...] = (
     "tools/golden/m5_obstacles/m5_obstacles.json", "tools/golden/m6_people_nmv/m6_people_nmv.json")
 
 SEGMENTS_FAST = ("build", "warnings", "tests", "doc_sync")
-SEGMENTS_EXTRA = ("g1", "proto_smoke", "corpora", "bands", "switches", "deps", "churn")
+SEGMENTS_EXTRA = ("g1", "proto_smoke", "corpora", "bands", "self_test", "switches", "deps", "churn")
 SEGMENTS_FULL = SEGMENTS_FAST + SEGMENTS_EXTRA
 PASS, FAIL, UNDETERMINED, PARTIAL = "PASS", "FAIL", "无法判定", "部分"
 
@@ -209,6 +216,19 @@ def judge_exit(name: str, expected: str, returncode: int, output: str = "") -> V
         ln.strip() for ln in output.splitlines() if ln.strip())[-160:]
     return _v(name, returncode == 0, expected, f"exit {returncode}{tail}",
               "照上方输出处置（漂移类问题见各工具自带的处置提示）")
+
+
+def judge_bands_fp(actual: str | None, expect: str = BANDS_FINGERPRINT) -> Verdict:
+    """`bands` 段的第二判据：带定义指纹必须等于常量（`expected` 可注入，供自检）。
+
+    `actual is None` = 无法加载 `tools/r5_accept.py` ⇒ 无法判定（不是 PASS、也不是 FAIL）。
+    """
+    if actual is None:
+        return Verdict("bands", UNDETERMINED, f"带定义指纹 == {expect[:12]}…",
+                       "加载 tools/r5_accept.py 失败", "缺工具 ⇒ 无法判定")
+    return _v("bands", actual == expect, f"带定义指纹 == {expect[:12]}…", f"{actual[:12]}…",
+              "带定义被改而 gate.py 的 BANDS_FINGERPRINT 未同步：合法重锚要两处一起改；"
+              "只是为了让我们的配置通过而放宽带 ⇒ 不允许（TD-148-③）")
 
 
 def judge_g1(sha256: str, size: int, expect_sha: str, expect_bytes: int) -> Verdict:
@@ -449,13 +469,33 @@ def _corpora(root: Path, tmp: Path, verbose: bool) -> Verdict:
               "；".join(failed) + "：语料是第三方断言，改实现不改语料")
 
 
-def _bands(root: Path, verbose: bool) -> Verdict:
-    """`bands` 段：**目标带与官方口径自洽** —— 原版轨迹在 `r5_accept` 的官方口径下必须每项进带。
+def _bands_fingerprint(root: Path) -> str | None:
+    """动态加载 `tools/r5_accept.py` 并取其带定义指纹；加载失败返回 `None`（⇒ 无法判定）。"""
+    path = root / "tools" / "r5_accept.py"
+    if not path.exists():
+        return None
+    tools_dir = str(root / "tools")
+    if tools_dir not in sys.path:  # `r5_accept` 顶层 `from flow_compare import …`
+        sys.path.insert(0, tools_dir)
+    spec = importlib.util.spec_from_file_location("_gate_r5_accept", path)
+    if spec is None or spec.loader is None:
+        return None
+    module = importlib.util.module_from_spec(spec)
+    try:
+        spec.loader.exec_module(module)
+        return module.bands_fingerprint()
+    except Exception:  # noqa: BLE001 —— 工具自身坏掉属「无法判定」，不是「判了且不合格」
+        return None
 
-    存在理由（TD-142，2026-12-14 批次 68）：`PROJECT_REFERENCE.md` §2.1 的带「来自原版实测」。
-    一旦某指标的**官方口径**变了而带不跟着重锚，就会出现「**原版自己都判 ✗**」的自相矛盾
-    （实测发生过：`merge` 旧带 11.2–12.2，原版几何口径只有 11.183）。这条以前只写在文档里，
-    改带时无人执行；本段把它变成机械判据。缺原版基准轨迹 ⇒ 无法判定（基准文件不应被删除）。
+
+def _bands(root: Path, verbose: bool) -> Verdict:
+    """`bands` 段：**目标带与官方口径自洽 + 带定义未被偷偷放宽**。
+
+    ① 自洽（TD-142，批次 68）：`PROJECT_REFERENCE.md` §2.1 的带「来自原版实测」。一旦某指标的
+    **官方口径**变了而带不跟着重锚，就会出现「**原版自己都判 ✗**」的自相矛盾
+    （实测发生过：`merge` 旧带 11.2–12.2，原版几何口径只有 11.183）。缺原版基准轨迹 ⇒ 无法判定。
+    ② 防放宽（TD-148-③，批次 77）：带定义与口径分配的指纹必须等于 [`BANDS_FINGERPRINT`]。
+    只有 ① 时，把带单侧放宽会让原版仍进带、门禁仍绿 —— 指纹堵这个缺口。
     """
     orig = root / "runs" / "orig_sock_highM" / "traj.csv"
     if not orig.exists():
@@ -464,10 +504,17 @@ def _bands(root: Path, verbose: bool) -> Verdict:
     rc, out = _run([sys.executable, str(root / "tools" / "band_selfcheck.py"), "--orig", str(orig)],
                    root, verbose)
     bad = [ln.strip() for ln in out.splitlines() if ln.strip().startswith("[FAIL]")]
-    return _v("bands", rc == 0, "原版轨迹在官方口径下每项进带（exit 0）",
-              f"exit {rc}" + (f"：{' | '.join(bad)}" if bad else ""),
-              "带与口径不自洽：按 TD-142 重锚（半宽/偏移不变，中心改成原版新口径值），"
-              "不要为了让我们的配置通过而放宽带")
+    if rc != 0:
+        return _v("bands", False, "原版轨迹在官方口径下每项进带（exit 0）",
+                  f"exit {rc}" + (f"：{' | '.join(bad)}" if bad else ""),
+                  "带与口径不自洽：按 TD-142 重锚（半宽/偏移不变，中心改成原版新口径值），"
+                  "不要为了让我们的配置通过而放宽带")
+    fp = _bands_fingerprint(root)
+    if fp != BANDS_FINGERPRINT:
+        return judge_bands_fp(fp)
+    return Verdict("bands", PASS,
+                   f"原版每项进带（exit 0）且带指纹 == {BANDS_FINGERPRINT[:12]}…",
+                   f"exit 0 / 7 项进带 / 指纹 {fp[:12]}…")
 
 
 def _switches(root: Path) -> Verdict:
@@ -596,6 +643,10 @@ SELF_CASES = [
      {"LS_SWITCH_COUNT": 32}),
     ("bands 原版全进带", judge_exit("bands", "exit 0", 0, "全部进带：带的定义与官方口径自洽。"), PASS),
     ("bands 原版出带", judge_exit("bands", "exit 0", 1, "[FAIL] merge_speed_ms geo 原版 = 11.183"), FAIL),
+    # TD-148-③：带定义指纹（防「原版仍进带、但带被单侧放宽」的假绿）
+    ("bands 带指纹一致", judge_bands_fp("a" * 64, "a" * 64), PASS),
+    ("bands 带指纹被改（放宽）必须红", judge_bands_fp("a" * 63 + "b", "a" * 64), FAIL),
+    ("bands 取不到带指纹 ⇒ 无法判定", judge_bands_fp(None, "a" * 64), UNDETERMINED),
     ("deps 空 diff", judge_deps("", DEP_BASE_COMMIT), PASS),
     ("deps 有 diff", judge_deps("diff --git a/Cargo.toml", DEP_BASE_COMMIT), FAIL),
     ("deps git 不可用", judge_deps(None, DEP_BASE_COMMIT), UNDETERMINED),
@@ -710,7 +761,8 @@ def main(argv: list[str] | None = None) -> int:
     mode.add_argument("--fast", action="store_true",
                       help="提交前：build + warning 计数 + cargo test（全 target）+ doc_sync --check")
     mode.add_argument("--full", action="store_true",
-                      help="收尾：--fast 全部 + G1 + proto_smoke + 5 份语料 + 变更量核算")
+                      help="收尾：--fast 全部 + G1 + proto_smoke + 5 份语料 + 带自检/指纹 + 判据自检 "
+                           "+ 变更量核算")
     ap.add_argument("--only", action="append", default=[], metavar="NAME",
                     help=f"只跑指定段（可重复）；可选：{', '.join(SEGMENTS_FULL)}")
     ap.add_argument("--root", default=None, help="仓库根（默认取本脚本的上一级）")
@@ -754,6 +806,10 @@ def main(argv: list[str] | None = None) -> int:
         "proto_smoke": lambda: _proto_smoke(root, tmp, args.verbose),
         "corpora": lambda: _corpora(root, tmp, args.verbose),
         "bands": lambda: _bands(root, args.verbose),
+        # TD-148-②（批次 77）：`--self-test` 以前不在任何门禁段 ⇒ 它曾恒 exit 2 也无人察觉。
+        # 自检本身很便宜（纯内存判据），挂进 `--full`；`--self-test` 模式不会跑到这里（早退），无递归。
+        "self_test": lambda: judge_exit("self_test", "exit 0（判据自检灵敏）", *_run(
+            [sys.executable, str(Path(__file__).resolve()), "--self-test"], root, args.verbose)),
         "switches": lambda: _switches(root),
         "deps": lambda: _deps(root, args.verbose),
         "churn": lambda: _churn(root, args.verbose, estimate)}
