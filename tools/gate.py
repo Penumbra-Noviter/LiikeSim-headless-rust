@@ -67,8 +67,14 @@ __all__ = [
 #: 降为**历史坐标**（`runs/r5/final.csv` 仍是 TD-38 前的旧基线，勿删勿改）。
 #: **回退装置**：`LS_SPAWN_HOLD_STEPS=0` 的产物仍是旧值 `DE7EDADA…34AD9A79` / 88,407,979 B
 #: （逐字节等于 `runs/td119_r1.csv`）—— 这一条证明本批改动面**恰为默认值**。
-G1_SHA256 = "18B5C1DABC75E1B6FDAF98A30EA4654F61B43907331066B98327CF8B8F8BB698"
-G1_BYTES = 91_195_250
+#:
+#: **2026-12-14 重冻结（批次 79 / T-79A）**：`LS_NO_LC_RESET_HOP` **默认开**（进入 `Connection` 型
+#: 连接器时清 4 个换道增益，源码 `UpdateVehicleLocation:219-230`）⇒ 默认轨迹按预期改变。新值 =
+#: 两次独立 `traj_diag` 逐字节同值（`runs/b79_default_r1.csv` / `_r2.csv`）；**回退装置**
+#: `LS_NO_LC_RESET_HOP=1` 的产物（`runs/b79_off.csv`）逐字节等于旧值 `18B5C1DA…` / 91,195,250 B
+#: ⇒ 本条证明改动面**恰为「默认值 + 清增益」**、无夹带。旧值降为历史坐标。
+G1_SHA256 = "3636575EC8331DDCC9961D70B049CBA180B2765AB3F101B0C0090EFE630CFC9C"
+G1_BYTES = 89_688_985
 G1_NET, G1_SECONDS = "runs/highM_decoded.xml", 3700
 
 #: `bands` 段的**带定义指纹**：`r5_accept.bands_fingerprint()` = 目标带边界 + 指标口径分配的内容哈希
@@ -106,7 +112,11 @@ WARNING_MAX = 18
 #: **默认关 = 现行为 = 路幅宽**）。实测判负、未入默认：翻默认后 `lane_changes` 2338 → **2576**、
 #: halting 0.109 → **0.056**、stop 405 → **214**、merge 10.928 → **12.173**、veh 45.497 → **42.548**
 #: ⇒ 2/7。保留作对照。详见 `DEV_LOG.md`〈批次 76〉与 `TECH_DEBT.md` 复核关闭表 TD-147。
-LS_SWITCH_COUNT = 32
+#: **32 → 33（2026-12-14，批次 79 T-79A）**：新增 `LS_NO_LC_RESET_HOP`
+#: （**默认开**：进入 **`Connection` 型**连接器时清 4 个增益累积器，源码字面
+#: `UpdateVehicleLocation:219-230`；`=1` 关 = 旧默认，逐字节复现旧 G1）。
+#: 批次 79 实测：默认开 ⇒ `lane_changes` 2338→**2135**（进带）、轨迹 5/7→**6/7**，G1 已重冻结。
+LS_SWITCH_COUNT = 33
 #: `cargo test --release`（**全部 target 累加**）的 passed 下限。
 #:
 #: **单位必须与判据同口径**（`td-cleanup` 复审 F-04）：判据量的是「所有 `test result:` 行累加」，
@@ -122,7 +132,9 @@ LS_SWITCH_COUNT = 32
 #: 1353 → **1359**（本机实测 lib 676 + bin 683；同一处数字在 `SELF_CASES` 里还有三份副本，必须同批改）。
 #: **批次 76 T-76B 新增 1 条 lib 测试（`lc_lane_width_switch_uses_lane_width_not_road_width`，
 #: `sim.rs` 被 lib 与 bin 同编 ⇒ 两个 target 各 +1）**：1403 → **1405**（本机实测 lib 699 + bin 706）。
-TEST_MIN_PASSED = 1405
+#: **批次 79 T-79A 新增 1 条 lib 测试（`lc_reset_hop_clears_gains_only_on_connection_hops`，
+#: `sim.rs` 被 lib 与 bin 同编 ⇒ 两个 target 各 +1）**：1405 → **1407**（本机实测 lib 700 + bin 707）。
+TEST_MIN_PASSED = 1407
 #: `proto_smoke.py` 断言项数 + 对拍语料份数（§4 第 6 条：不得带着少掉的断言通过；清单加一行 + 份数同步
 #: 改，两者必须是同一份清单）。
 PROTO_SMOKE_ASSERTS, CORPUS_COUNT = 211, 5
@@ -612,9 +624,9 @@ SELF_CASES = [
     # **地板与累加同口径的判别力样本**（复审 N-2 的补丁）：下面两条必须一绿一红 ——
     # 它们的**第一行都是 667**，只差第二行（bin 目标）。旧实现只读第一行 ⇒ 两条都 PASS；
     # 地板按单目标 667 写 ⇒ 同样两条都 PASS。这一对同时钉住「累加」与「地板单位」两件事。
-    ("tests 累加达地板（lib 699 + bin 706 = 1405）", judge_tests(
-        0, "test result: ok. 699 passed; 0 failed;\n"
-           "test result: ok. 706 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 1405}),
+    ("tests 累加达地板（lib 700 + bin 707 = 1407）", judge_tests(
+        0, "test result: ok. 700 passed; 0 failed;\n"
+           "test result: ok. 707 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 1407}),
     ("tests 只剩 lib（bin 目标全消失）必须红", judge_tests(
         0, "test result: ok. 667 passed; 0 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1349}),
     # rc=0 但第二行有 failed：证明 failed 也是全行累加，不只读第一行
@@ -637,10 +649,10 @@ SELF_CASES = [
     ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL,
      {"PROTO_SMOKE_ASSERTS": 211}),
     ("smoke 无汇总行", judge_smoke(2, "环境失败"), UNDETERMINED),
-    ("switches 32（恰等于）", judge_switches({f"LS_{i}" for i in range(32)}), PASS,
-     {"LS_SWITCH_COUNT": 32}),
-    ("switches 31（少一个）", judge_switches({f"LS_{i}" for i in range(31)}), FAIL,
-     {"LS_SWITCH_COUNT": 32}),
+    ("switches 33（恰等于）", judge_switches({f"LS_{i}" for i in range(33)}), PASS,
+     {"LS_SWITCH_COUNT": 33}),
+    ("switches 32（少一个）", judge_switches({f"LS_{i}" for i in range(32)}), FAIL,
+     {"LS_SWITCH_COUNT": 33}),
     ("bands 原版全进带", judge_exit("bands", "exit 0", 0, "全部进带：带的定义与官方口径自洽。"), PASS),
     ("bands 原版出带", judge_exit("bands", "exit 0", 1, "[FAIL] merge_speed_ms geo 原版 = 11.183"), FAIL),
     # TD-148-③：带定义指纹（防「原版仍进带、但带被单侧放宽」的假绿）

@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use crate::detector::DetectorTable;
 use crate::geom::{lane_center_offset, seg_normal};
 use crate::obstacle::ObstacleTable;
-use crate::network::{pos_within_road, Connector, LaneInfo, Network, Road, VehicleType};
+use crate::network::{pos_within_road, ConnKind, Connector, LaneInfo, Network, Road, VehicleType};
 use crate::signal::{IntersectionTable, Light};
 
 /// 车辆动力学参数（来自路网 XML <vehicleProperty>，默认取家用小轿车真实值）
@@ -2007,6 +2007,20 @@ pub struct SimConfig {
     /// ⇒ 判负、保留作对照（同 `LS_FOLLOW_LANE_CAP`/`LS_LC_RESET_GAIN` 的处置）。
     /// 详见 `DEVLOG.md`〈批次 76〉与 `TECH_DEBT.md` 复核关闭表的 TD-147。
     pub lc_lane_width: bool,
+    /// `LS_NO_LC_RESET_HOP`（**默认开**，`=1` 关）：进入 **`Connection` 型**连接器时清 4 个增益累积器。
+    ///
+    /// 源码 `UpdateVehicleLocation.java:219-230`：进 `Connection` 时调 `initAllParameter`
+    /// （`LC2013ModelImpl:141-152` 清 `left/right × speed/space` 四个增益），而 `RdConnection`
+    /// （本路网 edge2→3）只清换道状态。旧实现两种换段都只清 `veh.change` ⇒ 增益带着跨段走；
+    /// TD-144 的实测后果是 `edge4 2→1` 217 次里 209 次进 edge4 前最后在 edge3 lane2、204 次在
+    /// edge3 无任何换道（决策发生在进 edge4 后 ≈0.8 s，只可能靠 edge3 留下的意愿）。
+    ///
+    /// **批次 79 实测（源码字面态）**：`lane_changes` 2338 → **2135**（进带，带 [2112.7,2243.3]），
+    /// 同时 merge 10.928→**11.311**、ramp 9.539→**9.646**、halting 0.107、stop 400、inject 0.644
+    /// ⇒ 轨迹验收 **5/7 → 6/7**；代价是 `mean_vehicle_count` 45.497→**44.73**（本已 ✗，更远）。
+    /// 因此**翻成默认开**（G1 已按默认路径重冻结，见 `PROJECT_REFERENCE.md` §2.3）；
+    /// `LS_NO_LC_RESET_HOP=1` 可逐字节复现旧默认（`DEV_LOG.md`〈批次 79〉的等价性证据）。
+    pub lc_reset_hop: bool,
     /// **主随机源 [`Simulator::rng`] 的初值**（`LS_SEED`，默认 [`DEFAULT_SIM_SEED`] = 旧硬编码常量）。
     ///
     /// **T-003 内核能力**：本实现三个随机源（`Simulator.rng` / `DemandSource.rng` /
@@ -2112,6 +2126,7 @@ impl SimConfig {
             lc_line_bound: env_flag(&get, "LS_LC_LINE_BOUND"),
             lc_accel_escape: env_flag(&get, "LS_LC_ACCEL_ESCAPE"),
             lc_lane_width: env_flag(&get, "LS_LC_LANE_WIDTH"),
+            lc_reset_hop: env_flag_default_on(&get, "LS_NO_LC_RESET_HOP"),
             seed: get("LS_SEED").and_then(|s| parse_seed(&s)).unwrap_or(DEFAULT_SIM_SEED),
         }
     }
@@ -4073,9 +4088,10 @@ impl Simulator {
                 self.sample_capture_points(v.edge, v.lane, v.pos, v.pos + d, speed, d);
                 continue;
             }
-            // 跨节点：进入连接器相位
-            let Some((to_edge, to_lane, conn_len)) =
-                self.next_hop(v.edge, v.lane, &v.route, v.params.type_id)
+            // 跨节点：进入连接器相位（取连接器本体：分类 `Connection`/`RdConnector` 决定是否按
+            // 源码 `initAllParameter` 清增益 —— TD-150 / `LS_NO_LC_RESET_HOP`）
+            let reset_hop = self.cfg.lc_reset_hop;
+            let Some(conn) = self.next_conn(v.edge, v.lane, &v.route, v.params.type_id)
             else {
                 // 驶出路网（终点边走到头且无下一连接）：入「本步驶离」表后移除。
                 // `remove_vehicle` 移除的车**不**走这支（共识 §4.6 / research §2.12）。
@@ -4095,6 +4111,8 @@ impl Simulator {
                 exited.push(id.clone());
                 continue;
             };
+            let (to_edge, to_lane, conn_len, conn_kind) =
+                (conn.to_edge, conn.to_lane, conn.length, conn.kind);
             // 离开当前边：写 `edgeTravelTime`（进连接器那一刻，原版同点）
             let now = self.current_time();
             self.stat_leave_edge(id, v.edge, now);
@@ -4152,6 +4170,17 @@ impl Simulator {
                 }
                 // 跨路段后旧换道状态失效
                 veh.change = None;
+                // **TD-150（`LS_NO_LC_RESET_HOP`，默认开、`=1` 关）**：原版
+                // `UpdateVehicleLocation:219-230` 在进入 **`Connection` 型**连接器时调
+                // `initAllParameter`（清 4 个增益）；`RdConnection`（edge2→3）只清换道状态。
+                // 批次 79 实测：默认开 ⇒ `lane_changes` 2338→2135（进带）、6/7；`=1` 关 ⇒ 旧默认
+                // 逐字节复现（`DEV_LOG.md`〈批次 79〉）。
+                if reset_hop && conn_kind == ConnKind::Connection {
+                    veh.left_speed_gain = 0.0;
+                    veh.left_space_gain = 0.0;
+                    veh.right_speed_gain = 0.0;
+                    veh.right_space_gain = 0.0;
+                }
             }
             // 钩子②（跨节点支）：只采**本路段** `(pos_before, road_len)` 这一段；
             // 连接器上的里程不采样（`spec.md` §6.5「跨节点支」行，假设 A2）。
@@ -8055,11 +8084,12 @@ mod tests {
             "LS_LC_LANE_WIDTH",
         ];
         /// 默认开（`.is_err()` 语义）的开关：未设 ⇒ true，`=1` ⇒ false，`=0` ⇒ true。
-        const DEFAULT_ON: [&str; 4] = [
+        const DEFAULT_ON: [&str; 5] = [
             "LS_NO_ZIP",
             "LS_NO_LC",
             "LS_NO_LOOKAHEAD",
             "LS_IGNORE_CONN_LEADER",
+            "LS_NO_LC_RESET_HOP",
         ];
 
         // 期望值来自开关的**语义**（默认关 / 默认开），不来自实现。
@@ -8455,6 +8485,43 @@ mod tests {
         assert!(on.vehicles["C1"].change.is_none(), "完成后必须清空换道状态");
     }
 
+    /// TD-150：`Connection` 换段清增益（`LS_NO_LC_RESET_HOP`，**默认开**、`=1` 关）。
+    ///
+    /// 构型：`highm_topology_net(true)` 的 5 边路网。车在 `edge1 lane1 pos=298`（路长 300、注入速度 30）
+    /// 本步位移 3 m > 剩余 2 m ⇒ 进入 `(1,1)→(2,1)`（`ConnKind::Connection`）；另一构型走
+    /// `edge2 lane1 → (3,1)`（`ConnKind::RdConnector`）。
+    /// * 默认开：`Connection` 清成 0，`RdConnector` 保留（原版 `UpdateVehicleLocation:219-230` 的语义）；
+    /// * `LS_NO_LC_RESET_HOP=1`（关）：两种换段都**保留**四个增益（旧默认，G1 等价路径）。
+    #[test]
+    fn lc_reset_hop_clears_gains_only_on_connection_hops() {
+        fn run(edge: i32, next_edge: i32, mechanism_on: bool) -> (f64, f64, f64, f64) {
+            let net = highm_topology_net(true);
+            let mut sim = if mechanism_on {
+                Simulator::new_with_config(net, 0.1, &config_with(&[("LS_NO_LC_RESET_HOP", None)]))
+            } else {
+                Simulator::new_with_config(
+                    net, 0.1, &config_with(&[("LS_NO_LC_RESET_HOP", Some("1"))]))
+            };
+            put_car(&mut sim, "C1", edge, 1, 298.0);
+            if let Some(v) = sim.vehicles.get_mut("C1") {
+                v.route = vec![next_edge];
+                v.left_speed_gain = 1.0;
+                v.left_space_gain = 2.0;
+                v.right_speed_gain = 4.0;
+                v.right_space_gain = 8.0;
+            }
+            step_with_speed(&mut sim, "C1", 30.0);
+            let v = &sim.vehicles["C1"];
+            assert_eq!(v.edge, next_edge, "构型前提：车必须已跨进下一路段（否则测试没覆盖换段支）");
+            (v.left_speed_gain, v.left_space_gain, v.right_speed_gain, v.right_space_gain)
+        }
+
+        assert_eq!(run(1, 2, true), (0.0, 0.0, 0.0, 0.0), "默认开：Connection 换段必须清 4 个增益");
+        assert_eq!(run(1, 2, false), (1.0, 2.0, 4.0, 8.0), "=1 关：Connection 换段保留增益");
+        assert_eq!(run(2, 3, true), (1.0, 2.0, 4.0, 8.0),
+                   "默认开：RdConnector 换段不得清增益（源码只对 Connection 清）");
+    }
+
     /// 开关名 → `Simulator` 上对应字段的当前值（接线测试的唯一映射点）。
     ///
     /// 用显式 `match` 而非反射：字段名与开关名的对应关系是本票要验证的事实本身，
@@ -8474,6 +8541,7 @@ mod tests {
             "LS_IGNORE_CONN_LEADER" => sim.cfg.enable_conn_leader,
             "LS_CONN_LEADER_SAME_CONN" => sim.cfg.conn_leader_same_conn,
             "LS_LC_LANE_WIDTH" => sim.cfg.lc_lane_width,
+            "LS_NO_LC_RESET_HOP" => sim.cfg.lc_reset_hop,
             other => unreachable!("未登记的开关名：{other}"),
         }
     }
