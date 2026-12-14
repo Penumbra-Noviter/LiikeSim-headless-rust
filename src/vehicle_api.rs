@@ -378,17 +378,16 @@ mod prefix {
 // 源码依据：`ClientRequest` 的 6 个 case → `ChangeVehicleState.setVehicleSpeed` /
 // `setVehicleAcceleration` / `setVehicleMaxSpeed`；批量版在原版是「逐项循环调用同一门面」。
 
-/// 取一个**有限**数字参数；缺失/非数字/`NaN`/`±∞` 都算「不是数字类型」。
+/// 取一个数字参数；缺失/非数字 ⇒ 「不是数字类型」。
 ///
-/// 非有限值无法用 JSON 数字表达（`serde_json` 把 `NaN`/`±∞` 落成 `null`），此处再显式拦截
-/// 一次，避免任何路径把 `NaN` 写进 `inject_next_speed`/共享上限（那会让后续浮点比较全假）。
-/// 原版对应 `Float.parseFloat(param.get(k).toString())` 的 `NumberFormatException`，
-/// 内层文案本实现自定（前缀逐字保留）。
+/// 原版对应 `Float.parseFloat(param.get(k).toString())`；`NaN`/`±∞` 在原版是**合法输入**
+/// （`Float.parseFloat("NaN"/"Infinity")` 成功并原样写入 `nextSpeed`，Prototype 对拍已确认：
+/// NaN → 下一步速度归 0 并冻结车辆，Infinity → 一步内离开路网）。本实现因此**不再拦截非有限值**，
+/// 让 `f64` 解析自然对齐；范围校验仍由原版的「不做范围校验」约定承载（本函数只判类型）。
 fn num_param(params: &Value, key: &str) -> Result<f64, String> {
     params
         .get(key)
         .and_then(|v| v.as_f64())
-        .filter(|x| x.is_finite())
         .ok_or_else(|| format!("{key}不是数字类型"))
 }
 
@@ -398,14 +397,18 @@ fn id_param(params: &Value) -> String {
     params.get("vehicleId").and_then(|v| v.as_str()).unwrap_or("").to_string()
 }
 
-/// 数字列表（批量命令的价值列）：列表类型 → 元素类型（含有限性）两段校验。
+/// 数字列表（批量命令的价值列）：列表类型 → 元素类型两段校验。
+///
+/// `NaN`/`±∞` 在原版合法（`Float.parseFloat`），本实现不再拦截（与 [`num_param`] 同口径，
+/// Prototype 对拍已确认）；JSON 侧 `serde_json` 仍把非有限值落成 `null`，于是 `as_f64()` 为
+/// `None` ⇒ 报「{key}中包含非数字类型」，与单条命令的类型错误串同族。
 fn number_list(params: &Value, key: &str) -> Result<Vec<f64>, String> {
     let Some(arr) = params.get(key).and_then(|v| v.as_array()) else {
         return Err(format!("{key}不是列表类型"));
     };
     let mut out = Vec::with_capacity(arr.len());
     for item in arr {
-        match item.as_f64().filter(|x| x.is_finite()) {
+        match item.as_f64() {
             Some(x) => out.push(x),
             None => return Err(format!("{key}中包含非数字类型")),
         }
@@ -660,15 +663,16 @@ fn set_single_vehicle_target_lane(params: &Value, sim: &mut Simulator) -> String
     "设置车辆目标车道成功".to_string()
 }
 
-/// `setMultipleVehiclesTargetLane`（#10）：**有意偏差** —— 按意图实现并成功返回。
+/// `setMultipleVehiclesTargetLane`（#10）：逐车 catch-and-continue + 部分失败收集。
 ///
-/// 原版 `ChangeVehicleState` 用 `(Integer) targetLanes.get(i)` 强转 Gson 的 `Double`，该强转在
-/// `try` 之外 ⇒ **任何 ≥1 个数字元素的请求都抛 `ClassCastException`**（单元素也抛，
-/// `spike-orig-online.md` §Q4(f)/§9.2 实测复核）；空列表成功。复刻一个「功能性为 0 的崩溃」
-/// 无收益且无客户端依赖，故本实现按意图实现（共识 §4.3 末段 / spec Out of Scope，记为已知差异）。
+/// 原版 `ChangeVehicleState.setMultipleVehiclesTargetLane`：长度校验 → 逐车 `setSingleVehicleTargetLane`，
+/// 失败的 vehicleId 收集到 `fail`（`ArrayList`）→ 若非空抛 `车辆{fail}设置失败，可能是因为车辆不在路网中
+/// 或者目标车道不存在`（`fail.toString()` 形如 `[id]`）。**部分成功不回滚**：valid 车辆的目标车道已写入。
 ///
-/// 校验顺序沿用家族口径：列表类型/元素类型 → 长度 → id 存在性 → 车道存在性（首个不合法者报错）；
-/// 部分成功不回滚。
+/// 与 socket 路径的 `ClassCastException`（Gson Double→Integer 强转）**不复刻**：那属于 Java 类型系统缺陷，
+/// Rust 侧按源码语义实现 catch-and-continue（Prototype 对拍已确认）。
+///
+/// 校验顺序沿用家族口径：列表类型/元素类型 → 长度 → 逐车 id 存在性 + 车道存在性。
 fn set_multiple_vehicles_target_lane(params: &Value, sim: &mut Simulator) -> String {
     let fail = |e: String| fail_with(prefix::SET_TARGET_LANE, e);
     let ids = match string_list(params, "vehicleIdList") {
@@ -684,24 +688,29 @@ fn set_multiple_vehicles_target_lane(params: &Value, sim: &mut Simulator) -> Str
     }
     let mut failed: Vec<&str> = Vec::new();
     for (id, lane) in ids.iter().zip(lanes.iter()) {
-        match sim.vehicles.get(id.as_str()) {
-            None => failed.push(id.as_str()),
-            Some(v) if !lane_on_road(sim, v.edge, *lane) => {
-                // 批量面在原版不存在（恒崩），故这里沿用单车的串，取**首个**不合法车道即返回
-                return fail(format!("车辆所在路段不存在车道{lane}"));
+        let edge = match sim.vehicles.get(id.as_str()) {
+            Some(v) => v.edge,
+            None => {
+                failed.push(id.as_str());
+                continue;
             }
-            Some(_) => {}
+        };
+        if !lane_on_road(sim, edge, *lane) {
+            failed.push(id.as_str());
+            continue;
         }
-    }
-    if !failed.is_empty() {
-        return fail(format!("车辆[{}]不在路网中", failed.join(", ")));
-    }
-    for (id, lane) in ids.iter().zip(lanes.iter()) {
-        if let Some(v) = sim.vehicles.get_mut(id) {
+        if let Some(v) = sim.vehicles.get_mut(id.as_str()) {
             v.set_final_target_lane(Some(*lane));
         }
     }
-    "设置车辆目标车道成功".to_string()
+    if failed.is_empty() {
+        "设置车辆目标车道成功".to_string()
+    } else {
+        fail(format!(
+            "车辆[{}]设置失败，可能是因为车辆不在路网中或者目标车道不存在",
+            failed.join(", ")
+        ))
+    }
 }
 
 // ---------------------------------------------------------------- 路径 2 条
@@ -811,7 +820,11 @@ fn set_multiple_vehicles_route(params: &Value, sim: &mut Simulator) -> String {
             Ok(Some(p)) => p,
             // 该车 `n<2` token ⇒ 它是 no-op（不是错误）
             Ok(None) => continue,
-            Err(e) => return fail(e),
+            // 解析失败：原版逐车 catch 并收集 id，最终报「车辆[...]不在路网中」
+            Err(_) => {
+                failed.push(id.as_str());
+                continue;
+            }
         };
         if let Some(v) = sim.vehicles.get_mut(id.as_str()) {
             v.set_route_plan(plan);
@@ -2105,10 +2118,10 @@ mod tests {
                    "设置车辆目标车道失败：车辆ID列表和目标车道列表长度不一致");
         assert_eq!(dispatch("setMultipleVehiclesTargetLane",
                             &serde_json::json!({"vehicleIdList": ["a", "NOPE"], "laneIdList": [2, 3]}), &mut sim).expect("认领"),
-                   "设置车辆目标车道失败：车辆[NOPE]不在路网中");
+                   "设置车辆目标车道失败：车辆[NOPE]设置失败，可能是因为车辆不在路网中或者目标车道不存在");
         assert_eq!(dispatch("setMultipleVehiclesTargetLane",
                             &serde_json::json!({"vehicleIdList": ["a"], "laneIdList": [9]}), &mut sim).expect("认领"),
-                   "设置车辆目标车道失败：车辆所在路段不存在车道9");
+                   "设置车辆目标车道失败：车辆[a]设置失败，可能是因为车辆不在路网中或者目标车道不存在");
     }
 
     // ============ T-106 路径 2 条（`route_map` + 即时重算）============
