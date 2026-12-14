@@ -1994,6 +1994,19 @@ pub struct SimConfig {
     /// 规则本身**不做安全判定**（只看「那边是加速车道且非空」），安全性交给执行闸门一票否决；
     /// 是否入默认由 `DEV_LOG.md` T-001f 节的前置判据 + 7 项验收决定。
     pub lc_accel_escape: bool,
+    /// `LS_LC_LANE_WIDTH`（默认关）：=1 换道横向完成阈值改用**单车道宽**（源码字面 3.5 m）。
+    ///
+    /// 源码 `LC2013ModelImpl.java:1067`：`double width = currentLane.getRoad().getWidth();`
+    /// `if (Math.abs(lateralOffset) >= width) { …完成… }` —— 这里的 `Road` 是 `sprite/Road`
+    /// 的**车道级**对象（`Init.java:130-137` 每车道构造一个，宽度 = `<lane width>` = 3.5）。
+    /// 本实现默认用 `Road.width`（`<route width>`，2 车道 7.0 / 3 车道 10.5）⇒ 横向要走
+    /// **两个车道宽**才完成，换道时长 2.65 s → 3.57/3.80 s（+35–43%）。
+    ///
+    /// **默认关 = 保持既有标定行为**（G1 逐字节）。TD-147 实测：翻默认会让**更多换道跑完**
+    /// （当前 62.5% 的起手被跨路段清掉），`lane_changes` 由 2338 **升到 24xx**、离带更远
+    /// ⇒ 判负、保留作对照（同 `LS_FOLLOW_LANE_CAP`/`LS_LC_RESET_GAIN` 的处置）。
+    /// 详见 `DEVLOG.md`〈批次 76〉与 `TECH_DEBT.md` 复核关闭表的 TD-147。
+    pub lc_lane_width: bool,
     /// **主随机源 [`Simulator::rng`] 的初值**（`LS_SEED`，默认 [`DEFAULT_SIM_SEED`] = 旧硬编码常量）。
     ///
     /// **T-003 内核能力**：本实现三个随机源（`Simulator.rng` / `DemandSource.rng` /
@@ -2098,6 +2111,7 @@ impl SimConfig {
             lc_reset_gain: env_flag(&get, "LS_LC_RESET_GAIN"),
             lc_line_bound: env_flag(&get, "LS_LC_LINE_BOUND"),
             lc_accel_escape: env_flag(&get, "LS_LC_ACCEL_ESCAPE"),
+            lc_lane_width: env_flag(&get, "LS_LC_LANE_WIDTH"),
             seed: get("LS_SEED").and_then(|s| parse_seed(&s)).unwrap_or(DEFAULT_SIM_SEED),
         }
     }
@@ -5301,7 +5315,21 @@ impl Simulator {
             lc.offset = LC_LATERAL_COEFF[0] * t.powi(5)
                 + LC_LATERAL_COEFF[1] * t.powi(4)
                 + LC_LATERAL_COEFF[2] * t.powi(3);
-            let width = self.net.roads.get(&v.edge).map(|r| r.width).unwrap_or(3.5);
+            // TD-147：**默认用路幅宽**（`<route width>`，2 车道 7.0 / 3 车道 10.5）。
+            // 源码字面是单车道宽：`LC2013ModelImpl.java:1067` 的
+            // `currentLane.getRoad().getWidth()`（`sprite/Road` 每车道一个，= `<lane width>` 3.5）。
+            // `LS_LC_LANE_WIDTH=1` 切到源码口径；默认关是**已知偏离**，实测翻默认会让更多换道
+            // 跑完、`lane_changes` 更差（见 `TECH_DEBT.md` 复核关闭表 TD-147）。
+            let width = if self.cfg.lc_lane_width {
+                self.net
+                    .roads
+                    .get(&v.edge)
+                    .and_then(|r| r.lane(v.lane))
+                    .map(|l| l.width)
+                    .unwrap_or(3.5)
+            } else {
+                self.net.roads.get(&v.edge).map(|r| r.width).unwrap_or(3.5)
+            };
             if lc.offset.abs() >= width {
                 done.push(id);
             } else if let Some(veh) = self.vehicles.get_mut(&id) {
@@ -8015,7 +8043,7 @@ mod tests {
     #[test]
     fn env_switches_wire_to_correct_polarity() {
         /// 默认关（`.is_ok()` 语义）的开关：未设 ⇒ false，`=1` ⇒ true，`=0` ⇒ false。
-        const DEFAULT_OFF: [&str; 8] = [
+        const DEFAULT_OFF: [&str; 9] = [
             "LS_MAND_STOP",
             "LS_LC_YIELD",
             "LS_LC_PROB",
@@ -8024,6 +8052,7 @@ mod tests {
             "LS_LC_ACCEL_ESCAPE",
             "LS_CONN_LEADER_SAME_CONN",
             "LS_MANDATORY_SLOW",
+            "LS_LC_LANE_WIDTH",
         ];
         /// 默认开（`.is_err()` 语义）的开关：未设 ⇒ true，`=1` ⇒ false，`=0` ⇒ true。
         const DEFAULT_ON: [&str; 4] = [
@@ -8380,6 +8409,52 @@ mod tests {
         assert!(sp5 > 16.67, "重注入后第 5 步应加速，实际 {sp5}");
     }
 
+    /// TD-147：换道横向完成阈值的口径开关（`LS_LC_LANE_WIDTH`，默认关）。
+    ///
+    /// 构型：2 车道直线路（`Road.width = 7.0`、每车道 `LaneInfo.width = 3.5`），
+    /// 车 `exec_time = 2.7` 进入 `advance_lane_changes` ⇒ 本步推进到 `t = 2.8`，横向偏移
+    /// `0.1827·2.8⁵ − 1.1745·2.8⁴ + 2.0175·2.8³ ≈ 3.54 m`：
+    /// * 默认（路幅 7.0）⇒ **未完成**，`change` 仍在、`lane` 不变；
+    /// * `LS_LC_LANE_WIDTH=1`（源码字面单车道宽 3.5）⇒ **完成**，`lane` 变成 2、`change` 清空。
+    ///
+    /// 可失败性：两条分支写反、或漏接开关 ⇒ 两侧断言各红一条（构型前提断言会先卡住
+    /// 「偏移不落在 [3.5, 7.0)」的坏构型，避免测试退化成恒真）。
+    #[test]
+    fn lc_lane_width_switch_uses_lane_width_not_road_width() {
+        let t = 2.8_f64;
+        let offset = LC_LATERAL_COEFF[0] * t.powi(5)
+            + LC_LATERAL_COEFF[1] * t.powi(4)
+            + LC_LATERAL_COEFF[2] * t.powi(3);
+        assert!(
+            (3.5..7.0).contains(&offset),
+            "构型前提：t=2.8 的横向偏移 {offset:.4} m 必须落在 [3.5, 7.0) —— \
+             小于 3.5 两侧都完不成、大于 7.0 两侧都完成，本测试就失去判别力"
+        );
+
+        fn run(settings: &[(&str, Option<&str>)]) -> Simulator {
+            let net = net_with_points(100.0, 2, &[]);
+            let mut sim = Simulator::new_with_config(net, 0.1, &config_with(settings));
+            put_car(&mut sim, "C1", 1, 1, 50.0);
+            if let Some(v) = sim.vehicles.get_mut("C1") {
+                v.change = Some(LaneChange {
+                    target: 2,
+                    exec_time: 2.7,
+                    offset: 0.0,
+                });
+            }
+            sim.advance_lane_changes();
+            sim
+        }
+
+        let off = run(&[("LS_LC_LANE_WIDTH", None)]);
+        assert_eq!(off.vehicles["C1"].lane, 1, "默认（路幅 7.0）在 3.54 m 处不得完成换道");
+        assert!(off.vehicles["C1"].change.is_some(), "默认档换道必须仍在途");
+
+        let on = run(&[("LS_LC_LANE_WIDTH", Some("1"))]);
+        assert_eq!(on.vehicles["C1"].lane, 2, "源码口径（车道 3.5）在 3.54 m 处必须完成换道");
+        assert!(on.vehicles["C1"].change.is_none(), "完成后必须清空换道状态");
+    }
+
     /// 开关名 → `Simulator` 上对应字段的当前值（接线测试的唯一映射点）。
     ///
     /// 用显式 `match` 而非反射：字段名与开关名的对应关系是本票要验证的事实本身，
@@ -8398,6 +8473,7 @@ mod tests {
             "LS_NO_LOOKAHEAD" => sim.cfg.enable_lookahead,
             "LS_IGNORE_CONN_LEADER" => sim.cfg.enable_conn_leader,
             "LS_CONN_LEADER_SAME_CONN" => sim.cfg.conn_leader_same_conn,
+            "LS_LC_LANE_WIDTH" => sim.cfg.lc_lane_width,
             other => unreachable!("未登记的开关名：{other}"),
         }
     }

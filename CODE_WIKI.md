@@ -113,9 +113,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/server.rs` | 2459 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1671 |
-| `src/sim.rs` | 12369 |
+| `src/sim.rs` | 12445 |
 | `src/vehicle_api.rs` | 3581 |
-| **合计** | **40233** |
+| **合计** | **40309** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -469,6 +469,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 | `LS_LC_PROB=1` | 换道概率改用源码 `calculateLaneChangeProbability`。**与 `LS_LC_RESET_GAIN` 同开会把系统打死**，两者不可同开；完整数字见 `DEV_LOG.md` 第 7 轮 §7.7 |
 | `LS_LC_LINE_BOUND=1` | 补源码 `LaneDto.isLeftLaneChangeAllowed:117-119` 的**位置边界**：`pos ∉ [0, 路段长度]` 时左右两个方向都判禁换。本路网实测**不是死规则**（确有命中）；但开关打开后 `merge_speed_ms` 与 `inject_edge1` 两项由 ✓ 变 ✗ → **判负、不入默认**；完整数字见 `DEV_LOG.md` T-001e 节 |
 | `LS_LC_ACCEL_ESCAPE=1` | 补源码「逃离被占用加速车道」：相邻车道是加速车道且有车 → 无条件想换到该加速车道的**另一侧**，并同时把该车抬成「愿意换道」（源码 `getTargetLane:564-574` + `isWillingToChangeLane:187-191`）。规则本身**不做安全判定**（安全性仍只在执行闸门）。本路网实测**空转**（逃逸尝试被安全判定否决占绝对多数）→ **判负、不入默认**；完整数字见 `DEV_LOG.md` T-001f 节 |
+| `LS_LC_LANE_WIDTH=1` | 换道横向完成阈值改用**单车道宽 3.5 m**（源码字面：`LC2013ModelImpl.java:1067` 的 `currentLane.getRoad().getWidth()`，`sprite/Road` 每车道一个、宽度 = `<lane width>`）。默认关 = **路幅宽**（`<route width>`，2 车道 7.0 / 3 车道 10.5 ⇒ 横向要走两个车道宽，换道时长 2.65 s → 3.57/3.80 s）。**实测判负、不入默认**：当前 62.5% 的换道起手在跨路段时被清掉（只 808/2157 跑完），时长压短会让更多跑完，`lane_changes` 2338 → **2576**（离带上限 2243 更远）；同时 halting 0.109→**0.056**、stop 405→**214**、merge 10.928→**12.173**、veh 45.497→**42.548** ⇒ **2/7**。保留作对照；详见 `DEV_LOG.md`〈批次 76〉与 `TECH_DEBT.md` 复核关闭表 TD-147 |
 
 ### 6.4 实验/对照开关
 
@@ -515,7 +516,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 > 诊断导出路径不构造观察者 ⇒ 零额外内存、G1 逐字节不变。
 
 <!-- doc_sync:begin env_switch_count -->
-源码中出现的 `LS_*` 开关名去重后共 **31** 个，本文件登记 **31** 个。
+源码中出现的 `LS_*` 开关名去重后共 **32** 个，本文件登记 **32** 个。
 
 **文档有、源码无（疑似过时）**：`LS_NO_MANDATORY_SLOW`
 <!-- doc_sync:end -->

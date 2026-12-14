@@ -94,7 +94,12 @@ WARNING_MAX = 18
 #: 实测判负、未入默认：默认档 stop_events 427 → **474**（靠向原版 493）、veh 45.99 → 46.93，
 #: 但 halting 0.131 → **0.148**、ramp 8.243 → **7.813**、merge 10.303 → **9.910**、inject 0.602 → **0.595**；
 #: 源码字面成员集（`LS_ZIP_APPROACH=0`）下则**零效果**（stop 52 → 56、3 车组占比不变）。保留作对照。
-LS_SWITCH_COUNT = 31
+#: **31 → 32（2026-12-14，批次 76 T-76B）**：新增 `LS_LC_LANE_WIDTH`
+#: （换道横向完成阈值改用**单车道宽** 3.5 m，源码字面 `LC2013ModelImpl.java:1067`；
+#: **默认关 = 现行为 = 路幅宽**）。实测判负、未入默认：翻默认后 `lane_changes` 2338 → **2576**、
+#: halting 0.109 → **0.056**、stop 405 → **214**、merge 10.928 → **12.173**、veh 45.497 → **42.548**
+#: ⇒ 2/7。保留作对照。详见 `DEV_LOG.md`〈批次 76〉与 `TECH_DEBT.md` 复核关闭表 TD-147。
+LS_SWITCH_COUNT = 32
 #: `cargo test --release`（**全部 target 累加**）的 passed 下限。
 #:
 #: **单位必须与判据同口径**（`td-cleanup` 复审 F-04）：判据量的是「所有 `test result:` 行累加」，
@@ -108,7 +113,9 @@ LS_SWITCH_COUNT = 31
 #: **T-003 seed 新增 2 条 lib 测试（parse_seed + seed 三态）**：1349 → **1353**。
 #: **TD-38 票 A 新增 3 条解析层测试（`network.rs`，被 lib 与 main 同编 ⇒ 两个 target 各 +3）**：
 #: 1353 → **1359**（本机实测 lib 676 + bin 683；同一处数字在 `SELF_CASES` 里还有三份副本，必须同批改）。
-TEST_MIN_PASSED = 1401
+#: **批次 76 T-76B 新增 1 条 lib 测试（`lc_lane_width_switch_uses_lane_width_not_road_width`，
+#: `sim.rs` 被 lib 与 bin 同编 ⇒ 两个 target 各 +1）**：1403 → **1405**（本机实测 lib 699 + bin 706）。
+TEST_MIN_PASSED = 1405
 #: `proto_smoke.py` 断言项数 + 对拍语料份数（§4 第 6 条：不得带着少掉的断言通过；清单加一行 + 份数同步
 #: 改，两者必须是同一份清单）。
 PROTO_SMOKE_ASSERTS, CORPUS_COUNT = 211, 5
@@ -558,9 +565,9 @@ SELF_CASES = [
     # **地板与累加同口径的判别力样本**（复审 N-2 的补丁）：下面两条必须一绿一红 ——
     # 它们的**第一行都是 667**，只差第二行（bin 目标）。旧实现只读第一行 ⇒ 两条都 PASS；
     # 地板按单目标 667 写 ⇒ 同样两条都 PASS。这一对同时钉住「累加」与「地板单位」两件事。
-    ("tests 累加达地板（lib 697 + bin 704 = 1401）", judge_tests(
-        0, "test result: ok. 697 passed; 0 failed;\n"
-           "test result: ok. 704 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 1401}),
+    ("tests 累加达地板（lib 699 + bin 706 = 1405）", judge_tests(
+        0, "test result: ok. 699 passed; 0 failed;\n"
+           "test result: ok. 706 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 1405}),
     ("tests 只剩 lib（bin 目标全消失）必须红", judge_tests(
         0, "test result: ok. 667 passed; 0 failed;\n"), FAIL, {"TEST_MIN_PASSED": 1349}),
     # rc=0 但第二行有 failed：证明 failed 也是全行累加，不只读第一行
@@ -583,10 +590,10 @@ SELF_CASES = [
     ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL,
      {"PROTO_SMOKE_ASSERTS": 211}),
     ("smoke 无汇总行", judge_smoke(2, "环境失败"), UNDETERMINED),
-    ("switches 31（恰等于）", judge_switches({f"LS_{i}" for i in range(31)}), PASS,
-     {"LS_SWITCH_COUNT": 31}),
-    ("switches 30（少一个）", judge_switches({f"LS_{i}" for i in range(30)}), FAIL,
-     {"LS_SWITCH_COUNT": 31}),
+    ("switches 32（恰等于）", judge_switches({f"LS_{i}" for i in range(32)}), PASS,
+     {"LS_SWITCH_COUNT": 32}),
+    ("switches 31（少一个）", judge_switches({f"LS_{i}" for i in range(31)}), FAIL,
+     {"LS_SWITCH_COUNT": 32}),
     ("bands 原版全进带", judge_exit("bands", "exit 0", 0, "全部进带：带的定义与官方口径自洽。"), PASS),
     ("bands 原版出带", judge_exit("bands", "exit 0", 1, "[FAIL] merge_speed_ms geo 原版 = 11.183"), FAIL),
     ("deps 空 diff", judge_deps("", DEP_BASE_COMMIT), PASS),
