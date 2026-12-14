@@ -757,6 +757,27 @@ fn parse_seed(raw: &str) -> Option<u64> {
     u64::from_str_radix(&cleaned, radix).ok()
 }
 
+/// 需求强度 λ 的口径（`LS_DEMAND_LAMBDA_2DP`）。
+///
+/// **源码事实**：原版 `Init.java:341-342` 用 `CommonUtils.divideTwoDecimal(volume, duration)`
+/// —— **float 除法 + `DecimalFormat("0.00")`**（默认 `HALF_EVEN`）⇒ λ 被取到 2 位小数：
+/// 本路网 438/901 → **0.49**（精确 0.48613）、1650/1801 → **0.92**（0.91616）、438/911 → **0.48**
+/// （0.48079）、150/901 → **0.17**（0.16648）、500/1801 → **0.28**（0.27762）、150/911 → **0.16**
+/// （0.16465）。合计期望需求 ≈ +0.4%（3700 s 内 +13 辆）。
+///
+/// 默认（`two_dp = false`）保持本实现的 f64 精确值 `volume / duration` ⇒ **默认路径逐字节不变**
+/// （G1 背书）；开 `LS_DEMAND_LAMBDA_2DP=1` 走源码口径。批次 84 的 A/B 判读见 `DEV_LOG.md`〈批次 84〉。
+fn demand_lambda(volume: f64, duration: f64, two_dp: bool) -> f64 {
+    if !two_dp {
+        return volume / duration;
+    }
+    // 与原版同口径：先转 f32（Java `(float)` 除法）取整到「分」，再在 f64 里除以 100
+    // （原版 `Double.valueOf(df.format(...))` 解析的是十进制文本 0.49，不是 f32 的 0.49）。
+    let raw = (volume as f32) / (duration as f32);
+    let cents = (raw * 100.0).round_ties_even() as f64;
+    cents / 100.0
+}
+
 /// 由 carInput 构造需求源：λ = volume/(end-start+1)，分桶键 = startTime + 1 ..= endTime + 1
 ///
 /// **桶窗口右移 1 秒是源码事实，别「修正」**：原版 `VehicleDistributionControl.possion`
@@ -767,9 +788,14 @@ fn parse_seed(raw: &str) -> Option<u64> {
 /// [`PlannedVehicle`]（建栈时编 id / 抽车型），存进 [`DemandSource::stacks`]。
 /// **车数抽样只走一遍**（与默认路径同一段循环），因此开本开关不改变每秒车数
 /// —— 这让「LIFO/身份」与「需求强度」两个变量可以分开归因。
-fn build_demand(inp: &crate::network::CarInput, seed: u64, stack_mode: bool) -> DemandSource {
+fn build_demand(
+    inp: &crate::network::CarInput,
+    seed: u64,
+    stack_mode: bool,
+    lambda_2dp: bool,
+) -> DemandSource {
     let duration = (inp.end_time - inp.start_time + 1.0).max(1.0);
-    let lambda = inp.volume / duration;
+    let lambda = demand_lambda(inp.volume, duration, lambda_2dp);
     let mut src = DemandSource {
         road_no: inp.road_no,
         buckets: BTreeMap::new(),
@@ -2097,6 +2123,14 @@ pub struct SimConfig {
     /// 但 id 文本 / 顺序会改 ⇒ 翻默认必须重冻结 G1 并重跑 7 项验收；批次 83 的 A/B 判据见
     /// `DEV_LOG.md`〈批次 83〉与 `TECH_DEBT.md` 复核关闭表 TD-145。
     pub demand_stack: bool,
+    /// `LS_DEMAND_LAMBDA_2DP`（**默认关**）：需求强度 λ 按源码口径取 **2 位小数**
+    /// （`CommonUtils.divideTwoDecimal` = float 除法 + `DecimalFormat("0.00")`，HALF_EVEN）。
+    ///
+    /// 默认关 = 本实现的 f64 精确值 ⇒ **默认路径逐字节不变**（G1 背书）。
+    /// 开 = 源码字面口径：本路网 6 个 `carInput` 的 λ 变为 0.49 / 0.92 / 0.48 / 0.17 / 0.28 / 0.16
+    /// （精确值 0.48613 / 0.91616 / 0.48079 / 0.16648 / 0.27762 / 0.16465）⇒ 期望需求 ≈ +0.4%。
+    /// 批次 84 的 A/B 判读见 `DEV_LOG.md`〈批次 84〉；实现见 [`demand_lambda`]。
+    pub demand_lambda_2dp: bool,
     /// **主随机源 [`Simulator::rng`] 的初值**（`LS_SEED`，默认 [`DEFAULT_SIM_SEED`] = 旧硬编码常量）。
     ///
     /// **T-003 内核能力**：本实现三个随机源（`Simulator.rng` / `DemandSource.rng` /
@@ -2204,6 +2238,7 @@ impl SimConfig {
             lc_lane_width: env_flag(&get, "LS_LC_LANE_WIDTH"),
             lc_reset_hop: env_flag_default_on(&get, "LS_NO_LC_RESET_HOP"),
             demand_stack: env_flag(&get, "LS_DEMAND_STACK"),
+            demand_lambda_2dp: env_flag(&get, "LS_DEMAND_LAMBDA_2DP"),
             seed: get("LS_SEED").and_then(|s| parse_seed(&s)).unwrap_or(DEFAULT_SIM_SEED),
         }
     }
@@ -2510,10 +2545,12 @@ impl Simulator {
     fn rebuild_demands(&mut self) {
         let inputs = self.net.car_inputs.clone();
         let stack_mode = self.cfg.demand_stack;
+        let lambda_2dp = self.cfg.demand_lambda_2dp;
         self.demands.clear();
         for (i, inp) in inputs.iter().enumerate() {
             let seed = (inp.road_no as u64) * 2654435761 + 12345 + i as u64;
-            self.demands.push(build_demand(inp, seed, stack_mode));
+            self.demands
+                .push(build_demand(inp, seed, stack_mode, lambda_2dp));
         }
     }
 
@@ -8247,7 +8284,7 @@ mod tests {
     #[test]
     fn env_switches_wire_to_correct_polarity() {
         /// 默认关（`.is_ok()` 语义）的开关：未设 ⇒ false，`=1` ⇒ true，`=0` ⇒ false。
-        const DEFAULT_OFF: [&str; 10] = [
+        const DEFAULT_OFF: [&str; 11] = [
             "LS_MAND_STOP",
             "LS_LC_YIELD",
             "LS_LC_PROB",
@@ -8258,6 +8295,7 @@ mod tests {
             "LS_MANDATORY_SLOW",
             "LS_LC_LANE_WIDTH",
             "LS_DEMAND_STACK",
+            "LS_DEMAND_LAMBDA_2DP",
         ];
         /// 默认开（`.is_err()` 语义）的开关：未设 ⇒ true，`=1` ⇒ false，`=0` ⇒ true。
         const DEFAULT_ON: [&str; 5] = [
@@ -8719,6 +8757,7 @@ mod tests {
             "LS_LC_LANE_WIDTH" => sim.cfg.lc_lane_width,
             "LS_NO_LC_RESET_HOP" => sim.cfg.lc_reset_hop,
             "LS_DEMAND_STACK" => sim.cfg.demand_stack,
+            "LS_DEMAND_LAMBDA_2DP" => sim.cfg.demand_lambda_2dp,
             other => unreachable!("未登记的开关名：{other}"),
         }
     }
@@ -11144,6 +11183,57 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         assert_eq!(spawned.len(), 1);
         assert_eq!(spawned[0], "1_5_3", "撞名 ⇒ 序号顺延到下一个空位，不覆盖外部车");
         assert!(sim.vehicles.contains_key("1_5_2"), "外部车必须仍在网");
+    }
+
+    /// `LS_DEMAND_LAMBDA_2DP`：λ 的源码口径（float 除法 + `DecimalFormat("0.00")` HALF_EVEN）。
+    #[test]
+    fn demand_lambda_two_decimals_matches_source_rounding() {
+        // 本路网 6 个 carInput 的 (volume, duration) → 源码 λ（2 位小数）
+        for (volume, duration, want) in [
+            (438.0, 901.0, 0.49),
+            (1650.0, 1801.0, 0.92),
+            (438.0, 911.0, 0.48),
+            (150.0, 901.0, 0.17),
+            (500.0, 1801.0, 0.28),
+            (150.0, 911.0, 0.16),
+        ] {
+            let got = demand_lambda(volume, duration, true);
+            assert!(
+                (got - want).abs() < 1e-12,
+                "{volume}/{duration} ⇒ {got}，源码口径应为 {want}"
+            );
+        }
+        // 默认关：精确 f64 值（「默认路径逐字节不变」的前提）
+        assert!((demand_lambda(438.0, 901.0, false) - 438.0 / 901.0).abs() < 1e-15);
+    }
+
+    /// `LS_DEMAND_LAMBDA_2DP` 的**接线**（行为断言）：同一 seed 下泊松逆变换对 λ 单调
+    /// （同一 `u` 下 λ 越大 `x` 越大），长时段下总车数必须**严格**朝对应方向变化。
+    ///
+    /// 若开关没被 `build_demand` 消费（字段接了但没用），两侧 bucket 完全相同 ⇒ 红。
+    #[test]
+    fn demand_lambda_2dp_switch_changes_sampled_demand() {
+        let base = crate::network::CarInput {
+            road_no: 1,
+            start_time: 0.0,
+            end_time: 99_999.0,
+            volume: 48_613.0, // λ_off = 0.48613，λ_on = 0.49（上调）
+            cino: 0,
+            vehicle_types: vec![VehicleType::default()],
+        };
+        let off = build_demand(&base, 7, false, false);
+        let on = build_demand(&base, 7, false, true);
+        let sum_off: u32 = off.buckets.values().sum();
+        let sum_on: u32 = on.buckets.values().sum();
+        assert!(sum_on > sum_off, "λ 上调后总车数应增加：off={sum_off} on={sum_on}");
+
+        let mut down = base.clone();
+        down.volume = 48_400.0; // λ_off = 0.484，λ_on = 0.48（下调）
+        let off = build_demand(&down, 7, false, false);
+        let on = build_demand(&down, 7, false, true);
+        let sum_off: u32 = off.buckets.values().sum();
+        let sum_on: u32 = on.buckets.values().sum();
+        assert!(sum_on < sum_off, "λ 下调后总车数应减少：off={sum_off} on={sum_on}");
     }
 
     /// AC5：投放 1 辆 ⇒ 该边该桶计数 1；再投放 1 辆 ⇒ 2；不同边各自独立。

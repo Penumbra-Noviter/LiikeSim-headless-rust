@@ -121,7 +121,11 @@ WARNING_MAX = 18
 #: 源码 `VehicleBuilder.java:26-48` / `VehicleManagement.java:65-70,248-253`）。
 #: 批次 83 实测：7 项仍 6/7、`veh` 44.73→**44.618**（零验收收益）⇒ 默认关保留作对照，
 #: 已知差异 `PROJECT_REFERENCE.md` §4 #56。
-LS_SWITCH_COUNT = 34
+#: **34 → 35（2026-12-14，批次 84 T-84B）**：新增 `LS_DEMAND_LAMBDA_2DP`（**默认关**：λ 按源码口径
+#: 取 2 位小数——`CommonUtils.divideTwoDecimal` = float 除法 + `DecimalFormat("0.00")`；
+#: 本路网期望需求 +0.4%）。批次 84 实测：7 项仍 6/7，`veh` 44.73→**44.889**（仍 ✗），
+#: 但 `lane_changes` 余量 22→**7**、ramp 9.646→**9.482** ⇒ 默认关保留作对照，已知差异 §4 #57。
+LS_SWITCH_COUNT = 35
 #: `cargo test --release`（**全部 target 累加**）的 passed 下限。
 #:
 #: **单位必须与判据同口径**（`td-cleanup` 复审 F-04）：判据量的是「所有 `test result:` 行累加」，
@@ -654,10 +658,10 @@ SELF_CASES = [
     ("smoke 分节不一致", judge_smoke(0, "通过 211/211\n分节之和 209 == 总 211：不一致"), FAIL,
      {"PROTO_SMOKE_ASSERTS": 211}),
     ("smoke 无汇总行", judge_smoke(2, "环境失败"), UNDETERMINED),
-    ("switches 34（恰等于）", judge_switches({f"LS_{i}" for i in range(34)}), PASS,
-     {"LS_SWITCH_COUNT": 34}),
-    ("switches 33（少一个）", judge_switches({f"LS_{i}" for i in range(33)}), FAIL,
-     {"LS_SWITCH_COUNT": 34}),
+    ("switches 35（恰等于）", judge_switches({f"LS_{i}" for i in range(35)}), PASS,
+     {"LS_SWITCH_COUNT": 35}),
+    ("switches 34（少一个）", judge_switches({f"LS_{i}" for i in range(34)}), FAIL,
+     {"LS_SWITCH_COUNT": 35}),
     ("bands 原版全进带", judge_exit("bands", "exit 0", 0, "全部进带：带的定义与官方口径自洽。"), PASS),
     ("bands 原版出带", judge_exit("bands", "exit 0", 1, "[FAIL] merge_speed_ms geo 原版 = 11.183"), FAIL),
     # TD-148-③：带定义指纹（防「原版仍进带、但带被单侧放宽」的假绿）
