@@ -6,7 +6,7 @@
 
 职责：CODE_WIKI 有 doc_sync（标记 + .py 引用双向覆盖）、TO-TICKETS/TECH_DEBT 有
 pool_cleanup_check（清出机制），DOCUMENTATION_STANDARDS.md 作为「文档家族登记表」
-由本脚本站岗，检查四项：
+由本脚本站岗，检查五项：
 
 1. **总表内部格式**：文档清单表列数与表头一致（防列错位漏读）、无重复文档行、
    登记行首格必须为反引号包裹的根级 .md 文件名（`AGENTS.md`）——新增文档须按该
@@ -22,6 +22,10 @@ pool_cleanup_check（清出机制），DOCUMENTATION_STANDARDS.md 作为「文�
 4. **pre-commit 挂载**：`scripts/pre-commit.sh` 必须调用三道门禁脚本
    （pool_cleanup_check / doc_sync / doc_standards_check）——新增门禁忘挂钩被拦截
    （与检查 3 互补：表里写了但钩子没挂）。
+5. **已知差异编号一致性**（批次 92）：`PROJECT_REFERENCE.md` §4 索引表的编号集合与
+   `reference/known-differences.md` 的顶级编号条目集合必须**逐号相同、各自无重复、
+   并集连续 1..N** —— 手工追加 #N 时漏改一侧 / 跳号 / 重号由本检查拦截
+   （此前只靠人工，2026-12-14 批次 86–91 一次性追加 #58–#65 时没有任何机械背书）。
 
 表格解析契约：单元格不得含未转义 `|`（Markdown 表格列分隔符）；含则列数错位，
 由检查 1 报格式异常并在提交前修复，而非误读文档名列。
@@ -199,6 +203,81 @@ def _check_gate_scripts(text: str, root: Path) -> list[str]:
     return violations
 
 
+#: 已知差异两侧（批次 92）：索引表宿主 / 详情宿主 / §4 节标题 / 行与条目形态。
+KD_INDEX_FILE = "PROJECT_REFERENCE.md"
+KD_DETAIL_FILE = "reference/known-differences.md"
+KD_SECTION = "## 4. 已知差异"
+_KD_INDEX_ROW_RE = re.compile(r"^\|\s*(\d+)\s*\|")
+_KD_DETAIL_RE = re.compile(r"^(\d+)\. ")
+
+
+def _known_difference_ids(root: Path) -> tuple[list[tuple[int, int]], list[int], list[str]]:
+    """取两侧编号：返回 (`[(层号, 编号)]`, 详情编号列表, 违规)。
+
+    **索引侧**只读 `PROJECT_REFERENCE.md` 的 §4 节内表格（首格纯数字），不猜其它表；
+    **详情侧**只认 ``^N. ``（行首顶格）——明细里的缩进子条目不算编号条目。
+    """
+    violations: list[str] = []
+    index_ids: list[tuple[int, int]] = []
+    idx_path = root / KD_INDEX_FILE
+    if not idx_path.is_file():
+        return index_ids, [], [f"缺少 {KD_INDEX_FILE}（已知差异索引宿主）"]
+    idx_lines = idx_path.read_text(encoding="utf-8").splitlines()
+    on, ln = False, 0
+    for line in idx_lines:
+        ln += 1
+        if line.startswith(KD_SECTION):
+            on = True
+            continue
+        if on and line.startswith(_TOP_HEADING):
+            break
+        if not on:
+            continue
+        m = _KD_INDEX_ROW_RE.match(line.strip())
+        if m:
+            index_ids.append((ln, int(m.group(1))))
+
+    detail_ids: list[int] = []
+    det_path = root / KD_DETAIL_FILE
+    if not det_path.is_file():
+        return index_ids, detail_ids, [f"缺少 {KD_DETAIL_FILE}（已知差异详情宿主）"]
+    for line in det_path.read_text(encoding="utf-8").splitlines():
+        m = _KD_DETAIL_RE.match(line)
+        if m:
+            detail_ids.append(int(m.group(1)))
+    return index_ids, detail_ids, violations
+
+
+def _check_known_difference_numbering(root: Path) -> list[str]:
+    """§4 索引编号集合 == 详情编号集合，各自无重复，并集连续 1..max（见模块 docstring 第 5 条）。"""
+    index_ids, detail_ids, violations = _known_difference_ids(root)
+    if not index_ids or not detail_ids:
+        return violations + [
+            f"已知差异编号：索引 {len(index_ids)} 条 / 详情 {len(detail_ids)} 条（两侧都必须非空）"
+        ]
+    idx_nums = [n for _, n in index_ids]
+    for label, nums in (("索引", idx_nums), ("详情", detail_ids)):
+        seen: dict[int, int] = {}
+        for n in nums:
+            seen[n] = seen.get(n, 0) + 1
+        for n, c in sorted(seen.items()):
+            if c > 1:
+                violations.append(f"已知差异{label} 编号 #{n} 重复 ×{c}")
+    missing_in_index = sorted(set(detail_ids) - set(idx_nums))
+    missing_in_detail = sorted(set(idx_nums) - set(detail_ids))
+    for n in missing_in_index:
+        violations.append(f"已知差异 #{n} 在详情里有、§4 索引缺（漏登记索引行）")
+    for n in missing_in_detail:
+        violations.append(f"已知差异 #{n} 在 §4 索引里有、详情缺（漏写明细条目）")
+    both = sorted(set(idx_nums) | set(detail_ids))
+    if both:
+        gaps = [n for n in range(1, both[-1] + 1) if n not in both]
+        if gaps:
+            preview = ", ".join(f"#{n}" for n in gaps[:8]) + (" …" if len(gaps) > 8 else "")
+            violations.append(f"已知差异编号不连续（1..{both[-1]} 缺 {preview}）")
+    return violations
+
+
 def _check_precommit_hooks(text: str, root: Path) -> list[str]:
     violations: list[str] = []
     hook = root / PRE_COMMIT
@@ -241,6 +320,7 @@ def check_standards(root: Path) -> list[str]:
     violations += _check_md_coverage(text, rows, root)
     violations += _check_gate_scripts(text, root)
     violations += _check_precommit_hooks(text, root)
+    violations += _check_known_difference_numbering(root)
     return violations
 
 

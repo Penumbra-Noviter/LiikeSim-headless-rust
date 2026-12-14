@@ -87,7 +87,7 @@
 |------|--------|------|
 | `scripts/pool_cleanup_check.py --check --candidate-section "## 候选区"` | pre-commit（`scripts/pre-commit.sh`） | TO-TICKETS/TECH_DEBT 清出机制：候选区只留开放条目、**复核关闭表**（节标题层级自适应 `##`/`###`、状态列按表头探测、无状态列变体由 J1 候选区∩关闭表编号互斥 / J2 关闭表 ≤60 行 / J3 表内编号唯一 三条补足、`\|` 转义感知）、活跃表无 ✅❌、归档索引上限、表格列数、脚注编号。门禁**成功时也打印判定面**（每道检查一行「命中（布局=X，判据=Y）/ 跳过（原因）」），未知布局仍 exit 0 |
 | `scripts/doc_sync.py --check` | pre-commit | CODE_WIKI 机械标记防漂移（`src_size` / `test_list` / 开关 / 工具四类）+ 文档里反引号包住的仓库相对路径存在性。**覆盖面 = 根 8 + 分卷 11 = 19**（`devlog/` 8 + `reference/` 1 + `wiki/` 2，`docgov2` 批次 2026-12-10 扩面，在 `scripts/doc_sync.py` 的 `DOCS` **显式列举**，不用 glob 动态发现）。**标记区边界**：`check_refs` 对每份文档先剥离 `<!-- doc_sync:begin … end -->` 区块再取反引号引用 ⇒ `wiki/test-list.md`（**整份处于 `test_list` 标记区内**）的 715 条反引号路径**不进入校验面**；把它列进 `DOCS` 的价值是它自身作为被引用文件仍可校验存在性。校验面实测（`(target, ref)` 去重键）：根 95 对 → 扩面后 **172 对**（分卷侧去重 127 对）；分卷侧**出现次数 1049** ≠ 校验面 127 对（两口径不可互相证伪） |
-| `scripts/doc_standards_check.py --check` | pre-commit | 本总表合规：登记表格式与根目录 `.md` 双向覆盖、门禁表脚本存在、pre-commit 确实挂了三道 |
+| `scripts/doc_standards_check.py --check` | pre-commit | 本总表合规：登记表格式与根目录 `.md` 双向覆盖、门禁表脚本存在、pre-commit 确实挂了三道；**已知差异编号一致性**（批次 92）：`PROJECT_REFERENCE.md` §4 索引编号集合 == `reference/known-differences.md` 顶级编号集合、各自无重复、并集连续 `1..N`（漏改一侧/跳号/重号即 FAIL，四类失败面已 Falsify） |
 
 钩子体在 `scripts/pre-commit.sh`（入库，可 review），由 `scripts/install-hooks.bat` 复制到
 `.git/hooks/pre-commit`（**不入库** ⇒ 换机器/重 clone 必须重跑安装器）。手动自测：
