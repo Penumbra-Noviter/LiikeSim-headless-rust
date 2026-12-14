@@ -892,6 +892,7 @@
     - **连接器相位车被入口判据算作占位**：原版车一进连接器就移出车道表（`UpdateVehicleLocation.java:219`），
       本实现把 transfer 车重键到下游边 + 负 `pos` ⇒ `try_spawn` 的入口占用判据可能把连接器里的车当「同车道前车」。
       本路网需求边 1/5 **没有上游连接器** ⇒ 绑定 0；接上上游连接器的路网会成真缺陷。
+      已在改造网证实绑定（prototype）；修复开关 `LS_ENTRY_CLEAR_EXCLUDE_TRANSFER` 已落地但**默认关**（A/B 复核见 `DEV_LOG.md`〈批次 97 复核补记〉）。
     - **同边多条 `carInput` 的车型表互相覆盖**：本实现以最后一个覆盖整边，原版每条 `carInput` 独立建栈。
     - **入口判据把新车车长硬编码 5.0**（未取车型 `length`）。
     - **`duration.max(1.0)`**：`endTime < startTime` 时原版「不造车」，本实现因夹到 1.0 s 而造 1 桶。
