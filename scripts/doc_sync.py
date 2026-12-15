@@ -93,6 +93,7 @@ DOCS = (
     "devlog/2026-12-batches27-24.md",
     # devlog/ 批次分卷 1 份（2026-12-15 分卷：DEV_LOG 批次 89–75）
     "devlog/2026-12-batches89-75.md",
+    "devlog/2026-12-batches108-90.md",
     # reference/ 1
     "reference/known-differences.md",
     # wiki/ 8（test-list.md 见上方标记区边界说明）

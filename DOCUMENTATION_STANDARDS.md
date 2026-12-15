@@ -17,7 +17,7 @@
 | `AGENTS.md` | 行为规矩（项目级，继承全局） | 项目性质/基线记法、开工 preflight、改动纪律、**批次出口门（硬常量与必绿命令）**、文档分工表、环境事实与坑、记录规矩 |
 | `PROJECT_REFERENCE.md` | 项目事实与决策 | 验收标准与**当前状态**（§2，唯一权威）、标定参数取舍（§3）、**已知差异编号索引**（§4，明细在 `reference/known-differences.md`）、基准数据（§5）、ADR 摘要（§6）、环境事实（§7） |
 | `CODE_WIKI.md` | 技术细节单一权威源（兼 CODE_MAP，不另建） | 文件树（§1，模块职责明细在 `wiki/modules.md`）、socket 接口**索引**（§2，明细在 `wiki/socket-api.md`）、关键实现约束（§3）、逆向对应表（§4，明细在 `wiki/reverse-map.md`）、VSL 语义（§5，全文在 `wiki/vsl.md`）、开关全表（§6）、诊断工具全表（§7）、数据格式与口径（§8，全文在 `wiki/data-formats.md`）、测试基线与验证命令（§9，清单在 `wiki/test-list.md`，M1 手册在 `wiki/test-organization.md`）、调试（§10，字段清单在 `wiki/debugging.md`） |
-| `DEV_LOG.md` | 已做 + 叙述 | 每批的动机/改动/实测表/**否证清单**/预测偏差/过程遥测。只记「已做」，不记待办；现行区只留批次 75 起，更早分卷到 `devlog/` |
+| `DEV_LOG.md` | 已做 + 叙述 | 每批的动机/改动/实测表/**否证清单**/预测偏差/过程遥测。只记「已做」，不记待办；现行区只留维护节 + 最新批（索引行），更早批次索引化到 `devlog/` |
 | `TO-TICKETS.md` | **唯一任务池** | 活跃工单 + 已完成归档（每批一行）+ 交付后复核断言。待办**绝不落** DEV_LOG / memory |
 | `TECH_DEBT.md` | 技术债候选池 | 未立项候选（编号/来源/强度/状态/归属方向）+ 复核关闭表 + 处置记录（滚动 2 节）；不自动进入 preflight 认领 |
 | `DOCUMENTATION_STANDARDS.md` | 本文件（规范总表） | 文档角色与单一事实来源分配、单体上限与分卷约定、机械门禁清单 |
@@ -26,10 +26,11 @@
 
 **分卷产物（二级文档，不入登记集合，只做引用存在性校验）**：
 
-- `devlog/` —— **十四个归档文件**（`2026-11-*.md` × 3、`2026-12-*.md` × 11）+ `devlog/INDEX.md`（归档索引），
+- `devlog/` —— **十五个归档文件**（`2026-11-*.md` × 3、`2026-12-*.md` × 12）+ `devlog/INDEX.md`（归档索引），
   来源 = `DEV_LOG.md`：① 批次 23 及更早的 49 节（2026-12-10，详见 §2.2）；② 批次 74…24 的 57 节
   （2026-12-14 / 批次 85，6 份 `2026-12-batches*.md`，每份 ≤ 85 KB）；③ 批次 89…75 的 15 节
-  （2026-12-15 / 批次 106，`devlog/2026-12-batches89-75.md`，使现行 `DEV_LOG.md` ≤ 100 KB）。
+  （2026-12-15 / 批次 106，`devlog/2026-12-batches89-75.md`，使现行 `DEV_LOG.md` ≤ 100 KB）；
+  ④ 批次 107…90 的 19 节（2026-12-15 索引化，`devlog/2026-12-batches108-90.md`，使 `DEV_LOG.md` 608 行 / 76.8 KB → 91 行 / 18.8 KB）。
 - `reference/` —— `reference/known-differences.md`（已知差异 #1–#54 全文），来源 = `PROJECT_REFERENCE.md` §4（详见 §2.4）。
 - `wiki/` —— `wiki/socket-api.md`（§2 明细）、`wiki/test-list.md`（`test_list` 机械标记宿主）、
   `wiki/modules.md`（§1 模块职责边界）、`wiki/reverse-map.md`（§4 逆向对应）、`wiki/vsl.md`（§5 VSL 语义）、
@@ -52,8 +53,9 @@
 
 ### 2.2 `DEV_LOG.md`
 
-- **现行区**：批次 90 起（**倒序**，最新在前）+ 索引表（只索引现行节）。
-- **归档区**：`devlog/` 十四个归档文件（年代组 + 批次区间组，含 2026-12-15 新增的 `2026-12-batches89-75.md`）；其索引行在 `devlog/INDEX.md`（原锚点失效，改为「所在归档」列）。
+- **现行区**：维护节 + 最新批（当前批次 108）（**倒序**）+ 索引表（只索引现行节；批次 90–107 已归档）。
+- **索引化阈值（2026-12-15 立）**：现行区超过 **500 行或 60 KB**（任一）时，把除维护节与最新一节外的历史节整段搬入 `devlog/` 区间归档（`YYYY-MM-batches<新>-<旧>.md`），原文件只留索引表与指针；未超阈值不动作。**全局硬上限仍是 §2.1 的 2000 行 / 100 KB**（日志先滚动、参考文档到硬顶才分卷）。
+- **归档区**：`devlog/` 十五个归档文件（年代组 + 批次区间组，含 2026-12-15 新增的 `2026-12-batches89-75.md` 与 `2026-12-batches108-90.md`）；其索引行在 `devlog/INDEX.md`（原锚点失效，改为「所在归档」列）。
 - **检索顺序**：`devlog/INDEX.md` → 对应归档文件 → `git log -p -- DEV_LOG.md`。
 - 每节含：动机 / 改动 / 实测表 / **否证清单** / 预测偏差；数字只写一处（验收状态归 `PROJECT_REFERENCE.md` §2）。
 
@@ -89,7 +91,7 @@
 | 门禁 | 挂载点 | 作用 |
 |------|--------|------|
 | `scripts/pool_cleanup_check.py --check --candidate-section "## 技术债候选区"` | pre-commit（`scripts/pre-commit.sh`） | TO-TICKETS/TECH_DEBT 清出机制：候选区只留开放条目、**复核关闭表**（节标题层级自适应 `##`/`###`、状态列按表头探测、无状态列变体由 J1 候选区∩关闭表编号互斥 / J2 关闭表 ≤60 行 / J3 表内编号唯一 三条补足、`\|` 转义感知）、活跃表无 ✅❌、归档索引上限、表格列数、脚注编号。门禁**成功时也打印判定面**（每道检查一行「命中（布局=X，判据=Y）/ 跳过（原因）」），未知布局仍 exit 0 |
-| `scripts/doc_sync.py --check` | pre-commit | CODE_WIKI 机械标记防漂移（`src_size` / `test_list` / 开关 / 工具四类）+ 文档里反引号包住的仓库相对路径存在性。**覆盖面 = `scripts/doc_sync.py` 的 `DOCS` 显式列举**（根文档 + `devlog/`、`reference/`、`wiki/` 分卷；2026-12-15 分卷后追加 `devlog/2026-12-batches89-75.md` 与 `wiki/` 6 份新分卷，当前共 32 份），不用 glob 动态发现。**标记区边界**：`check_refs` 对每份文档先剥离 `<!-- doc_sync:begin … end -->` 区块再取反引号引用 ⇒ `wiki/test-list.md`（**整份处于 `test_list` 标记区内**）的反引号路径**不进入校验面**；把它列进 `DOCS` 的价值是它自身作为被引用文件仍可校验存在性。去重对/出现次数随文档演进，以脚本实跑为准（不再手抄数字） |
+| `scripts/doc_sync.py --check` | pre-commit | CODE_WIKI 机械标记防漂移（`src_size` / `test_list` / 开关 / 工具四类）+ 文档里反引号包住的仓库相对路径存在性。**覆盖面 = `scripts/doc_sync.py` 的 `DOCS` 显式列举**（根文档 + `devlog/`、`reference/`、`wiki/` 分卷；2026-12-15 分卷后追加 `devlog/2026-12-batches89-75.md`、`devlog/2026-12-batches108-90.md` 与 `wiki/` 6 份新分卷，当前共 33 份），不用 glob 动态发现。**标记区边界**：`check_refs` 对每份文档先剥离 `<!-- doc_sync:begin … end -->` 区块再取反引号引用 ⇒ `wiki/test-list.md`（**整份处于 `test_list` 标记区内**）的反引号路径**不进入校验面**；把它列进 `DOCS` 的价值是它自身作为被引用文件仍可校验存在性。去重对/出现次数随文档演进，以脚本实跑为准（不再手抄数字） |
 | `scripts/doc_standards_check.py --check` | pre-commit | 本总表合规：登记表格式与根目录 `.md` 双向覆盖、门禁表脚本存在、pre-commit 确实挂了三道；**已知差异编号一致性**（批次 92）：`PROJECT_REFERENCE.md` §4 索引编号集合 == `reference/known-differences.md` 顶级编号集合、各自无重复、并集连续 `1..N`（漏改一侧/跳号/重号即 FAIL，四类失败面已 Falsify） |
 
 钩子体在 `scripts/pre-commit.sh`（入库，可 review），由 `scripts/install-hooks.bat` 复制到
@@ -97,7 +99,7 @@
 `sh .git/hooks/pre-commit` 应 exit 0；临时跳过用 `git commit --no-verify`（跳过后收尾补跑）。
 
 **能力边界（不得据「门禁全绿」宣称文档健康）**：三道门禁只覆盖机械层——标记数字、登记集合、结构上限、
-清出状态、**引用存在性（覆盖面已含分卷 24 份，`docgov2` 批次 2026-12-10 扩面；`doc_sync` 只校反引号包住的仓库相对路径存在性，
+清出状态、**引用存在性（覆盖面已含分卷 25 份，`docgov2` 批次 2026-12-10 扩面；`doc_sync` 只校反引号包住的仓库相对路径存在性，
 标记区内的引用仍被剥离不进校验面）**。**叙述层**缺陷（同一事实双写、ADR 与修订记录脱节、跨文档数字过期、
 `.scratch/` 引用失效、引用存在但内容错误）不在覆盖内，靠 code-review 的 Standards 轴与收尾核对承接。**清出机制门禁的状态维度**在复核关闭表
 无「状态」列时会显式打印「状态维度不适用，跳过（无状态列）」——由 J1/J2/J3 三条结构判据补足实质内容
