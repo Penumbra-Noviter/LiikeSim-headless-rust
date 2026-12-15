@@ -8569,7 +8569,7 @@ mod tests {
         Simulator::new_with_config(Network::default(), 0.1, &config_with(settings))
     }
 
-    /// **11 处开关接线**：每个开关经 `Simulator::new` 后的字段值必须符合各自的三态语义。
+    /// **布尔开关接线**：每个开关经 `Simulator::new` 后的字段值必须符合各自的三态语义。
     ///
     /// 这是本票真正的验收点——`env_flag` 本身已由上面两个测试锁定，但**把 `.is_ok()` 换成
     /// `env_flag_default_on`（或反过来）会造成方向反转**，那类错误只有过一遍 `new` 才能发现。
