@@ -112,6 +112,8 @@ class DocSync:
         self.wiki = root / "CODE_WIKI.md"
         #: 最近一次 `check_g1_consistency` 的判定面摘要行（供 CLI 成功时打印）。
         self.g1_summary = ""
+        #: 最近一次 `check_ls_consistency` 的判定面摘要行（供 CLI 成功时打印）。
+        self.ls_summary = ""
 
     # ---------------------------------------------------------------- 采集
 
@@ -151,9 +153,14 @@ class DocSync:
 
         **必须剔除机械标记区**：`env_switch_count` 的内容本身会列出「未登记」的开关名，
         若把它算进来，下一次校验就会认为自己已登记 → 自指漂移。
+
+        **删除线 `~~…~~` 视为「已退役的旧名」**：开关改名后文档常留一行历史注记
+        （如 `~~`LS_NO_MANDATORY_SLOW`~~` 已改名为 `LS_MANDATORY_SLOW`），它不是登记项；
+        若不剔除，标记会把它误报成「文档有、源码无（疑似过时）」的假阳性。
         """
-        text = self.wiki.read_text(encoding="utf-8")
-        return set(self.SWITCH_RE.findall(self._strip_markers(text)))
+        text = self._strip_markers(self.wiki.read_text(encoding="utf-8"))
+        text = re.sub(r"~~.*?~~", "", text, flags=re.S)
+        return set(self.SWITCH_RE.findall(text))
 
     @staticmethod
     def _strip_markers(text: str) -> str:
@@ -293,7 +300,73 @@ class DocSync:
         problems += self.check_refs()
         g1_problems, self.g1_summary = self.check_g1_consistency()
         problems += g1_problems
+        ls_problems, self.ls_summary = self.check_ls_consistency()
+        problems += ls_problems
         return problems
+
+    # ------------------------------------------------------------ LS_* 副本一致性
+
+    #: `LS_*` 计数的**唯一权威人读副本**：`CODE_WIKI.md` §6 的 `env_switch_count` 机械标记
+    #: （`--write` 从源码重算 ⇒ 不会过期）。本脚本只校验两端是否互校一致，不裁决真值。
+    LS_AUTH_HOST = "CODE_WIKI.md"
+    #: `tools/gate.py` 里的独立断言常量赋值行（物理判据端；只抓赋值，不抓自检 fixture 的 dict 字面量）。
+    LS_GATE_REL = "tools/gate.py"
+    LS_GATE_CONST_RE = re.compile(r"^[ \t]*LS_SWITCH_COUNT[ \t]*=[ \t]*(\d+)", re.M)
+    #: `env_switch_count` 标记里「共 **N** 个」的数字。
+    LS_MARKER_COUNT_RE = re.compile(r"共 \*\*(\d+)\*\* 个")
+
+    def check_ls_consistency(self) -> tuple[list[str], str]:
+        """`LS_*` 计数三端互校：源码去重 / `gate.py::LS_SWITCH_COUNT` / `CODE_WIKI.md` §6 标记。
+
+        返回 `(问题清单, 判定面摘要行)`。**不给脚本裁决权**：不一致时同时打印三端取值与
+        出处，由人裁定改哪端。权威人读副本 = `CODE_WIKI.md` §6 的 `env_switch_count` 标记；
+        `gate.py` 是独立断言端（物理判据），源码是物理真值。
+        """
+        problems: list[str] = []
+        src_n = len(self.src_switches())
+
+        gate_text = self._g1_doc_text(self.LS_GATE_REL)
+        if gate_text is None:
+            problems.append(f"LS_* 一致性段无法读取 {self.LS_GATE_REL}（文件不存在）")
+            return problems, ""
+        m = self.LS_GATE_CONST_RE.search(gate_text)
+        gate_n = int(m.group(1)) if m else None
+
+        auth_text = self._g1_doc_text(self.LS_AUTH_HOST) or ""
+        # 标记区内的数字（`--write` 的产物；此处只读比对，不重算——重算已由 check() 的漂移判据覆盖）。
+        marker_n = None
+        begin = MARKER_BEGIN.format(name="env_switch_count")
+        if begin in auth_text:
+            start = auth_text.index(begin) + len(begin)
+            end = auth_text.index(MARKER_END, start)
+            mm = self.LS_MARKER_COUNT_RE.search(auth_text[start:end])
+            marker_n = int(mm.group(1)) if mm else None
+
+        ends = f"源码去重={src_n} / `{self.LS_GATE_REL}` `LS_SWITCH_COUNT`=" \
+               f"{gate_n if gate_n is not None else '(未定位)'} / `{self.LS_AUTH_HOST}` §6 标记=" \
+               f"{marker_n if marker_n is not None else '(未定位)'}"
+
+        if gate_n is None:
+            problems.append(
+                f"LS_* 一致性段：`{self.LS_GATE_REL}` 找不到 `LS_SWITCH_COUNT = <n>` 赋值行；{ends}。"
+                f"由人裁定改哪端。")
+        if marker_n is None:
+            problems.append(
+                f"LS_* 一致性段：`{self.LS_AUTH_HOST}` 找不到 `env_switch_count` 标记或其中「共 **N** 个」；"
+                f"{ends}。由人裁定改哪端（先跑 `--write` 重算标记）。")
+        if gate_n is not None and gate_n != src_n:
+            problems.append(
+                f"LS_* 计数不一致（脚本常量 vs 源码）：{ends}。权威人读副本 = `{self.LS_AUTH_HOST}` §6 "
+                f"标记；`gate.py` 常量须与之及源码同值。由人裁定改哪端。")
+        if marker_n is not None and marker_n != src_n:
+            problems.append(
+                f"LS_* 计数不一致（标记 vs 源码）：{ends}。跑 `python scripts/doc_sync.py --write` 重算标记。")
+        if gate_n is not None and marker_n is not None and gate_n != marker_n:
+            problems.append(
+                f"LS_* 计数不一致（脚本常量 vs 标记）：{ends}。由人裁定改哪端（两者都必须 = 源码去重数）。")
+
+        summary = f"LS_* 副本一致性：{ends}"
+        return problems, summary
 
     def check_refs(self) -> list[str]:
         """文档里反引号包住的仓库相对路径必须存在。
@@ -565,6 +638,8 @@ def main(argv: list[str] | None = None) -> int:
     print("doc_sync: 通过（机械标记与引用一致）")
     if sync.g1_summary:
         print(f"  {sync.g1_summary}")
+    if sync.ls_summary:
+        print(f"  {sync.ls_summary}")
     if args.verbose:
         print(f"  源码文件 {len(sync.src_files())} 个 / 测试 {len(sync.tests())} 个 / "
               f"开关 {len(sync.src_switches())} 个 / 工具 {len(sync.tools())} 个")

@@ -1,11 +1,22 @@
-//! liikesim-rs：LiikeSim 教学仿真器的 Rust headless 重写（最小原型）。
+//! liikesim-rs：LiikeSim 教学仿真器的 Rust headless 重写（socket 兼容服务）。
 //!
-//! 当前位置：路网解析 + IDM 微观仿真 + Socket 兼容层（start/simulationStep/
-//! simulationRestart/setRsuSpeedLimit/getRsuReceivedBsms/getAllVehiclesInfo/
-//! getEdgeIdList/getSingleEdgeInfo 等），使 `训练程序/main.py` 可零改动接入。
+//! 当前状态（权威见 `PROJECT_REFERENCE.md`）：验收轨迹 7 项 6/7、八项口径 6/8
+//! （唯一 ✗ = `mean_vehicle_count`；e2e 第 8 项 `mean_reward` 已由 ADR-11 冻结，不重开）。
+//! 默认构建确定性（sd = 0），基线轨迹 G1 指纹与字节数以 `PROJECT_REFERENCE.md` §2.3 为准。
+//!
+//! 能力范围：
+//! - 路网解析（`network.rs`，base64 包装的 XML）+ 仿真内核（`sim.rs`：Krauss 跟驰、
+//!   LC2013 换道、zipper 合流、信号相位、VSL、BSM）。
+//! - Socket 服务（`server.rs`，TCP 单行 JSON，端口默认 7000）：68 条命令全部实现
+//!   （车辆 / 信号 / 路段 / 车道 / 检测器 / 障碍物 / 行人 / 非机动车 / 结果族），
+//!   使 `训练程序/main.py` 零改动接入；`serve` 子命令即服务入口。
+//! - 诊断：`diag` 子命令打印路网解析摘要；`src/bin/` 另有轨迹导出等诊断二进制。
+//!
+//! 不在此范围：原版 JavaFX GUI；e2e 第 8 项已冻结（ADR-11）。
 //!
 //! 用法：
 //!   liikesim-rs serve --net <路网.xml> --dt 0.1 --port 7000 [--result-dir <落盘根>]
+//!   liikesim-rs diag <路网.xml>
 //!
 //! `--result-dir`（可选，TD-96）覆盖结果文件落盘根：不传写生产默认值 `C:\simfiles\`
 //! （`spec.md` §4.6），传了写该目录。它只影响**本进程**，客户端请求参数永远改不了落盘位置

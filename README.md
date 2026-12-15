@@ -8,16 +8,33 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 
 ## 当前状态
 
-- **验收 3/8**（8 项硬指标见 `PROJECT_REFERENCE.md` §2）。批次 37 复刻原版停稳保持计时器后，
-  `rsu_mean_halting` 由 0.043 升至 0.131，仍高于上界 0.001；`mean_vehicle_count` 与 `lane_changes` 进入目标带，
-  `stop_events` 保持在带内；坡道速度、合流速度、注入率仍出带，端到端 `mean_reward` 本批未重测。
-  本批目标是源码行为正确性，**不能视作整体验收判优**。数值唯一权威处：`PROJECT_REFERENCE.md` §2.2。
-- **批次 39（2026-12-12，全量折回消费技术债候选）**：TD-120 纯重构（`SpawnHold` 枚举）已落地，G1 逐字节不变、`gate --full` 10/10 PASS；TD-123 e2e A/B 判负关闭（hold=4 比 hold=0 更少停车/更高奖励，方向与 batch 32 相反，归 §8.7 结构性口径）；TD-122 doc-scaffold 模板回推已落盘。TD-125 4 格 ZIP 网格全部否证（翻 `LS_ZIP_APPROACH=0` 崩停车机制；`k0` 比 `k5` 更少停车）并定位剩余缺口 = dwell 尾巴失控 + (3,1) 新停车群，已立项为下一批最小假设（timer 非续触/单次封顶），**未实现/未翻默认**。
-- 默认构建**确定性**（sd = 0），基线轨迹指纹 `447232A8…AB920EAB` / **89,437,420 B**（批次 88 重冻结；权威值见 `PROJECT_REFERENCE.md` §2.3）
-  （基线权威处 = `PROJECT_REFERENCE.md` §2.3，含批次 37 旧值与更早历史块；此不重复写哈希；`runs/r5/final.csv` 是 TD-38 前的旧基线，历史坐标，勿删勿改）。
-- 主线未解问题：**换道瓶颈在合流走廊的间隙/安全判定，不在目标车道选择**——
-  早前记的「98.5% 卡在目标选择」是计数器归属错误造成的度量谎言（详见 `DEV_LOG.md`
-  的 T-001a / T-001c 两节）。
+- **验收：轨迹 7 项 6/7；八项口径 6/8**（唯一 ✗ = `mean_vehicle_count`；e2e 第 8 项已由
+  ADR-11（`PROJECT_REFERENCE.md` §6）拍板维持 −6.0837、不再重开）。
+  逐项现值 / 目标带 / 余量只看 `PROJECT_REFERENCE.md` §2.2。
+- **默认构建确定性**（sd = 0），基线轨迹指纹 `447232A8…AB920EAB` / **89,437,420 B**（批次 88 重冻结；
+  权威值见 `PROJECT_REFERENCE.md` §2.3；`runs/r5/final.csv` 是 TD-38 前的旧基线，历史坐标，勿删勿改）。
+- **#64 需求/投放/入口层 6 个 latent 子项全部关闭**（批次 97–102：3 个默认关开关 +
+  `duration.max(1.0)` 直接修正 + 投放抽样与换道共流 RNG 方法论记录 + 应急车道判「不在范围」）；
+  技术债候选区 3 条（`TECH_DEBT.md`，未立项不进 preflight）、活跃工单为空（`TO-TICKETS.md`）。
+- 逐批动机 / 实测 / 否证清单见 `DEV_LOG.md`（批次 88–103）；开关全表见 `CODE_WIKI.md` §6。
+
+## 能力范围
+
+**能做**：
+- 路网：解析 base64 包装的 LiikeSim 路网 XML（路段 / 车道 / 连接器 / 信号相位 / 检测器 /
+  障碍物 / 行人 / 车型 / 需求）。
+- 仿真内核：Krauss 跟驰、LC2013 换道、zipper 合流、信号相位、VSL、BSM；
+  `--dt` 默认 0.1 s；结果记录落盘（默认 `C:\simfiles\`，`--result-dir` 可覆盖）。
+- Socket 服务：TCP 单行 JSON，**68 条命令全部实现**（车辆实体 23 / 信号 7 / 路段 4 / 车道 6 /
+  检测器 4 / 障碍物 2 / 行人 5 / 非机动车 5 / 结果 1，另有 11 条内联命令；
+  明细见 `wiki/socket-api.md`）。`训练程序/main.py` 零改动接入。
+- 诊断与验收：`traj_diag` 轨迹导出 + `tools/r5_accept.py` 七项验收；`tools/gate.py --full`
+  12 段门禁；`scripts/doc_sync.py` 机械文档校验。
+
+**不在此范围 / 已知边界**：
+- 原版 JavaFX GUI（含收费站编辑器里的「应急车道」勾选；该 flag 不进路网 XML，headless 不可达）。
+- e2e 第 8 项 `mean_reward` 已冻结（ADR-11），不重开；`mean_vehicle_count` 是唯一 ✗ 项。
+- `runs/highM_decoded.xml` 是 G1 的输入路网；其它路网 / 合成路网上的行为需自行验证。
 
 ## 快速开始
 
