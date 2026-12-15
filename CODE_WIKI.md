@@ -649,7 +649,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 > 历史上这两行曾同时留着 `124`/`125` 两个过期数字，而 `--check` 一直是绿的（技术债 TD-36）。
 > 测试数唯一可信来源 = 下方 `test_list` 机械标记区。
 
-> **测试数两套口径（2026-12-15 澄清）**：`wiki/test-list.md` 机械标记里的「共 **N** 个测试」按源码 `#[test] fn` **去重独立函数数**计（当前 734）；`cargo test --release` 的 `passed` 是**各 target 累计**（lib/bin 共同编译模块各跑一遍，当前 1463 = 728 + 735）。两数口径不同但都真实：验收全绿看 `cargo test --release`，清单覆盖看 `wiki/test-list.md` 的独立函数数。
+> **测试数两套口径（2026-12-15 澄清）**：`wiki/test-list.md` 机械标记里的「共 **N** 个测试」按源码 `#[test] fn` **去重独立函数数**计（当前 **738**）；`cargo test --release` 的 `passed` 是**各 target 累计**（lib/bin 共同编译模块各跑一遍，当前 **1471 = 732 + 739**）。两数口径不同但都真实：验收全绿看 `cargo test --release`，清单覆盖看 `wiki/test-list.md` 的独立函数数。
 
 ### 覆盖率口径：**替代证据，不是机器百分比**（M3 立的口径）
 
