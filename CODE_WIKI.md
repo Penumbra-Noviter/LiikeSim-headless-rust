@@ -201,6 +201,10 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
     ⇒ 一个只发字节不发换行（或连上就静默）的客户端可以长期冻结整个仿真端，其他客户端全部连不上。
     长度判定用「内容字节数」（**不含**帧尾换行），故恰好 64 KiB 的请求仍合法。
     超时判定必须同时认 `WouldBlock`（Unix）与 `TimedOut`（Windows），见 `is_timeout()`。
+    ⚠ **已知残余（批次 105 实验确认，待 T-105B 处理）**：`read_timeout` 是**单次读的空闲超时**，
+    慢速分段（每 <300 s 发 1 字节且始终不发换行）会不断重置它；且接受循环单线程串行 ⇒
+    慢速分段客户端可长期占住服务，其他客户端被无限期阻塞；空闲半行客户端也会占住最多 300 s
+    后才释放（其后服务恢复接受新连接）。详见 `DEV_LOG.md`〈批次 105〉。
 12. **信号相位内部映射的「唯一入口」在 `signal.rs`，`sim.rs` 不再触碰**（TD-44 处置，T-724）。
     `sim.rs` 里 `phase_time` / `now_to_next` / `phase_light` **零命中**：剩余绿灯时间统一走
     `IntersectionTable::remaining_green_time(node_id, link_index) -> Option<i32>`
