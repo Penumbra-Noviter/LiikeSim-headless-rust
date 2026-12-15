@@ -194,17 +194,20 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 10. **连接器用「下一路段负里程」表示**：`pos ∈ (-conn_len, 0)` 表示车还在连接器上，
     `x_y` 渲染时沿首段方向**向后外推**（早期直接 clamp 到 0，把整条连接器上的车画在路段起点，
     使 9.6% 的样本位置失真）；这样跨节点推进无需单独的 transfer 状态机。
-11. **行协议防御（读侧）**：单行上限 **64 KiB**（`LINE_LIMIT`）+ 读超时 **300 s**（`READ_TIMEOUT`）。
-    超限或超时一律打一行 `eprintln!` 并**只断开该连接**，服务继续 `accept`，永不退出。
+11. **行协议防御（读侧）**：单行上限 **64 KiB**（`LINE_LIMIT`）+ 首字节前空闲超时 **300 s**
+    （`READ_TIMEOUT`）+ 单条请求行从首字节到换行的总期限 **10 s**（`LINE_COMPLETION_DEADLINE`，T-105B）。
+    超限/超时/超期一律打一行 `eprintln!` 并**只断开该连接**，服务继续 `accept`，永不退出。
     写侧对称防护见 `frame_response()`（换行消毒 + 一次 `write_all`）。
     必要性：接受循环是**单线程串行**的，而 `BufRead::read_line` 自身无长度上限、连接也无读超时
     ⇒ 一个只发字节不发换行（或连上就静默）的客户端可以长期冻结整个仿真端，其他客户端全部连不上。
     长度判定用「内容字节数」（**不含**帧尾换行），故恰好 64 KiB 的请求仍合法。
     超时判定必须同时认 `WouldBlock`（Unix）与 `TimedOut`（Windows），见 `is_timeout()`。
-    ⚠ **已知残余（批次 105 实验确认，待 T-105B 处理）**：`read_timeout` 是**单次读的空闲超时**，
-    慢速分段（每 <300 s 发 1 字节且始终不发换行）会不断重置它；且接受循环单线程串行 ⇒
-    慢速分段客户端可长期占住服务，其他客户端被无限期阻塞；空闲半行客户端也会占住最多 300 s
-    后才释放（其后服务恢复接受新连接）。详见 `DEV_LOG.md`〈批次 105〉。
+    读循环用同一 `BufReader<TcpStream>` 单句柄读写（Windows 上 `try_clone` 后改读超时不传播给克隆句柄）：
+    首字节前由 `READ_TIMEOUT` 管辖，首字节到达起用 `Instant` 计总期限并在每次读前取
+    `min(剩余期限, read_timeout)`；期限按请求行重置。
+    ⚠ **已知边界（T-105B 后）**：串行模型下连上但不发首字节的空闲连接仍最多阻塞其他连接 300 s
+    （慢速分段/空闲半行已被 10 s 总期限限制）；未新增写超时（客户端不读导致写阻塞不在本范围）。
+    详见 `DEV_LOG.md`〈批次 105〉。
 12. **信号相位内部映射的「唯一入口」在 `signal.rs`，`sim.rs` 不再触碰**（TD-44 处置，T-724）。
     `sim.rs` 里 `phase_time` / `now_to_next` / `phase_light` **零命中**：剩余绿灯时间统一走
     `IntersectionTable::remaining_green_time(node_id, link_index) -> Option<i32>`
