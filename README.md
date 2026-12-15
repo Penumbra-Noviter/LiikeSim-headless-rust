@@ -15,8 +15,8 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
   权威值见 `PROJECT_REFERENCE.md` §2.3；`runs/r5/final.csv` 是 TD-38 前的旧基线，历史坐标，勿删勿改）。
 - **#64 需求/投放/入口层 6 个 latent 子项全部关闭**（批次 97–102：3 个默认关开关 +
   `duration.max(1.0)` 直接修正 + 投放抽样与换道共流 RNG 方法论记录 + 应急车道判「不在范围」）；
-  技术债候选区 6 条（TD-161~166，2026-12-15 架构审查落盘，📝 待立项；未立项不进 preflight）、活跃工单为空（`TO-TICKETS.md`）。
-- 最新批次见 `DEV_LOG.md`（现行区：维护 + 批次 109 + 批次 108）；批次 90–107 及更早已分卷归档，
+  技术债候选区 **14 条**（开放：TD-164/165 + TD-167~178；TD-161/162/163/166 已由批次 110 消费进复核关闭表）、活跃工单为空（`TO-TICKETS.md`）。
+- 最新批次见 `DEV_LOG.md`（现行区：维护 + 批次 108–110）；批次 90–107 及更早已分卷归档，
   历史记录入口见 `devlog/INDEX.md`；开关全表见 `CODE_WIKI.md` §6。
 
 ## 能力范围
@@ -102,7 +102,8 @@ cd tools; python r5_accept.py ..\runs\smoke.csv:smoke
 
 ```text
 src/          network.rs 路网解析 / geom.rs 纯几何（反解·边界垂距·前推点）/
-              sim.rs 仿真内核 / vehicle_api.rs 车辆实体族 23 条命令装配 + 22 属性 /
+              sim.rs 仿真内核（含两个子模块：sim/demand.rs 需求投放 / sim/vsl.rs RSU·VSL·BSM）/ 
+              halt.rs 停驶判定的唯一谓词 / vehicle_api.rs 车辆实体族 23 条命令装配 + 22 属性 /
               signal.rs 信号相位构型·时钟·门控 / signal_api.rs 信号族 7 条命令装配 /
               server.rs socket 层 / main.rs CLI
 src/bin/      parse_diag 解析诊断 / sim_diag 车辆数曲线 / traj_diag 轨迹导出
