@@ -5,7 +5,6 @@
 //!   req: {"clientRequestFunction": "...", "clientRequestParameter": {...}}\n
 //!   resp: 纯文本（如 "仿真步进成功"）或 JSON 单行（如 getRsuReceivedBsms 返回 dict）
 
-use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
@@ -125,6 +124,19 @@ fn accept_loop(listener: &TcpListener, state: SharedState) -> std::io::Result<()
     accept_loop_with(listener, state, handle_client)
 }
 
+/// 打印「请求行完成期限超时」日志（两处超时退出共用同一格式）。
+fn log_line_completion_timeout(line_deadline: Duration) {
+    eprintln!(
+        "[liikesim-rs] 请求行完成期限超时：{} 秒内未完成一行，断开该连接",
+        line_deadline.as_secs_f64()
+    );
+}
+
+/// 打印「请求行超过长度上限」日志（两处超限退出共用同一格式）。
+fn log_line_too_long() {
+    eprintln!("[liikesim-rs] 请求行超过 {LINE_LIMIT} 字节上限，断开连接");
+}
+
 /// `accept_loop` 的可注入时限版本（测试用真实 socket 驱动同一接受循环体）。
 #[cfg(test)]
 fn accept_loop_with_limits(
@@ -203,10 +215,7 @@ fn handle_client_with_limits(
                 Some(d) => {
                     let now = Instant::now();
                     if now >= d {
-                        eprintln!(
-                            "[liikesim-rs] 请求行完成期限超时：{} 秒内未完成一行，断开该连接",
-                            line_deadline.as_secs_f64()
-                        );
+                        log_line_completion_timeout(line_deadline);
                         return Ok(());
                     }
                     let remaining = d.saturating_duration_since(now);
@@ -221,10 +230,7 @@ fn handle_client_with_limits(
                     let now = Instant::now();
                     if let Some(d) = deadline {
                         if now >= d {
-                            eprintln!(
-                                "[liikesim-rs] 请求行完成期限超时：{} 秒内未完成一行，断开该连接",
-                                line_deadline.as_secs_f64()
-                            );
+                            log_line_completion_timeout(line_deadline);
                             return Ok(());
                         }
                         // 定时器早于 `Instant` 期限返回（计时粒度）⇒ 继续等到期限。
@@ -258,7 +264,7 @@ fn handle_client_with_limits(
                 break;
             }
             if line.len() > LINE_LIMIT {
-                eprintln!("[liikesim-rs] 请求行超过 {LINE_LIMIT} 字节上限，断开连接");
+                log_line_too_long();
                 return Ok(());
             }
         }
@@ -269,7 +275,7 @@ fn handle_client_with_limits(
         let has_newline = line.ends_with(b"\n");
         let content_len = if has_newline { line.len() - 1 } else { line.len() };
         if content_len > LINE_LIMIT {
-            eprintln!("[liikesim-rs] 请求行超过 {LINE_LIMIT} 字节上限，断开连接");
+            log_line_too_long();
             return Ok(());
         }
         // 走到这里说明「未超限」。未见换行 = 对端在半个请求上断开（或刚好用尽上限而未超），
@@ -782,19 +788,6 @@ fn handle_get_single_vehicle(params: &serde_json::Value, state: &ServerState) ->
     let m = vehicle_api::vehicle_attrs(&sim, v, &attributes, vehicle_api::AttrMode::Legacy)
         .unwrap_or_default();
     serde_json::to_string(&serde_json::Value::Object(m)).unwrap_or_else(|_| "{}".to_string())
-}
-
-/// 供 main 调用的端口参数解析辅助
-pub fn parse_port(args: &[String]) -> u16 {
-    let mut port = 7000;
-    let mut i = 0;
-    while i < args.len() {
-        if args[i] == "--port" && i + 1 < args.len() {
-            port = args[i + 1].parse().unwrap_or(7000);
-        }
-        i += 1;
-    }
-    port
 }
 
 #[cfg(test)]
