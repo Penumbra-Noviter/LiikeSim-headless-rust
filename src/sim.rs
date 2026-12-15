@@ -8779,22 +8779,39 @@ mod tests {
 
         let src = include_str!("sim.rs").replace("\r\n", "\n");
         let lookup_body = body_of(&src, "\n    pub fn from_lookup(");
+        // 只看代码、不看 `//` 行注释：注释里提到 `env::var` 不应假红，也不应被当成开关名。
+        let code_body: String = lookup_body
+            .lines()
+            .map(|line| line.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert!(
-            !lookup_body.contains("env::var"),
-            "from_lookup 不得绕过 lookup seam 直读 env::var（批次 107 S1 教训）"
+            !code_body.contains("env::var"),
+            "from_lookup 不得绕过 lookup seam 直读 env::var（批次 107 S1 教训；注释不计）"
         );
-        let extract = |prefix: &str| -> Vec<&str> {
-            lookup_body
-                .match_indices(prefix)
+        fn extract<'a>(body: &'a str, prefix: &str) -> Vec<&'a str> {
+            body.match_indices(prefix)
                 .map(|(i, _)| {
-                    let after = &lookup_body[i + prefix.len()..];
+                    let after = &body[i + prefix.len()..];
                     let close = after.find('"').expect("开关名缺闭合引号");
                     &after[..close]
                 })
                 .collect()
-        };
-        let src_off = extract("env_flag(&get, \"");
-        let src_on = extract("env_flag_default_on(&get, \"");
+        }
+        let src_off = extract(&code_body, "env_flag(&get, \"");
+        let src_on = extract(&code_body, "env_flag_default_on(&get, \"");
+        // 反向防漏：若 rustfmt 把调用折行，上面的字面量前缀会漏提取 ⇒ 计数对不上必须红，
+        // 不能静默少一个开关后靠双向集合差异给出误导性消息。
+        assert_eq!(
+            code_body.matches("env_flag_default_on").count(),
+            src_on.len(),
+            "有 env_flag_default_on 调用未被解析（折行？）"
+        );
+        assert_eq!(
+            code_body.matches("env_flag").count() - code_body.matches("env_flag_default_on").count(),
+            src_off.len(),
+            "有 env_flag 调用未被解析（折行？）"
+        );
         let src_off_set: BTreeSet<&str> = src_off.iter().copied().collect();
         let src_on_set: BTreeSet<&str> = src_on.iter().copied().collect();
         assert_eq!(src_off.len(), src_off_set.len(), "from_lookup 默认关开关名重复：{src_off:?}");
