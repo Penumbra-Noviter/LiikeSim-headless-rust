@@ -8581,6 +8581,39 @@ mod tests {
         Simulator::new_with_config(Network::default(), 0.1, &config_with(settings))
     }
 
+    /// 默认关（`env_flag` 语义）的布尔开关清单：未设 ⇒ false，`=1` ⇒ true，`=0` ⇒ false。
+    ///
+    /// 与 `SimConfig::from_lookup` 的源码及 `field_by_name` 映射**双向互锁**
+    /// （见 `env_switch_lists_match_from_lookup_and_field_map_bidirectionally`）：三处任一多/少都红。
+    const ENV_SWITCH_DEFAULT_OFF: [&str; 17] = [
+        "LS_MAND_STOP",
+        "LS_LC_YIELD",
+        "LS_LC_PROB",
+        "LS_LC_RESET_GAIN",
+        "LS_LC_LINE_BOUND",
+        "LS_LC_ACCEL_ESCAPE",
+        "LS_CONN_LEADER_SAME_CONN",
+        "LS_MANDATORY_SLOW",
+        "LS_LC_LANE_WIDTH",
+        "LS_DEMAND_STACK",
+        "LS_DEMAND_LAMBDA_2DP",
+        "LS_DEMAND_MERGE_CARINPUT",
+        "LS_ENTRY_CLEAR_TYPE_LEN",
+        "LS_ENTRY_CLEAR_EXCLUDE_TRANSFER",
+        "LS_INIT_GAP_CONSISTENT",
+        "LS_FOLLOW_LANE_CAP",
+        "LS_SPAWN_HOLD_FREEZE",
+    ];
+
+    /// 默认开（`env_flag_default_on` 语义）的布尔开关清单：未设 ⇒ true，`=1` ⇒ false，`=0` ⇒ true。
+    const ENV_SWITCH_DEFAULT_ON: [&str; 5] = [
+        "LS_NO_ZIP",
+        "LS_NO_LC",
+        "LS_NO_LOOKAHEAD",
+        "LS_IGNORE_CONN_LEADER",
+        "LS_NO_LC_RESET_HOP",
+    ];
+
     /// **布尔开关接线**：每个开关经 `Simulator::new` 后的字段值必须符合各自的三态语义。
     ///
     /// 这是本票真正的验收点——`env_flag` 本身已由上面两个测试锁定，但**把 `.is_ok()` 换成
@@ -8590,37 +8623,8 @@ mod tests {
     /// 例如 `enable_zip` 若误接成 `env_flag`，未设会得到 false 而非 true ⇒ 立即失败。
     #[test]
     fn env_switches_wire_to_correct_polarity() {
-        /// 默认关（`.is_ok()` 语义）的开关：未设 ⇒ false，`=1` ⇒ true，`=0` ⇒ false。
-        const DEFAULT_OFF: [&str; 17] = [
-            "LS_MAND_STOP",
-            "LS_LC_YIELD",
-            "LS_LC_PROB",
-            "LS_LC_RESET_GAIN",
-            "LS_LC_LINE_BOUND",
-            "LS_LC_ACCEL_ESCAPE",
-            "LS_CONN_LEADER_SAME_CONN",
-            "LS_MANDATORY_SLOW",
-            "LS_LC_LANE_WIDTH",
-            "LS_DEMAND_STACK",
-            "LS_DEMAND_LAMBDA_2DP",
-            "LS_DEMAND_MERGE_CARINPUT",
-            "LS_ENTRY_CLEAR_TYPE_LEN",
-            "LS_ENTRY_CLEAR_EXCLUDE_TRANSFER",
-            "LS_INIT_GAP_CONSISTENT",
-            "LS_FOLLOW_LANE_CAP",
-            "LS_SPAWN_HOLD_FREEZE",
-        ];
-        /// 默认开（`.is_err()` 语义）的开关：未设 ⇒ true，`=1` ⇒ false，`=0` ⇒ true。
-        const DEFAULT_ON: [&str; 5] = [
-            "LS_NO_ZIP",
-            "LS_NO_LC",
-            "LS_NO_LOOKAHEAD",
-            "LS_IGNORE_CONN_LEADER",
-            "LS_NO_LC_RESET_HOP",
-        ];
-
         // 期望值来自开关的**语义**（默认关 / 默认开），不来自实现。
-        for name in DEFAULT_OFF {
+        for name in ENV_SWITCH_DEFAULT_OFF {
             let (unset, one, zero) = {
                 let sim = sim_with_config(&[(name, None)]);
                 let unset = field_by_name(&sim, name);
@@ -8644,7 +8648,7 @@ mod tests {
             );
         }
 
-        for name in DEFAULT_ON {
+        for name in ENV_SWITCH_DEFAULT_ON {
             let (unset, one, zero) = {
                 let sim = sim_with_config(&[(name, None)]);
                 let unset = field_by_name(&sim, name);
@@ -8754,6 +8758,84 @@ mod tests {
                 "enable_lookahead=false ⇒ 跨连接器前视停用，lookahead_lead 应为 0"
             );
         }
+    }
+
+    /// **机械互锁（T-108B）**：`SimConfig::from_lookup` 源码中的 `env_flag` /
+    /// `env_flag_default_on` 开关名必须与 `ENV_SWITCH_DEFAULT_OFF` / `ENV_SWITCH_DEFAULT_ON` 清单以及
+    /// `field_by_name` 的 match 键**三处双向一致**；`from_lookup` 体内不得绕过 lookup seam 直读 `env::var`。
+    ///
+    /// 只解析 `from_lookup` / `field_by_name` 两个函数体，不受本测试自身字面量与注释干扰
+    /// （`include_str!` 会把注释一起读进来）。CRLF 归一化后按 `\n` 分隔符切片，跨平台一致。
+    #[test]
+    fn env_switch_lists_match_from_lookup_and_field_map_bidirectionally() {
+        use std::collections::BTreeSet;
+
+        fn body_of<'a>(src: &'a str, signature: &str) -> &'a str {
+            let start = src.find(signature).expect("源码缺少被锁函数签名");
+            let rest = &src[start..];
+            let end = rest.find("\n    }\n").expect("找不到函数闭合行");
+            &rest[..end]
+        }
+
+        let src = include_str!("sim.rs").replace("\r\n", "\n");
+        let lookup_body = body_of(&src, "\n    pub fn from_lookup(");
+        assert!(
+            !lookup_body.contains("env::var"),
+            "from_lookup 不得绕过 lookup seam 直读 env::var（批次 107 S1 教训）"
+        );
+        let extract = |prefix: &str| -> Vec<&str> {
+            lookup_body
+                .match_indices(prefix)
+                .map(|(i, _)| {
+                    let after = &lookup_body[i + prefix.len()..];
+                    let close = after.find('"').expect("开关名缺闭合引号");
+                    &after[..close]
+                })
+                .collect()
+        };
+        let src_off = extract("env_flag(&get, \"");
+        let src_on = extract("env_flag_default_on(&get, \"");
+        let src_off_set: BTreeSet<&str> = src_off.iter().copied().collect();
+        let src_on_set: BTreeSet<&str> = src_on.iter().copied().collect();
+        assert_eq!(src_off.len(), src_off_set.len(), "from_lookup 默认关开关名重复：{src_off:?}");
+        assert_eq!(src_on.len(), src_on_set.len(), "from_lookup 默认开开关名重复：{src_on:?}");
+        assert!(src_off_set.is_disjoint(&src_on_set), "同一开关不得同时是默认关与默认开");
+
+        let off_list: BTreeSet<&str> = ENV_SWITCH_DEFAULT_OFF.iter().copied().collect();
+        let on_list: BTreeSet<&str> = ENV_SWITCH_DEFAULT_ON.iter().copied().collect();
+        assert_eq!(ENV_SWITCH_DEFAULT_OFF.len(), off_list.len(), "ENV_SWITCH_DEFAULT_OFF 清单重复");
+        assert_eq!(ENV_SWITCH_DEFAULT_ON.len(), on_list.len(), "ENV_SWITCH_DEFAULT_ON 清单重复");
+        assert!(off_list.is_disjoint(&on_list), "两份清单不得相交");
+
+        for (label, src_set, list_set) in [
+            ("默认关", &src_off_set, &off_list),
+            ("默认开", &src_on_set, &on_list),
+        ] {
+            let only_src: Vec<&str> = src_set.difference(list_set).copied().collect();
+            let only_list: Vec<&str> = list_set.difference(src_set).copied().collect();
+            assert!(
+                only_src.is_empty() && only_list.is_empty(),
+                "{label}清单必须与 from_lookup 双向一致：仅源码={only_src:?}，仅清单={only_list:?}"
+            );
+        }
+
+        let map_body = body_of(&src, "\n    fn field_by_name(sim: &Simulator, name: &str) -> bool {");
+        let mut map_keys: BTreeSet<&str> = BTreeSet::new();
+        let mut scan = map_body;
+        while let Some(i) = scan.find("\"LS_") {
+            let after = &scan[i + 1..];
+            let close = after.find('"').expect("field_by_name 开关名缺闭合引号");
+            let name = &after[..close];
+            assert!(map_keys.insert(name), "field_by_name 重复登记开关 {name}");
+            scan = &after[close + 1..];
+        }
+        let listed: BTreeSet<&str> = off_list.union(&on_list).copied().collect();
+        let only_map: Vec<&str> = map_keys.difference(&listed).copied().collect();
+        let only_list: Vec<&str> = listed.difference(&map_keys).copied().collect();
+        assert!(
+            only_map.is_empty() && only_list.is_empty(),
+            "field_by_name 映射必须与开关清单双向一致：仅映射={only_map:?}，仅清单={only_list:?}"
+        );
     }
 
     // ============ TD-16（T-717）：注入车前 4 步保持初速 ============
