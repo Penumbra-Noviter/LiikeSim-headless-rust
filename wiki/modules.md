@@ -9,12 +9,15 @@
 | 模块 | 只做 | 不做 |
 |---|---|---|
 | `network.rs` | XML → `Network`/`Road`/`LaneInfo`/`Connector`/`CarInput` 数据类 | 不做任何仿真推进 |
-| `geom.rs` | 无状态几何：反解、边界垂距、前推点、`java_float` 浮点文本 | 不读仿真状态、不掷骰、不写任何字段、**不做 List/嵌套结构文本**（那在 `vehicle_api.rs`） |
+| `geom.rs` | 无状态几何：反解、边界垂距、前推点、段方向角 `segment_longitudinal_radian`（`angle` 属性与轨迹/BSM 共用唯一实现）、`java_float` 浮点文本 | 不读仿真状态、不掷骰、不写任何字段、**不做 List/嵌套结构文本**（那在 `proto_util.rs` / `java_number.rs`） |
 | `sim.rs` | 单步物理推进、LC2013、zipper、VSL 开关、BSM 生成、需求投放、M1 新增状态字段、M2 相位时钟推进与信号门控 | 不做 socket I/O、不解析 XML、不拼协议响应串 |
 | `signal.rs` | 相位构型建表（`phases` / `phase_time` / `phase_light` / `now_light`）、相位环重走与时钟平移、整秒 `phase_change`、`light_of` 连接器灯色查询 | 不做 socket I/O、不推进车辆、不改 `Network` |
 | `signal_api.rs` | M2 信号族 7 条命令的参数解析与响应串、`dispatch` 唯一入口 | 不改仿真语义（只调 `IntersectionTable` 公有方法与 `Simulator` 公有方法） |
-| `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、22 属性装配、`dispatch` 唯一入口、协议文本格式化（`java_list` / `java_double`） | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数） |
-| `server.rs` | 既有 13 条命令的请求分派、响应序列化与写帧；**命令族规范表 `COMMAND_FAMILY_TABLE`（表内 57 条 / 9 族）表驱动分派** + 11 条内联命令；表外命令落兜底串 | 不含 M1–M6 命令逻辑（新增能力一律在对应 `*_api` 加 arm，并在同表登记一行） |
+| `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、22 属性装配、`dispatch` 唯一入口；协议文本格式化经 `proto_util` / `java_number`（不再本模块自持） | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数/段方向） |
+| `server.rs` | socket 传输层：accept loop、读时限/行上限、非法 UTF-8/空行处理、响应写帧、`serve` 与 `resolve_result_dir` | 不含命令语义、命令族表与命令匹配臂（协议层在 `protocol.rs` / `legacy_api.rs`） |
+| `server_state.rs` | 服务端共享状态唯一持有者：`ServerState`（仿真内核锁 + 结果记账观察者 + 构造期落盘目录）与 `SharedState` 别名 | 不做协议 I/O、不解析请求、不拼响应串 |
+| `protocol.rs` | 协议分派层：`Family`（10 族）、`COMMAND_FAMILY_TABLE`（68 条全量登记）、`dispatch`（JSON 解析 → 查表 → 族入口 → 兜底串） | 不含传输 I/O、不含各命令语义实现、不持有仿真状态 |
+| `legacy_api.rs` | legacy 族 11 条命令（回合/时钟/RSU/车辆快照）的参数解析、状态操作与响应串；`setRsuSpeedLimit` 校验、`getRsuReceivedBsms` 属性/游标/truncated、legacy 车辆属性装配 | 不做传输 I/O；只调 `Simulator` 公有方法与 `vehicle_api::vehicle_attrs` |
 | `lane_state.rs` | M3 车道动态覆盖层的**唯一存储**（`LaneOverlay`）与三个惰性访问器：`speed_limit` / `is_open` / `is_banned`；`reset()` 清空 | 不做协议 I/O、不拼响应串、不改 `Network`（旁挂）、不复制 XML 默认值 |
 | `road_api.rs` | M3 路段族 4 条命令的参数解析与响应串、9 属性白名单、`dispatch`（族入口，表内 4 条） | 不改仿真语义（只调 `Simulator` 公有读方法与 `round4_f32`）；**不转发到 `lane_api`** |
 | `lane_api.rs` | M3 车道族 6 条命令（3 读 + 3 写）的参数解析与响应串、7 属性白名单、3 条写入 → `LaneOverlay`、`dispatch`（族入口，表内 6 条） | 不改仿真语义（只调 `Simulator` 公有方法与 `LaneOverlay` 写方法） |
@@ -32,7 +35,7 @@
 | `result_api.rs` | T-801 结果族 1 条命令（`showSimulationResult`）：表头 + 行文本 → 两份文件（命名让位 / 各自独立容错 / 写失败仍回成功串）；`dispatch` 是族入口 | 不聚合（只问 `ResultRecorder` 要文本）；**不读客户端参数**（落盘根是构造期注入的 `C:\simfiles\`） |
 | `main.rs` | CLI 参数解析、起服务或跑诊断 | 不含业务逻辑 |
 
-依赖方向单向：`main → server → {result_api, vehicle_api, signal_api, road_api, lane_api, detector_api, obstacle_api, people_api, nmv_api, sim} → {geom, signal, lane_state, detector, obstacle, people, proto_util} → network`；
+依赖方向单向：`main → server → protocol → {legacy_api, result_api, vehicle_api, signal_api, road_api, lane_api, detector_api, obstacle_api, people_api, nmv_api} → {geom, signal, lane_state, detector, obstacle, people, proto_util} → network`，其中 `server` / `protocol` / `legacy_api` 共享 `server_state::ServerState`；
 `result`（记账容器）**在 `server` 与 `sim` 之间**：它依赖 `sim`（只读 `&Simulator`）与 `geom` / `proto_util`，
 `result_api` 依赖 `result`，二者都不反过来被 `sim` 依赖（同「协议层调内核」方向）。
 `obstacle.rs` / `detector.rs` / `people.rs` 同层：**内核（`sim`）依赖它们、它们不依赖内核**（`rock_polygon` 只收 `&mut u64` 种子，
@@ -41,4 +44,4 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 `vehicle_api` / `road_api` / `lane_api` / `detector_api` / `obstacle_api` / `people_api` / `result` 不反被 `sim` 依赖（方向永远是"协议层调内核"）；
 `nmv_api` **不读仿真状态**（终态串与参数无关，只走 `proto_util::fail_with`），故不属"协议层调内核"那一条也不构成例外；
 `road_api` 与 `lane_api` **互不依赖**（同级的两个族入口，分别由 `Family::Road` / `Family::Lane` 分派，见 `CONSENSUS.md` §10 的订正）；
-`proto_util` 被 `detector_api` / `obstacle_api` / `people_api` / `nmv_api` / `result` 消费（TD-51 第一 + 第二阶段 + T-801-02 升格），**目前不依赖任何模块**。
+`proto_util` 被各 `*_api` 协议族与 `result` 消费（TD-51 第一 + 第二阶段 + T-801-02 升格；`vehicle_api` / `signal_api` / `road_api` / `lane_api` 亦在其列），**目前不依赖任何模块**。

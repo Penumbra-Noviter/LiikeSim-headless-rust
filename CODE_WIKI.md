@@ -65,13 +65,16 @@ src/
   proto_util.rs  TD-51 协议工具模块（`java_list` / `fail_with` / `int_param` / `finite_f32_param` /
                  `string_list` / `int_list` / `round_float` / `round_double` /
                  `java_float_text` / `java_double_text`）；当前消费者 =
-                 `detector_api` + `obstacle_api` + `people_api` + `nmv_api` + `result`（两份结果文件的数值文本）
+                 各 `*_api` 协议族 + `result`（两份结果文件的数值文本）
   result.rs      T-801 结果记账容器（`ResultRecorder`：按车分组的轨迹采样表 + 队列表 + 两份 CSV 文本）；
                  **只读观察**——不进 `sim.rs`，由服务端构造期持有
   result_api.rs  T-801 结果族 1 条命令装配（表头/CRLF/文件名/落盘/容错）；协议侧只经 `dispatch`
                  一个入口，落盘根 `C:\simfiles\` 由构造期注入、协议参数不参与
-  server.rs      socket 兼容层（13 条既有命令的分派、响应写帧、`COMMAND_FAMILY_TABLE` 表驱动族分派
-                 （表内 57 条 / 9 族）+ 11 条内联命令）
+  server.rs      socket 传输层（accept loop、读时限/行上限、响应写帧、`serve`、`resolve_result_dir`）
+  server_state.rs 服务端共享状态（`ServerState`：仿真内核锁 + 结果记账观察者 + 构造期落盘目录）
+  protocol.rs    协议分派层：`Family`（10 族）、`COMMAND_FAMILY_TABLE`（68 条全量登记）、
+                 `dispatch`（JSON 解析 → 查表 → 族入口 → 兜底串）
+  legacy_api.rs  legacy 族 11 条命令（回合/时钟/RSU/车辆快照）的参数解析与响应装配、BSM 投影
   main.rs        CLI（serve / diag）
   lib.rs         库入口，只做 `pub mod` 声明
   bin/
@@ -97,8 +100,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/java_number.rs` | 669 |
 | `src/lane_api.rs` | 1527 |
 | `src/lane_state.rs` | 348 |
-| `src/lib.rs` | 24 |
-| `src/main.rs` | 499 |
+| `src/legacy_api.rs` | 230 |
+| `src/lib.rs` | 27 |
+| `src/main.rs` | 502 |
 | `src/network.rs` | 2038 |
 | `src/nmv_api.rs` | 757 |
 | `src/obstacle.rs` | 489 |
@@ -106,16 +110,18 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/people.rs` | 443 |
 | `src/people_api.rs` | 1588 |
 | `src/proto_util.rs` | 966 |
+| `src/protocol.rs` | 240 |
 | `src/queue_stat.rs` | 401 |
 | `src/result.rs` | 602 |
 | `src/result_api.rs` | 1288 |
 | `src/road_api.rs` | 1964 |
-| `src/server.rs` | 2951 |
+| `src/server.rs` | 2463 |
+| `src/server_state.rs` | 46 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1672 |
 | `src/sim.rs` | 13457 |
 | `src/vehicle_api.rs` | 3590 |
-| **合计** | **41966** |
+| **合计** | **42000** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

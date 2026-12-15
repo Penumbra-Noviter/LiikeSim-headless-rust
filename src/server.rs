@@ -9,51 +9,14 @@ use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::network::load_network;
-use crate::result::ResultRecorder;
+use crate::protocol;
 use crate::result_api;
-use crate::vehicle_api;
+use crate::server_state::{ServerState, SharedState};
 use crate::sim::Simulator;
-
-/// 服务端共享状态（`Arc` 只为跨连接共享，语义上是**单实例**）。
-type SharedState = Arc<ServerState>;
-
-/// 服务端状态：**仿真内核 + 结果记账观察者 + 结果文件落盘目录**，三者全部由构造期决定。
-///
-/// 为什么记账不放进仿真器（`spec.md` §4.2 / §8.1）：`src/sim.rs` 全批零 diff 是本批 G1 的
-/// **结构性**护栏 —— 诊断导出路径（`traj_diag`）根本不构造 `ServerState`，记账字段连存在都
-/// 谈不上，比「靠一个 `Option::None` 关掉」更不容易随重构漂移；`Simulator::new` 的既有调用点
-/// 也一个都不动。
-///
-/// `result_dir` 是构造期值：生产是 [`result_api::DEFAULT_RESULT_DIR`]，测试注入临时目录。
-/// 它**不是**环境变量、**不是**协议参数 ⇒ 客户端参数里的任何路径键都不生效（威胁模型 R3：
-/// 写入路径只由服务端决定）。
-pub struct ServerState {
-    /// 仿真内核。单锁形态不变（既有命令全走这一把锁）。
-    sim: Mutex<Simulator>,
-    /// 结果记账的只读观察者（每步无条件入账；入账调用点在 T-801-04/05 接线）。
-    recorder: Mutex<ResultRecorder>,
-    /// 结果文件落盘目录（构造期决定，见类型文档）。
-    result_dir: PathBuf,
-}
-
-impl ServerState {
-    /// 构造服务端状态：`sim` 是仿真内核，`result_dir` 是结果文件落盘目录。
-    ///
-    /// 观察者随本结构体一起构造（`spec.md` §4.2「由服务端在构造期持有并开启」）；
-    /// `start` / `simulationRestart` 只清空它的内容、不重建它（见 `dispatch` 的两个复位臂）。
-    pub fn new(sim: Simulator, result_dir: impl Into<PathBuf>) -> Self {
-        ServerState {
-            sim: Mutex::new(sim),
-            recorder: Mutex::new(ResultRecorder::default()),
-            result_dir: result_dir.into(),
-        }
-    }
-}
-
 /// 单行请求长度上限（字节，**不含**帧尾换行）。
 ///
 /// `BufRead::read_line` 自身无长度限制：一个只发字节、不发换行、也永不断开的客户端
@@ -291,7 +254,7 @@ fn handle_client_with_limits(
         if trimmed.is_empty() {
             continue;
         }
-        let resp = dispatch(trimmed, &state);
+        let resp = protocol::dispatch(trimmed, &state);
         if resp.trim().is_empty() {
             eprintln!("[liikesim-rs] EMPTY RESPONSE for req: {trimmed}");
         }
@@ -333,466 +296,12 @@ fn frame_response(resp: &str) -> Vec<u8> {
     payload
 }
 
-// ============ 命令族规范表（TD-84 / T-801-01）============
-
-/// 8 个**同形**实体族臂的唯一展开点：加锁 → 调该族入口（TD-93 / 票 24）。
-///
-/// 存在理由：8 个实体族的臂除模块名外**逐行相同**（锁 `state.sim` → 调 `<族>_api::dispatch`），
-/// 加一族要复制 8 行样板；宏化后「加一族」= 枚举加一个变体 + 本宏调用里加一行声明。
-///
-/// # 分界（这条宏管到哪里为止）
-///
-/// **实体族（持有同一把仿真锁）用宏；非仿真锁族手写。** 第 9 族（结果族）锁的是
-/// `state.recorder`，且入口签名多一个落盘目录参数（实体族是
-/// `fn(&str, &Value, &mut Simulator)`，结果族是 `fn(&str, &Value, &mut ResultRecorder, &Path)`）
-/// —— 锁与签名**都**不同，把它的臂也塞进宏就得给宏加一个形态完全不同的参数分支，
-/// 恰好把这个结构性差异藏进参数里。故结果族的臂以 `$special` **原样写在调用点**。
-///
-/// # 调用形态
-///
-/// ```text
-/// family_dispatch!(self, func, params, state;
-///     Vehicle => vehicle_api,
-///     …（8 个实体族，一行一族）…;
-///     Result => { …结果族手写臂… })
-/// ```
-///
-/// 展开与逐臂手写**语义逐字等价**：同样的 `match self`、同样的加锁先后、同样的 `dispatch`
-/// 调用参数顺序。两条结构不变量由编译器兜住，不靠测试数一遍：
-/// 缺任一族 ⇒ 展开的 `match` 不穷尽 ⇒ **编译期**失败；同一族写两遍 ⇒ `unreachable_patterns`
-/// 告警（本仓 `^warning:` 硬门会红）。
-///
-/// 本宏只在 `Family::entry` 内使用，模块内可见，**不导出**。
-macro_rules! family_dispatch {
-    (
-        $slf:expr, $func:ident, $params:ident, $state:ident;
-        $($family:ident => $module:ident),+ $(,)?;
-        $special:ident => $special_body:block
-    ) => {
-        match $slf {
-            $(
-                Family::$family => {
-                    let mut sim = $state.sim.lock().unwrap();
-                    crate::$module::dispatch($func, $params, &mut sim)
-                }
-            )+
-            Family::$special => $special_body,
-        }
-    };
-}
-
-/// 一条 socket 命令所属的**命令族**。
-///
-/// 9 个族各有一个自有协议入口（8 个实体族的签名是
-/// `fn(&str, &Value, &mut Simulator) -> Option<String>`，结果族是
-/// `fn(&str, &Value, &mut ResultRecorder, &Path) -> Option<String>`）；族内命令的实现全在
-/// 各自模块里，本文件只保留「命令名 → 族」这一层路由，不再逐条命令写分支。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Family {
-    /// 车辆族（`vehicle_api`，23 条）
-    Vehicle,
-    /// 信号族（`signal_api`，7 条）
-    Signal,
-    /// 路段族（`road_api`，4 条）
-    Road,
-    /// 车道族（`lane_api`，6 条）
-    Lane,
-    /// 检测器族（`detector_api`，4 条）
-    Detector,
-    /// 障碍物族（`obstacle_api`，2 条）
-    Obstacle,
-    /// 行人族（`people_api`，5 条）
-    People,
-    /// 非机动车族（`nmv_api`，5 条）
-    Nmv,
-    /// 结果族（`result_api`，1 条；T-801-03 新增的第 9 族）
-    Result,
-}
-
-impl Family {
-    /// 调本族的协议入口：认领 `func` ⇒ `Some(响应文本)`；不认领 ⇒ `None`。
-    ///
-    /// 接线**只有这一处**：8 个实体族的「族 → 模块」声明全部写在下面 `family_dispatch!` 的
-    /// 调用里，结果族手写（分界理由见 `family_dispatch!` 的文档）。既有 5 条
-    /// `*_family_entry_appears_exactly_once*` 测试直接扫本函数：4 个实体族断言「宏内声明恰好
-    /// 1 处 + 宏外直调 0 处」（票 24 起，判据见 `assert_family_wired_once`），结果族仍按字面
-    /// 直调计数（它没被宏化 ⇒ 其入口调用在本文件仍恰好 1 处，见
-    /// `result_family_entry_appears_exactly_once_this_file`）。
-    ///
-    /// 锁的边界也在这里：实体族锁 `sim`，结果族锁 `recorder`（它只读记账、不读仿真状态
-    /// ⇒ 两个文件写出期间**不占用**仿真锁，长写盘不会卡住 `simulationStep`）。
-    /// 顶层 `dispatch` 因此**不**预取任何锁，避免「同线程二次加锁」死锁。
-    fn entry(self, func: &str, params: &serde_json::Value, state: &ServerState) -> Option<String> {
-        family_dispatch!(self, func, params, state;
-            Vehicle => vehicle_api,
-            Signal => signal_api,
-            Road => road_api,
-            Lane => lane_api,
-            Detector => detector_api,
-            Obstacle => obstacle_api,
-            People => people_api,
-            Nmv => nmv_api;
-            Result => {
-                let mut recorder = state.recorder.lock().unwrap();
-                crate::result_api::dispatch(func, params, &mut recorder, &state.result_dir)
-            }
-        )
-    }
-}
-
-/// **命令族规范表**：`命令名 → 族` 的唯一登记处（TD-84，T-801-01 消费）。
-///
-/// 为什么存在：8 个族原先以平级 `.or_else` 钩子串在 `dispatch` 的兜底分支里，「一条命令
-/// 只属一个族」没有任何断言——一条复制粘贴写重名的命令会被前位钩子静默吞掉，**成死代码
-/// 且全部测试仍然绿**。改成表驱动后，`dispatch` 先查这张表定位族再调族入口，
-/// 「一条命令恰好属一个族」变成可机器校验的断言（见本文件 `tests` 里 6 条 T-801-01 断言，
-/// 对应票面 AC1–AC6）。
-///
-/// 登记纪律：新增命令 = ① 在族模块内实现并加进该族 `dispatch` 的 match 臂；
-/// ② **在本表的对应族段里加一行**。只做 ① 不做 ② ⇒ 该命令永远走不到（`dispatch` 查不到表项
-/// 即落兜底串），是一个**静默**的失效。
-///
-/// # 残留风险（如实登记，不假装已覆盖）
-///
-/// 这条结构性缺口**已由双向断言覆盖**（T-801-10 消费，2026-12-05）：测试
-/// `every_family_dispatch_arms_equal_its_claim_list_and_table_entries` 用 `include_str!` 把 9 个族模块的源码
-/// 嵌进来、抽出各自 `dispatch` 的 match 臂，再与「手写字面量清单」和「本表的该族条目」**两向集合相等**比对。
-/// ⇒「只实现、不登记本表」现在**会红**（实测：给 `vehicle_api::dispatch` 插一条表外臂 ⇒ 2 条断言 FAILED；
-/// 同一变异在 T-801-10 之前是 611/611 全绿、命令成死代码）。旧版注释这里写的「本文件的断言抓不到它」已过期。
-///
-/// **仍存的盲区（结构上抓不到，不是「已覆盖」）**：match 臂的三种写法 —— ① `"a" | "b" => …`（多模式一臂）、
-/// ② 带 guard 的臂（`if … =>`）、③ 命令名先存常量再匹配。提取器只认「行首为 `"` 且闭合引号紧跟 `=>`」的形状；
-/// 当前 9 个族入口**一个都不属**这类。另：`tools/proto_smoke.py` 是另一层独立护栏，但它只在恰好调用了
-/// 这条新命令时才红 —— 所以「实现臂 / 手写清单 / 本表」三处的双向断言才是主判据。
-///
-/// 表内 57 条 + `dispatch` 里 11 条内联命令（`start` / `simulationStep` / … ）= 协议面 68 条。
-/// 内联命令**不进本表**（它们直接操作 `Simulator` 的回合/时钟/RSU 状态，不属任何实体族）。
-const COMMAND_FAMILY_TABLE: &[(&str, Family)] = &[
-    // ---- 车辆族 23 条 ----
-    ("getMultipleVehiclesInfo", Family::Vehicle),
-    ("setSingleVehicleSpeed", Family::Vehicle),
-    ("setMultipleVehiclesSpeed", Family::Vehicle),
-    ("setSingleVehicleAcceleration", Family::Vehicle),
-    ("setMultipleVehiclesAcceleration", Family::Vehicle),
-    ("setSingleVehicleMaxSpeed", Family::Vehicle),
-    ("setMultipleVehiclesMaxSpeed", Family::Vehicle),
-    ("setSingleVehicleRoute", Family::Vehicle),
-    ("setMultipleVehiclesRoute", Family::Vehicle),
-    ("addVehicle", Family::Vehicle),
-    ("addVehicleXY", Family::Vehicle),
-    ("moveSingleVehicle", Family::Vehicle),
-    ("moveMultipleVehicles", Family::Vehicle),
-    ("removeVehicle", Family::Vehicle),
-    ("getDepartedVehicleIdList", Family::Vehicle),
-    ("getArrivedVehicleIdList", Family::Vehicle),
-    ("getAllVehiclesStatistics", Family::Vehicle),
-    ("getSingleVehicleDistanceToLaneLeft", Family::Vehicle),
-    ("getSingleVehicleDistanceToLaneRight", Family::Vehicle),
-    ("getSingleVehicleDistanceToLaneCenter", Family::Vehicle),
-    ("getSingleVehicleForwardPathPoints", Family::Vehicle),
-    ("setSingleVehicleTargetLane", Family::Vehicle),
-    ("setMultipleVehiclesTargetLane", Family::Vehicle),
-    // ---- 信号族 7 条 ----
-    ("getTrafficLightIdList", Family::Signal),
-    ("getSingleTrafficLightInfo", Family::Signal),
-    ("getMultipleTrafficLightsInfo", Family::Signal),
-    ("getAllTrafficLightsInfo", Family::Signal),
-    ("setCurrentPhaseId", Family::Signal),
-    ("setPhaseState", Family::Signal),
-    ("setPhaseDuration", Family::Signal),
-    // ---- 路段族 4 条 ----
-    ("getEdgeIdList", Family::Road),
-    ("getSingleEdgeInfo", Family::Road),
-    ("getMultipleEdgesInfo", Family::Road),
-    ("getAllEdgesInfo", Family::Road),
-    // ---- 车道族 6 条（与路段族合计 10 条，对应 M3 的「路段+车道」口径）----
-    ("getLaneIdList", Family::Lane),
-    ("getSingleLaneInfo", Family::Lane),
-    ("getAllLanesInfo", Family::Lane),
-    ("setLaneSpeedLimit", Family::Lane),
-    ("setLaneOpen", Family::Lane),
-    ("setLaneVehicleTypeRestriction", Family::Lane),
-    // ---- 检测器族 4 条 ----
-    ("getDataCaptureIdList", Family::Detector),
-    ("getSingleDataCaptureInfo", Family::Detector),
-    ("getMultipleDataCapturesInfo", Family::Detector),
-    ("getAllDataCapturesInfo", Family::Detector),
-    // ---- 障碍物族 2 条 ----
-    ("addObstacle", Family::Obstacle),
-    ("getAllObstaclesInfo", Family::Obstacle),
-    // ---- 行人族 5 条 ----
-    ("addPeopleXY", Family::People),
-    ("moveSinglePeople", Family::People),
-    ("removePeople", Family::People),
-    ("getPeopleIdList", Family::People),
-    ("getSinglePeopleInfo", Family::People),
-    // ---- 非机动车族 5 条 ----
-    ("getNonMotorIdList", Family::Nmv),
-    ("getSingleNonMotorInfo", Family::Nmv),
-    ("addNonMotorXY", Family::Nmv),
-    ("moveSingleNonMotor", Family::Nmv),
-    ("removeNonMotor", Family::Nmv),
-    // ---- 结果族 1 条（T-801-03 新增的第 9 族；`spec.md` §4.8 的「表内 57 条」）----
-    ("showSimulationResult", Family::Result),
-];
-
-fn dispatch(req: &str, state: &ServerState) -> String {
-    let parsed: serde_json::Value = match serde_json::from_str(req) {
-        Ok(v) => v,
-        Err(e) => return format!("请求失败：JSON 解析错误 {e}"),
-    };
-    let func = parsed.get("clientRequestFunction").and_then(|v| v.as_str()).unwrap_or("");
-    let params = parsed.get("clientRequestParameter").cloned().unwrap_or(serde_json::Value::Null);
-
-    match func {
-        "start" => {
-            // 重置并回 "开启仿真成功"。同一臂必须**同时**清空结果记账（spec §4.2「清零」）：
-            // 上一局的轨迹不得出现在这一局的结果文件里（原版 clear() 不清 carTrajectoryMap 的
-            // 泄漏不复刻，CONSENSUS D7(a)）。
-            state.sim.lock().unwrap().reset();
-            state.recorder.lock().unwrap().clear();
-            "开启仿真成功".to_string()
-        }
-        "simulationStep" => {
-            // 每步**无条件**记账（`CONSENSUS.md` D3b / `spec.md` §4.2）：采样点在本步
-            // `step()` 返回之后（原版顺序：`vehicleCalculate` → 统计 → 轨迹）。
-            // 记账是**只读观察**：`ResultRecorder::record_step` 只读 `&Simulator`，
-            // 不写仿真器任何字段（`src/sim.rs` 全批零 diff）。
-            // 锁序固定 sim → recorder（全文件同序 ⇒ 不会死锁）。
-            let mut sim = state.sim.lock().unwrap();
-            sim.step();
-            state.recorder.lock().unwrap().record_step(&sim);
-            drop(sim);
-            "仿真步进成功".to_string()
-        }
-        "simulationRestart" => {
-            // 与 `start` 是**两个不同的匹配臂**，各自清账（M5 修复轮 M2 的教训：
-            // 只接一条臂的缺陷会被另一条的绿灯掩盖 ⇒ 两条都要有自己的断言）。
-            state.sim.lock().unwrap().reset();
-            state.recorder.lock().unwrap().clear();
-            "重启仿真成功".to_string()
-        }
-        "getSimulationTime" => {
-            // 逆向事实（docs/02 §1.5）：返回 time + timeStep，保留 4 位小数
-            let t = state.sim.lock().unwrap().current_time();
-            format!("{t:.4}")
-        }
-        "getSimulationSpeed" => {
-            // 逆向事实（docs/02 §1.5）：返回 simulationSpeedChange/60，
-            // 1 倍速 = 1/60 = 0.0166667（Python 端再用它 × time_step 作 sleep）
-            "0.016666666666666666".to_string()
-        }
-        "setRsuSpeedLimit" => {
-            // 协议保真（批次 91 / TD-152，源码 `ClientRequest.java:298-321` +
-            // `CommunicationInterface.java:27-37` + `RSUAppLayer.java:104-112`）：
-            // 成功串 `设置RSU目标限速成功`；失败串 `设置RSU目标限速失败：{原因}`，原因三条：
-            //   `RSU does not exist or is inactive: {id}` / `speedLimitKmh must be finite and non-negative`
-            //   / `RSU has no VSL control zone: {id}`。**提交只记目标**，广播记账在 1 s 相位。
-            let rsu_id = params.get("rsuId").and_then(|v| v.as_str()).unwrap_or("");
-            let kmh = params.get("speedLimitKmh").and_then(|v| v.as_f64());
-            let fail = |msg: String| format!("设置RSU目标限速失败：{msg}");
-            let Some(kmh) = kmh else {
-                return fail("speedLimitKmh must be finite and non-negative".to_string());
-            };
-            if !kmh.is_finite() || kmh < 0.0 {
-                return fail("speedLimitKmh must be finite and non-negative".to_string());
-            }
-            let mut sim = state.sim.lock().unwrap();
-            let rsu_ok = sim
-                .net
-                .rsu
-                .as_ref()
-                .map(|r| r.enabled && r.name == rsu_id)
-                .unwrap_or(false);
-            if !rsu_ok {
-                return fail(format!("RSU does not exist or is inactive: {rsu_id}"));
-            }
-            if !sim.has_vsl_zone() {
-                return fail(format!("RSU has no VSL control zone: {rsu_id}"));
-            }
-            sim.set_rsu_speed_limit(kmh);
-            "设置RSU目标限速成功".to_string()
-        }
-        "getRsuReceivedBsms" => handle_get_bsms(&params, state),
-        "getAllVehiclesInfo" => handle_get_all_vehicles(&params, state),
-        "getVehicleCount" => {
-            let c = state.sim.lock().unwrap().vehicle_count();
-            format!("{c}")
-        }
-        "getVehicleIdList" => {
-            let ids: Vec<String> = state.sim.lock().unwrap().vehicles.keys().cloned().collect();
-            serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
-        }
-        "getSingleVehicleInfo" => handle_get_single_vehicle(&params, state),
-        _ => {
-            // 9 个族共用**一个**入口（spec「协议口只开一个钩子」）：先查规范表定位族，
-            // 再调该族入口。表是「命令名 → 族」的唯一登记处（TD-84 / T-801-01）——
-            // 后续票新增命令只需在 `COMMAND_FAMILY_TABLE` 的对应族段里加一行 + 在族模块内
-            // 实现，不再逐条触碰本函数（取代原先 8 个平级 `.or_else` 钩子的串联：
-            // 那条链上一条重名命令会被前位钩子静默吞掉，成死代码且全绿）。
-            //
-            // M3 T-302：路段族（4 条）与车道族（6 条）在 M3 首票就被全部迁出本文件——
-            // 其中 `getEdgeIdList` / `getSingleEdgeInfo` 原是本文件的逐条分支，且旧口径
-            // 与要复刻的原版口径不符（`preflight.md` §8.1），故连旧实现一并删除，
-            // 由 T-304 在 `road_api.rs` 内重写。
-            let Some((_, family)) = COMMAND_FAMILY_TABLE.iter().find(|(name, _)| *name == func)
-            else {
-                return format!("请求失败：未实现 {func}");
-            };
-            // 锁由 `Family::entry` 各臂自行获取（实体族锁 `sim`、结果族锁 `recorder`）——
-            // 顶层**不**预取锁，否则结果族在写盘期间会白占仿真锁，且同线程二次加锁会死锁。
-            // 表说这条命令归 `family`，入口却回 `None` ⇒ 表与族内认领集合已经不一致。
-            // 这正是 T-801-01 的可失败性设计点：删掉族入口里的一条 match 臂而表不动时，
-            // 该命令落在这个兜底串上，`every_table_command_is_dispatchable` 当场红。
-            family
-                .entry(func, &params, state)
-                .unwrap_or_else(|| format!("请求失败：未实现 {func}"))
-        }
-    }
-}
-
-/// getRsuReceivedBsms 单次最多返回条数（安全上限，避免超长响应被 Python 端截断）。
-/// 说明：Python `poll` 要求 messages 序号**连续**且 `nextSequence == 最后一条 sequence`，
-/// 因此不能静默截断；正常训练下每次 poll 只累积 sample_interval 内的增量，远小于此上限。
-/// 仅在异常情况下（如客户端 cursor 长期不推进）触发，以保护连接。
-const MAX_BSM_PER_RESPONSE: usize = 2000;
-
-/// getRsuReceivedBsms：返回符合 Python 端契约的 dict。
-/// 需要的字段：rsuId, lastEventTimeSeconds, firstAvailableSequence, nextSequence,
-/// truncated, messages[list of {sequence,vehicleId,generationTimeSeconds,receiveTimeSeconds,x,y,
-/// vxMs,vyMs,speedMs,headingRad,accelerationMs2}],
-/// hasTargetSpeedLimit, targetSpeedLimitKmh, hasBroadcast, lastBroadcastSpeedLimitKmh, lastBroadcastTimeSeconds
-///
-/// **协议保真（批次 90 / TD-151，源码 `CommunicationInterface.java:31-37` +
-/// `RSUAppLayer.java:67-102` + `ReceivedBsmRecord.java:14,41-56`）**：
-/// - `rsuId` 未知/停用 ⇒ 原版错误串 `RSU does not exist or is inactive: {id}`；
-/// - `afterSequence` 越界（> 已发出的最后一条）⇒ 原版错误串
-///   `Invalid BSM cursor; reset afterSequence to 0 for a new simulation`；
-/// - `attributes` 非列表 ⇒ `attributes不是列表类型`；未知属性 ⇒ `未知BSM属性：{a}`；
-/// - `firstAvailableSequence` / `truncated` 按缓存头算（不再恒 1 / 恒 false）。
-fn handle_get_bsms(params: &serde_json::Value, state: &ServerState) -> String {
-    // 原版 11 项属性（`ReceivedBsmRecord.java:14`）。
-    const BSM_ATTRS: [&str; 11] = [
-        "sequence", "vehicleId", "generationTimeSeconds", "receiveTimeSeconds", "x", "y",
-        "vxMs", "vyMs", "speedMs", "headingRad", "accelerationMs2",
-    ];
-    let rsu_id = params.get("rsuId").and_then(|v| v.as_str()).unwrap_or("RSU_1").to_string();
-    let sim = state.sim.lock().unwrap();
-    let rsu_ok = sim
-        .net
-        .rsu
-        .as_ref()
-        .map(|r| r.enabled && r.name == rsu_id)
-        .unwrap_or(false);
-    if !rsu_ok {
-        return format!("RSU does not exist or is inactive: {rsu_id}");
-    }
-    let after = params.get("afterSequence").and_then(|v| v.as_u64()).unwrap_or(0);
-    if after > sim.last_bsm_sequence() {
-        return "Invalid BSM cursor; reset afterSequence to 0 for a new simulation".to_string();
-    }
-    let attributes: Vec<String> = match params.get("attributes") {
-        None => Vec::new(),
-        Some(v) => match v.as_array() {
-            None => return "attributes不是列表类型".to_string(),
-            Some(arr) => arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
-        },
-    };
-    if let Some(bad) = attributes.iter().find(|a| !BSM_ATTRS.contains(&a.as_str())) {
-        return format!("未知BSM属性：{bad}");
-    }
-    let wants = |field: &str| attributes.is_empty() || attributes.iter().any(|a| a == field);
-
-    let first_available = sim.first_available_bsm_sequence();
-    let mut msgs: Vec<serde_json::Value> = Vec::new();
-    let mut last_seq = after;
-    for b in sim.bsms_after(after) {
-        let mut m = serde_json::Map::new();
-        if wants("sequence") { m.insert("sequence".into(), b.sequence.into()); }
-        if wants("vehicleId") { m.insert("vehicleId".into(), b.vehicle_id.clone().into()); }
-        if wants("generationTimeSeconds") { m.insert("generationTimeSeconds".into(), b.generation_time.into()); }
-        if wants("receiveTimeSeconds") { m.insert("receiveTimeSeconds".into(), b.receive_time.into()); }
-        if wants("x") { m.insert("x".into(), b.x.into()); }
-        if wants("y") { m.insert("y".into(), b.y.into()); }
-        if wants("vxMs") { m.insert("vxMs".into(), b.vx.into()); }
-        if wants("vyMs") { m.insert("vyMs".into(), b.vy.into()); }
-        if wants("speedMs") { m.insert("speedMs".into(), b.speed_ms.into()); }
-        if wants("headingRad") { m.insert("headingRad".into(), b.heading.into()); }
-        if wants("accelerationMs2") { m.insert("accelerationMs2".into(), b.accel.into()); }
-        last_seq = b.sequence;
-        msgs.push(serde_json::Value::Object(m));
-        if msgs.len() >= MAX_BSM_PER_RESPONSE {
-            break;
-        }
-    }
-    // nextSequence == 最后一条的 sequence（Python 端强校验）；无新消息时保持 cursor
-    let next_seq = last_seq;
-    let (has_target, target_kmh, has_bcast, last_bcast_kmh, last_bcast_time) = sim.rsu_status();
-
-    let mut out = serde_json::Map::new();
-    out.insert("rsuId".into(), rsu_id.into());
-    out.insert("lastEventTimeSeconds".into(), sim.current_time().into());
-    out.insert("firstAvailableSequence".into(), first_available.into());
-    out.insert("nextSequence".into(), next_seq.into());
-    // truncated = 请求起点之前的记录已被缓存淘汰（原版 `afterSequence < firstSequence - 1`）
-    out.insert("truncated".into(), (after + 1 < first_available).into());
-    out.insert("messages".into(), serde_json::Value::Array(msgs));
-    out.insert("hasTargetSpeedLimit".into(), has_target.into());
-    if has_target {
-        out.insert("targetSpeedLimitKmh".into(), target_kmh.into());
-    }
-    out.insert("hasBroadcast".into(), has_bcast.into());
-    if has_bcast {
-        out.insert("lastBroadcastSpeedLimitKmh".into(), last_bcast_kmh.into());
-        out.insert("lastBroadcastTimeSeconds".into(), last_bcast_time.into());
-    }
-    serde_json::to_string(&serde_json::Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
-}
-
-/// getAllVehiclesInfo：返回 {vehicleId: {attributes...}} dict
-///
-/// 属性装配走 `vehicle_api::vehicle_attrs`（22 属性唯一实现）；`attributes` 为空 = 全量、
-/// 未知键静默忽略（既有命令口径，属 Q-A 的 B 半，本批不改）。
-fn handle_get_all_vehicles(params: &serde_json::Value, state: &ServerState) -> String {
-    let attributes: Vec<String> = params.get("attributes")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
-
-    let sim = state.sim.lock().unwrap();
-    let mut out = serde_json::Map::new();
-    for (id, v) in &sim.vehicles {
-        let m = vehicle_api::vehicle_attrs(&sim, v, &attributes, vehicle_api::AttrMode::Legacy)
-            .unwrap_or_default();
-        out.insert(id.clone(), serde_json::Value::Object(m));
-    }
-    serde_json::to_string(&serde_json::Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
-}
-
-/// getSingleVehicleInfo：返回单辆车 dict
-///
-/// 属性装配走 `vehicle_api::vehicle_attrs`（22 属性唯一实现，与
-/// `getAllVehiclesInfo` / `getMultipleVehiclesInfo` 同一份）；未知键静默忽略、
-/// `attributes` 为空 = 全量（既有命令口径）。「车不存在」的旧串保持原样（B 半不改）。
-fn handle_get_single_vehicle(params: &serde_json::Value, state: &ServerState) -> String {
-    let vid = params.get("vehicleId").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let attributes: Vec<String> = params.get("attributes")
-        .and_then(|v| v.as_array())
-        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
-
-    let sim = state.sim.lock().unwrap();
-    let Some(v) = sim.vehicles.get(&vid) else {
-        return "请求失败：车辆不存在".to_string();
-    };
-    let m = vehicle_api::vehicle_attrs(&sim, v, &attributes, vehicle_api::AttrMode::Legacy)
-        .unwrap_or_default();
-    serde_json::to_string(&serde_json::Value::Object(m)).unwrap_or_else(|_| "{}".to_string())
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::{COMMAND_FAMILY_TABLE, Family, dispatch};
+    use crate::server_state::{ServerState, SharedState};
     use crate::network::Network;
     use crate::result_api::test_support::TempDir;
     use std::io::Read;
@@ -1485,7 +994,7 @@ mod tests {
     /// 返回顺序 = 调用点顺序，**不去重**（同族写两遍由 `assert_family_wired_once` 的
     /// 「恰好 1 处」断言红，且 `unreachable_patterns` 会同时抬高 `^warning:` 计数）。
     fn family_dispatch_wiring() -> Vec<(&'static str, &'static str)> {
-        let src = include_str!("server.rs");
+        let src = include_str!("protocol.rs");
         let head = src.find("fn entry(self").expect("本文件里必须有一个 fn entry(self 定义");
         let body = &src[head..];
         let end = body
@@ -1525,7 +1034,7 @@ mod tests {
     /// needle 用 `format!` 在**运行期**拼出 ⇒ 源码里不出现 `<module>::dispatch` 全字面量，
     /// 本测试不会把自己数进去（旧版用 `concat!` 是同一目的）。
     fn assert_family_wired_once(family: &str, module: &str) {
-        let src = include_str!("server.rs");
+        let src = include_str!("protocol.rs");
         let direct = format!("{module}::dispatch");
         assert_eq!(
             src.matches(direct.as_str()).count(),
@@ -1893,7 +1402,7 @@ mod tests {
     /// T-801-03 把第 9 族（结果族）加进来：新增一族**必须**同步本清单，否则
     /// `every_table_command_is_claimed_by_exactly_one_family` 的「恰好一族认领」仍只覆盖 8 族
     /// —— 一条被结果族偷偷认领的重复命令会漏检。
-    const ALL_FAMILIES: [Family; 9] = [
+    const ALL_FAMILIES: [Family; 10] = [
         Family::Vehicle,
         Family::Signal,
         Family::Road,
@@ -1903,6 +1412,7 @@ mod tests {
         Family::People,
         Family::Nmv,
         Family::Result,
+        Family::Legacy,
     ];
 
     /// 车辆族 23 条（`vehicle_api` 的 dispatch 认领集合，M1 全量）。
@@ -2000,7 +1510,7 @@ mod tests {
     ///
     /// 它们直接操作 `Simulator` 的回合与时钟状态，不属任何实体族 ⇒ 不得进规范表；
     /// 它们是「68 = 57 + 11」的另一半（`AC6`）。
-    const INLINE_COMMANDS: [&str; 11] = [
+    const LEGACY_COMMANDS: [&str; 11] = [
         "start",
         "simulationStep",
         "simulationRestart",
@@ -2048,6 +1558,9 @@ mod tests {
         for name in RESULT_COMMANDS {
             out.push((name, Family::Result));
         }
+        for name in LEGACY_COMMANDS {
+            out.push((name, Family::Legacy));
+        }
         out
     }
 
@@ -2076,7 +1589,7 @@ mod tests {
     /// ③ 把某条命令**改名**（表里写错一个字）⇒ 名字集合比较红（条数仍对，这条更严）；
     /// ④ 漏登记 `showSimulationResult` ⇒ 结果族条数 0 ≠ 1 ⇒ 红（T-801-03 的 AC2）。
     #[test]
-    fn command_family_table_has_57_entries_grouped_23_7_10_4_2_5_5_1() {
+    fn command_family_table_has_68_entries_grouped_23_7_10_4_2_5_5_1_and_legacy_11() {
         let count = |family: Family| {
             COMMAND_FAMILY_TABLE
                 .iter()
@@ -2085,8 +1598,8 @@ mod tests {
         };
         assert_eq!(
             COMMAND_FAMILY_TABLE.len(),
-            57,
-            "规范表必须恰好 57 条（协议面 68 = 表内 57 + 内联 11；漏一条即「命令落兜底串」）"
+            68,
+            "规范表必须恰好 68 条（协议面 68 全部统一登记；漏一条即「命令落兜底串」）"
         );
         assert_eq!(count(Family::Vehicle), 23, "车辆族条数");
         assert_eq!(count(Family::Signal), 7, "信号族条数");
@@ -2102,6 +1615,7 @@ mod tests {
         assert_eq!(count(Family::People), 5, "行人族条数");
         assert_eq!(count(Family::Nmv), 5, "非机动车族条数");
         assert_eq!(count(Family::Result), 1, "结果族条数（第 9 族，只含 showSimulationResult）");
+        assert_eq!(count(Family::Legacy), 11, "legacy 族条数（从 server.rs 内联臂迁出）");
 
         // 名字级（比条数更严）：每族的表内名字集合 == 独立清单的名字集合
         assert_eq!(table_names_of(Family::Vehicle), sorted_names(&VEHICLE_COMMANDS), "车辆族名字集合");
@@ -2121,6 +1635,7 @@ mod tests {
         assert_eq!(table_names_of(Family::People), sorted_names(&PEOPLE_COMMANDS), "行人族名字集合");
         assert_eq!(table_names_of(Family::Nmv), sorted_names(&NMV_COMMANDS), "非机动车族名字集合");
         assert_eq!(table_names_of(Family::Result), sorted_names(&RESULT_COMMANDS), "结果族名字集合");
+        assert_eq!(table_names_of(Family::Legacy), sorted_names(&LEGACY_COMMANDS), "legacy 族名字集合");
     }
 
     /// AC2：表内命令名**两两不重**（去重后大小 == 表长）。
@@ -2239,7 +1754,7 @@ mod tests {
     /// 把查表换成别的实现（表常量不再出现在函数体内）⇒ 第二条断言红。
     #[test]
     fn dispatch_uses_the_command_family_table_and_has_no_or_else_chain() {
-        let src = include_str!("server.rs");
+        let src = include_str!("protocol.rs");
         let chain_marker = concat!(".or", "_else(");
         assert_eq!(
             src.matches(chain_marker).count(),
@@ -2249,7 +1764,7 @@ mod tests {
 
         let head = concat!("fn dispatch(", "req: &str");
         let start = src.find(head).expect("本文件里找不到顶层 dispatch 定义");
-        let end = start + src[start..].find("\nfn ").expect("dispatch 之后没有下一个顶层 fn");
+        let end = start + src[start..].find("\n}").expect("dispatch 之后没有顶格收尾括号");
         let body = &src[start..end];
         assert!(
             body.contains("COMMAND_FAMILY_TABLE"),
@@ -2257,32 +1772,28 @@ mod tests {
         );
     }
 
-    /// AC6：11 条内联命令**不在**表内，且 `57 + 11 == 68`（协议面算术）。
+    /// AC6：11 条 legacy 命令**在**表内（统一登记），且 `68` 条协议面全部可分派。
     ///
-    /// 可失败性：把 `start` 塞进规范表 ⇒ 表长 58 且 `start` 命中「内联命令不得进表」⇒ 红
-    /// （同时 AC1 的总条数也红 —— 两处独立报红，不是同一条断言）。
+    /// 可失败性：把任一 legacy 命令移出表 ⇒ 表长 67 / 名字集合少一条 ⇒ 红；
+    /// 把 legacy 命令登记到别的族 ⇒ `every_table_command_is_claimed_by_exactly_one_family` 红。
     #[test]
-    fn inline_commands_are_not_in_the_table_and_the_total_is_68() {
-        for name in INLINE_COMMANDS {
+    fn legacy_commands_are_registered_in_table_and_the_total_is_68() {
+        for name in LEGACY_COMMANDS {
             assert!(
-                !COMMAND_FAMILY_TABLE.iter().any(|(n, _)| *n == name),
-                "{name} 是 dispatch 的内联命令，不得进规范表"
+                COMMAND_FAMILY_TABLE.iter().any(|(n, f)| *n == name && *f == Family::Legacy),
+                "{name} 必须在规范表内登记为 Legacy"
             );
         }
-        assert_eq!(
-            COMMAND_FAMILY_TABLE.len() + INLINE_COMMANDS.len(),
-            68,
-            "协议面 = 规范表 57 + 内联 11"
-        );
+        assert_eq!(COMMAND_FAMILY_TABLE.len(), 68, "协议面 68 条全部在规范表内");
 
-        // 行为侧：11 条内联命令都必须由内联臂应答（不得落兜底串）
+        // 行为侧：11 条 legacy 命令都必须由 Legacy 族入口应答（不得落兜底串）
         let (state, _tmp) = state_and_dir();
-        for name in INLINE_COMMANDS {
+        for name in LEGACY_COMMANDS {
             let resp = ask(&state, name, "{}");
             assert_ne!(
                 resp,
                 format!("请求失败：未实现 {name}"),
-                "{name} 必须由 dispatch 的内联臂应答"
+                "{name} 必须由 legacy 族入口应答"
             );
         }
     }
@@ -2359,7 +1870,7 @@ mod tests {
     ///
     /// 清单侧仍取上面 9 份字面量（**不**从 `COMMAND_FAMILY_TABLE` 反算，否则又是自洽）；
     /// 源码侧用 `include_str!` 把族模块原文嵌进测试二进制（编译期取，与运行时文件系统无关）。
-    fn family_source_triples() -> [(Family, &'static str, &'static [&'static str]); 9] {
+    fn family_source_triples() -> [(Family, &'static str, &'static [&'static str]); 10] {
         [
             (Family::Vehicle, include_str!("vehicle_api.rs"), &VEHICLE_COMMANDS[..]),
             (Family::Signal, include_str!("signal_api.rs"), &SIGNAL_COMMANDS[..]),
@@ -2370,6 +1881,7 @@ mod tests {
             (Family::People, include_str!("people_api.rs"), &PEOPLE_COMMANDS[..]),
             (Family::Nmv, include_str!("nmv_api.rs"), &NMV_COMMANDS[..]),
             (Family::Result, include_str!("result_api.rs"), &RESULT_COMMANDS[..]),
+            (Family::Legacy, include_str!("legacy_api.rs"), &LEGACY_COMMANDS[..]),
         ]
     }
 
@@ -2530,7 +2042,7 @@ mod tests {
     #[test]
     fn result_family_entry_appears_exactly_once_this_file() {
         let needle = concat!("result_api", "::dispatch");
-        let src = include_str!("server.rs");
+        let src = include_str!("protocol.rs");
         assert_eq!(
             src.matches(needle).count(),
             1,

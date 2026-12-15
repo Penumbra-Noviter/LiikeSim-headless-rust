@@ -33,6 +33,7 @@ mod geom;
 // 判定见 `src/java_number.rs` 模块头；本行随 TD-53（T-801-11）新增。
 mod java_number;
 mod lane_api;
+mod legacy_api;
 // bin target 目前只经 `sim.lanes` 用到 `clear()`；读访问器（`speed_limit` /
 // `is_open` / `banned_types` / `is_empty`）的消费点是 T-306 的 `lane_open` /
 // `lane_admissible`，尚未接线。lib target 侧 `lane_state` 是 `pub mod`，故只有
@@ -69,6 +70,7 @@ mod obstacle_api;
 mod people;
 mod people_api;
 mod proto_util;
+mod protocol;
 // 结果记账容器：容器 API 与两个采样结构的字段**已有生产消费者** —— T-801-04 轨迹采样 /
 // T-801-05 队列聚合接线后，`ResultRecorder::record_step` 由 `server.rs:425` 每步调用，
 // 落盘在 `result_api::show_simulation_result`。T-801-03 的「本票只落地表头 ⇒ 还没有
@@ -93,6 +95,7 @@ mod result;
 mod result_api;
 mod road_api;
 mod server;
+mod server_state;
 mod signal;
 mod signal_api;
 mod sim;
