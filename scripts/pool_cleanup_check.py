@@ -21,7 +21,7 @@ TO-TICKETS.md 文档（编号前缀 E-/TD-/R-/T- 均支持，连字符可选—�
    J2 行数 ≤ 60、J3 表内编号唯一（归一化保留字母段，TD-C1 ≠ TD-01）
 4. TO-TICKETS 活跃工单/活跃表无 ✅/❌ 滞留
 5. TO-TICKETS 已完成归档为每批一行纯索引，不得出现完整批次节（仅 simplified 模式）
-6. TO-TICKETS 归档节内索引行数 ≤ MAX_INDEX_ROWS（仅 simplified 模式）
+6. TO-TICKETS 历史归档索引行数 ≤ MAX_INDEX_ROWS
 7. 两文件无重复顶层（## ）标题（跳过代码块、忽略尾随空格）
 8. 脚注「当前最大 X-N」（维护说明/处置记录说明节内）与两文件表格行编号（含 +/ 简写）
    最大编号一致（防漂移；编号前缀从候选区自动探测）
@@ -57,10 +57,12 @@ _CANDIDATE_SECTION = "## 技术债候选区"
 _CLOSED_SECTION_TITLE = "复核关闭"
 _ACTIVE_SECTIONS = ("## 活跃工单", "## 活跃表")
 _INDEX_SECTION_PREFIX = "## 已完成归档"
+# 历史归档索引节（与完整归档节分离；首列是批次号不是年份）
+_ARCHIVE_INDEX_SECTION = "## 历史归档索引"
 _MAINTENANCE_SECTIONS = ("## 维护说明", "## 处置记录说明")
 _TOP_HEADING = "## "
 _BATCH_SECTION_RE = re.compile(r"^### 20\d\d")
-_INDEX_ROW_RE = re.compile(r"^\| 20\d\d")
+_INDEX_ROW_RE = re.compile(r"^\| \d+ \|")
 # 脚注/编号连字符可选：兼容带连字符（E-225 / TD-90）与无连字符（R64）两种编号风格
 _FOOTER_PATTERN = re.compile(r"当前最大 ([A-Za-z]+-?\d+)")
 _ID_PREFIX_RE = re.compile(r"^\|\s*([A-Za-z]+)-?(\d+)")
@@ -401,7 +403,7 @@ def _check_index_row_count(text: str) -> list[str]:
     count = 0
     in_section = False
     for line in text.splitlines():
-        if line.startswith(_INDEX_SECTION_PREFIX):
+        if line.startswith(_ARCHIVE_INDEX_SECTION):
             in_section = True
             continue
         if in_section and line.startswith(_TOP_HEADING):
@@ -410,7 +412,7 @@ def _check_index_row_count(text: str) -> list[str]:
             count += 1
     if count > MAX_INDEX_ROWS:
         return [
-            f"TO-TICKETS 归档索引 {count} 行 > 上限 {MAX_INDEX_ROWS}——删最旧（git 历史可溯）"
+            f"TO-TICKETS 历史归档索引 {count} 行 > 上限 {MAX_INDEX_ROWS}——删最旧（git 历史可溯）"
         ]
     return []
 
@@ -553,11 +555,12 @@ def check_files(
     violations += _check_footer_max([td, tk], td, prefix)
     if not _has_maintenance_section(td):
         ledger.append("脚注编号：跳过（无维护说明/处置记录说明节）")
+    if _ARCHIVE_INDEX_SECTION in tk:
+        violations += _check_index_row_count(tk)
+        ledger.append("历史归档索引上限：命中（历史归档索引节 ≤ 60 行）")
     if simplified:
         violations += _check_disposal_section_absent(td)
         violations += _check_no_full_batch_sections(tk)
-        violations += _check_index_row_count(tk)
-        ledger.append("归档索引上限：命中（simplified 模式）")
     if report is not None:
         report.extend(ledger)
     return violations

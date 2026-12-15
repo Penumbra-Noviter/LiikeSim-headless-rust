@@ -9,16 +9,16 @@
 
 ## 目录
 
-1. [文件结构与模块职责](#1-文件结构与模块职责)
+1. [文件结构与模块职责](#1-文件结构与模块职责)（模块职责明细见 `wiki/modules.md`）
 2. 已实现的 socket 接口 —— 明细见 `wiki/socket-api.md`（本节只留索引）
 3. [关键实现约束（踩过的坑）](#3-关键实现约束踩过的坑)
-4. [逆向结论 ↔ 实现对应表](#4-逆向结论--实现对应表)
-5. [VSL（可变限速）语义与实现](#5-vsl可变限速语义与实现)
+4. [逆向结论 ↔ 实现对应表](#4-逆向结论--实现对应表) —— 明细见 `wiki/reverse-map.md`
+5. [VSL（可变限速）语义与实现](#5-vsl可变限速语义与实现) —— 全文见 `wiki/vsl.md`
 6. [环境变量开关全表](#6-环境变量开关全表)
 7. [诊断工具全表](#7-诊断工具全表)
-8. [数据格式与口径契约](#8-数据格式与口径契约)
-9. [测试基线与验证命令](#9-测试基线与验证命令)
-10. [调试](#10-调试)
+8. [数据格式与口径契约](#8-数据格式与口径契约) —— 全文见 `wiki/data-formats.md`
+9. [测试基线与验证命令](#9-测试基线与验证命令)（M1 测试手册见 `wiki/test-organization.md`）
+10. [调试](#10-调试) —— 字段清单见 `wiki/debugging.md`
 
 ---
 
@@ -120,42 +120,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 
 ### 模块职责边界
 
-| 模块 | 只做 | 不做 |
-|---|---|---|
-| `network.rs` | XML → `Network`/`Road`/`LaneInfo`/`Connector`/`CarInput` 数据类 | 不做任何仿真推进 |
-| `geom.rs` | 无状态几何：反解、边界垂距、前推点、`java_float` 浮点文本 | 不读仿真状态、不掷骰、不写任何字段、**不做 List/嵌套结构文本**（那在 `vehicle_api.rs`） |
-| `sim.rs` | 单步物理推进、LC2013、zipper、VSL 开关、BSM 生成、需求投放、M1 新增状态字段、M2 相位时钟推进与信号门控 | 不做 socket I/O、不解析 XML、不拼协议响应串 |
-| `signal.rs` | 相位构型建表（`phases` / `phase_time` / `phase_light` / `now_light`）、相位环重走与时钟平移、整秒 `phase_change`、`light_of` 连接器灯色查询 | 不做 socket I/O、不推进车辆、不改 `Network` |
-| `signal_api.rs` | M2 信号族 7 条命令的参数解析与响应串、`dispatch` 唯一入口 | 不改仿真语义（只调 `IntersectionTable` 公有方法与 `Simulator` 公有方法） |
-| `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、22 属性装配、`dispatch` 唯一入口、协议文本格式化（`java_list` / `java_double`） | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数） |
-| `server.rs` | 既有 13 条命令的请求分派、响应序列化与写帧；**命令族规范表 `COMMAND_FAMILY_TABLE`（表内 57 条 / 9 族）表驱动分派** + 11 条内联命令；表外命令落兜底串 | 不含 M1–M6 命令逻辑（新增能力一律在对应 `*_api` 加 arm，并在同表登记一行） |
-| `lane_state.rs` | M3 车道动态覆盖层的**唯一存储**（`LaneOverlay`）与三个惰性访问器：`speed_limit` / `is_open` / `is_banned`；`reset()` 清空 | 不做协议 I/O、不拼响应串、不改 `Network`（旁挂）、不复制 XML 默认值 |
-| `road_api.rs` | M3 路段族 4 条命令的参数解析与响应串、9 属性白名单、`dispatch`（族入口，表内 4 条） | 不改仿真语义（只调 `Simulator` 公有读方法与 `round4_f32`）；**不转发到 `lane_api`** |
-| `lane_api.rs` | M3 车道族 6 条命令（3 读 + 3 写）的参数解析与响应串、7 属性白名单、3 条写入 → `LaneOverlay`、`dispatch`（族入口，表内 6 条） | 不改仿真语义（只调 `Simulator` 公有方法与 `LaneOverlay` 写方法） |
-| `detector.rs` | 采集点表的**唯一存储**（`DetectorTable`：按 `(edge,lane)` 分桶 + 逐点按秒样本）与写入语义：`rebuild` / `sample`（半开区间、多命中）；读访问器 `id_list` / `point` / `is_empty` | 不做协议 I/O、不拼响应串、不做窗口聚合（窗口在协议层） |
-| `java_number.rs` | **Java 数值语义的唯一入口**（TD-53；收敛前这套语义在协议层散成 **6 份副本**）：`round_float`（`Utils.roundFloat`：**f32 算术** + `int` 饱和 `±2^31`）/ `round_double`（`Utils.roundDouble`：**f64 算术** + `long` 饱和 `±2^63`）/ `float_text`（`Float.toString` 文本）；`NaN` / `Infinity` 文本的唯一实现是 `pub(crate) special_text` | 不做参数解析、不读仿真状态、**不复刻 `Double.toString` 的常规量级形态**（那仍在 `proto_util::java_double_text`，两条差异见 `wiki/socket-api.md` §2.12 与已知差异 #47）；三套语义**不得互相替代**（`1e9` 上 `round_float` 给 `214748.36`、`round_double` 给 `1000000000.0`） |
-| `proto_util.rs` | 协议层共享的 Java 文本与参数解析 **13 个公开名 = 10 个定义在本模块 + 3 个再导出**：本模块定义的 `java_list` / `java_string_list` / `fail_with` / `REQUEST` / `int_param` / `finite_f32_param` / `string_list` / `int_list` / `java_int_value` / `java_double_text`，加上 **`round_float` / `round_double` / `java_float_text`**（TD-53 起是 `java_number.rs` 的同名 `pub use` 再导出，**定义只在 `java_number.rs`**；`java_double_text` 仍留此处 —— 它与 `float_text` 的极端量级差异是已登记的非零行为面，不属搬迁范围） | 不含任何命令语义；**只剩 `int_list` 有私副本**：`lane_api` / `road_api` / `signal_api` / `vehicle_api` 各 1 份（`git grep -c 'fn int_list' -- src` = 5 处定义 = 1 公共 + 4 私有），TD-104 按「三组语义」判**有意不合并** ⇒ 不是 TD-51 遗留；⚠ `round_float` ≠ `round_double` 且 `java_float_text` ≠ `java_double_text`（后者在 `\|v\| < 1e-4` / `>= 1e16` 出指数形态，见 `wiki/socket-api.md` §2.12 与已知差异 #47） |
-| `detector_api.rs` | M4 检测器族 4 条命令的参数解析与响应串、4 属性白名单、`interval` 窗口聚合、`dispatch`（族入口，表内 4 条） | 不改仿真语义（只调 `DetectorTable` 读访问器与 `proto_util` 纯函数） |
-| `obstacle.rs` | M5 障碍物状态的**唯一存储**（`ObstacleTable`：追加式列表 + 按 id 取值的视图）与落石形状生成（确定性 LCG，`1+n` 次抽样）；`push_rock` / `clear` / `len` / `view` / `iter` | 不做协议 I/O、不拼响应串、**不依赖内核任何类型**（`Simulator` 持它，反向不成立）；不在读侧重新生成形状 |
-| `obstacle_api.rs` | M5 障碍物族 2 条命令（1 写 + 1 读）的参数解析与响应串、3 属性白名单、`dispatch`（族入口，表内 2 条）；入口 `f32` 窄化、三属性回读 `round_double` | 不改仿真语义（只调 `Simulator::place_rock` 与 `ObstacleTable` 读访问器）；**不建模车辆受阻**（`wiki/socket-api.md` §2.10 末） |
-| `people.rs` | 行人状态的**唯一存储**（`PeopleTable`：顺序 id 列表 + 三队列）与落地语义：写侧 `push_add` / `push_move` / `push_remove` / `process_pending` / `clear`，读侧 `has_id` / `len` / `ids` / `get` / `pending_counts` | 不做协议 I/O、不拼响应串、**不依赖内核任何类型**；**不推进行人**（外部行人只由命令改位置） |
-| `people_api.rs` | M6 行人族 5 条命令（3 写 + 2 读）的参数解析与响应串、四属性白名单、`dispatch`（族入口，表内 5 条）；`peopleId` 只收 JSON 字符串 + 早失败；入口 `f32` 窄化、四属性回读 `round_double` | 不改仿真语义（只调 `Simulator::people`（`PeopleTable`）的写/读方法与 `proto_util` 纯函数；内核**没有** `Simulator::place_person`，入队全在 `people_api` 私有 `place_person`）；**不做 vehicle 让行**（`wiki/socket-api.md` §2.11） |
-| `nmv_api.rs` | M6 非机动车族 5 条命令的**参数校验顺序**（零状态）+ `dispatch`（族入口，表内 5 条）：全部通过后一律 `请求失败：非机动车运行管理器尚未绑定` | 不实现 runtime / 状态机 / 几何 / 属性白名单；**不物化成功串**（原版不可达，无消费者的 `const` 会破 `^warning:` 门） |
-| `result.rs` | T-801 结果记账的**唯一存储**（`ResultRecorder`：`BTreeMap<车辆编号, 有序采样>` + 队列表）与两份 CSV 文本：`push_trajectory` / `push_queue_row` / `record_step` / `clear` / 两个 `*_csv_text`；口径细节见 `wiki/socket-api.md` §2.12 | 不做协议 I/O、**不写仿真器任何字段**（只借只读引用）、不参与任何排序键 / 随机源；不落盘（那是 `result_api`） |
-| `queue_stat.rs` | **队列聚合口径的唯一实现**（TD-91，从 `result.rs` 切走的一种变化原因）：哪些车参与（在路段相位 `on_road_phase()` + `speed < 0.1`）、车道范围（`node_id != 0`）、长度用**几何折线长** − 车里程、`floor()` 且起点 `0.0`；唯一公开入口 `record_queue` | **不碰任何文本拼装**（队列 CSV 的列序 / `CRLF` / 数值文本与轨迹 CSV 是**同一种**变化原因 ⇒ 留 `result.rs`）；不写 `Simulator` 任何字段（只读）；不排序行（最终序在 `queue_csv_text`） |
-| `result_api.rs` | T-801 结果族 1 条命令（`showSimulationResult`）：表头 + 行文本 → 两份文件（命名让位 / 各自独立容错 / 写失败仍回成功串）；`dispatch` 是族入口 | 不聚合（只问 `ResultRecorder` 要文本）；**不读客户端参数**（落盘根是构造期注入的 `C:\simfiles\`） |
-| `main.rs` | CLI 参数解析、起服务或跑诊断 | 不含业务逻辑 |
-
-依赖方向单向：`main → server → {result_api, vehicle_api, signal_api, road_api, lane_api, detector_api, obstacle_api, people_api, nmv_api, sim} → {geom, signal, lane_state, detector, obstacle, people, proto_util} → network`；
-`result`（记账容器）**在 `server` 与 `sim` 之间**：它依赖 `sim`（只读 `&Simulator`）与 `geom` / `proto_util`，
-`result_api` 依赖 `result`，二者都不反过来被 `sim` 依赖（同「协议层调内核」方向）。
-`obstacle.rs` / `detector.rs` / `people.rs` 同层：**内核（`sim`）依赖它们、它们不依赖内核**（`rock_polygon` 只收 `&mut u64` 种子，
-LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_api` / `people_api` 才是反向依赖 `sim` 的那一层。
-`network.rs` 与 `geom.rs` **不依赖任何上层模块**（`geom` 只依赖 `network` 的类型）；
-`vehicle_api` / `road_api` / `lane_api` / `detector_api` / `obstacle_api` / `people_api` / `result` 不反被 `sim` 依赖（方向永远是"协议层调内核"）；
-`nmv_api` **不读仿真状态**（终态串与参数无关，只走 `proto_util::fail_with`），故不属"协议层调内核"那一条也不构成例外；
-`road_api` 与 `lane_api` **互不依赖**（同级的两个族入口，分别由 `Family::Road` / `Family::Lane` 分派，见 `CONSENSUS.md` §10 的订正）；
-`proto_util` 被 `detector_api` / `obstacle_api` / `people_api` / `nmv_api` / `result` 消费（TD-51 第一 + 第二阶段 + T-801-02 升格），**目前不依赖任何模块**。
+> **2026-12-15 分卷**：模块职责与依赖方向表已移至 `wiki/modules.md`（编码前仍须读）。
 
 ---
 
@@ -338,81 +303,13 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 
 ## 4. 逆向结论 ↔ 实现对应表
 
-| 语义 | 实现 | 依据 |
-|---|---|---|
-| 物理步 `timeLength`，整秒才发车 | `Simulator::step` | `docs/03` §1 |
-| 逐秒泊松分桶 + 入口顺延 | `DemandSource` / `activate_vehicles` | `docs/03` §2、动态验证报告 §3 |
-| Krauss（`maximumSafeStopSpeed` + brakeGap + emergency 修正） | `maximum_safe_follow_speed` | `docs/03` §3.2、`KraussModelImpl` |
-| LC2013（意愿累积器/阈值 0.5·0.75/安全间距 10 m/实线禁换/加速车道强制换出/5 次多项式横向轨迹） | `lane_change_decisions` / `advance_lane_changes` | `docs/03` §4、`LC2013ModelImpl` |
-| 节点 zipper 合流（到达顺序 + 额外 5 m） | `zipper_constraints` | `docs/03` §3.4、`VehicleFollower.zipperMergeVehicles` |
-| VSL 共享车型上限 + 进区 apply/出区 clear | `update_vsl_switch` | 见 §5 |
-| 车型/路径/需求解析 | `network.rs` | `docs/04` |
-
-> `docs/` 指逆向事实源仓库 `F:\rs\docs`（不在本项目内）。
-> 原版类名均在 `F:\rs\decompiled`（CFR）下，本文引用行号以该份为准。
-
-### 原版关键类与行号速查
-
-| 类 | 路径（相对 `F:\rs\decompiled`） | 本文件引用处 |
-|---|---|---|
-| `LC2013ModelImpl`（**实际生效的那份**） | `com/nj/simapp/simulation/car/lcmodels/Impl/` | §3.6 换道概率、§4 LC2013、`LS_LC_*` |
-| `LC2013ModelImpl`（重复副本，无调用点） | `com/nj/simapp/simulation/car/cfmodels/Impl/` | 仅用于确认 `adjustSpeed` 死代码 |
-| `CalculateSpeed` | `com/nj/simapp/simulation/car/cfmodels/Impl/` | §5 VSL、跟驰/自由流分支 |
-| `VehicleDto` / `LaneDto` / `DriverType` | `com/nj/simapp/simulation/car/dto/`、`entity/` | 驾驶员常量、车道左右编号 |
-| `VehicleManagement` | `com/nj/simapp/simulation/car/execute/` | 入口投放车道选择 |
-| `LaneChange` | `com/nj/simapp/simulation/car/execute/` | `mainLaneChange` 调用链 |
-| `VehicleFollower` | 搜索 `zipperMergeVehicles` | zipper 合流判据 |
-
-**重要**：`lcmodels/Impl` 才是 `LaneChange.mainLaneChange()` 实际调用的那份；
-`cfmodels/Impl` 是重复副本。两份里 `adjustSpeed` 都**零调用点**（见 PROJECT_REFERENCE「已知差异」）。
+> **2026-12-15 分卷**：本节明细（含原版关键类与行号速查）已移至 `wiki/reverse-map.md`。
 
 ---
 
 ## 5. VSL（可变限速）语义与实现
 
-这是本项目**最容易做错**的一处（源码 + 字节码 + 双端实测三重证据）：
-
-1. **后端**：`config.properties` 里 `VSL.backend=liikeSim`（`drivingClock` 那行是注释），
-   所以走 `LiikeSimVslSpeedLimitApplier` → `VehicleInterface.changeVehicleSpeedLimit`。
-2. **写入对象是「按车型共享」的 `VehicleType.maxSpeed`**，不是逐车：
-   `vehicleDto.getVehicleType().setMaxSpeed(limit/3.6)`。本路网只有 `家用小轿车`(id=3)，
-   所以**一辆车 apply 会影响全路网同车型所有车**。
-3. **只有自由流被限速**：`CalculateSpeed` 的自由流分支用
-   `freeSpeed(veh, min(车道限速, maxSpeed), 车道限速)`；而跟驰分支的速度上限走
-   `maxNextSpeed → getMaxSpeedCopy()`。**`maxSpeedCopy` 只在构造时从 XML `maxSpeed` 赋值一次，
-   `setMaxSpeed` 不会改它**（字节码核实：`setMaxSpeedCopy` 全 jar 只在 `VehicleType` 内部出现）
-   → 跟驰中的车可以跑到 33.33 m/s，不受限速约束。
-4. **控制区**：`LiikeSimVslZoneProvider.isInControlZone` = 「加速车道所在路段整幅路面
-   + 上游 100 m 延伸」的 Shape（`VehicleInterface.getMergeAreas` +
-   `createUpstreamExtension(..., 100.0)`）。本路网 = 路段 3 全部 + 路段 2 末尾 100 m。
-5. **进区 apply、出区 clear 的共享开关**：RSU 每 1 s 广播 `VSL_UPSTREAM:<kmh>:<start>:<end>`，
-   而 `OBUAppLayer.checkAndClearExpiredVsl` 挂在 **10 Hz** 的 BSM 定时器上。
-   apply 机会是 clear 的 1/10，所以这个共享值大部分时间是「已复原」状态。
-   **提交与广播是两件事（批次 91 / TD-152）**：`setRsuSpeedLimit` 只写 `targetSpeedLimitKmh`
-   （源码 `RSUAppLayer.java:104-112`），`lastBroadcastSpeedLimitKmh/lastBroadcastTimeSeconds`
-   只在 1 s 周期的 `updateAndBroadcastVsl:122-131` 写 ⇒ 本实现 `set_rsu_speed_limit` 只记账目标，
-   `update_vsl_switch` 在整秒相位置 `rsu_has_broadcast` 并推进时间。**`targetSpeedLimitKmh = 0`
-   是合法目标**（`is_some` 判「已提交」，不是 `> 0`）。
-6. **没有**密度反算控制器、**没有**限幅、**没有**变化率限制：`VSL.rhoTarget`、`speedGain`、
-   `baseFreeKmh`、`minSpeedLimitKmh`、`maxSpeedLimitKmh`、`maxSpeedChangeKmhPerSecond`、
-   `baseMinKmh`、`densityFilterTimeConstant` 这些键在**字节码里 0 个引用类**（死配置）。
-
-**实测（`tools/vsl_probe.py`，40 km/h = 11.11 m/s，控制区内车辆样本）**：
-
-| 指标 | 原版 A 段（无限速） | 原版 B 段（限速后） | Rust A 段 | Rust B 段 |
-|---|---|---|---|---|
-| 区内平均速度 (m/s) | 28.61 | 18.90 | 28.94 | 17.50 |
-| 区内 p90 | 30.00 | **29.36** | 30.00 | 26.05 |
-| 区内最大 | 30.00 | 30.00 | 32.53 | 32.93 |
-| **区内超过限速的样本占比** | 1.000 | **0.804** | 1.000 | **0.789** |
-| 区外平均速度 (m/s) | 28.32 | 23.67 | 29.36 | 23.11 |
-
-→ 原版的限速**只有约 20% 的样本真正被压到限速以下**（这就是以往实验里
-「约束臂机制上离开了 108 但物理上几乎无效」的原因）。本实现复刻了这套共享开关
-（`update_vsl_switch`），超限比例 0.789 对 0.804。
-
-> 早期版本把限速当成「对所有车全程硬压」，会把区内速度压到 6.5 m/s、超限比例 0，
-> 相当于给了 RL 智能体远大于原版的控速权限——已修正。**改 VSL 前必读本节。**
+> **2026-12-15 分卷**：本节全文已移至 `wiki/vsl.md`（改 VSL 前必读）。
 
 ---
 
@@ -560,7 +457,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 **连接器样本口径（贯穿所有轨迹对照工具）**：原版 `is_transfer=1` 时**保留 `from_edge/from_lane`
 （上游）**，`position` 是**连接器进度**（正数，0–40 m）；本实现记 `pos < 0`，而 `edge` 是
 **`to_edge`（下游）**。只按 `is_transfer` 过滤会造成「原版剔了、本实现没剔」的隐式双口径。
-**逐车道对照必须两侧同口径剔除**，见 §8.3。
+**逐车道对照必须两侧同口径剔除**，见 `wiki/data-formats.md` §8.3。
 
 > **纠错（2026-11-27，带实测证据）**：本文件 2026-11-26 版与 `AGENTS.md` 旧 §3.4 都写成
 > 「原版 `is_transfer=1` 记**下游** edge，本实现 `pos<0` 记**上游** edge」——**父子关系写反了**。
@@ -638,7 +535,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 
 | 工具 | 用途 |
 |---|---|
-| `tools/vsl_probe.py` | VSL 语义对照探针：同一组步骤打两个仿真器，比较限速真实效果（§5 的表就是它出的） |
+| `tools/vsl_probe.py` | VSL 语义对照探针：同一组步骤打两个仿真器，比较限速真实效果（`wiki/vsl.md` 的表就是它出的） |
 | `tools/orig_capture.py` | 原版抓包（原始 response 落盘，供离线解析） |
 | `tools/run_e2e_train.ps1` | **端到端验证**：起 serve(7021) → 跑指定回合 → 收尾停服并落日志。M1 起参数化：`-Root`/`-Out`/`-Mode`（`train` 或 `baseline`）/`-MaxEpisode`/`-Port`，全部带默认值且默认行为与第 6 轮等价；末尾 `exit $code` 使退出码可作确定性门 |
 | `tools/e2e_decomp.py` | **端到端奖励的分量/位置分解**（只读，T-78A）：读训练程序的 `windows.jsonl`（`--col LABEL=path` 可多份），输出 ① 总账（窗口均值：`mean_reward`/合流速度/合流车数/停车事件/拥堵惩罚/速度奖励，并注明验收口径是 `episodes.csv` 的车样本加权值）；② 分桶时序（速度/车数/停车事件，看差异是「全程水平」还是「某段塌」）；③ **停车事件位置**按 `(edge_id, lane_id, is_transfer)` 聚合（两侧连接器相位约定相反，只比「在不在连接器内」与「哪个车道」）；④ 合流区「同密度下谁更慢」。背景：e2e 带 [−2.5,−1.5] 是原版**好分支**（原版 5 次中 2 次在内），分布 −3.21±1.22；本实现 −6.3937 在原版全区间 [−4.608,−1.427] 之外 ⇒ 真实缺口。退出码 `0` / `1`（空输入或读不到）/ `3`（schema 缺键）。判读见 `DEV_LOG.md`〈批次 78〉 |
@@ -737,165 +634,7 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 
 ## 8. 数据格式与口径契约
 
-### 8.1 轨迹 CSV
-
-本实现（`bin/traj_diag.rs`）：
-
-```text
-sim_time,vehicle_id,x,y,speed,lane,edge,pos
-```
-
-原版（`tools/orig_socket_traj.py`）：
-
-```text
-sim_time,vehicle_id,edge,lane,speed,position,is_transfer,x,y
-```
-
-两侧列名不同，**所有工具必须按表头自适应**（`tools/lc_positions.py` 的 `_COL_ALIASES` 是参考实现）。
-
-### 8.2 `pos` 语义
-
-- 路段上：`pos` 是沿车道的里程（**车中心**）。
-- 连接器上（本实现）：`pos ∈ (-conn_len, 0)`，即「到下游路段起点的负里程」。
-  `-pos` 才是「距合流点还有多远」——`x_y` / `zipper_constraints` 用的是后者。
-- 原版：`is_transfer=1` 时 `position` 是**连接器进度**（0–40 m，正数），`edge` 记**上游**路段
-  （即 `conn.from_edge`）。**与本实现的 `edge` 归属相反、`position` 符号相反**——见 §8.3。
-
-### 8.3 连接器样本归属（**最容易造成伪结论**）
-
-| | 样本数（典型 3700 s 一轮） | 占总样本 | `edge` 归属 | `position` 符号 |
-|---|---|---|---|---|
-| 原版 `is_transfer=1` | ~185,255 | ~10.3% | **上游**（`from_edge`） | **正**（连接器进度） |
-| 本实现 `pos < 0` | ~144,093 | ~8.9% | **下游**（`to_edge`） | **负** |
-
-两侧占比接近但**归属方向相反、符号相反**。做逐车道对照时若不一并剔除，本实现的车道占用会被系统性抬高
-（本实现的车被算进下游车道、原版的车算在上游车道）。
-`tools/lane_band_profile.py` 与 `tools/lc_matrix.py` 已默认两侧都剔；
-`tools/lane_occupancy.py` 提供 A/B/C 三种口径便于复核。
-
-> 证据与纠错记录见 §7 开头：`runs/orig_sock_highM/traj.csv` 的样例行（185,255 条 transfer 样本）。
-> 旧版本文与 `AGENTS.md` §3.4 曾把父子关系写反（称原版记下游、本实现记上游），2026-11-27 已改正两处。
-
-### 8.4 `[spawn] per_road` 诊断
-
-`per_road` 的值是 `(成功投放辆次, 每秒重试累计次数)`。
-**第二个数是「每秒重试」的累计**（会出现 878,052 这种量级），**不是被拒车辆数**；
-真正没投出去的是 `deferred` 与本轮注入总数之差。
-
-### 8.5 `laneLength` = `Road.length` = 车道几何折线长（**TD-38 后单一口径**）
-
-`getSingleLaneInfo` / `getAllLanesInfo` 的 `laneLength` 返回的是**车道几何折线长**
-（`Utils.roundDouble(road.getLength(), 4)`，而原版的 `Road` 是**sprite 层几何对象**：
-`Road.java:83-96` 构造时逐段累加 `p1.distance(p2)`，末行 `:104` `this.length = totalLength`）。
-
-**TD-38（批次 25，2026-12-10）起本实现与源码同口径**：解析层 `network.rs` 用
-`geom::lane_polyline_len(&points)` 算出的几何长写进 `Road.length` ⇒
-**`laneLength` 与 `Road.length` 同源同值**（参数、唯一实现与三个消费者见 `geom.rs` 的
-`lane_polyline_len` 文档）。旧口径（动力学侧取 XML `length` 属性）已消除，**不再存在两套长度**。
-
-本路网 road 1 的历史对照 —— **已修差异的坐标**，保留以便追溯：
-
-| 口径 | 值 | 来源 |
-|---|---|---|
-| XML `length` 属性 | `209.24` | `<route length="209.24">`（TD-38 后**不再使用**） |
-| **几何折线长**（= 现在的 `Road.length` = `laneLength`） | `209.232535` | `<route geom>` 逐段累加（与属性差 **0.0075**） |
-
-11 条车道逐条比对：原版实测 `laneLength` 与 `<route geom>` 折线长残差 ≤ **3.5e-05**（纯 4 位舍入）
-（`tools/m3_parity_diff.py` 实测 `max|delta| = 0`，11/11 在 `1e-4` 内）。
-
-| 用途 | 用哪个长度 | 说明 |
-|---|---|---|
-| 协议 `laneLength` | **几何折线长**（`geom::lane_polyline_len`，交 `roundDouble(.., 4)`） | 复刻原版返回值的真实口径 |
-| 动力学（`pos` 上界、换道位置边界、zipper 的 `road_len - pos`） | **同一个几何折线长**（`Road.length`） | TD-38 破 G1 一次修成（历史上是 XML 属性值）；默认轨迹由此位移，G1 已于 2026-12-10 按预期重冻结（`PROJECT_REFERENCE.md` §2.3） |
-
-> **退化守卫**（TD-38，spec §4-D2）：`<route>` 准入仍要求属性 `length > 0` 与
-> `points.len() >= 2`；但几何折线长为 `0` / 非有限时 **`Road.length` 回落属性值 + 打一行
-> `[net-warn] route[<edge>]`**（不静默 0、不丢路段、不新增 `LS_*`）⇒ 「属性值」只在这条病态
-> 回落路径上还可能出现。**改 `laneLength` 或 `Road.length` 前必读本节。**
-
-### 8.6 `Connector.length` = **三分支**端点几何口径（**TD-119 后**，与 §8.5 同族口径）
-
-连接器长度口径与 `Road.length`（§8.5）同源：**不是 XML `length` 属性**，也不是 `<shape>` 折线
-（`<shape>` 在 `Connection` 里是死字段，构造函数一次都没读它），而是运行时由**车道中心线端点**现算。
-TD-118 起解析层 `network.rs` 在道路回填后跑后置 pass `resolve_connector_lengths`，对每条连接器调
-`geom.rs::connector_endpoint_len(&net, &conn)`；TD-119 起该函数按**端点夹角三分支**（原版
-`Connection.java:128-143` `extractPath()` 逐字复刻）：
-
-| 端点夹角 `angle` | `length` | 源码行 |
-|---|---|---|
-| `< 10°` | `fromEnd.distance(toStart)`（端点直线） | `Connection.java:132` |
-| `> 175°` | `bezierLength(fromEnd, calculateThirdPoint(fromEnd, toStart), toStart)` | `:137` + `QuadraticBezierUtils.java:12-20` |
-| 其余（含 `== 10` / `== 175`） | `bezierLength(fromEnd, computeIntersection(fromStart, fromEnd, toStart, toEnd), toStart)` | `:142` + `QuadraticBezierUtils.java:22-38` |
-
-- **`angle` = 上游车道末段方向 vs 下游车道首段方向**（`pointsMid[n-2]→[n-1]` 与 `[0]→[1]`，
-  `Connection.java:120-126`）—— **不是**「弦方向 vs 上游路段末段方向」。
-  ⚠ 批次 26 那张对照表用的是后者（**错口径**：`5→2` 得 12.22°），原版口径真值是 **24.37°**；
-  同口径下其余 8 条为 0.02° / 0.25° / 0.06°（不是 0.21° / 6.85° / 0.39° / 0.41°）。
-  订正过程见 `DEV_LOG.md`〈批次 27〉——**引历史表格前先看这条**。
-- **`bezierLength` 是 `dt = 0.1` 的等参数折线**（`QuadraticBezierUtils.java:40-50`），不是解析弧长：
-  `t += 0.1` 的浮点累加使序列末项为 `0.9999999999999999 < 1.0` ⇒ **实际采 11 个点**；
-  折线欠采样误差留在值里 —— 本连接器上比 2 万段参考值**短 0.002980 m**（0.0075%）。
-  **源码伪影，照抄不修**（改 `dt` 或换精确弧长都会偏离原版口径）。
-- **本路网分支计数**：9 条中 **1 条**走 `10°–175°`（`5→2(1/3)`，39.226024 → **39.525771**，
-  `+0.299747 m`，+0.764%）、**0 条**走 `> 175°`（本路网无掉头连接器，该分支只有合成 fixture 覆盖，
-  但分支本身照抄 —— 源码事实不因不可达而省略）、其余 8 条走直线且长度与 TD-118 **逐位不变**。
-- **求交退化守卫**：`|denominator| < 1e-8` ⇒ 控制点取两端点中点（`QuadraticBezierUtils.java:32-34`），
-  照抄。
-- **`Connection.radian` / `controlPoint` / `path` 在仿真侧零消费者**（`radian` 全库仅定义无取用、
-  `path` 是 JavaFX 渲染对象）⇒ 本实现只落**长度**，不落控制点；`src/sim.rs` 全程逐字节不变即其证据。
-
-| 口径 | 用哪个长度 | 说明 |
-|---|---|---|
-| 连接器相位 `pos` 上界 / zipper 走廊长度 / 逐车道对照 | **三分支端点几何口径**（`geom::connector_endpoint_len`） | TD-118（直线分支）+ TD-119（补 `>175°` / `10–175°` 两个 Bezier 分支）两次破 G1 修成 |
-
-9 条「属性值 vs 长度 vs 夹角 vs 分支」对照表见 `DEV_LOG.md`〈批次 27〉；TD-118 的历史表见
-〈TD-118 批次总结〉（**其「夹角」列口径错，以〈批次 27〉为准**）。
-
-### 8.7 `traj_diag` 与端到端 e2e **不可互换**（跨尺度推断陷阱，2026-12-11 批次 32 实测）
-
-**结论：不要用 `traj_diag` 的指标链条去逐步推断 e2e 的同名指标方向。** 两者对同一代码改动的响应可以**方向相反**。
-
-实测证据（批次 32，在四个破 G1 提交各自提交态重建二进制各跑一次 baseline e2e，与 traj 侧对照）：
-
-| 提交 | traj 侧 `stop_events` | e2e 侧停车数 | 方向是否一致 |
-|---|---|---|---|
-| TD-38 `Road.length` | +24（384→408） | **+26**（130→156） | ✅ 一致，量级也接近 |
-| TD-118 `Connector.length` 端点 | −40（408→368） | **+1**（156→157） | ❌ 反向 |
-| TD-119 `Connector.length` Bezier | +42（368→410） | **−18**（157→139） | ❌ 反向 |
-| TD-78 保持期 0→4 | 0（410→410） | **+18**（139→157） | ❌ 由平转正 |
-
-两侧**净变化**碰巧近似（traj +26 / e2e +27），但那是**正负抵消后的巧合**，不能当可迁移性证据。
-
-**为什么不能互换**（结构性差异，非噪声）：`traj_diag` 是 3700 s 单跑、独立路网与独立投放；e2e 是 3600 s +
-训练程序路网 + 180 s 预热 + 每秒停车检测、且车流由训练端控制环驱动。**同一改动影响的车辆集合与时刻不同**
-（TD-78 最典型：保持期只作用于「刚出生的车」，两处出生时刻/车辆集合不同 ⇒ traj 0 变化而 e2e +18 停）。
-
-**用法**：`traj_diag` 用于**判定机制是否存在**（如「连接器内是否真有 dwell」）与**逐字节回归判据（G1）**；
-**跨到 e2e 的量级/方向必须逐尺度实测**。要归因 e2e 的量，就在对应提交态重建二进制跑 e2e。
-
-出处：`DEV_LOG.md`〈批次 32〉（含 5 点实测表、预注册判定与四条预测偏差）；`PROJECT_REFERENCE.md` §2.2 的批次 32 段只留结论与指针。
-
-### 8.8 `W = L/λ` 是「每 edge1 到达的车辆秒」，**不是**平均停留时间（T-58A 实测，2026-12-13）
-
-ADR-6 的定量支点写成「平均停留时间 `W = L/λ`」，三列为原版 67.0 / 默认 76.4 / `extra=0` 115.2 s。
-**这三个数的口径必须读准**，否则会把「每 edge1 到达的车辆秒」误当 sojourn 写进验收或归因：
-
-- **λ 只数 `edge 1` 的到达数**（`r5_accept.py::injection(edge=1)`），而 `L` 是**全部在网车**
-  （`mean_vehicle_count`，含匝道 `edge 5`；本路网匝道占 **23.4% / 25.1% / 25.5%**，三列实测）。
-- **两个窗口不同源**：`L` 用整跑 `span`（3697 / 3698 s），`λ` 用 **300–3600 s** 验收窗。
-- ⇒ 代数式：`W = 车辆秒 × 3300 / (span × N1)`，`N1` = 窗口内 edge1 到达数。
-  实测 `W / trip_time_mean` = **1.27**（原版）/ **1.33**（本实现两档），比值随匝道占比与窗口端点漂移。
-
-| 口径 | 原版 | 本实现默认 | `extra=0` |
-|---|---:|---:|---:|
-| `W = L/λ`（ADR-6 / 票面） | 67.0 s | 76.5 s | 115.2 s |
-| **直接每车停留**（`last_seen − first_seen` 均值） | **52.57 s** | **57.44 s** | **86.74 s** |
-| 比值 | 1.27 | 1.33 | 1.33 |
-
-**用法**：判读「停留时间花在哪一段」用**直接测得的每车停留**（`tools/dwell_decomp.py` 的四段分解
-可与之逐位闭合，闭合差 = `dt`）；`W` 只用于与 ADR-6 / 历史票面数字**逐字对齐**。
-两口径的**段份额**一致（批次 58 实测最大差 0.56 pp），故「哪一段占主导」的结论不随口径选择变化 ——
-但**绝对秒数不可互换引用**。
+> **2026-12-15 分卷**：本节 8.1–8.8 全文已移至 `wiki/data-formats.md`（交付口径/陷阱以该文件为准）。
 
 ---
 
@@ -909,6 +648,8 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 > **为什么不写死数字**：这里是叙述区，`doc_sync` 只守护 `<!-- doc_sync:begin/end -->` 标记区。
 > 历史上这两行曾同时留着 `124`/`125` 两个过期数字，而 `--check` 一直是绿的（技术债 TD-36）。
 > 测试数唯一可信来源 = 下方 `test_list` 机械标记区。
+
+> **测试数两套口径（2026-12-15 澄清）**：`wiki/test-list.md` 机械标记里的「共 **N** 个测试」按源码 `#[test] fn` **去重独立函数数**计（当前 734）；`cargo test --release` 的 `passed` 是**各 target 累计**（lib/bin 共同编译模块各跑一遍，当前 1463 = 728 + 735）。两数口径不同但都真实：验收全绿看 `cargo test --release`，清单覆盖看 `wiki/test-list.md` 的独立函数数。
 
 ### 覆盖率口径：**替代证据，不是机器百分比**（M3 立的口径）
 
@@ -944,39 +685,9 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 无法在不构造仿真的前提下断言，正确性靠「默认构建逐字节可复现 + 两侧轨迹对拍」保障，
 见 PROJECT_REFERENCE「验收基线」。补测试的候选方向登记在 `TECH_DEBT.md` TD-03。
 
-### M1 新增测试的组织与 fixture 手册（改这些测试前必读）
+### M1 新增测试的组织与 fixture 手册
 
-M1 把 29 → **121** 个测试（净增 **92**：八票内 +83、波末审核 +3、T-110 回派 +2、期末修复 +4）分三类：
-`src/geom.rs`（纯几何/格式化，表驱动 + 退化输入）、`src/vehicle_api.rs`（23 条命令的响应串 + 状态回读，
-走 `dispatch` 这一个 seam）、`src/sim.rs`（新字段生命周期：受控一步、冻结、`route_map`/`route_edge`、
-`reset()` 完整性、统计累加）。
-
-**fixture（复用，不要另造）**
-
-| 文件 | fixture | 用途 |
-|---|---|---|
-| `src/vehicle_api.rs`（测试模块） | `straight_net(edge, len, lanes)` | 一条沿 +x 的直线路 + 一条投放需求源（`volume` 可控） |
-| | `road_only(edge, len, lanes)` | 只要路段、无需求源（手工摆车场景） |
-| | `put_vehicle(sim, id, edge, lane, pos)` | 放一辆**取值完全可控**的车（7.0 / 50.0 / 6.5 / 12.5 那组魔数就是它的固定取值，便于逐字节断言） |
-| | `attrs(sim, &v, &keys)` / `all_keys()` | 取属性 map / 22 键全表 |
-| | `hot_sim(with_leader)` | 「有强制换道背景、计数非零」的热状态（测受控/冻结要它才看得见差异） |
-| | `merge_sim()` | 合流队列场景（测 zipper 相关的受控跳过） |
-| | `chain4_net()` / `gap_net()` / `bypass_net()` | 4 边链 / 带车距参数的直线路 / 带捷径（1→3）的路网（测路径规划与 `refresh_route` 灵敏度） |
-| | `two_lane_road_net()` / `three_lane_road_net()` / `with_vehicle_types()` | 2 车道 / 3 车道 / 带多车型的路网 |
-| `src/sim.rs`（测试模块） | `straight_road_t102(lanes 空)` | 只有路段、`lanes` 留空（测 `road.lane()` 缺失路径） |
-| | `straight_net(edge, len, lanes, volume)` | 带需求源的合成路网 |
-| | `lc_road(...)` | **`lanes` 必填**的换道场景路 |
-| | `three_lane_net()` / `mandatory_net()` | 三车道 / 强制换道场景 |
-| | `put_car(...)` / `run_until_vehicle(...)` | 摆车 / 推到出现第一辆车 |
-
-**硬记四条（踩过的坑）**：
-(a) `road.lanes` 不填 ⇒ `lane_change_decisions` 直接 `continue`，换道测试会**假绿**；
-(b) 投放只在**整秒**发生 ⇒ 至少 10 步才有车；
-(c) 一次换道约 **25 步**；
-(d) `Vehicle.change` 没有 `PartialEq`，断言用 `.is_none()`。
-
-**断言纪律**：响应串一律**逐字相等**（不用「包含」）；期望值来自规格/原版实测/手算，
-**不复用实现表达式**（例：`acceleration` 的期望写死字面量 `166.7`，不写 `(speed-lastSpeed)/dt`）。
+> **2026-12-15 分卷**：手册全文已移至 `wiki/test-organization.md`；改 M1 测试前必读。
 
 ### 主入口冒烟（不做端到端时的最快验证）
 
@@ -1004,66 +715,4 @@ python scripts/doc_sync.py --write    # 重算并写回机械标记
 
 ## 10. 调试
 
-- `LIIKESIM_LOG_REQ=1`：把每对请求/响应摘要写入 `_req.log`。
-- `traj_diag` 的 stderr 在每 6000 步打一次进度，结束时打 `[stats] SimStats {...}` 与
-  `[spawn] peak_deferred=... per_road=...`（口径见 §8.4）。
-
-### 10.1 M1 新增的状态字段与访问器（定位 M1 相关问题时看这里）
-
-| 位置 | 名称 | 一句话用途 |
-|---|---|---|
-| `Vehicle.route_edge`: `RouteEdge` | **第 5 个** M1 新增字段（前 4 个是 `inject_next_speed` / `final_target_lane` / `route_map` / `frozen`） | `routeEdgeId` 的字段化状态，三态枚举 `Unset` / `Exhausted` / `Planned(i32)`（原 `Option<i32>`，TD-27）；`Unset` = 从未被路径计划改写（自然车口径），**不能**由 `route_map` + `route` 纯函数推出 |
-| `Simulator.departed_tick`: `Vec<String>` | 本步**出发**的车辆 id 增量 | `getDepartedVehicleIdList` 的数据源；`step()` 开头清空 |
-| `Simulator.arrived_tick`: `Vec<String>` | 本步**驶出路网**的车辆 id 增量 | `getArrivedVehicleIdList` 的数据源；`removeVehicle` 的车**不**进 |
-| `Simulator.veh_stats`: `BTreeMap<String, VehStats>` | 「曾出现过」全部车辆的逐边统计 | `getAllVehiclesStatistics` 的数据源；出生即建、移除/驶出不删 |
-| `Simulator.type_class_name`: `HashMap<i32, String>` | 车型 id → 中文名 | `vehicleType` 属性（避免给 `VehicleParams` 加 `String` 破坏 `Copy`） |
-| `Simulator::type_max_speed(type_id)` / `set_type_max_speed(type_id, v)` | 按车型**共享**的速度上限读写 | `maxSpeed` 属性与 `setSingleVehicleMaxSpeed` 共用同一张表（与 VSL 写入点同源） |
-| `Simulator::remove_vehicle(id) -> bool` | 从在网车辆表移除 | 返回是否命中；**不**写 `arrived_tick`、**不**删 `veh_stats` |
-| `Simulator::insert_external_vehicle(id, params, landing)` / `move_vehicle_to(id, landing) -> bool` | 外部加车 / 摆位的唯一内核 | `addVehicle`/`addVehicleXY` 与 `move*` 共用；`Landing` 把「路段落位 / 连接器落位」的 `pos` 负值约定收敛在一处 |
-| `Simulator::route_between(from, to)` / `refresh_route(id)` | 确定性 BFS（最少跳、同层边号最小）/ 按 `route_map` 重算路径 | `setSingleVehicleRoute` 的落地点；跨边时命中新边才重算 |
-
-- `SimStats` 全部字段（`veh_steps`、`mandatory_slow`、`zip_slow`、`lookahead_lead`、`free`、
-  `dual_occupy`、`conn_blocked`、`lc_yield`、`lc_will_left/right`、`lc_left/right_unsafe`、
-  `lc_start_left/right`、`lc_no_target`、`lc_try_mand/gain`、`lc_nt_mand/gain`、
-  `lc_nt_both_blocked`、`lc_nt_dir_not_allowed`、`lc_line_bound_hit`、
-  `lc_esc_will/start/unsafe`、`lc_esc_prob_drop`、
-  `zip_cap_sub_half`、`zip_cap_sub_tenth`、`chain_steps`、`chain_base_centi`、`chain_final_centi`、
-  `chain_cut_steps`）
-  都是**每步计数累计**，用于定位瓶颈而非语义。其中
-  `zip_cap_sub_half` / `zip_cap_sub_tenth` 是 dwell 深度诊断（2026-12-09）：
-  在 `cap_zip` 站内，当 zipper 触发且确实压低速度时，按压后速度分别记 `< 0.5 m/s`（明显减速）
-  与 `< 0.1 m/s`（halting 口径，与 `flow_compare.py:161` 一致）的车辆步数，与只数「是否压低」的
-  `zip_slow` 口径分离、不混装。**纯诊断计数，不参与任何行为分支** ⇒ 默认轨迹逐字节不变
-  （G1 背书）；不是新开关，不计入 §4.7 的 `LS_*` 数。
-- `lc_line_bound_hit` 的口径：本次换道决策中，位置边界（`pos ∉ [0, 路段长度]`，见
-  `network.rs::pos_within_road`）否决了**至少一个原本被实线判定放行**的方向的车辆步数。
-  **只在 `lane_change_decisions` 这一处计数**（`preferred_change_lane` / `has_safe_change_target`
-  两处虽同样接上界，但不计数，避免同一车辆步被记多次）。只有 `LS_LC_LINE_BOUND=1` 时才可能
-  非零；开关关闭（默认）时恒为 0。
-- `chain_*` 的口径（批次 57，速度链落差归因）：在速度链终点（⑧ 之后、停稳覆写处）累计
-  `chain_steps` = 车辆步分母、`chain_base_centi` = **⓪ 基准**速度之和 ×100、`chain_final_centi` = 终值之和 ×100、
-  `chain_cut_steps` = 终值严格小于基准的车辆步数。判读：`base_sum/steps` 与 `final_sum/steps` 之差
-  就是**整条链（①–⑧ + 停稳覆写）**贡献的压低量。实测该差只有 **0.103 m/s**（14.7% 的步），
-  ⇒ 跟驰落差主要来自 **⓪ 基准里的 `min_gap_extra = 5.0`**（标定项），不在链上任何一站。
-  **纯计数、不改行为**（G1 逐字节背书），非开关。
-- `lc_esc_*` 的口径（逃逸被占用加速车道，`LS_LC_ACCEL_ESCAPE=1` 才可能非零，默认恒 0）：  `lc_esc_will` = 逃逸规则把「增益未达阈值、本不愿换道」的车抬成愿意换道的车辆步数
-  （计数点在**意愿判定段**，对应源码 `isWillingToChangeLane:187-191`）；
-  `lc_esc_start` = 逃逸选定的目标车道**实际发起**换道的车辆步数（口径同 `lc_start_*`，过闸门+概率）；
-  `lc_esc_unsafe` = 逃逸选定的目标车道被**执行闸门**否决的车辆步数。
-  `lc_esc_prob_drop` = 逃逸尝试通过安全闸门、但被**概率闸门**丢弃的车辆步数
-  （T-705 新增；此前这类尝试没有任何计数器，空转比的分母不完整）。
-  四者只统计逃逸目标，**不替代** `lc_left/right_unsafe` / `lc_start_*`（逃逸发起/被拒同时照常记入后者）。
-  前置判据口径：`lc_esc_unsafe / (lc_esc_start + lc_esc_unsafe)`，> 0.90 判「空转」；
-  含概率丢弃的完整分母为 `lc_esc_start + lc_esc_unsafe + lc_esc_prob_drop`。
-- `lc_no_target` 的拆分口径（`lc_try_*` = 进入目标选择的车辆步数，`lc_nt_*` = 其中返回「无目标」的车辆步数）：
-  `lc_nt_mand + lc_nt_gain == lc_no_target`；`lc_nt_both_blocked + lc_nt_dir_not_allowed == lc_nt_gain`。
-  后两者的划界由纯函数 `classify_gain_target` 唯一给出（「两侧方向都不可用」vs「意愿侧方向不可用」）。
-- **安全拒绝的归属（T-001c 起的口径）**：目标选择只回答「想去哪」，安全判定只在执行闸门
-  一处（源码两段式：`getTargetLane:389-393` 返回车道 → `changeLane:87` 一票否决）。因此：
-  - `lc_left_unsafe` / `lc_right_unsafe` = **选定了方向但闸门拒绝**，**含强制分支**；
-  - `lc_no_target` = 只剩「方向不可用」一类，**不含**任何安全拒绝；
-    （历史注记：曾用 `lc_nt_mand_unsafe` 记「强制分支候选不安全」，该字段自 T-001c 起无写入点、
-    已于 td-burndown 批次删除；安全拒绝一律看 `lc_left_unsafe` / `lc_right_unsafe`。）
-  - `lc_no_target` 的下降必然伴随
-    `lc_left_unsafe` 等量的上升（重分类，非行为变化——核对口径见 `PROJECT_REFERENCE.md` §2.3.1）。
-- 跑着 `liikesim-rs.exe` 时 `cargo build` 会因 exe 占用失败 → 先 `Stop-Process`。
+> **2026-12-15 分卷**：调试开关与 M1 状态字段/访问器清单已移至 `wiki/debugging.md`。

@@ -161,7 +161,7 @@ M2/M3/M4 各自追加自己的节后，**断言数与命令数只在 §7.6 的�
 
 原版是**可变字段**（`VehicleDto.routeEdgeId`），只在「命令命中当前边」与「驶入新边」两处改写；
 本实现照实落成 `Vehicle.route_edge: RouteEdge`（`Unset` = 从未被计划改写），**不能**由
-`route_map` + `route` 纯函数推出——见 §10。
+`route_map` + `route` 纯函数推出——见 `wiki/debugging.md` §10。
 
 `RouteEdge` 是三态枚举（TD-27），替换了原 `Option<i32>`：`Unset` / `Exhausted`（计划耗尽）
 / `Planned(i32)`。选枚举而非 `Option` 是因为 `Some(-1)` 与 `None` 语义完全不同，
@@ -471,7 +471,7 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
    节点号存于 `Network::lane_node_ids` **侧表**（`lane_node_id()` 访问器；缺属性/坏值 ⇒ `0`）——
    **未**给 `LaneInfo` 加字段：那会让 `src/sim.rs` 的 11 处结构体字面量编译失败，与本批「`sim.rs` 零 diff」硬门互斥
    （详见 `DEV_LOG.md` 的否证清单）。
-2. **长度用车道几何折线长**（`geom::lane_polyline_len`），**不是** XML `length` 属性 —— 见 §8.5。
+2. **长度用车道几何折线长**（`geom::lane_polyline_len`），**不是** XML `length` 属性 —— 见 `wiki/data-formats.md` §8.5。
    本路网同一条路两者差 `0.0075 m`，跨整数边界时取整会差 1；原版读的是几何值（`VehicleDto.getTravelPosRe`
    取 `Road.getLength()`，而原版 `Road` 是 sprite 层几何对象）。
 3. **只算 `speed < 0.1` 的车**：原版是 `(double) speed.floatValue() < 0.1`（先 f32 收窄再比 double 字面量）。

@@ -110,4 +110,4 @@ scripts/      doc_sync.py 文档机械校验 / start_sim.vbs·stop_sim.vbs 无�
 runs/         实测产物（勿提交；orig_*、r5/ 是基准，勿删）
 ```
 
-模块职责、依赖方向、诊断开关（全部走环境变量 `LS_*`）详见 `CODE_WIKI.md` §1 与 §6。
+模块职责、依赖方向、诊断开关（全部走环境变量 `LS_*`）详见 `CODE_WIKI.md` §1 / `wiki/modules.md` 与 `CODE_WIKI.md` §6。

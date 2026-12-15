@@ -2,6 +2,8 @@
 
 > 2026-12-10 自 `CODE_WIKI.md` §9 分卷而来；**本文件由 `python scripts/doc_sync.py --write` 自动重写**，
 > 手改会被 `--check` 判漂移。基线与验证命令见 `CODE_WIKI.md` §9。
+> **口径**：标记区末尾「共 **N** 个测试」= 源码 `#[test] fn` 去重后的**独立测试函数数**；
+> `cargo test --release` 的 `passed` 是各 target 累计（lib/bin 共同编译的模块各跑一遍，会更大），两者不可直接互等。
 
 ### 机械标记：测试清单
 
