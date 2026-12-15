@@ -648,7 +648,7 @@ merge 10.303→**9.940/9.956/10.229** ⇒ 验收 3/7 → **2/7 / 2/7 / 3/7**；e
 | 61 | 合流队列收录「已落地下游 0–30 m 车」（比源码宽；批次 34 判负，仅补记账；`LS_ZIP_ZONE` 的「源码字面」只对上游成立） |
 | 62 | 换道安全闸门前车侧减速能力取前车 `maxDecel`（源码取本车；单车型零绑定，latent） |
 | 63 | 投放初速未按车道限速封顶（源码 `desSpeed=30`；频率极低、方向不可测 ⇒ 登记不实现） |
-| 64 | 需求/投放/入口层 6 处 latent 差异（连接器相位占位、多 `carInput` 覆盖、车长硬编码 5.0、`duration.max(1.0)`、投放抽样与 LC 共流 RNG、应急车道未建模）——本路网绑定 0；**第 6 子项（应急车道）判「不在范围」**：`emergency` 属性只存在于 GUI 内存模型、从不落盘（`XMLUtils` 读写零命中、`TollStationService` 不写），headless XML 装载不可达 ⇒ 六个子项已全部关闭（详见 `reference/known-differences.md` #64） |
+| 64 | 需求/投放/入口层 6 处 latent 差异（连接器相位占位、多 `carInput` 覆盖、车长硬编码 5.0、`duration.max(1.0)`、投放抽样与 LC 共流 RNG、应急车道未建模）——本路网绑定 0；**第 6 子项（应急车道）判「不在范围」**：`emergency` 属性只存在于 GUI 内存模型、从不落盘（`XMLUtils` 读写零命中、`TollStationService` 不写），headless XML 装载不可达；前 3 项已有默认关开关并按批次 107 合成网 A/B 复核保持默认关（详见 `reference/known-differences.md` #64） |
 | 65 | 通信/统计层 2 处口径差（VSL 目标变化不向在区车重施=亚秒迟滞；BSM `speedMs`=纵向链速≠位移差分）——对 7 项轨迹零影响 |
 
 ## 5. 基准数据

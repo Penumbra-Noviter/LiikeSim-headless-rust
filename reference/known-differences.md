@@ -892,9 +892,9 @@
     - **连接器相位车被入口判据算作占位**：原版车一进连接器就移出车道表（`UpdateVehicleLocation.java:219`），
       本实现把 transfer 车重键到下游边 + 负 `pos` ⇒ `try_spawn` 的入口占用判据可能把连接器里的车当「同车道前车」。
       本路网需求边 1/5 **没有上游连接器** ⇒ 绑定 0；接上上游连接器的路网会成真缺陷。
-      已在改造网证实绑定（prototype）；修复开关 `LS_ENTRY_CLEAR_EXCLUDE_TRANSFER` 已落地但**默认关**（A/B 复核见 `DEV_LOG.md`〈批次 97 复核补记〉）。
-    - **同边多条 `carInput` 的车型表互相覆盖**：本实现以最后一个覆盖整边，原版每条 `carInput` 独立建栈。
-    - **入口判据把新车车长硬编码 5.0**（未取车型 `length`）。
+      已在改造网证实绑定（prototype）；修复开关 `LS_ENTRY_CLEAR_EXCLUDE_TRANSFER` 已落地但**默认关**（A/B 复核见 `DEV_LOG.md`〈批次 97 复核补记〉与〈批次 107〉：关 LC + 多种子后 road 5 下降仍稳定复现，属真实下游回压而非 RNG 伪影，总注入略降 ⇒ 保持默认关）。
+    - **同边多条 `carInput` 的车型表覆盖方向**：原版 `Init.calculateVehicleDistribution` 每条 `carInput` 调 `buildVehicle` 且 `waitActiveVehicle.put(edge,...)` 整边覆盖 ⇒ **最后一条车型表覆盖整边**；本实现默认每条 `carInput` 独立建栈、各用各的车型表，`LS_DEMAND_MERGE_CARINPUT=1` 才复刻源码覆盖语义（**默认关**；批次 107 合成网 A/B 证实绑定与巨大下游效应，见 `DEV_LOG.md`〈批次 107〉）。
+    - **入口判据把新车车长硬编码 5.0**（未取车型 `length`）：`LS_ENTRY_CLEAR_TYPE_LEN=1` 改用实际车型 length（**默认关**；批次 107 合成网 A/B + 受控探针证实绑定，见 `DEV_LOG.md`〈批次 107〉）。
     - **`duration.max(1.0)`**：`endTime < startTime` 时原版「不造车」，本实现因夹到 1.0 s 而造 1 桶。
     - **投放车道抽样与换道共用 `Simulator.rng`**（原版四处随机互不共流）：每次投放约 3096 次/跑，
       ⇒ 任何「改变投放次数的开关」都会顺带改变换道抽样序列，**A/B 归因会被污染**（方法论级提醒）。
