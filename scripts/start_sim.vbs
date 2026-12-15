@@ -2,8 +2,10 @@
 '
 ' 用法（三种等价形式，任选其一）：
 '   1) 双击本文件：默认 --net <训练程序路网> --dt 0.1 --port 7000
-'   2) cscript //nologo scripts\start_sim.vbs [路网.xml] [端口]
+'   2) cscript //nologo scripts\start_sim.vbs [路网.xml] [端口] [exe 路径]
 '   3) wscript scripts\start_sim.vbs [路网.xml] [端口] [exe 路径]
+'
+'   参数按位置读取，与 cscript / wscript 调用形式无关：三种形式都支持最多 3 个可选参数。
 '
 ' 输出：追加写到 runs\server_<端口>.log（stdout + stderr），不弹控制台。
 '       端口拼不出数字时（如 "abc"）退化为固定名 runs\server_start_sim.log。

@@ -50,7 +50,7 @@ cargo test --release          # 必须全绿（数量以 CODE_WIKI.md §9 为准
   --dt 0.1 --port 7000
 
 # 2') 不想让服务端占一个控制台窗口（也不闪黑窗）⇒ 双击或 cscript 调用无窗启动器：
-#     脚本 `scripts/start_sim.vbs`：双击 = 默认路网 + 端口 7000；也可传参 [路网.xml] [端口] [exe]
+#     脚本 `scripts/start_sim.vbs`：双击 = 默认路网 + 端口 7000；也可传参 [路网.xml] [端口] [exe]（cscript / wscript 两种形式参数相同）
 #     `cscript //nologo scripts\start_sim.vbs "…\roadNet\ramp_merge_2_zadao_highM.xml" 7000`
 #     日志追加到 `runs\server_<端口>.log`；停止用 `scripts/stop_sim.vbs`（同样无窗）
 
