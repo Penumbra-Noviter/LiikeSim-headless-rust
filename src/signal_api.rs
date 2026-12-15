@@ -16,7 +16,7 @@ use serde_json::{json, Map, Value};
 
 use crate::proto_util::{int_param, java_int_value};
 use crate::signal::{DurationError, Intersection, RejectReason};
-use crate::sim::{Simulator, SpawnHold};
+use crate::sim::Simulator;
 
 /// 信号族命令的**唯一入口**。
 ///
@@ -415,6 +415,7 @@ fn get_traffic_light_id_list(sim: &Simulator) -> String {
 mod tests {
     use super::*;
     use crate::network::{ConnKind, Connector, Network, Node, Road, SignalPhase};
+    use crate::sim::SpawnHold;
     use serde_json::json;
 
     /// 合成路网：两节点（`tl` 均为 0）+ 两节点各两相位 + 各三条带灯位的连接器。

@@ -88,8 +88,6 @@ const LC_FACTOR_DRIVING_STYLE: f64 = 0.8;
 /// **注意这是「换道概率」的下界，与 `LC_CHANGE_LEFT_THRESHOLD`（意愿阈值）不是同一个量**，
 /// 只是数值都是 0.5。
 const LC_PROB_FLOOR: f64 = 0.5;
-/// 跟驰/合流常量
-const REACTION_TIME: f64 = 0.5;
 /// 新车投放前视距离（`VehicleBuilder` 里 `new VehicleDto(..., 10.0)`）
 const SEEN_DISTANCE: f64 = 10.0;
 /// 绿灯 3 s 前瞻的阈值（秒）。
@@ -2278,16 +2276,10 @@ impl SimConfig {
                 .map(|v| v.max(0.0).min(255.0).round() as u8)
                 .unwrap_or(0),
             entry_free_s: num("LS_ENTRY_FREE_S").unwrap_or(DEFAULT_ENTRY_FREE_S),
-            entry_clear_exclude_transfer: std::env::var("LS_ENTRY_CLEAR_EXCLUDE_TRANSFER")
-                .map(|v| v != "0" && !v.is_empty())
-                .unwrap_or(false),
+            entry_clear_exclude_transfer: env_flag(&get, "LS_ENTRY_CLEAR_EXCLUDE_TRANSFER"),
             entry_clear_type_len: env_flag(&get, "LS_ENTRY_CLEAR_TYPE_LEN"),
-            init_gap_consistent: std::env::var("LS_INIT_GAP_CONSISTENT")
-                .map(|v| v != "0" && !v.is_empty())
-                .unwrap_or(false),
-            follow_lane_cap: std::env::var("LS_FOLLOW_LANE_CAP")
-                .map(|v| v != "0" && !v.is_empty())
-                .unwrap_or(false),
+            init_gap_consistent: env_flag(&get, "LS_INIT_GAP_CONSISTENT"),
+            follow_lane_cap: env_flag(&get, "LS_FOLLOW_LANE_CAP"),
             // 自然投放车的保持步数（**源码事实，默认 4**；`=0` 是显式关闭）。
             // 未设 / 解析失败 ⇒ 复用外部注入车那侧的既有常量（不写第二份字面量 4）。
             // 取整并饱和到 u8，不 panic。⚠ 坏输入落到**相反**端点，别当成同一类：
@@ -8587,7 +8579,7 @@ mod tests {
     #[test]
     fn env_switches_wire_to_correct_polarity() {
         /// 默认关（`.is_ok()` 语义）的开关：未设 ⇒ false，`=1` ⇒ true，`=0` ⇒ false。
-        const DEFAULT_OFF: [&str; 14] = [
+        const DEFAULT_OFF: [&str; 17] = [
             "LS_MAND_STOP",
             "LS_LC_YIELD",
             "LS_LC_PROB",
@@ -8601,6 +8593,9 @@ mod tests {
             "LS_DEMAND_LAMBDA_2DP",
             "LS_DEMAND_MERGE_CARINPUT",
             "LS_ENTRY_CLEAR_TYPE_LEN",
+            "LS_ENTRY_CLEAR_EXCLUDE_TRANSFER",
+            "LS_INIT_GAP_CONSISTENT",
+            "LS_FOLLOW_LANE_CAP",
             "LS_SPAWN_HOLD_FREEZE",
         ];
         /// 默认开（`.is_err()` 语义）的开关：未设 ⇒ true，`=1` ⇒ false，`=0` ⇒ true。
@@ -9066,6 +9061,9 @@ mod tests {
             "LS_DEMAND_LAMBDA_2DP" => sim.cfg.demand_lambda_2dp,
             "LS_DEMAND_MERGE_CARINPUT" => sim.cfg.demand_merge_carinput,
             "LS_ENTRY_CLEAR_TYPE_LEN" => sim.cfg.entry_clear_type_len,
+            "LS_ENTRY_CLEAR_EXCLUDE_TRANSFER" => sim.cfg.entry_clear_exclude_transfer,
+            "LS_INIT_GAP_CONSISTENT" => sim.cfg.init_gap_consistent,
+            "LS_FOLLOW_LANE_CAP" => sim.cfg.follow_lane_cap,
             "LS_SPAWN_HOLD_FREEZE" => sim.cfg.spawn_hold_freeze,
             other => unreachable!("未登记的开关名：{other}"),
         }
