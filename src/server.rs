@@ -7,11 +7,11 @@
 
 use std::collections::HashMap;
 use std::fs::OpenOptions;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::network::load_network;
 use crate::result::ResultRecorder;
@@ -64,10 +64,15 @@ const LINE_LIMIT: usize = 64 * 1024;
 
 /// 单连接读超时。
 ///
-/// 接受循环是**单线程串行**的（`accept_loop` 一次只处理一个连接），因此一个连上却
-/// 长期不发完整一行的客户端会冻结整个仿真端（其他客户端全部连不上）。超时到点即断连，
-/// 服务本身继续监听。
+/// 语义为**等待下一条请求首字节**的空闲上限（连接空闲、两请求之间）。接受循环是
+/// 单线程串行的（`accept_loop` 一次只处理一个连接），连接空闲到点即断连、服务继续监听。
 const READ_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// 一条请求行从**首字节到换行**的总完成期限（T-105B）。
+///
+/// `READ_TIMEOUT` 是单次读的空闲超时：慢速分段（每段间隔都小于空闲超时、始终不发换行）
+/// 会不断重置它。这里用单调钟给整行加总期限，超期即关闭该连接、继续接受新连接。
+const LINE_COMPLETION_DEADLINE: Duration = Duration::from_secs(10);
 
 /// 落盘请求日志（调试用，默认关闭）。设置环境变量 `LIIKESIM_LOG_REQ=1` 开启。
 fn log_req(req: &str, resp: &str) {
@@ -117,11 +122,36 @@ pub fn serve(net_path: &Path, dt: f64, port: u16, result_dir: Option<&Path>) -> 
 /// 单连接失败（读错误 / 超长行 / 读超时）一律只记日志并**继续接受新连接**——
 /// 服务本身不退出。抽成函数是为了让测试能驱动真实接受循环，而不是复制一份它的逻辑。
 fn accept_loop(listener: &TcpListener, state: SharedState) -> std::io::Result<()> {
+    accept_loop_with(listener, state, handle_client)
+}
+
+/// `accept_loop` 的可注入时限版本（测试用真实 socket 驱动同一接受循环体）。
+#[cfg(test)]
+fn accept_loop_with_limits(
+    listener: &TcpListener,
+    state: SharedState,
+    read_timeout: Duration,
+    line_deadline: Duration,
+) -> std::io::Result<()> {
+    accept_loop_with(listener, state, move |stream, st| {
+        handle_client_with_limits(stream, st, read_timeout, line_deadline)
+    })
+}
+
+/// 接受循环的单一实现：把单连接处理器作为 seam，测试与生产共用同一 `incoming()` 循环。
+fn accept_loop_with<F>(
+    listener: &TcpListener,
+    state: SharedState,
+    mut handle: F,
+) -> std::io::Result<()>
+where
+    F: FnMut(TcpStream, SharedState) -> std::io::Result<()>,
+{
     for stream in listener.incoming() {
         match stream {
             Ok(s) => {
                 println!("[liikesim-rs] client connected");
-                let _ = handle_client(s, state.clone());
+                let _ = handle(s, state.clone());
                 println!("[liikesim-rs] client disconnected");
             }
             Err(e) => eprintln!("[liikesim-rs] accept error: {e}"),
@@ -136,40 +166,104 @@ fn handle_client(stream: TcpStream, state: SharedState) -> std::io::Result<()> {
 }
 
 /// `handle_client` 的可注入超时版本（超时值作参数，测试才能不真等 300 s）。
-fn handle_client_with(mut stream: TcpStream, state: SharedState, read_timeout: Duration) -> std::io::Result<()> {
+fn handle_client_with(
+    stream: TcpStream,
+    state: SharedState,
+    read_timeout: Duration,
+) -> std::io::Result<()> {
+    handle_client_with_limits(stream, state, read_timeout, LINE_COMPLETION_DEADLINE)
+}
+
+/// 处理单个客户端连接：首字节前空闲受 `read_timeout` 约束，一条请求行从首字节到换行
+/// 受 `line_deadline` 总期限约束（T-105B；超期/超限/超时只断该连接并返回 `Ok(())`）。
+fn handle_client_with_limits(
+    stream: TcpStream,
+    state: SharedState,
+    read_timeout: Duration,
+    line_deadline: Duration,
+) -> std::io::Result<()> {
     // 关键：关闭 Nagle 算法。否则内核会把小响应攒包合并发送，
     // 客户端 `recv()` 可能一次拿到多条响应，与「一请求一响应」假设冲突。
     // 原版 Java 侧每条 flush 即发（OutputStreamWriter + newLine + flush 的默认行为下，
     // 小包通常单独发送），这里显式 set_nodelay 对齐。
     stream.set_nodelay(true)?;
-    // 读超时是 socket 级选项：设在原始 stream 上，`try_clone` 出的句柄同样生效。
-    // 没有它，一个连上却不发完整一行的客户端会永久占住单线程接受循环。
+    // 首字节前用 `read_timeout`；首字节后每次读超时取 `min(剩余行期限, read_timeout)`，
+    // 由 `Instant` 单调钟判定总期限（不依赖系统调用超时精度）。
     stream.set_read_timeout(Some(read_timeout))?;
-    let mut reader = BufReader::new(stream.try_clone()?);
+    // 读写共用同一个 TcpStream（不 `try_clone`）：Windows 上克隆句柄的读超时更新不会
+    // 稳定传播给已克隆的读者；`BufReader` 持有的就是原句柄，超时改一处即全链路生效。
+    let mut reader = BufReader::new(stream);
     let mut line: Vec<u8> = Vec::new();
     loop {
         line.clear();
-        // 每行读取都套一层 `take` 上限：`read_until` 自身无界，只发字节不发换行的客户端
-        // 会让它把内存吃到 OOM。这里按 `read_until` 的实际行为推一遍，内存上界是 `cap`：
-        // 它在「遇到换行」或「底层 `read` 返回 0」时停——而 `take` 用尽后读即返回 0，
-        // 所以 `cap` 就是单次读入的最大字节数，不存在无界增长。
-        let cap = (LINE_LIMIT + 2) as u64;
-        let n = match (&mut reader).take(cap).read_until(b'\n', &mut line) {
-            Ok(n) => n,
-            Err(e) if is_timeout(&e) => {
-                eprintln!(
-                    "[liikesim-rs] 读超时：{} 秒内未收到完整一行，断开该连接",
-                    read_timeout.as_secs()
-                );
+        let mut deadline: Option<Instant> = None;
+        let mut eof = false;
+        loop {
+            let effective_timeout = match deadline {
+                Some(d) => {
+                    let now = Instant::now();
+                    if now >= d {
+                        eprintln!(
+                            "[liikesim-rs] 请求行完成期限超时：{} 秒内未完成一行，断开该连接",
+                            line_deadline.as_secs_f64()
+                        );
+                        return Ok(());
+                    }
+                    let remaining = d.saturating_duration_since(now);
+                    remaining.min(read_timeout)
+                }
+                None => read_timeout,
+            };
+            reader.get_ref().set_read_timeout(Some(effective_timeout))?;
+            let buf = match reader.fill_buf() {
+                Ok(buf) => buf,
+                Err(e) if is_timeout(&e) => {
+                    let now = Instant::now();
+                    if let Some(d) = deadline {
+                        if now >= d {
+                            eprintln!(
+                                "[liikesim-rs] 请求行完成期限超时：{} 秒内未完成一行，断开该连接",
+                                line_deadline.as_secs_f64()
+                            );
+                            return Ok(());
+                        }
+                        // 定时器早于 `Instant` 期限返回（计时粒度）⇒ 继续等到期限。
+                        if d.saturating_duration_since(now) <= read_timeout {
+                            continue;
+                        }
+                    }
+                    eprintln!(
+                        "[liikesim-rs] 读超时：{} 秒内未收到完整一行，断开该连接",
+                        read_timeout.as_secs()
+                    );
+                    return Ok(());
+                }
+                Err(e) => {
+                    eprintln!("[liikesim-rs] read error: {e}");
+                    return Err(e);
+                }
+            };
+            if buf.is_empty() {
+                eof = true;
+                break;
+            }
+            let newline_pos = buf.iter().position(|&b| b == b'\n');
+            let take = newline_pos.map(|i| i + 1).unwrap_or(buf.len());
+            if deadline.is_none() && take > 0 {
+                deadline = Some(Instant::now() + line_deadline);
+            }
+            line.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            if newline_pos.is_some() {
+                break;
+            }
+            if line.len() > LINE_LIMIT {
+                eprintln!("[liikesim-rs] 请求行超过 {LINE_LIMIT} 字节上限，断开连接");
                 return Ok(());
             }
-            Err(e) => {
-                eprintln!("[liikesim-rs] read error: {e}");
-                return Err(e);
-            }
-        };
-        if n == 0 {
-            break; // EOF
+        }
+        if eof && line.is_empty() {
+            break;
         }
         // 长度判定用「内容字节数」（不含帧尾换行）：恰好 64 KiB 的请求仍算合法。
         let has_newline = line.ends_with(b"\n");
@@ -199,8 +293,8 @@ fn handle_client_with(mut stream: TcpStream, state: SharedState, read_timeout: D
         // 必须把「内容 + 换行」在一次 write 中写出：
         // 分两次 write_all 会出现客户端在两次之间读到半条响应（无换行）的竞态，
         // 导致裸 recv(MAX_BYTE) 拿到不完整数据、后续请求全部错位。
-        stream.write_all(&frame_response(&resp))?;
-        stream.flush()?;
+        reader.get_mut().write_all(&frame_response(&resp))?;
+        reader.get_mut().flush()?;
     }
     Ok(())
 }
@@ -708,6 +802,7 @@ mod tests {
     use super::*;
     use crate::network::Network;
     use crate::result_api::test_support::TempDir;
+    use std::io::Read;
 
     /// 测试用服务端状态：仿真内核是**空路网**，结果落盘目录是**新建的临时目录**。
     ///
@@ -1085,6 +1180,189 @@ mod tests {
         // 多 1 字节 ⇒ 超限，断连且无任何响应字节
         let one_over = { let mut s = at_limit(0); s.push(' '); s };
         assert_eq!(run(&one_over), b"", "超过 64 KiB 1 字节即应断连且不应答");
+    }
+
+    fn read_line_bytes(stream: &mut TcpStream, timeout: Duration) -> Vec<u8> {
+        stream.set_read_timeout(Some(timeout)).expect("set client read timeout");
+        let mut got = Vec::new();
+        let mut buf = [0u8; 64];
+        loop {
+            let n = stream.read(&mut buf).expect("read response");
+            assert!(n > 0, "响应未以换行收尾就断流，已读到 {got:?}");
+            got.extend_from_slice(&buf[..n]);
+            if got.ends_with(b"\n") {
+                return got;
+            }
+        }
+    }
+
+    fn assert_closed_without_bytes(stream: &mut TcpStream, timeout: Duration) {
+        stream.set_read_timeout(Some(timeout)).expect("set client read timeout");
+        let mut buf = [0u8; 16];
+        match stream.read(&mut buf) {
+            Ok(0) => {}
+            Ok(n) => panic!("超时/超限连接不得得到响应字节，实际读到 {n}: {:?}", &buf[..n]),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted
+                ) => {}
+            Err(e) => panic!("应读到服务端关闭连接（EOF/连接重置），而不是读超时等错误：{e}"),
+        }
+    }
+
+    /// T-105B AC3/AC2：慢速分段（段间隔 < read_timeout、总时长跨过 line_deadline）必须被
+    /// 断连、零响应；接受循环继续运行，新客户端正常得到逐字节响应（服务恢复）。
+    #[test]
+    fn slow_segmented_request_exceeding_line_deadline_disconnects_and_service_recovers() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
+        let addr = listener.local_addr().expect("local_addr");
+        let (state, _tmp) = state_and_dir();
+        let line_deadline = Duration::from_millis(500);
+        let read_timeout = Duration::from_secs(5);
+        std::thread::spawn(move || {
+            let _ = accept_loop_with_limits(&listener, state, read_timeout, line_deadline);
+        });
+
+        let mut slow = TcpStream::connect(addr).expect("connect slow");
+        slow.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        // 每 80ms 发 1 字节、持续约 1.2s（> 500ms 总期限）；每段间隔 80ms << 5s 空闲超时。
+        // 总期限实现应在 ~500ms 关连接；若实现按每段重置期限，则会等到停止发送后 500ms
+        // 才关，末尾 300ms 的读断言会超时失败。
+        for byte in b"{\"clientRequestF".iter().take(15) {
+            if slow.write_all(&[*byte]).is_err() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(80));
+        }
+        assert_closed_without_bytes(&mut slow, Duration::from_millis(300));
+
+        // 接受循环继续：新客户端正常拿到逐字节响应。
+        let mut fresh = TcpStream::connect(addr).expect("connect fresh");
+        fresh
+            .write_all(b"{\"clientRequestFunction\":\"getSimulationTime\",\"clientRequestParameter\":{}}\n")
+            .expect("fresh write");
+        assert_eq!(read_line_bytes(&mut fresh, Duration::from_secs(5)), b"0.0000\n");
+    }
+
+    /// T-105B AC4/AC6（期限内侧）：分段发送但总时长远小于 line_deadline ⇒ 正常应答，
+    /// 不误杀分段请求，响应逐字节不变。
+    #[test]
+    fn segmented_request_within_line_deadline_gets_exact_response() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
+        let addr = listener.local_addr().expect("local_addr");
+        let (state, _tmp) = state_and_dir();
+        std::thread::spawn(move || {
+            let _ = accept_loop_with_limits(
+                &listener,
+                state,
+                Duration::from_secs(5),
+                Duration::from_millis(500),
+            );
+        });
+
+        let payload = b"{\"clientRequestFunction\":\"getSimulationTime\",\"clientRequestParameter\":{}}\n";
+        let split = payload.len() / 2;
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.write_all(&payload[..split]).expect("write part 1");
+        std::thread::sleep(Duration::from_millis(50));
+        client.write_all(&payload[split..]).expect("write part 2");
+        assert_eq!(read_line_bytes(&mut client, Duration::from_secs(5)), b"0.0000\n");
+    }
+
+    /// T-105B AC4：长连接每行期限独立重置——两请求各在期限内完成，但累计时间跨过期限，
+    /// 两请求都必须成功（期限不是连接级累计）。
+    #[test]
+    fn line_deadline_resets_for_each_request_on_long_connection() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
+        let addr = listener.local_addr().expect("local_addr");
+        let (state, _tmp) = state_and_dir();
+        std::thread::spawn(move || {
+            let _ = accept_loop_with_limits(
+                &listener,
+                state,
+                Duration::from_secs(5),
+                Duration::from_millis(500),
+            );
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .write_all(b"{\"clientRequestFunction\":\"getSimulationTime\",\"clientRequestParameter\":{}}\n")
+            .expect("write req1");
+        assert_eq!(read_line_bytes(&mut client, Duration::from_secs(5)), b"0.0000\n");
+        // 超过 line_deadline 但小于 read_timeout 的空闲间隔：下一行重新起算期限。
+        std::thread::sleep(Duration::from_millis(750));
+        client
+            .write_all(b"{\"clientRequestFunction\":\"getSimulationTime\",\"clientRequestParameter\":{}}\n")
+            .expect("write req2");
+        assert_eq!(read_line_bytes(&mut client, Duration::from_secs(5)), b"0.0000\n");
+    }
+
+    /// T-105B AC5：首字节后静默的半行由 line_deadline 断连、返回 Ok(())（不让服务退出）。
+    #[test]
+    fn idle_half_line_is_disconnected_by_line_deadline_without_failing_the_server() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
+        let addr = listener.local_addr().expect("local_addr");
+        let (state, _tmp) = state_and_dir();
+        let handler = std::thread::spawn(move || {
+            let (stream, _peer) = listener.accept().expect("accept");
+            handle_client_with_limits(
+                stream,
+                state,
+                Duration::from_secs(5),
+                Duration::from_millis(250),
+            )
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client.write_all(b"abc").expect("write 半行（无换行）");
+        assert_closed_without_bytes(&mut client, Duration::from_secs(3));
+        let result = handler.join().expect("handler 线程不应 panic");
+        assert!(result.is_ok(), "行期限超时返回 Ok(())，实际 {result:?}");
+    }
+
+    /// T-105B AC5：首字节前空闲由注入的 read_timeout 断连，不被 line_deadline 抢跑。
+    #[test]
+    fn idle_before_first_byte_is_disconnected_by_read_timeout_not_line_deadline() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
+        let addr = listener.local_addr().expect("local_addr");
+        let (state, _tmp) = state_and_dir();
+        let handler = std::thread::spawn(move || {
+            let (stream, _peer) = listener.accept().expect("accept");
+            handle_client_with_limits(
+                stream,
+                state,
+                Duration::from_millis(250),
+                Duration::from_secs(5),
+            )
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        assert_closed_without_bytes(&mut client, Duration::from_secs(3));
+        let result = handler.join().expect("handler 线程不应 panic");
+        assert!(result.is_ok(), "空闲读超时返回 Ok(())，实际 {result:?}");
+    }
+
+    /// T-105B AC7：对端在半个请求上断开（EOF 无换行）时，未超限未超期的半行照旧处理。
+    #[test]
+    fn partial_request_without_newline_at_eof_is_still_processed() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
+        let addr = listener.local_addr().expect("local_addr");
+        let (state, _tmp) = state_and_dir();
+        let handler = std::thread::spawn(move || {
+            let (stream, _peer) = listener.accept().expect("accept");
+            handle_client_with(stream, state, Duration::from_secs(5))
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        client
+            .write_all(b"{\"clientRequestFunction\":\"getSimulationTime\",\"clientRequestParameter\":{}}")
+            .expect("write 半行");
+        client.shutdown(std::net::Shutdown::Write).expect("shutdown write");
+        assert_eq!(read_line_bytes(&mut client, Duration::from_secs(5)), b"0.0000\n");
+        let result = handler.join().expect("handler 线程不应 panic");
+        assert!(result.is_ok(), "EOF 半行正常终结，实际 {result:?}");
     }
 
     /// 封帧的两条不变量：一条响应只带**帧尾**一个换行；`\r` 同样被替换；
