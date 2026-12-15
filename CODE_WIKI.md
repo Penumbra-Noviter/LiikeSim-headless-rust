@@ -97,7 +97,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/detector.rs` | 477 |
 | `src/detector_api.rs` | 1277 |
 | `src/geom.rs` | 1342 |
-| `src/halt.rs` | 70 |
+| `src/halt.rs` | 85 |
 | `src/java_number.rs` | 669 |
 | `src/lane_api.rs` | 1527 |
 | `src/lane_state.rs` | 348 |
@@ -111,8 +111,8 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/people.rs` | 443 |
 | `src/people_api.rs` | 1588 |
 | `src/proto_util.rs` | 966 |
-| `src/protocol.rs` | 761 |
-| `src/queue_stat.rs` | 402 |
+| `src/protocol.rs` | 768 |
+| `src/queue_stat.rs` | 404 |
 | `src/result.rs` | 602 |
 | `src/result_api.rs` | 1288 |
 | `src/road_api.rs` | 1961 |
@@ -124,7 +124,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/vsl.rs` | 348 |
 | `src/sim.rs` | 12760 |
 | `src/vehicle_api.rs` | 3590 |
-| **合计** | **42408** |
+| **合计** | **42432** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

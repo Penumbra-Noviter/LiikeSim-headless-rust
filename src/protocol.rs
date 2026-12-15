@@ -239,6 +239,13 @@ pub(crate) fn dispatch(req: &str, state: &ServerState) -> String {
         .unwrap_or_else(|| format!("请求失败：未实现 {func}"))
 }
 
+/// 协议层不变量断言的测试模块（TD-166 / T-110D：从 `server.rs` 搬入）。
+///
+/// **为什么是 `pub(crate)` 而不是 `mod tests`**：传输侧（`server.rs` 的测试）需要 `use`
+/// 本模块的 10 份族认领清单常量与几个扫描 helper（那些断言的**主语**是协议表，但夹具要
+/// 构造 `ServerState`/socket ⇒ 只能留在传输侧）。两侧共用 ⇒ 清单只在这里定义一份，
+/// 传输侧 `use crate::protocol::tests::{…}` 取用，**不得各留副本**。
+/// 这是**测试期**可见性：`#[cfg(test)]` 门控下对生产二进制零影响，不新增任何生产 API。
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
