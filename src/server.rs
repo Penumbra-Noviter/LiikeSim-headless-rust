@@ -414,8 +414,7 @@ mod tests {
         // truncated = (after + 1 < 5)
         {
             let mut sim = state.sim.lock().unwrap();
-            sim.next_bsm_seq = 10;
-            sim.bsm_first_seq = 5;
+            sim.set_bsm_seq_cursor(10, 5);
         }
         let resp = ask(&state, "getRsuReceivedBsms", r#"{"rsuId":"RSU_1","afterSequence":2}"#);
         let v: serde_json::Value = serde_json::from_str(&resp).expect("合法 JSON");

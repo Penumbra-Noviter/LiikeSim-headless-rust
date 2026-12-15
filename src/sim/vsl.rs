@@ -1,0 +1,348 @@
+//! RSU / VSL / BSM 子系统（仿真核 `sim` 的**后代模块**）：RSU 目标限速的提交与广播记账、
+//! VSL 控制区的推导与占用刷新、车型共享限速表的「进区 apply / 出区 clear」开关、
+//! BSM 的产生 / 游标读取 / 缓存淘汰。
+//!
+//! **为什么是子模块 + 子结构**：12 个状态字段原本平铺在仿真核字段表里，其中「共享车型限速表」
+//! 被物理链高频读取（[`Simulator::lane_speed_cap`]），却与 VSL 广播状态、BSM 缓冲区挤在一起；
+//! 协议层为读几个字段只能伸手改仿真核字段。现在字段收进 [`VslControl`]，仿真核持有
+//! `pub(crate) vsl: VslControl`，外部模块一律经 `pub(crate)` 访问器或方法读写。
+//!
+//! 选子模块而非平铺 `pub mod`：仿真核 `Simulator` 的其余状态字段是私有的，外部模块读不到；
+//! 但子模块是 `sim` 的**后代模块**，可直接访问父模块私有字段（`net` / `lanes` / `vehicles` /
+//! `time_step` / `dt` / `current_time()` / `merge_area_occupied` 均经父模块私有可见性访问）。
+//! 因此 13 个方法搬进来后**调用点一个都没改名**，diff 面收到最小。
+//!
+//! **搬移来源（TD-162 / T-110B）**：内容整块搬自 `src/sim.rs`，是纯搬移 ——
+//! 没有改任何算术表达式、项序、调用次序、阈值，也没有改注释里的数字与口径。
+//! 判据不是人工比对，而是 `traj_diag` 默认路径的 G1 逐字节相同（`tools/gate.py` 的 `g1` 段）。
+//! 搬移带来的**唯一**非文本差异是字段访问路径：`self.<字段>` → `self.vsl.<字段>`。
+//!
+//! **可见性**：`VslControl` 的字段是 `pub(super)`（只有父模块 `sim` 及其后代 —— 即仿真核本体与
+//! 它的 `mod tests` —— 读得到）；协议层（`legacy_api` / `server`）读不到字段，只能走
+//! [`Simulator::rsu_status`] / [`Simulator::bsms_after`] / [`Simulator::has_vsl_zone`] 等方法，
+//! 或本文件末尾的两条 `pub(crate)` 访问器。**没有新增任何 `pub` 面。**
+//!
+//! **与「合流区域占用」的边界**：`merge_area_occupied`（`refresh_vsl_zone_occupancy` 的唯一写入目标）
+//! **留在仿真核**，不搬进本模块 —— 它与合流放行（`zipper` 规则）共享语义，归合流侧所有；
+//! 本模块只经父模块私有可见性写它，不复制第二份状态。
+
+use std::collections::HashMap;
+
+use super::{Bsm, Simulator, VehicleParams};
+
+/// RSU / VSL / BSM 三个互锁子系统的状态（仿真核经 `pub(crate) vsl` 持有）。
+///
+/// 字段可见性一律 `pub(super)`：仿真核本体与 `sim::tests` 直接读，协议层读不到。
+pub(crate) struct VslControl {
+    /// VSL 目标限速（km/h）。`None` = 从未提交；`Some(0.0)` 是**合法目标**
+    /// （原版 `RSUAppLayer.java:104-112` 允许 0，`setTargetSpeedLimitKmh` 只拒负数/非有限）。
+    pub(super) rsu_speed_limit_kmh: Option<f64>,
+    /// 是否已至少广播过一次（原版 `lastBroadcastSpeedLimitKmh != null`）。
+    pub(super) rsu_has_broadcast: bool,
+    /// 上一次广播的限速值（原版 `lastBroadcastSpeedLimitKmh`，`updateAndBroadcastVsl:128` 写）。
+    pub(super) rsu_last_broadcast_kmh: Option<f64>,
+    /// 上一次广播的仿真时刻。
+    pub(super) last_broadcast_time: f64,
+    /// RSU 收到的 BSM 缓存（10 Hz 每步一条，超出 [`BSM_CAP`] 淘汰最旧）。
+    pub(super) bsms: Vec<Bsm>,
+    /// 已发出的最后一条 BSM 序号（原版 `lastSequence`）。
+    pub(super) next_bsm_seq: u64,
+    /// 仍可读取的最早 BSM 序号（更早的已被缓存淘汰，对应原版 truncated 语义）
+    pub(super) bsm_first_seq: u64,
+    /// VSL 控制区：含加速车道的路段
+    pub(super) vsl_zone_edges: Vec<i32>,
+    /// VSL 控制区：上游路段及其「末尾多少米算区内」
+    pub(super) vsl_upstream: Vec<(i32, f64)>,
+    /// 按车型共享的速度上限（对应 VehicleType.maxSpeed，VSL 的写入目标）
+    pub(super) type_max_speed: HashMap<i32, f64>,
+    /// 车型的原始上限（XML maxSpeed，clear 时恢复）
+    pub(super) type_base_max_speed: HashMap<i32, f64>,
+    /// 每辆车是否已 latch 住 VSL 限速（对应 OBU 的 currentVslLimit）
+    pub(super) vsl_latched: HashMap<String, bool>,
+}
+
+/// BSM 缓存上限（原版 RSU 缓存 100000 条，docs/06）
+const BSM_CAP: usize = 100_000;
+
+impl Simulator {
+    /// 推导 VSL 控制区（原版：加速车道所在路段整幅 + 上游 100 m 延伸）。
+    pub(super) fn build_vsl_zone(&mut self) {
+        let mut zone_edges: Vec<i32> = Vec::new();
+        for road in self.net.roads.values() {
+            if road.lanes.iter().any(|l| l.acceleration) {
+                zone_edges.push(road.edge);
+            }
+        }
+        zone_edges.sort_unstable();
+        let mut upstream: Vec<(i32, f64)> = Vec::new();
+        for from in self.net.connectors.iter() {
+            if zone_edges.contains(&from.to_edge) && from.from_edge > 0 {
+                let len = self.net.roads.get(&from.from_edge).map(|r| r.length).unwrap_or(0.0);
+                let tail = 100.0_f64.min(len);
+                if !upstream.iter().any(|&(e, _)| e == from.from_edge) {
+                    upstream.push((from.from_edge, tail));
+                }
+            }
+        }
+        upstream.sort_by_key(|&(e, _)| e);
+        self.vsl.vsl_zone_edges = zone_edges;
+        self.vsl.vsl_upstream = upstream;
+        self.vsl.type_max_speed.clear();
+        self.vsl.type_base_max_speed.clear();
+        for inp in &self.net.car_inputs {
+            for t in &inp.vehicle_types {
+                self.vsl.type_max_speed.insert(t.id, t.max_speed);
+                self.vsl.type_base_max_speed.insert(t.id, t.max_speed);
+            }
+        }
+    }
+
+    /// 刷新「VSL 控制区是否有车」标志（控制区 = 加速车道所在路段 + 上游 100 m）。
+    pub(super) fn refresh_vsl_zone_occupancy(&mut self) {
+        let mut occupied = false;
+        for v in self.vehicles.values() {
+            if self.vsl.vsl_zone_edges.contains(&v.edge) {
+                occupied = true;
+                break;
+            }
+            if let Some(&(_, tail)) = self.vsl.vsl_upstream.iter().find(|&&(e, _)| e == v.edge) {
+                let len = self.net.roads.get(&v.edge).map(|r| r.length).unwrap_or(0.0);
+                if v.pos >= len - tail {
+                    occupied = true;
+                    break;
+                }
+            }
+        }
+        self.merge_area_occupied = occupied;
+    }
+
+    /// 车道限速上限（`CalculateSpeed`：目标速度 = min(车道限速, 车型 maxSpeed)）。
+    ///
+    /// **限速的读取面（T-309 / TD-48 修复）**：车道限速是**可变**的，必须走覆盖层
+    /// [`LaneOverlay::speed_limit`]，XML 的 `lane.speed` 只作默认值。
+    ///
+    /// 源码依据：`CalculateSpeed.java:79`
+    /// `double speedLimit = currentLane.getLane().getSpeed().floatValue();`
+    /// 读的是**可变字段**（`entity/Lane.java:27 private Float speed`），
+    /// 而协议侧 `ChangeEdgeState.java:31` 的 `lane.getLane().setSpeed(maxSpeed)`
+    /// 写的正是同一字段 ⇒ 原版「写」与「动力学读」同源。
+    ///
+    /// **修前缺陷**：本函数曾只读 `net.roads[..].lanes[..].speed`（XML 静态值），
+    /// 从不查覆盖层 ⇒ `setLaneSpeedLimit` 写进去的值对车辆速度**零影响**
+    /// （M3 期末实测：写 `2.0` 后 180 个速度样本均值逐位不变、180/180 超限）。
+    ///
+    /// **默认路径零成本**：`LaneOverlay::speed_limit` 自带 `is_empty()` 快路径
+    /// （`lane_state.rs:82-84`），空表直接返回 `default` ⇒ 不做 map 查找。
+    /// 这是 G1 逐字节不变的前提。
+    ///
+    /// **VSL 语义（2026-11-25 实测 + 源码核实）**：限速写的是**按车型共享**的
+    /// `VehicleType.maxSpeed`（`VehicleInterface.changeVehicleSpeedLimit`），只有
+    /// `freeSpeed` 的 `min(车道限速, maxSpeed)` 用到它；跟驰分支的上限走
+    /// `maxSpeedCopy`（构造时定值，VSL 不改）。且写入是「进区 apply / 出区 clear」的
+    /// 共享开关，多车来回切 → 原版实测 40 km/h 限速下区内仍有 80% 样本超过 11.1 m/s。
+    ///
+    /// **M1：删掉末尾的 `.min(params.max_speed)`**（共识 §4.2）。原版
+    /// `setSingleVehicleMaxSpeed` 写的就是这个共享值且**允许调高**，多一道
+    /// `min(XML 常量)` 会让「调高限速」失效。默认构建下 `type_cap` 与
+    /// `params.max_speed` 同源（都来自 XML 的 `maxSpeed`）⇒ 该 `.min` 是恒等，
+    /// 删除由轨迹 hash（G1）+ 单测 `lane_speed_cap_follows_shared_type_cap` 双背书。
+    pub(super) fn lane_speed_cap(&self, edge: i32, lane: i32, params: &VehicleParams) -> f64 {
+        let default = self.net.roads.get(&edge)
+            .and_then(|r| r.lane(lane))
+            .map(|l| l.speed)
+            .unwrap_or(30.0);
+        // T-309 / TD-48：覆盖层优先，XML 仅作默认值
+        let lane_speed = self.lanes.speed_limit(edge, lane, default);
+        let type_cap = self.vsl.type_max_speed.get(&params.type_id).copied().unwrap_or(params.max_speed);
+        lane_speed.min(type_cap)
+    }
+
+    /// VSL 控制区：加速车道所在路段整幅 + 上游 100 m 延伸
+    /// （`VehicleInterface.getMergeAreas` + `createUpstreamExtension(..., 100.0)`）。
+    fn in_vsl_zone(&self, edge: i32, pos: f64) -> bool {
+        if self.vsl.vsl_zone_edges.contains(&edge) {
+            return true;
+        }
+        if let Some(&(_, tail)) = self.vsl.vsl_upstream.iter().find(|&&(e, _)| e == edge) {
+            let len = self.net.roads.get(&edge).map(|r| r.length).unwrap_or(0.0);
+            return pos >= len - tail;
+        }
+        false
+    }
+
+    /// 复刻 VSL 的「进区 apply / 出区 clear」共享开关。
+    ///
+    /// 时序依据：RSU 每秒广播一次（`VSL.controlPeriodSeconds=1.0`，apply 只在收到广播时发生），
+    /// 而 `OBUAppLayer.checkAndClearExpiredVsl` 挂在 10 Hz 的 BSM 定时器上（clear 机会是
+    /// apply 的 10 倍）。这个不对称正是原版「限速只有约 20% 时间真正生效」的原因。
+    pub(super) fn update_vsl_switch(&mut self) {
+        // `None` = 从未提交目标（原版 `targetSpeedLimitKmh == null`）；`Some(0.0)` 是**合法目标**。
+        let Some(target_kmh) = self.vsl.rsu_speed_limit_kmh else {
+            return;
+        };
+        let limit_ms = target_kmh / 3.6;
+        let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
+        ids.sort();
+        // clear：每步（10 Hz）检查已在区外的车
+        let mut clears: Vec<i32> = Vec::new();
+        for id in &ids {
+            let Some(v) = self.vehicles.get(id) else { continue };
+            if self.vsl.vsl_latched.get(id).copied().unwrap_or(false) && !self.in_vsl_zone(v.edge, v.pos) {
+                clears.push(v.params.type_id);
+                self.vsl.vsl_latched.insert(id.clone(), false);
+            }
+        }
+        for t in clears {
+            if let Some(base) = self.vsl.type_base_max_speed.get(&t) {
+                self.vsl.type_max_speed.insert(t, *base);
+            }
+        }
+        // apply：整秒（1 Hz）检查刚进入区的车
+        if (self.time_step / self.dt).round() as i64 != 0 {
+            return;
+        }
+        let mut applies: Vec<i32> = Vec::new();
+        for id in &ids {
+            let Some(v) = self.vehicles.get(id) else { continue };
+            if !self.vsl.vsl_latched.get(id).copied().unwrap_or(false) && self.in_vsl_zone(v.edge, v.pos) {
+                applies.push(v.params.type_id);
+                self.vsl.vsl_latched.insert(id.clone(), true);
+            }
+        }
+        for t in applies {
+            self.vsl.type_max_speed.insert(t, limit_ms);
+        }
+        // 广播记账（批次 91 / TD-152）：原版 `updateAndBroadcastVsl:122-131` **只在 1 s 广播相位**
+        // 写 `lastBroadcastSpeedLimitKmh/lastBroadcastTimeSeconds`；提交本身不置位
+        // ⇒ 训练侧「RSU 已广播本次限速 / 广播时间已推进」的自检有真实观测意义。
+        self.vsl.rsu_has_broadcast = true;
+        self.vsl.rsu_last_broadcast_kmh = Some(target_kmh);
+        self.vsl.last_broadcast_time = self.current_time();
+    }
+
+    /// BSM 发射：RSU 圆内每步一条（docs/06：BSM 10 Hz，迟到 >0.1 s 丢弃；headless 不模拟丢包）
+    pub(super) fn emit_bsms(&mut self) {
+        let rsu = match self.net.rsu.clone() {
+            Some(r) if r.enabled => r,
+            _ => return,
+        };
+        let now = self.current_time();
+        let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
+        ids.sort();
+        for id in ids {
+            let (x, y, speed, accel, edge, pos) = {
+                let Some(veh) = self.vehicles.get(&id) else { continue };
+                let (x, y) = veh.x_y(&self.net);
+                (x, y, veh.speed, veh.accel, veh.edge, veh.pos)
+            };
+            let dx = x - rsu.x;
+            let dy = y - rsu.y;
+            if dx * dx + dy * dy <= rsu.radius * rsu.radius {
+                // 航向 = 本车所在路段折线的纵向角（`geom::segment_longitudinal_radian`）。
+                // 这在单段直线上与真实位移方向一致；多段折线在段交界处是**段角**而非位移角
+                // （原版 `VehicleDto.setCurrentPoint` 用相邻帧坐标差 ⇒ 位移角）。
+                // 本路网 5 条路全为单段直线 ⇒ 两口径不可判别（U1）；连接器内没有形状点，
+                // 按首段方向兜底（U2）。见 `geom.rs::segment_longitudinal_radian` 的 U1/U2 注记。
+                let heading = self
+                    .net
+                    .roads
+                    .get(&edge)
+                    .map(|road| crate::geom::segment_longitudinal_radian(road, pos))
+                    .unwrap_or(0.0);
+                self.vsl.next_bsm_seq += 1;
+                self.vsl.bsms.push(Bsm {
+                    sequence: self.vsl.next_bsm_seq,
+                    vehicle_id: id,
+                    generation_time: now,
+                    receive_time: now,
+                    x,
+                    y,
+                    speed_ms: speed,
+                    vx: speed * heading.cos(),
+                    vy: speed * heading.sin(),
+                    heading,
+                    accel,
+                });
+            }
+        }
+        self.trim_bsms();
+    }
+
+    pub fn bsms_after(&self, after: u64) -> Vec<&Bsm> {
+        self.vsl.bsms.iter().filter(|b| b.sequence > after).collect()
+    }
+
+    /// 按上限淘汰最旧的 BSM（原版 RSU 缓存 100000 条，docs/06）。
+    fn trim_bsms(&mut self) {
+        if self.vsl.bsms.len() <= BSM_CAP {
+            return;
+        }
+        let drop = self.vsl.bsms.len() - BSM_CAP;
+        self.vsl.bsms.drain(..drop);
+        if let Some(first) = self.vsl.bsms.first() {
+            self.vsl.bsm_first_seq = first.sequence;
+        }
+    }
+
+    /// 提交 VSL 目标限速（**只记目标，不记账广播**——原版 `RSUAppLayer.java:104-112` 只写
+    /// `targetSpeedLimitKmh`，广播记账发生在 1 s 相位的 `updateAndBroadcastVsl:122-131`）。
+    pub fn set_rsu_speed_limit(&mut self, kmh: f64) {
+        self.vsl.rsu_speed_limit_kmh = Some(kmh);
+    }
+
+    /// 是否有 VSL 控制区（原版 `zoneProvider.isVslEnabled()`）：无区时 `setRsuSpeedLimit` 必须失败。
+    pub fn has_vsl_zone(&self) -> bool {
+        !self.vsl.vsl_zone_edges.is_empty() || !self.vsl.vsl_upstream.is_empty()
+    }
+
+    /// 读 RSU 状态：`(hasTarget, targetKmh, hasBroadcast, lastBroadcastKmh, lastBroadcastTime)`。
+    ///
+    /// `hasTarget` 用 `Option::is_some`（原版 `targetSpeedLimitKmh != null`）——`0 km/h` 是
+    /// **合法目标**，不能像旧实现那样用 `> 0.0` 当「未提交」。
+    pub fn rsu_status(&self) -> (bool, f64, bool, f64, f64) {
+        (
+            self.vsl.rsu_speed_limit_kmh.is_some(),
+            self.vsl.rsu_speed_limit_kmh.unwrap_or(0.0),
+            self.vsl.rsu_has_broadcast,
+            self.vsl.rsu_last_broadcast_kmh.unwrap_or(0.0),
+            self.vsl.last_broadcast_time,
+        )
+    }
+
+    /// 按车型共享的速度上限（**`maxSpeed` 属性的唯一读取口**）。
+    ///
+    /// 源码依据 `VehicleType.getMaxSpeed`：原版 `VehicleValueRetrieval` 的 `maxSpeed` 分支读的是
+    /// **共享可变**的 `VehicleType.maxSpeed`（VSL 与 `setSingleVehicleMaxSpeed` 写同一张表），
+    /// 不是逐车副本。表里没有该车型时返回 `None`，调用方回落到车型 XML 常量。
+    pub fn type_max_speed(&self, type_id: i32) -> Option<f64> {
+        self.vsl.type_max_speed.get(&type_id).copied()
+    }
+
+    /// 写按车型共享的速度上限（`setSingleVehicleMaxSpeed` / `setMultipleVehiclesMaxSpeed`
+    /// 的**唯一写入口**，对应原版 `VehicleType.setMaxSpeed`）。**不返回旧值**：生产两处调用
+    /// 均丢弃返回值（TD-25），需要旧值时用 [`Self::type_max_speed`] 先读。
+    ///
+    /// 副作用与原版一致：该车型**所有**车一起变；下一次 VSL「出区 clear」会用
+    /// `type_base_max_speed` 覆盖回 XML 原值。只做表读写，不改动力学路径。
+    pub fn set_type_max_speed(&mut self, type_id: i32, v: f64) {
+        self.vsl.type_max_speed.insert(type_id, v);
+    }
+    /// BSM 缓冲区的可变引用（**协议层测试注入合成 BSM 用**）。
+    ///
+    /// 生产路径不写本缓冲区：BSM 只由 [`Simulator::emit_bsms`] 追加、[`Simulator::trim_bsms`]
+    /// 淘汰。`pub(crate)` 而非 `pub`：字段本身是 `pub(super)`，协议层生产代码读不到它。
+    #[cfg(test)]
+    pub(crate) fn bsms_mut(&mut self) -> &mut Vec<Bsm> {
+        &mut self.vsl.bsms
+    }
+
+    /// 直接设定 BSM 游标对 `(lastSequence, firstAvailableSequence)`（**协议层测试用**）。
+    ///
+    /// 用于构造「缓存已淘汰」的观测状态（`firstAvailableSequence > 1`）而无需真的灌满 10 万条。
+    /// 语义与两个字段同义：`next_bsm_seq` = 已发出条数、`bsm_first_seq` = 仍可读的最早序号。
+    #[cfg(test)]
+    pub(crate) fn set_bsm_seq_cursor(&mut self, next_seq: u64, first_seq: u64) {
+        self.vsl.next_bsm_seq = next_seq;
+        self.vsl.bsm_first_seq = first_seq;
+    }
+}

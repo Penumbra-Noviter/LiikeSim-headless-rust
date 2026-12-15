@@ -19,9 +19,13 @@ use crate::network::{pos_within_road, ConnKind, Connector, LaneInfo, Network, Ro
 use crate::signal::{IntersectionTable, Light};
 
 use self::demand::DemandSource;
+use self::vsl::VslControl;
 
 /// 需求/投放子系统（`src/sim/demand.rs`，TD-161 / T-110A 整块搬入的子模块；详见该文件头）。
 mod demand;
+
+/// RSU / VSL / BSM 子系统（`src/sim/vsl.rs`，TD-162 / T-110B 整块搬入的子模块；详见该文件头）。
+mod vsl;
 
 /// 车辆动力学参数（来自路网 XML <vehicleProperty>，默认取家用小轿车真实值）
 #[derive(Debug, Clone, Copy)]
@@ -1017,19 +1021,16 @@ pub struct Simulator {
     pub dt: f64,
     pub vehicles: HashMap<String, Vehicle>,
     next_id: u64,
-    /// VSL 目标限速（km/h）。`None` = 从未提交；`Some(0.0)` 是**合法目标**
-    /// （原版 `RSUAppLayer.java:104-112` 允许 0，`setTargetSpeedLimitKmh` 只拒负数/非有限）。
-    rsu_speed_limit_kmh: Option<f64>,
-    /// 是否已至少广播过一次（原版 `lastBroadcastSpeedLimitKmh != null`）。
-    rsu_has_broadcast: bool,
-    /// 上一次广播的限速值（原版 `lastBroadcastSpeedLimitKmh`，`updateAndBroadcastVsl:128` 写）。
-    rsu_last_broadcast_kmh: Option<f64>,
-    /// 上一次广播的仿真时刻。
-    last_broadcast_time: f64,
-    pub bsms: Vec<Bsm>,
-    pub next_bsm_seq: u64,
-    /// 仍可读取的最早 BSM 序号（更早的已被缓存淘汰，对应原版 truncated 语义）
-    pub bsm_first_seq: u64,
+    /// **RSU / VSL / BSM 三个互锁子系统的全部状态**（TD-162 / T-110B）。
+    ///
+    /// 12 个字段（RSU 目标限速 / 是否广播 / 末次广播值 / 末次广播时刻、BSM 缓冲区 / 末序号 /
+    /// 首可读序号、VSL 区间边界 / 上游表、车型共享限速表 / 车型基础限速表 / VSL 锁存表）
+    /// 收进 [`VslControl`]（定义在 `src/sim/vsl.rs`），13 个方法也在那个文件的 `impl Simulator` 块里。
+    ///
+    /// `pub(crate)` 而非 `pub`：协议层只经 [`Self::rsu_status`] / [`Self::bsms_after`] /
+    /// [`Self::has_vsl_zone`] / [`Self::type_max_speed`] 等方法读写，**不伸手改字段**
+    /// （`VslControl` 的字段是 `pub(super)`，协议层读不到）。子结构本身不新开 `pub` 面。
+    pub(crate) vsl: VslControl,
     demands: Vec<DemandSource>,
     rng: u64,
     /// 合流点：to_lane 由多条 from_lane 汇入 → (node_id, from_edge, from_lane, to_edge, to_lane, conn_len)
@@ -1052,16 +1053,6 @@ pub struct Simulator {
     pub cfg: SimConfig,
     /// 当前是否有车在 VSL 控制区（加速车道所在路段 + 上游 100 m）内
     pub merge_area_occupied: bool,
-    /// VSL 控制区：含加速车道的路段
-    vsl_zone_edges: Vec<i32>,
-    /// VSL 控制区：上游路段及其「末尾多少米算区内」
-    vsl_upstream: Vec<(i32, f64)>,
-    /// 按车型共享的速度上限（对应 VehicleType.maxSpeed，VSL 的写入目标）
-    type_max_speed: HashMap<i32, f64>,
-    /// 车型的原始上限（XML maxSpeed，clear 时恢复）
-    type_base_max_speed: HashMap<i32, f64>,
-    /// 每辆车是否已 latch 住 VSL 限速（对应 OBU 的 currentVslLimit）
-    vsl_latched: HashMap<String, bool>,
     // ---- M1 车辆实体族的三张新表（全部默认空 ⇒ 默认轨迹零影响，共识 §4.1）----
     /// 本步**出发**的车辆 id 增量（`getDepartedVehicleIdList`）。
     ///
@@ -1108,9 +1099,6 @@ struct MergePoint {
     /// 参与该合流点的进口 (edge, lane)
     approaches: Vec<(i32, i32)>,
 }
-
-/// BSM 缓存上限（原版 RSU 缓存 100000 条，docs/06）
-const BSM_CAP: usize = 100_000;
 
 /// 跟驰安全间距的标定余量（米）。
 ///
@@ -2335,13 +2323,22 @@ impl Simulator {
             dt,
             vehicles: HashMap::new(),
             next_id: 0,
-            rsu_speed_limit_kmh: None,
-            rsu_has_broadcast: false,
-            rsu_last_broadcast_kmh: None,
-            last_broadcast_time: 0.0,
-            bsms: Vec::new(),
-            next_bsm_seq: 0,
-            bsm_first_seq: 1,
+            // RSU / VSL / BSM 状态整块交给子结构（TD-162 / T-110B）：12 个默认值与搬移前的
+            // 平铺字段**逐项相同**（含 `bsm_first_seq: 1` 而非 0 —— 空缓存时首可读序号是 1）。
+            vsl: VslControl {
+                rsu_speed_limit_kmh: None,
+                rsu_has_broadcast: false,
+                rsu_last_broadcast_kmh: None,
+                last_broadcast_time: 0.0,
+                bsms: Vec::new(),
+                next_bsm_seq: 0,
+                bsm_first_seq: 1,
+                vsl_zone_edges: Vec::new(),
+                vsl_upstream: Vec::new(),
+                type_max_speed: HashMap::new(),
+                type_base_max_speed: HashMap::new(),
+                vsl_latched: HashMap::new(),
+            },
             demands: Vec::new(),
             rng: cfg.seed,
             merges,
@@ -2351,11 +2348,6 @@ impl Simulator {
             // 配置**整对象持有**，不再逐字段拷贝（TD-55）：`Simulator` 读配置只有一个路径。
             cfg: cfg.clone(),
             merge_area_occupied: false,
-            vsl_zone_edges: Vec::new(),
-            vsl_upstream: Vec::new(),
-            type_max_speed: HashMap::new(),
-            type_base_max_speed: HashMap::new(),
-            vsl_latched: HashMap::new(),
             departed_tick: Vec::new(),
             arrived_tick: Vec::new(),
             veh_stats: BTreeMap::new(),
@@ -2391,57 +2383,6 @@ impl Simulator {
         }
     }
 
-    /// 推导 VSL 控制区（原版：加速车道所在路段整幅 + 上游 100 m 延伸）。
-    fn build_vsl_zone(&mut self) {
-        let mut zone_edges: Vec<i32> = Vec::new();
-        for road in self.net.roads.values() {
-            if road.lanes.iter().any(|l| l.acceleration) {
-                zone_edges.push(road.edge);
-            }
-        }
-        zone_edges.sort_unstable();
-        let mut upstream: Vec<(i32, f64)> = Vec::new();
-        for from in self.net.connectors.iter() {
-            if zone_edges.contains(&from.to_edge) && from.from_edge > 0 {
-                let len = self.net.roads.get(&from.from_edge).map(|r| r.length).unwrap_or(0.0);
-                let tail = 100.0_f64.min(len);
-                if !upstream.iter().any(|&(e, _)| e == from.from_edge) {
-                    upstream.push((from.from_edge, tail));
-                }
-            }
-        }
-        upstream.sort_by_key(|&(e, _)| e);
-        self.vsl_zone_edges = zone_edges;
-        self.vsl_upstream = upstream;
-        self.type_max_speed.clear();
-        self.type_base_max_speed.clear();
-        for inp in &self.net.car_inputs {
-            for t in &inp.vehicle_types {
-                self.type_max_speed.insert(t.id, t.max_speed);
-                self.type_base_max_speed.insert(t.id, t.max_speed);
-            }
-        }
-    }
-
-    /// 刷新「VSL 控制区是否有车」标志（控制区 = 加速车道所在路段 + 上游 100 m）。
-    fn refresh_vsl_zone_occupancy(&mut self) {
-        let mut occupied = false;
-        for v in self.vehicles.values() {
-            if self.vsl_zone_edges.contains(&v.edge) {
-                occupied = true;
-                break;
-            }
-            if let Some(&(_, tail)) = self.vsl_upstream.iter().find(|&&(e, _)| e == v.edge) {
-                let len = self.net.roads.get(&v.edge).map(|r| r.length).unwrap_or(0.0);
-                if v.pos >= len - tail {
-                    occupied = true;
-                    break;
-                }
-            }
-        }
-        self.merge_area_occupied = occupied;
-    }
-
     /// 把本步的增量计数并入累计计数（逐字段累加）。
     ///
     /// 等价于宏清单里每个字段各写一行 `self.stats.f += delta.f`；由
@@ -2469,20 +2410,20 @@ impl Simulator {
         self.time_step = 0.0;
         self.vehicles.clear();
         self.next_id = 0;
-        self.bsms.clear();
-        self.next_bsm_seq = 0;
-        self.bsm_first_seq = 1;
-        self.rsu_speed_limit_kmh = None;
-        self.rsu_has_broadcast = false;
-        self.rsu_last_broadcast_kmh = None;
-        self.last_broadcast_time = 0.0;
+        self.vsl.bsms.clear();
+        self.vsl.next_bsm_seq = 0;
+        self.vsl.bsm_first_seq = 1;
+        self.vsl.rsu_speed_limit_kmh = None;
+        self.vsl.rsu_has_broadcast = false;
+        self.vsl.rsu_last_broadcast_kmh = None;
+        self.vsl.last_broadcast_time = 0.0;
         self.rng = self.cfg.seed;
         self.spawn = SpawnStats::default();
         // M1 新增状态（全部清空）
         self.departed_tick.clear();
         self.arrived_tick.clear();
         self.veh_stats.clear();
-        self.vsl_latched.clear();
+        self.vsl.vsl_latched.clear();
         self.stats = SimStats::default();
         self.merge_area_occupied = false;
         // M3 新增状态（T-303）：时间序列表 + 车道覆盖层
@@ -3161,110 +3102,6 @@ impl Simulator {
         .filter(|c| self.change_target_admissible(v.edge, c.lane, v.params.type_id))
         .collect::<Vec<_>>();
         pick_lane_candidate(&candidates, LaneTieBreak::FirstSeen)
-    }
-
-    /// 车道限速上限（`CalculateSpeed`：目标速度 = min(车道限速, 车型 maxSpeed)）。
-    ///
-    /// **限速的读取面（T-309 / TD-48 修复）**：车道限速是**可变**的，必须走覆盖层
-    /// [`LaneOverlay::speed_limit`]，XML 的 `lane.speed` 只作默认值。
-    ///
-    /// 源码依据：`CalculateSpeed.java:79`
-    /// `double speedLimit = currentLane.getLane().getSpeed().floatValue();`
-    /// 读的是**可变字段**（`entity/Lane.java:27 private Float speed`），
-    /// 而协议侧 `ChangeEdgeState.java:31` 的 `lane.getLane().setSpeed(maxSpeed)`
-    /// 写的正是同一字段 ⇒ 原版「写」与「动力学读」同源。
-    ///
-    /// **修前缺陷**：本函数曾只读 `net.roads[..].lanes[..].speed`（XML 静态值），
-    /// 从不查覆盖层 ⇒ `setLaneSpeedLimit` 写进去的值对车辆速度**零影响**
-    /// （M3 期末实测：写 `2.0` 后 180 个速度样本均值逐位不变、180/180 超限）。
-    ///
-    /// **默认路径零成本**：`LaneOverlay::speed_limit` 自带 `is_empty()` 快路径
-    /// （`lane_state.rs:82-84`），空表直接返回 `default` ⇒ 不做 map 查找。
-    /// 这是 G1 逐字节不变的前提。
-    ///
-    /// **VSL 语义（2026-11-25 实测 + 源码核实）**：限速写的是**按车型共享**的
-    /// `VehicleType.maxSpeed`（`VehicleInterface.changeVehicleSpeedLimit`），只有
-    /// `freeSpeed` 的 `min(车道限速, maxSpeed)` 用到它；跟驰分支的上限走
-    /// `maxSpeedCopy`（构造时定值，VSL 不改）。且写入是「进区 apply / 出区 clear」的
-    /// 共享开关，多车来回切 → 原版实测 40 km/h 限速下区内仍有 80% 样本超过 11.1 m/s。
-    ///
-    /// **M1：删掉末尾的 `.min(params.max_speed)`**（共识 §4.2）。原版
-    /// `setSingleVehicleMaxSpeed` 写的就是这个共享值且**允许调高**，多一道
-    /// `min(XML 常量)` 会让「调高限速」失效。默认构建下 `type_cap` 与
-    /// `params.max_speed` 同源（都来自 XML 的 `maxSpeed`）⇒ 该 `.min` 是恒等，
-    /// 删除由轨迹 hash（G1）+ 单测 `lane_speed_cap_follows_shared_type_cap` 双背书。
-    fn lane_speed_cap(&self, edge: i32, lane: i32, params: &VehicleParams) -> f64 {
-        let default = self.net.roads.get(&edge)
-            .and_then(|r| r.lane(lane))
-            .map(|l| l.speed)
-            .unwrap_or(30.0);
-        // T-309 / TD-48：覆盖层优先，XML 仅作默认值
-        let lane_speed = self.lanes.speed_limit(edge, lane, default);
-        let type_cap = self.type_max_speed.get(&params.type_id).copied().unwrap_or(params.max_speed);
-        lane_speed.min(type_cap)
-    }
-
-    /// VSL 控制区：加速车道所在路段整幅 + 上游 100 m 延伸
-    /// （`VehicleInterface.getMergeAreas` + `createUpstreamExtension(..., 100.0)`）。
-    fn in_vsl_zone(&self, edge: i32, pos: f64) -> bool {
-        if self.vsl_zone_edges.contains(&edge) {
-            return true;
-        }
-        if let Some(&(_, tail)) = self.vsl_upstream.iter().find(|&&(e, _)| e == edge) {
-            let len = self.net.roads.get(&edge).map(|r| r.length).unwrap_or(0.0);
-            return pos >= len - tail;
-        }
-        false
-    }
-
-    /// 复刻 VSL 的「进区 apply / 出区 clear」共享开关。
-    ///
-    /// 时序依据：RSU 每秒广播一次（`VSL.controlPeriodSeconds=1.0`，apply 只在收到广播时发生），
-    /// 而 `OBUAppLayer.checkAndClearExpiredVsl` 挂在 10 Hz 的 BSM 定时器上（clear 机会是
-    /// apply 的 10 倍）。这个不对称正是原版「限速只有约 20% 时间真正生效」的原因。
-    fn update_vsl_switch(&mut self) {
-        // `None` = 从未提交目标（原版 `targetSpeedLimitKmh == null`）；`Some(0.0)` 是**合法目标**。
-        let Some(target_kmh) = self.rsu_speed_limit_kmh else {
-            return;
-        };
-        let limit_ms = target_kmh / 3.6;
-        let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
-        ids.sort();
-        // clear：每步（10 Hz）检查已在区外的车
-        let mut clears: Vec<i32> = Vec::new();
-        for id in &ids {
-            let Some(v) = self.vehicles.get(id) else { continue };
-            if self.vsl_latched.get(id).copied().unwrap_or(false) && !self.in_vsl_zone(v.edge, v.pos) {
-                clears.push(v.params.type_id);
-                self.vsl_latched.insert(id.clone(), false);
-            }
-        }
-        for t in clears {
-            if let Some(base) = self.type_base_max_speed.get(&t) {
-                self.type_max_speed.insert(t, *base);
-            }
-        }
-        // apply：整秒（1 Hz）检查刚进入区的车
-        if (self.time_step / self.dt).round() as i64 != 0 {
-            return;
-        }
-        let mut applies: Vec<i32> = Vec::new();
-        for id in &ids {
-            let Some(v) = self.vehicles.get(id) else { continue };
-            if !self.vsl_latched.get(id).copied().unwrap_or(false) && self.in_vsl_zone(v.edge, v.pos) {
-                applies.push(v.params.type_id);
-                self.vsl_latched.insert(id.clone(), true);
-            }
-        }
-        for t in applies {
-            self.type_max_speed.insert(t, limit_ms);
-        }
-        // 广播记账（批次 91 / TD-152）：原版 `updateAndBroadcastVsl:122-131` **只在 1 s 广播相位**
-        // 写 `lastBroadcastSpeedLimitKmh/lastBroadcastTimeSeconds`；提交本身不置位
-        // ⇒ 训练侧「RSU 已广播本次限速 / 广播时间已推进」的自检有真实观测意义。
-        self.rsu_has_broadcast = true;
-        self.rsu_last_broadcast_kmh = Some(target_kmh);
-        self.last_broadcast_time = self.current_time();
     }
 
     /// 下一跳：(to_edge, to_lane, conn_len)。车道无法直达时按目标路段兜底选最接近的车道。
@@ -5323,128 +5160,18 @@ impl Simulator {
         }
     }
 
-    // ---------------------------------------------------------------- BSM
-
-    /// BSM 发射：RSU 圆内每步一条（docs/06：BSM 10 Hz，迟到 >0.1 s 丢弃；headless 不模拟丢包）
-    fn emit_bsms(&mut self) {
-        let rsu = match self.net.rsu.clone() {
-            Some(r) if r.enabled => r,
-            _ => return,
-        };
-        let now = self.current_time();
-        let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
-        ids.sort();
-        for id in ids {
-            let (x, y, speed, accel, edge, pos) = {
-                let Some(veh) = self.vehicles.get(&id) else { continue };
-                let (x, y) = veh.x_y(&self.net);
-                (x, y, veh.speed, veh.accel, veh.edge, veh.pos)
-            };
-            let dx = x - rsu.x;
-            let dy = y - rsu.y;
-            if dx * dx + dy * dy <= rsu.radius * rsu.radius {
-                // 航向 = 本车所在路段折线的纵向角（`geom::segment_longitudinal_radian`）。
-                // 这在单段直线上与真实位移方向一致；多段折线在段交界处是**段角**而非位移角
-                // （原版 `VehicleDto.setCurrentPoint` 用相邻帧坐标差 ⇒ 位移角）。
-                // 本路网 5 条路全为单段直线 ⇒ 两口径不可判别（U1）；连接器内没有形状点，
-                // 按首段方向兜底（U2）。见 `geom.rs::segment_longitudinal_radian` 的 U1/U2 注记。
-                let heading = self
-                    .net
-                    .roads
-                    .get(&edge)
-                    .map(|road| crate::geom::segment_longitudinal_radian(road, pos))
-                    .unwrap_or(0.0);
-                self.next_bsm_seq += 1;
-                self.bsms.push(Bsm {
-                    sequence: self.next_bsm_seq,
-                    vehicle_id: id,
-                    generation_time: now,
-                    receive_time: now,
-                    x,
-                    y,
-                    speed_ms: speed,
-                    vx: speed * heading.cos(),
-                    vy: speed * heading.sin(),
-                    heading,
-                    accel,
-                });
-            }
-        }
-        self.trim_bsms();
-    }
-
-    pub fn bsms_after(&self, after: u64) -> Vec<&Bsm> {
-        self.bsms.iter().filter(|b| b.sequence > after).collect()
-    }
-
     /// 已发出的最后一条 BSM 序号（原版 `lastSequence`）；用于 `getRsuReceivedBsms` 的游标校验。
     pub fn last_bsm_sequence(&self) -> u64 {
-        self.next_bsm_seq
+        self.vsl.next_bsm_seq
     }
 
     /// 仍可读取的最早 BSM 序号（原版 `firstAvailableSequence`；空缓存时 = `lastSequence + 1`）。
     pub fn first_available_bsm_sequence(&self) -> u64 {
-        self.bsm_first_seq
-    }
-
-    /// 按上限淘汰最旧的 BSM（原版 RSU 缓存 100000 条，docs/06）。
-    fn trim_bsms(&mut self) {
-        if self.bsms.len() <= BSM_CAP {
-            return;
-        }
-        let drop = self.bsms.len() - BSM_CAP;
-        self.bsms.drain(..drop);
-        if let Some(first) = self.bsms.first() {
-            self.bsm_first_seq = first.sequence;
-        }
-    }
-
-    /// 提交 VSL 目标限速（**只记目标，不记账广播**——原版 `RSUAppLayer.java:104-112` 只写
-    /// `targetSpeedLimitKmh`，广播记账发生在 1 s 相位的 `updateAndBroadcastVsl:122-131`）。
-    pub fn set_rsu_speed_limit(&mut self, kmh: f64) {
-        self.rsu_speed_limit_kmh = Some(kmh);
-    }
-
-    /// 是否有 VSL 控制区（原版 `zoneProvider.isVslEnabled()`）：无区时 `setRsuSpeedLimit` 必须失败。
-    pub fn has_vsl_zone(&self) -> bool {
-        !self.vsl_zone_edges.is_empty() || !self.vsl_upstream.is_empty()
-    }
-
-    /// 读 RSU 状态：`(hasTarget, targetKmh, hasBroadcast, lastBroadcastKmh, lastBroadcastTime)`。
-    ///
-    /// `hasTarget` 用 `Option::is_some`（原版 `targetSpeedLimitKmh != null`）——`0 km/h` 是
-    /// **合法目标**，不能像旧实现那样用 `> 0.0` 当「未提交」。
-    pub fn rsu_status(&self) -> (bool, f64, bool, f64, f64) {
-        (
-            self.rsu_speed_limit_kmh.is_some(),
-            self.rsu_speed_limit_kmh.unwrap_or(0.0),
-            self.rsu_has_broadcast,
-            self.rsu_last_broadcast_kmh.unwrap_or(0.0),
-            self.last_broadcast_time,
-        )
+        self.vsl.bsm_first_seq
     }
 
     pub fn vehicle_count(&self) -> usize {
         self.vehicles.len()
-    }
-
-    /// 按车型共享的速度上限（**`maxSpeed` 属性的唯一读取口**）。
-    ///
-    /// 源码依据 `VehicleType.getMaxSpeed`：原版 `VehicleValueRetrieval` 的 `maxSpeed` 分支读的是
-    /// **共享可变**的 `VehicleType.maxSpeed`（VSL 与 `setSingleVehicleMaxSpeed` 写同一张表），
-    /// 不是逐车副本。表里没有该车型时返回 `None`，调用方回落到车型 XML 常量。
-    pub fn type_max_speed(&self, type_id: i32) -> Option<f64> {
-        self.type_max_speed.get(&type_id).copied()
-    }
-
-    /// 写按车型共享的速度上限（`setSingleVehicleMaxSpeed` / `setMultipleVehiclesMaxSpeed`
-    /// 的**唯一写入口**，对应原版 `VehicleType.setMaxSpeed`）。**不返回旧值**：生产两处调用
-    /// 均丢弃返回值（TD-25），需要旧值时用 [`Self::type_max_speed`] 先读。
-    ///
-    /// 副作用与原版一致：该车型**所有**车一起变；下一次 VSL「出区 clear」会用
-    /// `type_base_max_speed` 覆盖回 XML 原值。只做表读写，不改动力学路径。
-    pub fn set_type_max_speed(&mut self, type_id: i32, v: f64) {
-        self.type_max_speed.insert(type_id, v);
     }
 }
 
@@ -6475,7 +6202,7 @@ mod tests {
         let mut sim = Simulator::new(straight_net(1, 300.0, 2, 20.0), 0.1);
         let id = run_until_vehicle(&mut sim, 30);
         // 手工污染：共享限速、注入速度、两张 tick 表、统计表、VSL latch、诊断计数
-        sim.type_max_speed.insert(3, 5.0);
+        sim.vsl.type_max_speed.insert(3, 5.0);
         // TD-29：5 个命令写入型字段**全部**置为非默认值（走新方法，与命令层同一入口）
         {
             let v = sim.vehicles.get_mut(&id).unwrap();
@@ -6487,7 +6214,7 @@ mod tests {
         }
         sim.departed_tick.push("x".to_string());
         sim.arrived_tick.push("y".to_string());
-        sim.vsl_latched.insert(id.clone(), true);
+        sim.vsl.vsl_latched.insert(id.clone(), true);
         sim.stats.veh_steps = 12;
         sim.merge_area_occupied = true;
         assert!(!sim.veh_stats.is_empty(), "前置：统计表里有车");
@@ -6495,8 +6222,8 @@ mod tests {
         for round in 0..2 {
             sim.reset();
             // 按车型共享的上限回到 XML 原值（`VehicleType::default().max_speed`）
-            assert_eq!(sim.type_max_speed[&3], VehicleType::default().max_speed, "round {round}");
-            assert!(sim.vsl_latched.is_empty(), "round {round}");
+            assert_eq!(sim.vsl.type_max_speed[&3], VehicleType::default().max_speed, "round {round}");
+            assert!(sim.vsl.vsl_latched.is_empty(), "round {round}");
             assert!(sim.veh_stats.is_empty(), "round {round}");
             assert!(sim.departed_tick.is_empty(), "round {round}");
             assert!(sim.arrived_tick.is_empty(), "round {round}");
@@ -6504,8 +6231,8 @@ mod tests {
             assert_eq!(sim.stats.veh_steps, 0, "round {round}");
             assert!(!sim.merge_area_occupied, "round {round}");
             // 再污染一次，验证第二轮 reset 依然清得干净（重复调用不得累加/错序）
-            sim.type_max_speed.insert(3, 5.0);
-            sim.vsl_latched.insert("z".to_string(), true);
+            sim.vsl.type_max_speed.insert(3, 5.0);
+            sim.vsl.vsl_latched.insert("z".to_string(), true);
             sim.veh_stats.entry("z".to_string()).or_default();
             sim.departed_tick.push("x".to_string());
             sim.arrived_tick.push("y".to_string());
@@ -6811,10 +6538,10 @@ mod tests {
         assert_eq!(sim.lane_speed_cap(1, 1, &params), old_formula, "默认下第三个 .min 是恒等");
         assert!((sim.lane_speed_cap(1, 1, &params) - 33.33).abs() < 1e-9, "默认 = XML 上限");
         // (2) 调高：共享上限真的生效（旧 `.min(params.max_speed)` 会把它夹回 33.33）
-        sim.type_max_speed.insert(3, 40.0);
+        sim.vsl.type_max_speed.insert(3, 40.0);
         assert!((sim.lane_speed_cap(1, 1, &params) - 40.0).abs() < 1e-9, "调高必须生效");
         // 调到车道限速：上限 = 车道限速（共享上限不再是天花板）
-        sim.type_max_speed.insert(3, 100.0);
+        sim.vsl.type_max_speed.insert(3, 100.0);
         assert_eq!(sim.lane_speed_cap(1, 1, &params), 100.0, "抬到车道限速");
     }
 
@@ -6876,7 +6603,7 @@ mod tests {
         let cap = sim.lane_speed_cap(1, 1, &params);
         assert!((cap - 33.33).abs() < 1e-9, "调高到 100 仍受 type_cap 33.33 约束，实际 {cap}");
         // 车型上限抬到 120 ⇒ 覆盖率限速 100 生效
-        sim.type_max_speed.insert(3, 120.0);
+        sim.vsl.type_max_speed.insert(3, 120.0);
         let cap = sim.lane_speed_cap(1, 1, &params);
         assert!((cap - 100.0).abs() < 1e-9, "type_cap 抬到 120 后应回 100.0，实际 {cap}");
         // 降到 5.0 ⇒ 取 5.0
@@ -7401,7 +7128,7 @@ mod tests {
         let mut sim = Simulator::new(net, 0.1);
         assert!(sim.try_spawn(0, 1), "前置：投放应成功");
         sim.step();
-        let b = sim.bsms.last().expect("step 后应至少有一条 BSM");
+        let b = sim.vsl.bsms.last().expect("step 后应至少有一条 BSM");
         assert!(b.speed_ms > 0.0, "BSM speed 应 > 0，实得 {}", b.speed_ms);
         assert!(
             (b.vx.hypot(b.vy) - b.speed_ms).abs() < 1e-9,
@@ -7422,7 +7149,7 @@ mod tests {
     fn rsu_speed_limit_broadcast_is_deferred_to_whole_second_phase() {
         let mut sim = Simulator::new(straight_net(1, 300.0, 1, 0.0), 0.1);
         // 本网没有加速车道 ⇒ 手工声明 VSL 控制区（原版 `zoneProvider.isVslEnabled()`）
-        sim.vsl_zone_edges = vec![1];
+        sim.vsl.vsl_zone_edges = vec![1];
         assert_eq!(sim.rsu_status().0, false, "前置：未提交时 hasTarget=false");
 
         sim.set_rsu_speed_limit(60.0);

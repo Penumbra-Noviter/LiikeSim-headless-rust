@@ -334,7 +334,7 @@ mod tests {
         let (state, _tmp) = state_and_dir(net_with_rsu_and_accel_lane());
         {
             let mut sim = state.sim.lock().unwrap();
-            sim.bsms.push(Bsm {
+            sim.bsms_mut().push(Bsm {
                 sequence: 1,
                 vehicle_id: "v1".to_string(),
                 generation_time: 0.1,
@@ -347,8 +347,7 @@ mod tests {
                 heading: 6.0,
                 accel: 7.0,
             });
-            sim.next_bsm_seq = 1;
-            sim.bsm_first_seq = 1;
+            sim.set_bsm_seq_cursor(1, 1);
             sim.set_rsu_speed_limit(45.0);
             for _ in 0..10 {
                 sim.step();
@@ -383,5 +382,56 @@ mod tests {
         assert_eq!(all_obj["generationTimeSeconds"], 0.1);
         assert_eq!(all_obj["headingRad"], 6.0);
         assert_eq!(all_obj["accelerationMs2"], 7.0);
+    }
+
+    /// `afterSequence` 是**排他游标**（原版 `ReceivedBsmRecord.sequence > afterSequence`）。
+    ///
+    /// 回归背景（批次 110 / T-110B）：把 `bsms_after` 的比较从 `>` 改成 `>=` 后
+    /// **全部既有测试仍绿** —— 既有 BSM 测试只放 1 条消息、且只从 `afterSequence=0` 读，
+    /// 游标的「排他」语义从未被任何断言碰到。本测试用 3 条消息 + 三个游标位置把语义钉死：
+    /// 把 `>` 改成 `>=` ⇒ 第一条断言（只应剩 1 条）变红；把 `nextSequence` 的
+    /// 「无新消息时保持 cursor」改掉 ⇒ 第二条断言变红。
+    #[test]
+    fn bsm_cursor_is_exclusive_and_next_sequence_holds_when_no_new_messages() {
+        let (state, _tmp) = state_and_dir(net_with_rsu_and_accel_lane());
+        {
+            let mut sim = state.sim.lock().unwrap();
+            for seq in 1..=3u64 {
+                sim.bsms_mut().push(Bsm {
+                    sequence: seq,
+                    vehicle_id: format!("v{seq}"),
+                    generation_time: seq as f64 / 10.0,
+                    receive_time: seq as f64 / 10.0,
+                    x: seq as f64,
+                    y: 0.0,
+                    speed_ms: 10.0,
+                    vx: 10.0,
+                    vy: 0.0,
+                    heading: 0.0,
+                    accel: 0.0,
+                });
+            }
+            sim.set_bsm_seq_cursor(3, 1);
+        }
+
+        // 游标 = 2 ⇒ 只应返回第 3 条（排他：不含 2）。
+        let mid = ask(&state, "getRsuReceivedBsms", r#"{"rsuId":"RSU_1","afterSequence":2}"#)
+            .expect("legacy 认领");
+        let mid_v: Value = serde_json::from_str(&mid).expect("合法 JSON");
+        let seqs: Vec<u64> = mid_v["messages"]
+            .as_array()
+            .expect("messages 是列表")
+            .iter()
+            .map(|m| m["sequence"].as_u64().expect("sequence 是整数"))
+            .collect();
+        assert_eq!(seqs, vec![3], "afterSequence 必须排他：只返回严格大于游标的记录");
+        assert_eq!(mid_v["nextSequence"], 3, "有消息时 nextSequence = 最后一条的 sequence");
+
+        // 游标 = 3（已读到末尾）⇒ 无新消息，nextSequence 保持 cursor。
+        let end = ask(&state, "getRsuReceivedBsms", r#"{"rsuId":"RSU_1","afterSequence":3}"#)
+            .expect("legacy 认领");
+        let end_v: Value = serde_json::from_str(&end).expect("合法 JSON");
+        assert_eq!(end_v["messages"].as_array().map(|a| a.len()), Some(0), "末尾之后无消息");
+        assert_eq!(end_v["nextSequence"], 3, "无新消息时 nextSequence 保持请求游标");
     }
 }
