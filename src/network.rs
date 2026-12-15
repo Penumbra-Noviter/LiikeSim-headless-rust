@@ -454,10 +454,14 @@ fn handle_element(
     e: &quick_xml::events::BytesStart<'_>,
 ) -> Result<(), String> {
     let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+    // 属性迭代器的任何 `Err`（语法错误：未加引号/缺 `=`/缺值；或重复属性）都让整次解析
+    // fail-fast（T-105A，威胁模型 Tampering：静默丢弃 ⇒ 缺路段/错拓扑却返回 `Ok`）。
+    // `collect::<Result<Vec<_>, _>>()` 在首个 `Err` 短路；错误串只含**元素标签 + quick-xml
+    // 原始错误摘要**（位置/原因），不回显 XML 原文或属性值负载。
     let attrs: Vec<(Vec<u8>, Vec<u8>)> = e.attributes()
-        .filter_map(|a| a.ok())
-        .map(|a| (a.key.as_ref().to_vec(), a.value.as_ref().to_vec()))
-        .collect();
+        .map(|a| a.map(|a| (a.key.as_ref().to_vec(), a.value.as_ref().to_vec())))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|attr_err| format!("[net] 属性解析失败 {name}: {attr_err}"))?;
     match name.as_str() {
         "routes" => *in_routes = true,
         "lanes" => *in_lanes = true,
@@ -1901,6 +1905,134 @@ mod tests {
         let denom = (ux * ux + uy * uy).sqrt() * (vx * vx + vy * vy).sqrt();
         let val = ((ux * vx + uy * vy) / denom).clamp(-1.0, 1.0);
         (chord, val.acos().to_degrees())
+    }
+
+    // ---------------- 属性解析错误 fail-fast（T-105A） ----------------
+    // 契约：Start/Empty 共用 `handle_element`，首个属性 `Err`（语法/重复）立即整体失败；
+    // 错误串含元素标签 + quick-xml 原始原因，不含 XML 原文/属性负载。断言只锚定语义子串。
+
+    /// 畸形属性必须整体 `Err`：点名 `tag`、含 `reason`，且不回显 `forbidden` 负载片段。
+    fn assert_attr_failure(xml: &str, tag: &str, reason: &str, forbidden: &[&str]) {
+        let err = parse_xml_with_diag(xml, &mut Vec::<u8>::new()).expect_err("畸形属性必须整体失败");
+        assert!(err.contains(tag), "错误串必须点名元素标签 {tag:?}，实得：{err:?}");
+        assert!(err.contains(reason), "错误串必须含原因 {reason:?}，实得：{err:?}");
+        for payload in forbidden {
+            assert!(!err.contains(payload), "错误串不得含 XML 负载 {payload:?}，实得：{err:?}");
+        }
+    }
+
+    /// 合成 Start 元素（显式 `</route>`）未加引号属性 ⇒ 整体 `Err`。
+    #[test]
+    fn malformed_attribute_in_start_element_fails_fast_with_tag_and_reason() {
+        let xml = r#"<root><routes><route roadNo="1" laneNum=2 length="100.0" width="3.5" geom="[0,0,0;100,0,0]"></route></routes></root>"#;
+        assert_attr_failure(xml, "route", "must be enclosed in", &["100,0,0"]);
+    }
+
+    /// 合成 Empty 元素（自闭合）未加引号属性 ⇒ 整体 `Err`（与 Start 同规）。
+    #[test]
+    fn malformed_attribute_in_empty_element_fails_fast_with_tag_and_reason() {
+        let xml = r#"<root><routes><route roadNo="1" laneNum=2 length="100.0" width="3.5" geom="[0,0,0;100,0,0]"/></routes></root>"#;
+        assert_attr_failure(xml, "route", "must be enclosed in", &["100,0,0"]);
+    }
+
+    /// 未闭合引号在 quick-xml 的 XML 结构层就被判 `UnclosedTag`（不进属性迭代器），
+    /// 既有「结构错误上抛」不动 ⇒ 仍 `Err` 且不回显负载。
+    #[test]
+    fn unclosed_quote_tag_is_still_rejected_as_structural_error() {
+        let xml = r#"<root><routes><route roadNo="1" laneNum="2" length="100.0" width="3.5" geom="[0,0,0;100,0,0]/></routes></root>"#;
+        let err = parse_xml(xml).expect_err("未闭合引号必须使解析失败");
+        assert!(!err.contains("100,0,0"), "错误串不得回显 XML 负载，实得：{err:?}");
+    }
+
+    /// 重复属性（Start 与 Empty 各一例）⇒ 整体 `Err`。
+    #[test]
+    fn duplicate_attribute_fails_fast_for_start_and_empty_elements() {
+        let start = r#"<root><routes><route roadNo="1" roadNo="2" laneNum="1" length="100.0" width="3.5" geom="[0,0,0;100,0,0]"></route></routes></root>"#;
+        let empty = r#"<root><routes><route roadNo="1" laneNum="1" laneNum="2" length="100.0" width="3.5" geom="[0,0,0;100,0,0]"/></routes></root>"#;
+        assert_attr_failure(start, "route", "duplicated attribute", &["100,0,0"]);
+        assert_attr_failure(empty, "route", "duplicated attribute", &["100,0,0"]);
+    }
+
+    /// `load_network`（生产加载入口）把属性错误上抛为 `Err`（临时普通 XML，不依赖 `.scratch/`）。
+    #[test]
+    fn load_network_fails_fast_on_malformed_attribute_in_plain_xml_file() {
+        let path = std::env::temp_dir().join(format!("liikesim_t105a_attr_{}.xml", std::process::id()));
+        let xml = r#"<root><routes><route roadNo="1" laneNum=1 length="100.0" width="3.5" geom="[0,0,0;100,0,0]"></route></routes></root>"#;
+        std::fs::write(&path, xml).expect("临时路网文件可写");
+        let result = load_network(&path);
+        let _ = std::fs::remove_file(&path);
+        let err = result.expect_err("畸形属性 XML 必须使 load_network 整体失败");
+        assert!(err.contains("route") && err.contains("must be enclosed in"), "实得：{err:?}");
+    }
+
+    /// 真实路网 `<route roadNo="1">` 原文（`runs/highM_decoded.xml` 逐字摘录，未改任何属性）。
+    const HIGHM_ROUTE_FACTS: &str = r#"<route roadNo="1" capacity="0" name="" desp="___" laneNum="2" length="209.24" width="7.0" roadLevel="___" type="1" upNodeId="0" downNodeId="1" typeId="10" priority="0" geom="[2612.13,1981.81,0;2821.36,1980.78,0]" spreadType="right" endOffset="0.0" distance="0.0" createTime="2023-05-11" updateTime="2023-05-11" bikeLaneWidth="0.0" startHeight="0.0" endHeight="0.0"/>"#;
+
+    /// 真实路网第一条 `<connector>` 原文（与 `HIGHM_SIGNAL_FACTS` 同源，逐字摘录）。
+    const HIGHM_CONNECTOR_FACTS: &str = r#"<connector nodeId="2" num="0" contpos="0.0" fromEdge="3" fromLane="1" indirect="false" keepClear="false" length="30.07" isLeft="false" leftlength="0.0" pass="false" speed="30.0" toEdge="4" toLane="1" uncontrolled="false" visibility="0.0" linkIndex="1" shape="[3080.562,1977.18][3080.561,1980.68][3110.63,1977.08][3110.63,1980.58]"/>"#;
+
+    /// 用真实格式片段拼一个最小但格式原样的根文档（`<routes>` + `<connectors>`）。
+    fn highm_attr_sample(route: &str, connector: &str) -> String {
+        format!("<root><routes>{route}</routes><connectors>{connector}</connectors></root>")
+    }
+
+    /// AC3 基线：真实格式片段解析 `Ok`、路段/连接器非空、抽样字段可读。
+    #[test]
+    fn highm_route_and_connector_fragments_parse_and_extract_sampled_fields() {
+        let xml = highm_attr_sample(HIGHM_ROUTE_FACTS, HIGHM_CONNECTOR_FACTS);
+        let net = parse_xml_with_diag(&xml, &mut Vec::<u8>::new()).expect("真实格式基线必须可解析");
+        assert_eq!((net.roads.len(), net.connectors.len()), (1, 1), "路段/连接器均非空");
+        let road = net.roads.get(&1).expect("roadNo=\"1\" 必须入网");
+        assert_eq!((road.lane_num, road.name.as_str()), (2, ""), "laneNum=\"2\" / name=\"\" 原样");
+        assert_eq!(road.lane_numbers, vec![1, 2], "无 <lane> 元素 ⇒ 车道号按 1..=laneNum 合成");
+        // 手算：hypot(2821.36-2612.13, 1980.78-1981.81) = 209.232535…
+        assert!((road.length - 209.232535).abs() < 1e-6, "路段长度取 geom 几何长，实际 {}", road.length);
+        let c = &net.connectors[0];
+        assert_eq!((c.node_id, c.from_edge, c.from_lane, c.to_edge, c.to_lane, c.link_index),
+                   (2, 3, 1, 4, 1, 1), "连接器抽样字段逐字来自 HIGHM_CONNECTOR_FACTS");
+    }
+
+    /// AC3 注入 ①：真实 `<route>` 的 `laneNum` 未加引号 / `roadNo` 重复 ⇒ 整体 `Err` 且点名 `route`。
+    #[test]
+    fn highm_route_unquoted_lane_num_and_duplicate_road_no_fail_fast() {
+        let unquoted = HIGHM_ROUTE_FACTS.replacen("laneNum=\"2\"", "laneNum=2", 1);
+        assert_ne!(unquoted, HIGHM_ROUTE_FACTS, "注入必须命中真实片段");
+        let xml = highm_attr_sample(&unquoted, HIGHM_CONNECTOR_FACTS);
+        assert_attr_failure(&xml, "route", "must be enclosed in", &["2612.13", "geom="]);
+
+        let dup = HIGHM_ROUTE_FACTS.replacen("roadNo=\"1\"", "roadNo=\"1\" roadNo=\"1\"", 1);
+        assert_ne!(dup, HIGHM_ROUTE_FACTS, "注入必须命中真实片段");
+        let xml = highm_attr_sample(&dup, HIGHM_CONNECTOR_FACTS);
+        assert_attr_failure(&xml, "route", "duplicated attribute", &["2612.13", "geom="]);
+    }
+
+    /// AC3 注入 ②：真实 `<connector>` 的 `toEdge` 未加引号 / 重复 ⇒ 整体 `Err` 且点名 `connector`。
+    #[test]
+    fn highm_connector_unquoted_to_edge_and_duplicate_to_edge_fail_fast() {
+        let unquoted = HIGHM_CONNECTOR_FACTS.replacen("toEdge=\"4\"", "toEdge=4", 1);
+        assert_ne!(unquoted, HIGHM_CONNECTOR_FACTS, "注入必须命中真实片段");
+        let xml = highm_attr_sample(HIGHM_ROUTE_FACTS, &unquoted);
+        assert_attr_failure(&xml, "connector", "must be enclosed in", &["3080.562", "shape="]);
+
+        let dup = HIGHM_CONNECTOR_FACTS.replacen("toEdge=\"4\"", "toEdge=\"4\" toEdge=\"4\"", 1);
+        assert_ne!(dup, HIGHM_CONNECTOR_FACTS, "注入必须命中真实片段");
+        let xml = highm_attr_sample(HIGHM_ROUTE_FACTS, &dup);
+        assert_attr_failure(&xml, "connector", "duplicated attribute", &["3080.562", "shape="]);
+    }
+
+    /// AC4 回归：坏数值属性（非数字/缺属性/溢出）仍 `Ok` 并回落，不被 fail-fast 误伤。
+    #[test]
+    fn bad_numeric_route_attributes_still_fall_back_after_fail_fast() {
+        let xml = r#"<root><routes>
+    <route roadNo="1" laneNum="abc" length="100.0" width="3.5" geom="[0,0,0;100,0,0]"/>
+    <route roadNo="2" laneNum="1" length="oops" width="3.5" geom="[100,0,0;150,0,0]"/>
+    <route roadNo="3" laneNum="1" length="50.0" width="3.5" geom="[150,0,0;200,0,0]"/>
+  </routes></root>"#;
+        let net = parse_xml(xml).expect("坏数值属性不得触发 fail-fast（必须仍返回 Ok）");
+        assert!(!net.roads.contains_key(&1), "laneNum=\"abc\" ⇒ 0 ⇒ 不满足准入，路段不入网");
+        assert!(!net.roads.contains_key(&2), "length=\"oops\" ⇒ 0.0 ⇒ 不满足准入，路段不入网");
+        let road3 = net.roads.get(&3).expect("合法路段仍入网");
+        assert!((road3.length - 50.0).abs() < 1e-12, "合法路段几何长 50.0，实际 {}", road3.length);
     }
 }
 
