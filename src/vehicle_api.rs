@@ -161,31 +161,6 @@ fn next_edge_id(v: &Vehicle) -> i32 {
     v.route.first().copied().unwrap_or(-1)
 }
 
-/// 车辆所在段的方位角（度，`atan2(dy, dx).to_degrees()`），源码依据 `VehicleDto.getAngle`。
-///
-/// 分段口径与 `sim.rs::interpolate` 同折叠方式：沿几何累计里程，`pos` 落在哪段就取哪段；
-/// `pos < 0`（连接器相位）与超过几何总长都落到首/末段（原版取 `currentPoint` 的当前朝向，
-/// 本路网连接器与相邻路段近似同向，差异交 T-110 对拍）。
-fn segment_angle_deg(net: &Network, edge: i32, pos: f64) -> f64 {
-    let Some(road) = net.roads.get(&edge) else { return 0.0 };
-    let mut best: Option<(f64, f64)> = None; // (dy, dx) of 最后一段可用几何
-    let mut cum = 0.0;
-    let want = pos.max(0.0);
-    for pair in road.points.windows(2) {
-        let (dx, dy) = (pair[1].0 - pair[0].0, pair[1].1 - pair[0].1);
-        let len = (dx * dx + dy * dy).sqrt();
-        if !len.is_finite() || len <= 1e-9 {
-            continue;
-        }
-        best = Some((dy, dx));
-        if want <= cum + len {
-            return dy.atan2(dx).to_degrees();
-        }
-        cum += len;
-    }
-    best.map(|(dy, dx)| dy.atan2(dx).to_degrees()).unwrap_or(0.0)
-}
-
 /// 单个属性的 JSON 值（22 分支的唯一实现点）。
 ///
 /// 数值一律 [`round_double`]（`decimal_places = 4`）；`isTransfer` 是**整数 0/1**（原版是 `Integer`，不是 bool）。
@@ -221,7 +196,10 @@ fn attr_value(sim: &Simulator, v: &Vehicle, p: &Placement, key: &str) -> Value {
         }
         // 本路网 `startHeight = endHeight = 0`，且 `network.rs` 不解析高度
         "zCoordinate" => num(0.0),
-        "angle" => num(segment_angle_deg(&sim.net, v.edge, v.pos)),
+        // 段方向角唯一实现点在 `geom`（TD-31 同族收敛）：未知边回落 0.0。
+        "angle" => num(sim.net.roads.get(&v.edge).map_or(0.0, |road| {
+            crate::geom::segment_longitudinal_radian(road, v.pos).to_degrees()
+        })),
         "routeEdgeId" => Value::from(route_edge_id(v)),
         "nextEdgeId" => Value::from(next_edge_id(v)),
         // 假设 A2（已由 spike 在线验证）：本路网恒为空数组，按原版 Gson 语义发 JSON `[]`
@@ -1710,6 +1688,24 @@ mod tests {
         let mut changing = v.clone();
         changing.change = Some(LaneChange { target: 2, exec_time: 0.2, offset: 1.23456789 });
         assert_eq!(attrs(&sim, &changing, &["lateralOffset"])["lateralOffset"], Value::from(1.2346));
+    }
+
+    /// 多段折线的 `angle` 段选与退化口径：`pos` 落在第二段（沿 +y）⇒ 90°；
+    /// 负里程 / 越过末端分别取首段 / 末段方向；未知边 ⇒ 0°（`geom` 唯一实现点）。
+    #[test]
+    fn angle_follows_multisegment_geom_contract() {
+        let mut net = straight_net(1, 100.0, 1);
+        net.roads.get_mut(&1).expect("road 1").points =
+            vec![(0.0, 0.0), (50.0, 0.0), (50.0, 50.0)];
+        let mut sim = Simulator::new(net, 0.1);
+        for (pos, want) in [(25.0, 0.0), (75.0, 90.0), (-5.0, 0.0), (200.0, 90.0)] {
+            let v = put_vehicle(&mut sim, "v1", 1, 1, pos);
+            assert_eq!(
+                attrs(&sim, &v, &["angle"])["angle"],
+                Value::from(want),
+                "pos={pos} 的段方向角"
+            );
+        }
     }
 
     /// 连接器走廊/下游边不存在的稳健性：`angle` 对未知边不得 panic（返回 0）。
