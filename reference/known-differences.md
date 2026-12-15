@@ -899,7 +899,24 @@
     - **投放车道抽样与换道共用 `Simulator.rng`**（原版四处随机互不共流）：每次投放约 3096 次/跑，
       ⇒ 任何「改变投放次数的开关」都会顺带改变换道抽样序列，**A/B 归因会被污染**（方法论级提醒）。
       **已登记为方法论提醒（批次 101）**：不改代码（迁移独立流会动 G1）；未来 A/B 必须把换道 RNG 序列作为协变量控制。
-    - **应急车道未建模**（原版只有收费站 GUI 可达）。
+    - **应急车道未建模 —— 登记为「不在范围（headless 不可达）」而非 latent 行为差**（批次 102 只读复核）：
+      `emergency` 是 GUI `Lane` 模型的布尔属性（`components/route/Lane.java:63` 的
+      `SimpleBooleanProperty emergency`），唯一写入点是收费站编辑器的「是否为应急车道」勾选框
+      （`components/tollstation/TollStationUtils.java:301` 的 `lane.setEmergency(newValue)`，同一回调
+      顺带把 `{length},S,WHITE;` 写进 `inputLeftLine`/`inputRightLine` —— **这才是**落盘的物理效果）。
+      仿真核确实消费它（`simulation/car/dto/LaneDto.java:91/106/110/114/131` 的可用/换道判据、
+      `simulation/car/execute/VehicleManagement.java:239` 的落位跳过、
+      `simulation/car/entity/Lane.java:58` 从 GUI `Lane` 拷贝），**但该属性从不落盘**：
+      路网 XML 读/写两侧都**没有 `emergency` 属性**（`utils/global/XMLUtils.java` 写侧 `:156`、
+      读侧 `:431` 只处理 `acceleration`，全文件 `emergency` 零命中），收费站配置
+      （`components/tollstation/TollStationService.java:282` 的 `createTollStations`）也只写
+      `tsNo/roadNo/laneNo/tsName/location/speed/duration/typeNo`。
+      ⇒ 任何**XML 装载的 headless 跑**（含原版自己 save→reload）都读回 `isEmergencyLane=false`；
+      本实现 `network.rs` 的 `LaneInfo` 不解析该属性正是同构，且仿真核的「当前车道关/应急」闸门已在
+      批次 87（TD-150）落地（`lane_open` 只查开闭覆盖层，默认无覆盖层 ⇒ 与 `emergency` 恒 `false` 等价）。
+      **判据**：`git grep -n emergency F:\rs\decompiled` 里仿真核命中只在 `LaneDto` / `VehicleManagement` /
+      仿真实体 `Lane`，落盘路径（`XMLUtils` / `TollStationService`）零命中。
+      ⇒ **登记为「不在范围」**（headless 服务不跑 GUI，flag 无输入路径），不是 latent 行为差，也无 A/B 意义。
 
 65. **通信 / 统计层 2 处口径差（对 7 项轨迹零影响）**（批次 88 第二轮审计 audit-rsu，只读）：
     - **VSL 目标「变化」不向已在区车重施**：源码 `OBUAppLayer.java:53-58` 每 1 s 广播按「值变化」重施；
