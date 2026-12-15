@@ -5534,19 +5534,31 @@ impl Simulator {
     }
 
     /// 只看目标车道的前/后车间距是否满足换道安全条件（`isSafeForTargetLane`）
+    ///
+    /// 源码三支的「减速主体」不同（`LC2013ModelImpl.java`）：
+    /// - leader-only（`:671`）：自车 `maxDecel`；
+    /// - follower-only（`:666`）：目标车道后车 `maxDecel`；
+    /// - both（`:677` / `:680`）：leader 检查用自车、follower 检查用后车。
+    ///
+    /// 判定统一写作 `gap >= max(braker.speed − accel2speed(braker.maxDecel) − ahead.speed, 10)`，
+    /// 其中 `braker` 是**需要靠自己的 maxDecel 刹住的那一方**（TD-160）。
     fn is_safe_for_target(&self, v: &Vehicle, edge: i32, target: i32, index: &LaneIndex) -> bool {
         let leader = self.leader_in_lane(index, edge, target, v.pos, &v.id);
         let follower = self.follower_in_lane(index, edge, target, v.pos, &v.id);
         let accel2speed = |decel: f64| decel * self.dt;
-        let safe = |gap: f64, ego: f64, other: f64, other_decel: f64| {
-            gap >= (ego - accel2speed(other_decel) - other).max(LC_SAFE_DISTANCE)
+        let safe = |gap: f64, braker_speed: f64, ahead_speed: f64, braker_decel: f64| {
+            gap >= (braker_speed - accel2speed(braker_decel) - ahead_speed).max(LC_SAFE_DISTANCE)
         };
         match (leader, follower) {
             (None, None) => true,
-            (Some((g, sp, dec)), None) => safe(g, v.speed, sp, dec),
-            (None, Some((g, sp, dec))) => safe(g, sp, v.speed, v.params.max_decel),
-            (Some((gl, spl, decl)), Some((gf, spf, decf))) => {
-                safe(gl, v.speed, spl, decl) && safe(gf, spf, v.speed, decf)
+            // leader-only：自车要刹住对前车的接近 → 用自车 maxDecel（源码 :671）
+            (Some((g, sp, _)), None) => safe(g, v.speed, sp, v.params.max_decel),
+            // follower-only：后车要刹住对自车的接近 → 用后车 maxDecel（源码 :666）
+            (None, Some((g, sp, dec))) => safe(g, sp, v.speed, dec),
+            // both：leader 支用自车 maxDecel（:677），follower 支用后车 maxDecel（:680）
+            (Some((gl, spl, _)), Some((gf, spf, decf))) => {
+                safe(gl, v.speed, spl, v.params.max_decel)
+                    && safe(gf, spf, v.speed, decf)
             }
         }
     }
@@ -9659,6 +9671,98 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         let raw = 0.2 * (5.0_f64 - 10.0).exp();
         assert!((raw - 0.0013475894).abs() < 1e-9, "闭式解原始值应约 0.00135：{raw}");
         assert_eq!(p, LC_PROB_FLOOR, "p_raw 远小于下限时必须夹到 {LC_PROB_FLOOR}，实得 {p}");
+    }
+
+    /// **TD-160**：目标车道安全间距的 maxDecel 取源必须与源码 `LC2013ModelImpl.java` 一致。
+    ///
+    /// 源码三支的「减速主体」（`isSafeForTargetLane`）：
+    /// - leader-only（`:671`）：ego 的 `maxDecel`；
+    /// - follower-only（`:666`）：目标车道后车的 `maxDecel`；
+    /// - both（`:677` / `:680`）：leader 检查用 ego、follower 检查用后车。
+    ///
+    /// 判定式 `gap >= max(braker.speed − braker.maxDecel·dt − ahead.speed, 10)`（`dt=0.1`），
+    /// 因此用两组「正确主体 / 错误主体」decel 夹逼（速度 25/5 ⇒ 阈值 19.1 vs 19.9，gap 取 19.5）
+    /// 就能让取错主体的实现翻转判定；每个分支都配反转对照，确保不是碰巧通过。
+    #[test]
+    fn is_safe_for_target_uses_source_max_decel_owner_per_branch() {
+        let place = |sim: &mut Simulator, id: &str, lane: i32, pos: f64, speed: f64, decel: f64| {
+            put_car(sim, id, 1, lane, pos);
+            let v = sim.vehicles.get_mut(id).expect("车在网");
+            v.speed = speed;
+            v.last_speed = speed;
+            v.params.max_decel = decel;
+        };
+        // 车长均为默认 5 m ⇒ 车心距 24.5 m 对应净 gap = 19.5 m。
+        // 25 − 9.0×0.1 − 5 = 19.1 ≤ 19.5（正确主体 decel=9 ⇒ 安全）；
+        // 25 − 1.0×0.1 − 5 = 19.9 > 19.5（错误主体 decel=1 ⇒ 不安全）。
+        let decide = |sim: &mut Simulator,
+                      ego_speed: f64,
+                      ego_decel: f64,
+                      leader: Option<(f64, f64, f64)>,
+                      follower: Option<(f64, f64, f64)>|
+         -> bool {
+            sim.vehicles.clear();
+            place(sim, "ego", 2, 100.0, ego_speed, ego_decel);
+            if let Some((pos, speed, decel)) = leader {
+                place(sim, "leader", 1, pos, speed, decel);
+            }
+            if let Some((pos, speed, decel)) = follower {
+                place(sim, "follower", 1, pos, speed, decel);
+            }
+            let ego = sim.vehicles["ego"].clone();
+            let index = sim.build_lane_index();
+            let direct = sim.is_safe_for_target(&ego, 1, 1, &index);
+            let gate = sim.is_safe_to_change(&ego, 1, 1, &index);
+            assert_eq!(gate, direct, "两个入口必须同判（本车道无前车，前置条件恒满足）");
+            direct
+        };
+
+        let mut sim = Simulator::new(three_lane_net(), 0.1);
+
+        // ---- leader-only：用 ego 的 maxDecel ----
+        assert!(
+            decide(&mut sim, 25.0, 9.0, Some((124.5, 5.0, 1.0)), None),
+            "leader-only 应使用 ego maxDecel=9.0（阈值 19.1 ≤ gap 19.5）；误用 leader 的 1.0 会判不安全"
+        );
+        assert!(
+            !decide(&mut sim, 25.0, 1.0, Some((124.5, 5.0, 9.0)), None),
+            "leader-only 对照：ego maxDecel=1.0（阈值 19.9 > 19.5）必须判不安全，不能误用 leader 的 9.0"
+        );
+
+        // ---- follower-only：用后车的 maxDecel ----
+        assert!(
+            decide(&mut sim, 5.0, 1.0, None, Some((75.5, 25.0, 9.0))),
+            "follower-only 应使用后车 maxDecel=9.0（阈值 19.1 ≤ gap 19.5）；误用 ego 的 1.0 会判不安全"
+        );
+        assert!(
+            !decide(&mut sim, 5.0, 9.0, None, Some((75.5, 25.0, 1.0))),
+            "follower-only 对照：后车 maxDecel=1.0（阈值 19.9 > 19.5）必须判不安全，不能误用 ego 的 9.0"
+        );
+
+        // ---- both：leader 检查用 ego，follower 检查用后车 ----
+        assert!(
+            decide(&mut sim, 25.0, 9.0, Some((124.5, 5.0, 1.0)), Some((20.0, 5.0, 9.0))),
+            "both：leader 检查应使用 ego maxDecel=9.0（阈值 19.1 ≤ 19.5），follower 检查安全"
+        );
+        assert!(
+            !decide(&mut sim, 25.0, 1.0, Some((124.5, 5.0, 9.0)), Some((20.0, 5.0, 9.0))),
+            "both 对照：leader 检查用 ego maxDecel=1.0（阈值 19.9 > 19.5）必须判不安全"
+        );
+        // both 的 follower 检查独立翻转：leader 放远（恒安全），follower gap 19.5。
+        assert!(
+            decide(&mut sim, 5.0, 9.0, Some((250.0, 5.0, 1.0)), Some((75.5, 25.0, 9.0))),
+            "both：follower 检查应使用后车 maxDecel=9.0（阈值 19.1 ≤ 19.5）"
+        );
+        assert!(
+            !decide(&mut sim, 5.0, 9.0, Some((250.0, 5.0, 1.0)), Some((75.5, 25.0, 1.0))),
+            "both 对照：follower maxDecel=1.0（阈值 19.9 > 19.5）必须判不安全"
+        );
+
+        // 默认车型（maxDecel=9.0 全车）保持安全：同 gap 19.5 ⇒ 阈值 19.1。
+        assert!(
+            decide(&mut sim, 25.0, 9.0, Some((124.5, 5.0, 9.0)), Some((20.0, 5.0, 9.0))),
+            "默认路网全车型 maxDecel=9.0 时，gap 19.5 必须安全（默认路径不变的局部证据）"
+        );
     }
 
     /// 连接器进度会计：`pos` 存的是「到下游路段起点的**负**里程」，故 `进度 = pos + len`，
