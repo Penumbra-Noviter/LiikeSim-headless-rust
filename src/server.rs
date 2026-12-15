@@ -1358,6 +1358,68 @@ mod tests {
         assert!(result.is_ok(), "EOF 半行正常终结，实际 {result:?}");
     }
 
+    /// **T-108C**：请求行是非法 UTF-8 时必须断开该连接且零响应；接受循环继续服务新连接。
+    ///
+    /// 断言三层：① 非法字节连接被关闭且无任何响应字节；② 接受循环未退出；③ 新客户端合法请求
+    /// 逐字得到 `0.0000\n`（协议契约，与 `well_formed_request_still_gets_its_exact_bytes_over_the_socket` 同源）。
+    #[test]
+    fn invalid_utf8_request_line_disconnects_and_server_keeps_accepting() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
+        let addr = listener.local_addr().expect("local_addr");
+        let (state, _tmp) = state_and_dir();
+        std::thread::spawn(move || {
+            let _ = accept_loop_with_limits(
+                &listener,
+                state,
+                Duration::from_secs(5),
+                Duration::from_secs(5),
+            );
+        });
+
+        for bad in [&b"\xff\xfe\n"[..], &b"\xc3\x28\n"[..]] {
+            let mut client = TcpStream::connect(addr).expect("connect invalid");
+            client.write_all(bad).expect("write invalid utf8");
+            assert_closed_without_bytes(&mut client, Duration::from_secs(3));
+        }
+
+        let mut fresh = TcpStream::connect(addr).expect("connect fresh");
+        fresh
+            .write_all(b"{\"clientRequestFunction\":\"getSimulationTime\",\"clientRequestParameter\":{}}\n")
+            .expect("fresh write");
+        assert_eq!(read_line_bytes(&mut fresh, Duration::from_secs(5)), b"0.0000\n");
+    }
+
+    /// **T-108C**：空行与纯空白行被跳过且不产生响应；同连接后续合法请求照常得到逐字响应。
+    #[test]
+    fn blank_lines_are_skipped_without_response() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind 随机端口");
+        let addr = listener.local_addr().expect("local_addr");
+        let (state, _tmp) = state_and_dir();
+        let handler = std::thread::spawn(move || {
+            let (stream, _peer) = listener.accept().expect("accept");
+            handle_client_with_limits(stream, state, Duration::from_secs(5), Duration::from_secs(5))
+        });
+
+        let mut client = TcpStream::connect(addr).expect("connect");
+        let req = b"{\"clientRequestFunction\":\"getSimulationTime\",\"clientRequestParameter\":{}}\n";
+        // 空行 + 空白行 + 合法请求：前两行必须被跳过（零响应），首条响应来自合法请求。
+        client.write_all(b"\n   \r\n").expect("write blank lines");
+        client.write_all(req).expect("write req1");
+        assert_eq!(
+            read_line_bytes(&mut client, Duration::from_secs(5)),
+            b"0.0000\n",
+            "空行不得产生响应；首条响应必须来自随后的合法请求"
+        );
+        // 连接仍可用：再发一条合法请求仍得到逐字响应（空行没有破坏协议状态）。
+        client.write_all(req).expect("write req2");
+        assert_eq!(read_line_bytes(&mut client, Duration::from_secs(5)), b"0.0000\n");
+
+        // 关闭写侧让服务端读到 EOF 并正常结束；handler 返回 Ok(()) 而不是 panic。
+        client.shutdown(std::net::Shutdown::Write).expect("shutdown write");
+        let result = handler.join().expect("handler 线程不应 panic");
+        assert!(result.is_ok(), "空行跳过 / 正常请求后 EOF 返回 Ok(())，实际 {result:?}");
+    }
+
     /// 封帧的两条不变量：一条响应只带**帧尾**一个换行；`\r` 同样被替换；
     /// 合法 JSON（换行已由 `serde_json` 转义成 `\\n` 两个字符）逐字节不变。
     #[test]

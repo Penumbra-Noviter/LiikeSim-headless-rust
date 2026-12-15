@@ -110,12 +110,12 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/result.rs` | 602 |
 | `src/result_api.rs` | 1288 |
 | `src/road_api.rs` | 1964 |
-| `src/server.rs` | 2889 |
+| `src/server.rs` | 2951 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1672 |
 | `src/sim.rs` | 13440 |
 | `src/vehicle_api.rs` | 3594 |
-| **合计** | **41891** |
+| **合计** | **41953** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
