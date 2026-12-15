@@ -15,8 +15,9 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
   权威值见 `PROJECT_REFERENCE.md` §2.3；`runs/r5/final.csv` 是 TD-38 前的旧基线，历史坐标，勿删勿改）。
 - **#64 需求/投放/入口层 6 个 latent 子项全部关闭**（批次 97–102：3 个默认关开关 +
   `duration.max(1.0)` 直接修正 + 投放抽样与换道共流 RNG 方法论记录 + 应急车道判「不在范围」）；
-  技术债候选区 3 条（`TECH_DEBT.md`，未立项不进 preflight）、活跃工单为空（`TO-TICKETS.md`）。
-- 逐批动机 / 实测 / 否证清单见 `DEV_LOG.md`（批次 88–103）；开关全表见 `CODE_WIKI.md` §6。
+  技术债候选区 0 条（`TECH_DEBT.md` 候选区为空，未立项不进 preflight）、活跃工单为空（`TO-TICKETS.md`）。
+- 最新批次见 `DEV_LOG.md`（现行区：维护 + 批次 108）；批次 90–107 及更早已分卷归档，
+  历史记录入口见 `devlog/INDEX.md`；开关全表见 `CODE_WIKI.md` §6。
 
 ## 能力范围
 
