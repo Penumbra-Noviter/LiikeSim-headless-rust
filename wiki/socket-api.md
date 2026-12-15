@@ -9,10 +9,10 @@
 （算式：`13 + 23 + 7 + 8 + 4 + 2 + 10 + 1 = 68`）
 （M1 于 2026-11-27 交付、M2 于 2026-11-30、M3 于 2026-12-02、M4 于 2026-12-03、M5 于 2026-12-04、M6 于 2026-12-05、
 **T-801 结果族于 2026-12-05 交付**，批次总结均见 `DEV_LOG.md`）⇒ socket 功能边界 **68/68 全实现，无未实现命令**。
-**命令族口径**（`src/server.rs` 的 `COMMAND_FAMILY_TABLE` + `Family` 枚举）：**表内 57 条 / 9 族**
-（车辆 23 / 信号 7 / 路段 4 / 车道 6 / 检测器 4 / 障碍物 2 / 行人 5 / 非机动车 5 / 结果 **1**）
-+ `dispatch` 里的 **11 条内联命令** = **68**（`57 + 11 = 68`）；「表内 vs 内联」的归属由单测双向锁定
-（`every_family_dispatch_arms_equal_its_claim_list_and_table_entries`，T-801-10）。
+**命令族口径**（`src/protocol.rs` 的 `COMMAND_FAMILY_TABLE` + `Family` 枚举）：**表内 68 条 / 10 族**
+（车辆 23 / 信号 7 / 路段 4 / 车道 6 / 检测器 4 / 障碍物 2 / 行人 5 / 非机动车 5 / 结果 **1** / legacy **11**）
+= **68**（`57 + 11 = 68`）；「表内 vs 实现 match 臂 vs 手写清单」由三源断言双向锁定
+（`every_family_dispatch_arms_equal_its_claim_list_and_table_entries`，T-801-10；legacy 覆盖见批次 109）。
 权威算术行在 `TO-TICKETS.md` 批次 18 的〈数量闭合〉；该文件 L38-43 是 **M4 收尾时点快照** 55/13，已就地标注。
 
 > **M3 的算术（`43 + 8 = 51`，不是 53）**：M3 从路线图的 31 条里取 **8** 条新增
@@ -23,7 +23,7 @@
 > 历史注记：`spec.md` AC-B9 与 T-308 票面初版都曾写成 **53**，是算术错，2026-12-02 已订正。
 协议为 TCP **单行 JSON**：`{"clientRequestFunction": ..., "clientRequestParameter": {...}}\n`。
 
-### 2.1 既有 13 条（`src/server.rs`）
+### 2.1 既有 13 条（11 条 legacy 在 `src/legacy_api.rs`，`getSimulationSpeed` 等回合/时钟/RSU/车辆快照）
 
 `start`、`simulationStep`、`simulationRestart`、`getSimulationTime`、`getSimulationSpeed`、
 `setRsuSpeedLimit`、`getRsuReceivedBsms`、`getAllVehiclesInfo`、`getSingleVehicleInfo`、
@@ -65,7 +65,7 @@
 以原版在线实测（`tools/orig_cmd_probe.py` 的黄金响应 + `tools/m1_parity_diff.py` 的逐字段 diff）为仲裁；
 协议冒烟 `tools/proto_smoke.py` 逐字断言这 23 条 + 5 条负例（M1 阶段 35 项断言；
 M2/M3/M4 各自追加自己的节后，**断言数与命令数只在 §7.6 的工具行写一处**，此处不重复数字）。
-`dispatch` 返回 `None` = 不认领，交回 `server.rs` 的既有分支（最终落 `请求失败：未实现 <func>`）。
+`dispatch` 返回 `None` = 不认领，交回 `protocol.rs` 的兜底（最终落 `请求失败：未实现 <func>`）。
 
 ### 2.3 M2 新增 7 条（`src/signal_api.rs::dispatch`，唯一入口）
 
@@ -437,7 +437,7 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 
 ### 2.12 T-801 新增 1 条（`src/result_api.rs::dispatch`，**第 9 族「结果族」：表内 1 条**）
 
-> 结果族只含 **1** 条命令，是协议面**最后闭合**的一条（`68 = 11 内联 + 57 表内`）。与 M1–M6 的实体族不同，
+> 结果族只含 **1** 条命令，是协议面**最后闭合**的一条（`68 = 11 legacy + 57 实体/结果族表内`）。与 M1–M6 的实体族不同，
 > 它**不读写任何实体状态**：把服务端构造期就一直在攒的**只读记账**序列化成两份文件。口径的规格源是
 > `spec.md` §4.1–§4.7，实测事实是 `CONSENSUS.md` F1–F6（原版在线探针）。
 

@@ -228,3 +228,160 @@ fn handle_get_single_vehicle(params: &serde_json::Value, state: &ServerState) ->
         .unwrap_or_default();
     serde_json::to_string(&serde_json::Value::Object(m)).unwrap_or_else(|_| "{}".to_string())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::{LaneInfo, Network, Road, Rsu};
+    use crate::result_api::test_support::TempDir;
+    use crate::sim::{Bsm, Simulator};
+
+    fn net_with_rsu_and_accel_lane() -> Network {
+        let mut net = Network::default();
+        net.rsu = Some(Rsu {
+            name: "RSU_1".to_string(),
+            rsu_no: 1,
+            x: 0.0,
+            y: 0.0,
+            radius: 1000.0,
+            road_no: 3,
+            enabled: true,
+        });
+        net.roads.insert(
+            3,
+            Road {
+                edge: 3,
+                length: 100.0,
+                lane_num: 1,
+                width: 3.5,
+                points: vec![(0.0, 0.0), (100.0, 0.0)],
+                lane_widths: vec![3.5],
+                lane_numbers: vec![1],
+                lanes: vec![LaneInfo {
+                    no: 1,
+                    width: 3.5,
+                    speed: 30.0,
+                    acceleration: true,
+                    solid_left: Vec::new(),
+                    solid_right: Vec::new(),
+                    node_id: 0,
+                }],
+                speed_limit: 30.0,
+                name: String::new(),
+            },
+        );
+        net.edge_order = vec![3];
+        net
+    }
+
+    fn state_and_dir(net: Network) -> (std::sync::Arc<ServerState>, TempDir) {
+        let tmp = TempDir::new("legacy");
+        let state = std::sync::Arc::new(ServerState::new(Simulator::new(net, 0.1), tmp.path()));
+        (state, tmp)
+    }
+
+    fn ask(state: &ServerState, func: &str, params: &str) -> Option<String> {
+        let req = format!(r#"{{"clientRequestFunction":"{func}","clientRequestParameter":{params}}}"#);
+        let v: Value = serde_json::from_str(&req).expect("valid test json");
+        dispatch(
+            v["clientRequestFunction"].as_str().unwrap(),
+            &v["clientRequestParameter"],
+            state,
+        )
+    }
+
+    #[test]
+    fn simulation_speed_and_time_texts_are_locked() {
+        let (state, _tmp) = state_and_dir(Network::default());
+        assert_eq!(
+            ask(&state, "getSimulationSpeed", "{}").as_deref(),
+            Some("0.016666666666666666"),
+            "getSimulationSpeed 逐字契约（Python 端 sleep 依赖）"
+        );
+        assert_eq!(
+            ask(&state, "getSimulationTime", "{}").as_deref(),
+            Some("0.0000"),
+            "初始仿真时刻 4 位文本"
+        );
+    }
+
+    #[test]
+    fn get_single_vehicle_info_missing_vehicle_returns_legacy_error() {
+        let (state, _tmp) = state_and_dir(Network::default());
+        assert_eq!(
+            ask(&state, "getSingleVehicleInfo", r#"{"vehicleId":"nope"}"#).as_deref(),
+            Some("请求失败：车辆不存在"),
+            "getSingleVehicleInfo 缺失车的旧串"
+        );
+    }
+
+    #[test]
+    fn set_rsu_speed_limit_success_submits_target() {
+        let (state, _tmp) = state_and_dir(net_with_rsu_and_accel_lane());
+        assert_eq!(
+            ask(&state, "setRsuSpeedLimit", r#"{"rsuId":"RSU_1","speedLimitKmh":60}"#).as_deref(),
+            Some("设置RSU目标限速成功"),
+            "合法提交必须返回成功串"
+        );
+        let (has_target, target, has_bcast, _, _) = state.sim.lock().unwrap().rsu_status();
+        assert!(has_target, "提交后 hasTargetSpeedLimit 必须为真");
+        assert_eq!(target, 60.0, "提交只记目标值");
+        assert!(!has_bcast, "广播记账必须留到 1 s 相位（TD-152）");
+    }
+
+    #[test]
+    fn get_rsu_received_bsms_projects_messages_attributes_and_status() {
+        let (state, _tmp) = state_and_dir(net_with_rsu_and_accel_lane());
+        {
+            let mut sim = state.sim.lock().unwrap();
+            sim.bsms.push(Bsm {
+                sequence: 1,
+                vehicle_id: "v1".to_string(),
+                generation_time: 0.1,
+                receive_time: 0.2,
+                x: 1.5,
+                y: 2.5,
+                speed_ms: 3.0,
+                vx: 4.0,
+                vy: 5.0,
+                heading: 6.0,
+                accel: 7.0,
+            });
+            sim.next_bsm_seq = 1;
+            sim.bsm_first_seq = 1;
+            sim.set_rsu_speed_limit(45.0);
+            for _ in 0..10 {
+                sim.step();
+            }
+        }
+        let resp = ask(
+            &state,
+            "getRsuReceivedBsms",
+            r#"{"rsuId":"RSU_1","afterSequence":0,"attributes":["sequence","vehicleId","vxMs"]}"#,
+        )
+        .expect("legacy 认领");
+        let v: Value = serde_json::from_str(&resp).expect("合法 JSON");
+        assert_eq!(v["firstAvailableSequence"], 1);
+        assert_eq!(v["nextSequence"], 1);
+        assert_eq!(v["truncated"], false);
+        assert_eq!(v["hasTargetSpeedLimit"], true);
+        assert_eq!(v["targetSpeedLimitKmh"], 45.0);
+        assert_eq!(v["hasBroadcast"], true);
+        assert_eq!(v["lastBroadcastSpeedLimitKmh"], 45.0);
+        let msg = &v["messages"][0];
+        let obj = msg.as_object().expect("消息对象");
+        assert_eq!(obj.len(), 3, "attributes 子集只投影请求的 3 个键：{obj:?}");
+        assert_eq!(obj["sequence"], 1);
+        assert_eq!(obj["vehicleId"], "v1");
+        assert_eq!(obj["vxMs"], 4.0);
+
+        let all = ask(&state, "getRsuReceivedBsms", r#"{"rsuId":"RSU_1","afterSequence":0}"#)
+            .expect("legacy 认领");
+        let all_v: Value = serde_json::from_str(&all).expect("合法 JSON");
+        let all_obj = all_v["messages"][0].as_object().expect("全量消息对象");
+        assert_eq!(all_obj.len(), 11, "全量投影恰好 11 项属性：{all_obj:?}");
+        assert_eq!(all_obj["generationTimeSeconds"], 0.1);
+        assert_eq!(all_obj["headingRad"], 6.0);
+        assert_eq!(all_obj["accelerationMs2"], 7.0);
+    }
+}

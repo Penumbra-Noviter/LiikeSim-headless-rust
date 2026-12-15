@@ -15,8 +15,8 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
   权威值见 `PROJECT_REFERENCE.md` §2.3；`runs/r5/final.csv` 是 TD-38 前的旧基线，历史坐标，勿删勿改）。
 - **#64 需求/投放/入口层 6 个 latent 子项全部关闭**（批次 97–102：3 个默认关开关 +
   `duration.max(1.0)` 直接修正 + 投放抽样与换道共流 RNG 方法论记录 + 应急车道判「不在范围」）；
-  技术债候选区 0 条（`TECH_DEBT.md` 候选区为空，未立项不进 preflight）、活跃工单为空（`TO-TICKETS.md`）。
-- 最新批次见 `DEV_LOG.md`（现行区：维护 + 批次 108）；批次 90–107 及更早已分卷归档，
+  技术债候选区 6 条（TD-161~166，2026-12-15 架构审查落盘，📝 待立项；未立项不进 preflight）、活跃工单为空（`TO-TICKETS.md`）。
+- 最新批次见 `DEV_LOG.md`（现行区：维护 + 批次 109 + 批次 108）；批次 90–107 及更早已分卷归档，
   历史记录入口见 `devlog/INDEX.md`；开关全表见 `CODE_WIKI.md` §6。
 
 ## 能力范围
@@ -27,7 +27,7 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 - 仿真内核：Krauss 跟驰、LC2013 换道、zipper 合流、信号相位、VSL、BSM；
   `--dt` 默认 0.1 s；结果记录落盘（默认 `C:\simfiles\`，`--result-dir` 可覆盖）。
 - Socket 服务：TCP 单行 JSON，**68 条命令全部实现**（车辆实体 23 / 信号 7 / 路段 4 / 车道 6 /
-  检测器 4 / 障碍物 2 / 行人 5 / 非机动车 5 / 结果 1，另有 11 条内联命令；
+  检测器 4 / 障碍物 2 / 行人 5 / 非机动车 5 / 结果 1，另有 11 条 legacy 命令（`legacy_api.rs`）；
   明细见 `wiki/socket-api.md`）。`训练程序/main.py` 零改动接入。
 - 诊断与验收：`traj_diag` 轨迹导出 + `tools/r5_accept.py` 七项验收；`tools/gate.py --full`
   12 段门禁；`scripts/doc_sync.py` 机械文档校验。

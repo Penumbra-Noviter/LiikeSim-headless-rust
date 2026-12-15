@@ -43,5 +43,6 @@ LCG 本身是 `sim::lcg` 的 `pub(crate)` 单份实现）⇒ 无环；`obstacle_
 `network.rs` 与 `geom.rs` **不依赖任何上层模块**（`geom` 只依赖 `network` 的类型）；
 `vehicle_api` / `road_api` / `lane_api` / `detector_api` / `obstacle_api` / `people_api` / `result` 不反被 `sim` 依赖（方向永远是"协议层调内核"）；
 `nmv_api` **不读仿真状态**（终态串与参数无关，只走 `proto_util::fail_with`），故不属"协议层调内核"那一条也不构成例外；
+`legacy_api` 依赖 `vehicle_api`（`vehicle_attrs` 唯一实现），`vehicle_api` 不反向依赖它；
 `road_api` 与 `lane_api` **互不依赖**（同级的两个族入口，分别由 `Family::Road` / `Family::Lane` 分派，见 `CONSENSUS.md` §10 的订正）；
 `proto_util` 被各 `*_api` 协议族与 `result` 消费（TD-51 第一 + 第二阶段 + T-801-02 升格；`vehicle_api` / `signal_api` / `road_api` / `lane_api` 亦在其列），**目前不依赖任何模块**。

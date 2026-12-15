@@ -100,7 +100,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/java_number.rs` | 669 |
 | `src/lane_api.rs` | 1527 |
 | `src/lane_state.rs` | 348 |
-| `src/legacy_api.rs` | 230 |
+| `src/legacy_api.rs` | 387 |
 | `src/lib.rs` | 27 |
 | `src/main.rs` | 502 |
 | `src/network.rs` | 2038 |
@@ -115,13 +115,13 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/result.rs` | 602 |
 | `src/result_api.rs` | 1288 |
 | `src/road_api.rs` | 1964 |
-| `src/server.rs` | 2463 |
+| `src/server.rs` | 2462 |
 | `src/server_state.rs` | 46 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1672 |
 | `src/sim.rs` | 13457 |
 | `src/vehicle_api.rs` | 3590 |
-| **合计** | **42000** |
+| **合计** | **42156** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -132,7 +132,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 
 ## 2. 已实现的 socket 接口
 
-> **2026-12-10 分卷**：本节 57 条命令的族表、参数、语义与成功/失败串原文**全部**移至
+> **2026-12-10 分卷**：本节 68 条命令的族表、参数、语义与成功/失败串原文**全部**移至
 > `wiki/socket-api.md`（正文逐字保留、小节编号 2.1–2.12 不变）。
 > 本节只保留编号占位：查命令直接看 `wiki/socket-api.md`；小节编号 2.1–2.12 在那边继续有效。
 
