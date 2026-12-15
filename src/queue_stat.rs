@@ -38,8 +38,8 @@
 //!    （`road.points`）同源 + 不依赖『解析层一定用了几何长』这一上游不变量」
 //!    （旧口径下两者不同值，这段代码因此从未读过该字段）；
 //! 3. 参与条件 = `isActive() && getSpeed().floatValue() < 0.1` —— 本实现的等价判据是
-//!    「在路段相位（[`crate::sim::Vehicle::on_road_phase`]，唯一读出点）+ 速度 < 0.1」。
-//!    不在路段相位 = 连接器相位（原版那类车已被移出车道表）；
+//!    「在路段相位（[`crate::sim::Vehicle::on_road_phase`]，唯一读出点）+ 速度低于停驶阈值」，
+//!    后者是 [`crate::halt::is_halted`]（TD-163）。不在路段相位 = 连接器相位（原版已移出车道表）；
 //! 4. 每步**每车道一行**（含无车的车道，值为 `0.0`）。
 //!
 //! 只读观察：不写 `Simulator` 的任何字段（`src/sim.rs` 全批零 diff 的结构性护栏）。
@@ -50,10 +50,12 @@
 //!
 //! ## 口径常量为什么仍是内联字面量
 //!
-//! 速度阈值 `0.1`、节点号 `0`、起点 `0.0_f32`、`floor()` 都留在表达式里**逐字不动**：
-//! 本模块是纯搬移（口径表达式零改写），把字面量提成 `const` 会改写表达式本身，既让
+//! 节点号 `0`、起点 `0.0_f32`、`floor()` 都留在表达式里**逐字不动**：本模块是纯搬移
+//! （口径表达式零改写），把字面量提成 `const` 会改写表达式本身，既让
 //! `git diff --color-moved=blocks` 不再显示纯移动，也给「行为逐字不变」多一次不必要的复核成本。
 //! 上表就是这些常量唯一的文字登记处。
+//!
+//! **例外：速度阈值 `0.1` 已不在本模块**（TD-163）：三处「车是否停驶」收敛到 [`crate::halt::is_halted`]。
 
 use crate::result::QueueRow;
 use crate::sim::Simulator;
@@ -85,9 +87,8 @@ pub fn record_queue(rows: &mut Vec<QueueRow>, sim: &Simulator, sim_time: f32) {
                 if v.edge != *edge || v.lane != lane || !v.on_road_phase() {
                     continue; // 不在该车道 / 连接器相位
                 }
-                // 原版：`(double) speed.floatValue() < 0.1`（f32 收窄再与 double 字面量比）
-                let narrowed = f64::from(v.speed as f32);
-                if narrowed >= 0.1 {
+                // 原版：`(double) speed.floatValue() < 0.1` ⇒ 本判据是停驶谓词的**否定**
+                if !crate::halt::is_halted(v.speed) {
                     continue;
                 }
                 let left = (lane_len - v.pos) as f32;

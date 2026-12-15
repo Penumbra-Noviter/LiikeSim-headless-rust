@@ -3,6 +3,7 @@
 pub mod detector;
 pub mod detector_api;
 pub mod geom;
+mod halt;
 pub mod java_number;
 pub mod lane_api;
 pub mod lane_state;

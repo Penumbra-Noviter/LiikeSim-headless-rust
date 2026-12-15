@@ -35,9 +35,6 @@ const ROAD_COMMANDS: [&str; 4] = [
 /// 三条读取命令共用的失败前缀（`spec.md` §6：`获取路段信息失败：` + 内层串）。
 const PREFIX_GET: &str = "获取路段信息失败：";
 
-/// 停驶判定的速度阈值：`EdgeValueRetrieval.java:38` 的 `speed < 0.1`（**严格小于**）。
-const HALT_SPEED: f32 = 0.1;
-
 /// 路段属性白名单：**恰好 9 项**（`EdgeValueRetrieval.java:176-240` 的 switch 全集）。
 ///
 /// 与车辆族 `AttrMode::Legacy`「空 = 全量、未知静默」相反：本族**未知键报错**，
@@ -249,11 +246,11 @@ fn edge_cars<'a>(sim: &'a Simulator, edge: i32) -> impl Iterator<Item = &'a Vehi
 
 /// `haltingNumber`：该边非 transfer 车中 `speed < 0.1` 的数量（**严格小于**）。
 ///
-/// 比较按 `f32` 做：原版 `vehicleDto.getSpeed().floatValue() < 0.1`
-/// （`EdgeValueRetrieval.java:38`）。
+/// 判据本身（含 `f32` 比较口径）在 [`crate::halt::is_halted`]（TD-163）：原版
+/// `vehicleDto.getSpeed().floatValue() < 0.1`（`EdgeValueRetrieval.java:38`）。
 fn edge_halting_number(sim: &Simulator, edge: i32) -> i32 {
     edge_cars(sim, edge)
-        .filter(|v| (v.speed as f32) < HALT_SPEED)
+        .filter(|v| crate::halt::is_halted(v.speed))
         .count() as i32
 }
 

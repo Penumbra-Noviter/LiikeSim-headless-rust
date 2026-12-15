@@ -158,7 +158,7 @@ mod prefix {
 /// （相位判据的唯一读出点；不在路段相位 = 连接器相位）。
 ///
 /// `停车`判定照抄 `getLaneHaltingNumber`：`vehicleDto.getSpeed().floatValue() < 0.1`
-/// —— 车速先当 `f32` 再**加宽**成 `f64` 与字面量 `0.1` 比较（严格小于）。
+/// —— 判据（含 `f32` 比较口径）在 [`crate::halt::is_halted`]（TD-163）。
 ///
 /// 速度**累计也用 f32**：原版是 `float speed = 0.0f; speed += …`，用 `f64` 累计会让
 /// 多车均值在末位与原版分家（本函数把它交给 [`crate::java_number::round_float`] 之前
@@ -173,7 +173,7 @@ fn lane_vehicle_stats(sim: &Simulator, edge: i32, lane: i32) -> (u32, u32, f32) 
         }
         number += 1;
         let speed_f32 = v.speed as f32;
-        if (speed_f32 as f64) < 0.1 {
+        if crate::halt::is_halted(v.speed) {
             halting += 1;
         }
         speed_sum += speed_f32;

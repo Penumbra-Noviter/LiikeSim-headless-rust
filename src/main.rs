@@ -28,6 +28,8 @@ use std::path::Path;
 mod detector;
 mod detector_api;
 mod geom;
+// 停驶判定的唯一谓词（TD-163）：bin target 是独立编译单元 ⇒ 与 `java_number` 同型再声明一次。
+mod halt;
 // Java 数值语义（舍入两套 + float 文本）的唯一实现：**bin target 是独立编译单元**，
 // 必须在 lib 之外再声明一次（否则 `crate::java_number` 在本 target 里不存在）。
 // 判定见 `src/java_number.rs` 模块头；本行随 TD-53（T-801-11）新增。
