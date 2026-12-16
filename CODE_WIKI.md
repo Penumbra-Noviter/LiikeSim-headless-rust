@@ -98,7 +98,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 |---|---|
 | `src/bin/parse_diag.rs` | 37 |
 | `src/bin/sim_diag.rs` | 23 |
-| `src/bin/traj_diag.rs` | 70 |
+| `src/bin/traj_diag.rs` | 215 |
 | `src/detector.rs` | 477 |
 | `src/detector_api.rs` | 1277 |
 | `src/geom.rs` | 1342 |
@@ -130,7 +130,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/vsl.rs` | 845 |
 | `src/sim.rs` | 13091 |
 | `src/vehicle_api.rs` | 3586 |
-| **合计** | **43524** |
+| **合计** | **43669** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

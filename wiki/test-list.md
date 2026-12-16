@@ -10,6 +10,7 @@
 <!-- doc_sync:begin test_list -->
 | 测试 | 位置 |
 |---|---|
+| `fixed_formatter_matches_std` | `src/bin/traj_diag.rs:158` |
 | `rebuild_builds_both_indexes_consistently` | `src/detector.rs:256` |
 | `empty_table_samples_without_effect` | `src/detector.rs:292` |
 | `interval_is_half_open_at_the_end` | `src/detector.rs:314` |
@@ -776,5 +777,5 @@
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3534` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3554` |
 
-共 **765** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/sim/demand.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`。
+共 **766** 个测试，分布在 `src/bin/traj_diag.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/sim/demand.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->
