@@ -53,8 +53,39 @@ jobs:
       - name: Check gate self-tests
         run: python tools/gate.py --self-test
 
+      - name: Check document sync
+        run: python scripts/doc_sync.py --check
+
+      - name: Check no-window spawn convention
+        run: python tools/check_no_window.py .
+
       - name: Check document standards
         run: python scripts/doc_standards_check.py
 
       - name: Check pool cleanup rules
         run: python scripts/pool_cleanup_check.py
+
+  protocol-smoke:
+    name: Protocol smoke (repo fixture, Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Install Python
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.x"
+
+      - name: Derive clean fixture network from tracked golden network
+        run: |
+          python -c "import base64,re,pathlib,tempfile; s=pathlib.Path('tools/golden/m4_datacapture/m4_with_dcp.xml').read_text(encoding='utf-8').strip(); d=base64.b64decode(s).decode('utf-8'); d=re.sub(r'<dataCapturePoints>.*?</dataCapturePoints>','',d,flags=re.S); out=pathlib.Path(tempfile.gettempdir())/'ci_highM_clean.xml'; out.write_text(base64.b64encode(d.encode('utf-8')).decode('ascii'),encoding='utf-8'); print(out)"
+
+      - name: Run protocol smoke
+        run: python tools/proto_smoke.py --exe target/release/liikesim-rs.exe --net "$env:TEMP\ci_highM_clean.xml" --port 7033 --port-dcp 7036 --result-dir "$env:TEMP\simresult" --log "$env:TEMP\proto_smoke.log"
