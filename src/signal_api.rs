@@ -58,7 +58,7 @@ fn get_multiple_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
     };
     let mut out = Map::new();
     for id in ids {
-        let Some(inter) = sim.signals.intersection(id) else {
+        let Some(inter) = sim.protocol_signal_intersection(id) else {
             continue; // 部分成功：静默跳过
         };
         if inter.phases.is_empty() {
@@ -83,7 +83,7 @@ fn get_all_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
         Err(e) => return format!("获取信号灯信息失败：{e}"),
     };
     let mut out = Map::new();
-    for (id, inter) in sim.signals.intersections() {
+    for (id, inter) in sim.protocol_signal_intersections() {
         if inter.phases.is_empty() {
             continue;
         }
@@ -203,7 +203,7 @@ fn get_single_traffic_light_info(params: &Value, sim: &Simulator) -> String {
         Ok(id) => id,
         Err(e) => return format!("请求失败：{e}"),
     };
-    let Some(inter) = sim.signals.intersection(id) else {
+    let Some(inter) = sim.protocol_signal_intersection(id) else {
         return format!("获取信号灯信息失败：交叉口{id}不存在");
     };
     // 校验顺序：交叉口存在性在前（原版先取 dto 再校验 attributes），故这里在拿到 inter 之后
@@ -261,7 +261,7 @@ fn set_current_phase_id(params: &Value, sim: &mut Simulator) -> String {
         Err(e) => return format!("请求失败：{e}"),
     };
     // ③④⑤⑥ 交给内核 seam；拒因在这里装配成串
-    match sim.signals.apply_phase(id, phase_id) {
+    match sim.protocol_signal_apply_phase(id, phase_id) {
         Ok(()) => "设置信号灯相位成功".to_string(),
         // ⚠ **无冒号**：原版 `ChangeTrafficLightsState:25` 是 `"交叉口" + trafficLightId + "不存在"`，
         // 而 setPhaseState 那条（`:49`）是 `"交叉口:" + …`。这条不对称是原版缺陷，必须逐字复刻。
@@ -322,7 +322,7 @@ fn set_phase_state(params: &Value, sim: &mut Simulator) -> String {
         _ => return "请求失败：state不是字符串类型".to_string(),
     };
     // ④~⑨ 交给内核 seam
-    match sim.signals.apply_state(id, phase_id, state) {
+    match sim.protocol_signal_apply_state(id, phase_id, state) {
         Ok(()) => "设置信号灯相位状态成功".to_string(),
         // ⚠ **有冒号**：原版 `ChangeTrafficLightsState:49` 是 `"交叉口:" + …`（与本文件
         // `set_current_phase_id` 的无冒号版本**必须不同**，这是原版缺陷的逐字复刻）。
@@ -373,7 +373,7 @@ fn set_phase_duration(params: &Value, sim: &mut Simulator) -> String {
         Err(e) => return format!("请求失败：{e}"),
     };
     // ④~⑦ 交给内核 seam
-    match sim.signals.apply_duration(id, phase_id, duration) {
+    match sim.protocol_signal_apply_duration(id, phase_id, duration) {
         Ok(()) => "设置信号灯相位持续时间成功".to_string(),
         // ⚠ **有冒号**：原版 `ChangeTrafficLightsState:87` 是 `"交叉口:" + …`，与
         // `set_current_phase_id` 的无冒号版本（`:25`）**相反**，与 `set_phase_state`（`:49`）同侧。
@@ -407,7 +407,7 @@ fn set_phase_duration(params: &Value, sim: &mut Simulator) -> String {
 /// 失败串前缀 `获取信号灯列表失败：` 存在（源码字面），但本命令无参数可校验，
 /// 正常路径不产生它 —— **仅源码字面，未实测**。
 fn get_traffic_light_id_list(sim: &Simulator) -> String {
-    let ids: Vec<String> = sim.signals.intersections().keys().map(|id| id.to_string()).collect();
+    let ids: Vec<String> = sim.protocol_signal_intersections().keys().map(|id| id.to_string()).collect();
     format!("[{}]", ids.join(", "))
 }
 

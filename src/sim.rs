@@ -30,6 +30,9 @@ mod vsl;
 /// LC2013 换道子系统（`src/sim/lane_change.rs`，TD-186 整块搬入的后代模块；详见该文件头）。
 mod lane_change;
 
+/// 内核协议视图 / 命令 seam（`src/sim/protocol.rs`，TD-187 整块收口；详见该文件头）。
+mod protocol;
+
 use self::lane_change::{first_seen_candidates, lane_change_allowance, pick_lane_candidate, LaneTieBreak};
 
 /// [`Simulator::rsu_status`] 的返回类型（TD-169）：子模块是私有的，但公共方法的返回类型必须能命名。

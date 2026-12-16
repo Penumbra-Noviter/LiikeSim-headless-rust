@@ -1,0 +1,258 @@
+//! 内核协议视图 / 命令 seam（TD-187 / T-120B）：车辆、行人、信号三个协议族只做
+//! 参数解析与响应格式化，对 `Simulator` 状态的读写一律经本模块的方法。
+//!
+//! **为什么需要这层**：协议族模块此前直接伸手读写 `sim.vehicles` / `sim.people` /
+//! `sim.signals` / `sim.net` / `sim.dt` / `sim.veh_stats` 等内核字段，响应装配与
+//! 内核表示耦合；字段一旦调整就要在多个协议族里同步改。本模块把「协议需要的投影
+//! 与命令」收回 `sim` 的后代模块：属性装配只表达要什么（坐标、加速度、车型名、
+//! 最大速度），命令只表达做什么（注入速度、写目标车道、写路线并重算）。
+//!
+//! **可见性**：全部方法 `pub(crate)`，不新增对外 `pub` API。内核字段的既有可见性
+//! 暂不为本票改动（bin / 测试仍直接读字段），但协议族生产段经本文件末尾的
+//! source-scan 不变量测试锁定为「零直接字段访问」。
+//!
+//! **默认路径零影响**：只有调用相应协议命令才会进入这些方法；`traj_diag` 不经过
+//! 协议层 ⇒ G1 逐字节不变。
+
+use crate::geom::{project_to_connector, project_to_lane};
+use crate::people::Person;
+use crate::signal::{DurationError, Intersection, RejectReason};
+
+use super::*;
+
+impl Simulator {
+    // ------------------------------------------------------------ 车辆协议视图
+
+    /// 车是否存在（替代 `sim.vehicles.contains_key(id)`）。
+    pub(crate) fn protocol_has_vehicle(&self, id: &str) -> bool {
+        self.vehicles.contains_key(id)
+    }
+
+    /// 只读车辆视图（替代 `sim.vehicles.get(id)`）。
+    pub(crate) fn protocol_vehicle(&self, id: &str) -> Option<&Vehicle> {
+        self.vehicles.get(id)
+    }
+
+    /// 车辆所在路段（替代 `sim.vehicles.get(id).map(|v| v.edge)`）。
+    pub(crate) fn protocol_vehicle_edge(&self, id: &str) -> Option<i32> {
+        self.vehicles.get(id).map(|v| v.edge)
+    }
+
+    /// 车辆车型 id（替代 `sim.vehicles.get(id).map(|v| v.params.type_id)`）。
+    pub(crate) fn protocol_vehicle_type_id(&self, id: &str) -> Option<i32> {
+        self.vehicles.get(id).map(|v| v.params.type_id)
+    }
+
+    /// 协议口径的步内加速度：`(speed − lastSpeed) / dt`，`dt <= 0` 回落缓存值。
+    pub(crate) fn protocol_vehicle_acceleration(&self, v: &Vehicle) -> f64 {
+        if self.dt > 0.0 {
+            (v.speed - v.last_speed) / self.dt
+        } else {
+            v.accel
+        }
+    }
+
+    /// 车辆当前位置的 `(x, y)` 投影（内核负责几何表示）。
+    pub(crate) fn protocol_vehicle_xy(&self, v: &Vehicle) -> (f64, f64) {
+        v.x_y(&self.net)
+    }
+
+    /// 车辆所在路段的段方向角（度）；未知边回落 0.0。
+    pub(crate) fn protocol_vehicle_angle_deg(&self, v: &Vehicle) -> f64 {
+        self.net.roads.get(&v.edge).map_or(0.0, |road| {
+            crate::geom::segment_longitudinal_radian(road, v.pos).to_degrees()
+        })
+    }
+
+    /// 共享车型最大速度（VSL / setSingleVehicleMaxSpeed 写同一张表），缺失回落车辆常量。
+    pub(crate) fn protocol_vehicle_max_speed(&self, v: &Vehicle) -> f64 {
+        self.type_max_speed(v.params.type_id).unwrap_or(v.params.max_speed)
+    }
+
+    /// 车型中文名（`vehicleType` 属性）；缺失返回空串。
+    pub(crate) fn protocol_vehicle_type_class_name(&self, type_id: i32) -> String {
+        self.type_class_name.get(&type_id).cloned().unwrap_or_default()
+    }
+
+    /// 路段视图（替代 `sim.net.roads.get(&edge)`）。
+    pub(crate) fn protocol_road(&self, edge: i32) -> Option<&Road> {
+        self.net.roads.get(&edge)
+    }
+
+    /// 路段上是否存在指定车道（内核唯一判据）。
+    pub(crate) fn protocol_lane_exists(&self, edge: i32, lane: i32) -> bool {
+        self.lane_exists(edge, lane)
+    }
+
+    /// XY → 协议落位（车道带优先，未命中再试连接器走廊）。
+    pub(crate) fn protocol_landing_at_xy(&self, x: f64, y: f64) -> Option<Landing> {
+        if let Some((edge, lane, pos)) = project_to_lane(&self.net, x, y) {
+            return Some(Landing::on_road(edge, lane, pos));
+        }
+        project_to_connector(&self.net, x, y).map(|(conn, progress)| Landing::on_connector(conn, progress))
+    }
+
+    // ------------------------------------------------------------ 车辆协议命令
+
+    /// 写「本步受控」的下一步速度（不夹范围；应用时由内核施加 `max(0, ·)`）。
+    pub(crate) fn protocol_set_vehicle_inject_speed(&mut self, id: &str, speed: f64) -> bool {
+        let Some(v) = self.vehicles.get_mut(id) else { return false };
+        v.set_inject_speed(speed);
+        true
+    }
+
+    /// 按当前速度与 `dt` 计算并写下一步速度：`max(0, speed + a·dt)`。
+    pub(crate) fn protocol_set_vehicle_inject_accel(&mut self, id: &str, accel: f64) -> bool {
+        let dt = self.dt;
+        let Some(v) = self.vehicles.get_mut(id) else { return false };
+        v.set_inject_speed((v.speed + accel * dt).max(0.0));
+        true
+    }
+
+    /// 写「按车型共享」的速度上限（即时生效）；仅当车辆存在时写入。
+    pub(crate) fn protocol_set_vehicle_type_max_speed(&mut self, id: &str, max_speed: f64) -> bool {
+        let Some(type_id) = self.protocol_vehicle_type_id(id) else { return false };
+        self.set_type_max_speed(type_id, max_speed);
+        true
+    }
+
+    /// 写目标车道钩子（不搬车）。
+    pub(crate) fn protocol_set_vehicle_target_lane(&mut self, id: &str, lane: i32) -> bool {
+        let Some(v) = self.vehicles.get_mut(id) else { return false };
+        v.set_final_target_lane(Some(lane));
+        true
+    }
+
+    /// 写 `route_map` 并立即重算一次当前路径（未命中当前边则不改路径）。
+    pub(crate) fn protocol_set_vehicle_route_plan(
+        &mut self,
+        id: &str,
+        plan: BTreeMap<i32, i32>,
+    ) -> bool {
+        let Some(v) = self.vehicles.get_mut(id) else { return false };
+        v.set_route_plan(plan);
+        self.refresh_route(id);
+        true
+    }
+
+    /// 车辆本步出发 id 增量（只读）。
+    pub(crate) fn protocol_departed_ids(&self) -> &[String] {
+        &self.departed_tick
+    }
+
+    /// 车辆本步驶离 id 增量（只读）。
+    pub(crate) fn protocol_arrived_ids(&self) -> &[String] {
+        &self.arrived_tick
+    }
+
+    /// 「曾出现过」车辆的逐边统计（只读迭代）。
+    pub(crate) fn protocol_veh_stats_iter(&self) -> impl Iterator<Item = (&String, &VehStats)> {
+        self.veh_stats.iter()
+    }
+
+    // ------------------------------------------------------------ 行人协议命令
+
+    pub(crate) fn protocol_people_has_id(&self, id: i32) -> bool {
+        self.people.has_id(id)
+    }
+
+    pub(crate) fn protocol_people_push_add(&mut self, id: i32, x: f64, y: f64) {
+        self.people.push_add(id, x, y);
+    }
+
+    pub(crate) fn protocol_people_push_move(&mut self, id: i32, x: f64, y: f64, angle: f64) {
+        self.people.push_move(id, x, y, angle);
+    }
+
+    pub(crate) fn protocol_people_push_remove(&mut self, raw: String) {
+        self.people.push_remove(raw);
+    }
+
+    pub(crate) fn protocol_people_ids(&self) -> Vec<i32> {
+        self.people.ids()
+    }
+
+    pub(crate) fn protocol_people_get(&self, id: i32) -> Option<&Person> {
+        self.people.get(id)
+    }
+
+    // ------------------------------------------------------------ 信号协议视图 / 命令
+
+    pub(crate) fn protocol_signal_intersection(&self, id: i32) -> Option<&Intersection> {
+        self.signals.intersection(id)
+    }
+
+    pub(crate) fn protocol_signal_intersections(&self) -> &BTreeMap<i32, Intersection> {
+        self.signals.intersections()
+    }
+
+    pub(crate) fn protocol_signal_apply_phase(
+        &mut self,
+        id: i32,
+        phase_id: i32,
+    ) -> Result<(), RejectReason> {
+        self.signals.apply_phase(id, phase_id)
+    }
+
+    pub(crate) fn protocol_signal_apply_state(
+        &mut self,
+        id: i32,
+        phase_id: i32,
+        state: &str,
+    ) -> Result<(), RejectReason> {
+        self.signals.apply_state(id, phase_id, state)
+    }
+
+    pub(crate) fn protocol_signal_apply_duration(
+        &mut self,
+        id: i32,
+        phase_id: i32,
+        duration: i32,
+    ) -> Result<(), DurationError> {
+        self.signals.apply_duration(id, phase_id, duration)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    const FIELD_NEEDLES: [&str; 11] = [
+        "sim.vehicles",
+        "sim.people",
+        "sim.signals",
+        "sim.net",
+        "sim.dt",
+        "sim.veh_stats",
+        "sim.type_class_name",
+        "sim.departed_tick",
+        "sim.arrived_tick",
+        "sim.time",
+        "sim.stats",
+    ];
+
+    fn production_part(src: &str) -> String {
+        let normalized = src.replace("\r\n", "\n");
+        normalized
+            .split("\n#[cfg(test)]\nmod tests")
+            .next()
+            .expect("源文件缺少测试模块分隔")
+            .to_string()
+    }
+
+    #[test]
+    fn protocol_families_do_not_touch_simulator_fields_in_production() {
+        let files = [
+            ("vehicle_api.rs", include_str!("../vehicle_api.rs")),
+            ("people_api.rs", include_str!("../people_api.rs")),
+            ("signal_api.rs", include_str!("../signal_api.rs")),
+        ];
+        for (name, src) in files {
+            let prod = production_part(src);
+            for needle in FIELD_NEEDLES {
+                assert!(
+                    !prod.contains(needle),
+                    "{name} 生产段仍直接访问内核字段 `{needle}`，应改走 Simulator::protocol_*"
+                );
+            }
+        }
+    }
+}

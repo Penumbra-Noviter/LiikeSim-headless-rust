@@ -21,11 +21,9 @@ use std::collections::BTreeMap;
 use serde_json::{Map, Value};
 
 use crate::geom::{
-    forward_path_points, java_float, lane_boundary_distance, lane_exists, project_to_connector,
-    project_to_lane, LaneBoundary,
+    forward_path_points, java_float, lane_boundary_distance, lane_exists, LaneBoundary,
 };
 use crate::java_number::round_double;
-use crate::network::Network;
 use crate::proto_util::java_double_text;
 use crate::proto_util::{fail_with, int_param, string_list};
 use crate::proto_util::java_string_list as java_list;
@@ -175,31 +173,19 @@ fn attr_value(sim: &Simulator, v: &Vehicle, p: &Placement, key: &str) -> Value {
         // 而原版对同一时刻现算给 `(16.67 − 0)/0.1 = 166.7`（T-110 在线对拍实测）。
         // 自然车两侧本来就一致（步进写的就是这同一个式子），故改成现算不改变已一致的部分。
         // `dt <= 0` 是退化配置（构造时给正步长），退回缓存值以免除零产出 `NaN`/`inf`。
-        "acceleration" => num(if sim.dt > 0.0 {
-            (v.speed - v.last_speed) / sim.dt
-        } else {
-            v.accel
-        }),
+        "acceleration" => num(sim.protocol_vehicle_acceleration(v)),
         "isTransfer" => Value::from(if p.is_transfer { 1 } else { 0 }),
         "edgeId" => Value::from(p.edge),
         "laneId" => Value::from(p.lane),
         "position" => num(p.pos),
         // 换道横向偏移（不在换道中 = 0.0）
         "lateralOffset" => num(v.change.map(|c| c.offset).unwrap_or(0.0)),
-        "xCoordinate" => {
-            let (x, _) = v.x_y(&sim.net);
-            num(x)
-        }
-        "yCoordinate" => {
-            let (_, y) = v.x_y(&sim.net);
-            num(y)
-        }
+        "xCoordinate" => num(sim.protocol_vehicle_xy(v).0),
+        "yCoordinate" => num(sim.protocol_vehicle_xy(v).1),
         // 本路网 `startHeight = endHeight = 0`，且 `network.rs` 不解析高度
         "zCoordinate" => num(0.0),
         // 段方向角唯一实现点在 `geom`（TD-31 同族收敛）：未知边回落 0.0。
-        "angle" => num(sim.net.roads.get(&v.edge).map_or(0.0, |road| {
-            crate::geom::segment_longitudinal_radian(road, v.pos).to_degrees()
-        })),
+        "angle" => num(sim.protocol_vehicle_angle_deg(v)),
         "routeEdgeId" => Value::from(route_edge_id(v)),
         "nextEdgeId" => Value::from(next_edge_id(v)),
         // 假设 A2（已由 spike 在线验证）：本路网恒为空数组，按原版 Gson 语义发 JSON `[]`
@@ -208,12 +194,10 @@ fn attr_value(sim: &Simulator, v: &Vehicle, p: &Placement, key: &str) -> Value {
         "length" => num(v.params.length),
         "width" => num(v.params.width),
         // **共享可变值**（VSL / `setSingleVehicleMaxSpeed` 写同一张表）；表里没有则回落 XML 常量
-        "maxSpeed" => num(sim.type_max_speed(v.params.type_id).unwrap_or(v.params.max_speed)),
+        "maxSpeed" => num(sim.protocol_vehicle_max_speed(v)),
         "maxAccel" => num(v.params.max_accel),
         "maxDecel" => num(v.params.max_decel),
-        "vehicleType" => Value::from(
-            sim.type_class_name.get(&v.params.type_id).cloned().unwrap_or_default(),
-        ),
+        "vehicleType" => Value::from(sim.protocol_vehicle_type_class_name(v.params.type_id)),
         // VEHICLE_ATTRS 是唯一入口，未知键在上游拦截；此处只做兜底（不 panic）
         _ => Value::Null,
     }
@@ -271,7 +255,7 @@ fn get_multiple_vehicles_info(params: &Value, sim: &Simulator) -> String {
     // 原版先做存在性检查（`failed` 列表），再逐车装配
     let missing: Vec<&str> = ids
         .iter()
-        .filter(|id| !sim.vehicles.contains_key(id.as_str()))
+        .filter(|id| !sim.protocol_has_vehicle(id.as_str()))
         .map(|s| s.as_str())
         .collect();
     if !missing.is_empty() {
@@ -280,7 +264,7 @@ fn get_multiple_vehicles_info(params: &Value, sim: &Simulator) -> String {
     }
     let mut out = Map::new();
     for id in &ids {
-        let Some(v) = sim.vehicles.get(id) else { continue };
+        let Some(v) = sim.protocol_vehicle(id) else { continue };
         match vehicle_attrs(sim, v, &names, AttrMode::Strict) {
             Ok(m) => {
                 out.insert(id.clone(), Value::Object(m));
@@ -435,7 +419,7 @@ fn run_multi(
     }
     let mut failed: Vec<&str> = Vec::new();
     for (id, value) in ids.iter().zip(vals.iter()) {
-        if !sim.vehicles.contains_key(id.as_str()) {
+        if !sim.protocol_has_vehicle(id.as_str()) {
             failed.push(id.as_str());
             continue;
         }
@@ -459,10 +443,9 @@ fn set_single_vehicle_speed(params: &Value, sim: &mut Simulator) -> String {
         Err(e) => return fail_with(prefix::SET_SPEED, e),
     };
     let id = id_param(params);
-    let Some(v) = sim.vehicles.get_mut(&id) else {
+    if !sim.protocol_set_vehicle_inject_speed(&id, speed) {
         return fail_with(prefix::SET_SPEED, format_args!("车辆{id}不在路网中"));
-    };
-    v.set_inject_speed(speed);
+    }
     "设置车辆速度成功".to_string()
 }
 
@@ -476,11 +459,9 @@ fn set_single_vehicle_acceleration(params: &Value, sim: &mut Simulator) -> Strin
         Err(e) => return fail_with(prefix::SET_ACCEL, e),
     };
     let id = id_param(params);
-    let dt = sim.dt;
-    let Some(v) = sim.vehicles.get_mut(&id) else {
+    if !sim.protocol_set_vehicle_inject_accel(&id, accel) {
         return fail_with(prefix::SET_ACCEL, format_args!("车辆{id}不在路网中"));
-    };
-    v.set_inject_speed((v.speed + accel * dt).max(0.0));
+    }
     "设置车辆加速度成功".to_string()
 }
 
@@ -495,10 +476,9 @@ fn set_single_vehicle_max_speed(params: &Value, sim: &mut Simulator) -> String {
         Err(e) => return fail_with(prefix::SET_MAX_SPEED, e),
     };
     let id = id_param(params);
-    let Some(type_id) = sim.vehicles.get(&id).map(|v| v.params.type_id) else {
+    if !sim.protocol_set_vehicle_type_max_speed(&id, max_speed) {
         return fail_with(prefix::SET_MAX_SPEED, format_args!("车辆{id}不在路网中"));
-    };
-    sim.set_type_max_speed(type_id, max_speed);
+    }
     "设置车辆最大速度成功".to_string()
 }
 
@@ -515,16 +495,13 @@ fn set_multiple_vehicles_speed(params: &Value, sim: &mut Simulator) -> String {
             success: "设置车辆速度成功",
         },
         |sim, id, value| {
-            if let Some(v) = sim.vehicles.get_mut(id) {
-                v.set_inject_speed(value);
-            }
+            sim.protocol_set_vehicle_inject_speed(id, value);
         },
     )
 }
 
 /// `setMultipleVehiclesAcceleration`（#4）：逐车按**各自当前速度**算 `max(0, speed + a·dt)`。
 fn set_multiple_vehicles_acceleration(params: &Value, sim: &mut Simulator) -> String {
-    let dt = sim.dt;
     run_multi(
         params,
         sim,
@@ -536,9 +513,7 @@ fn set_multiple_vehicles_acceleration(params: &Value, sim: &mut Simulator) -> St
             success: "设置车辆加速度成功",
         },
         |sim, id, value| {
-            if let Some(v) = sim.vehicles.get_mut(id) {
-                v.set_inject_speed((v.speed + value * dt).max(0.0));
-            }
+            sim.protocol_set_vehicle_inject_accel(id, value);
         },
     )
 }
@@ -556,9 +531,7 @@ fn set_multiple_vehicles_max_speed(params: &Value, sim: &mut Simulator) -> Strin
             success: "设置车辆最大速度成功",
         },
         |sim, id, value| {
-            if let Some(type_id) = sim.vehicles.get(id).map(|v| v.params.type_id) {
-                sim.set_type_max_speed(type_id, value);
-            }
+            sim.protocol_set_vehicle_type_max_speed(id, value);
         },
     )
 }
@@ -610,7 +583,7 @@ fn int_list(params: &Value, key: &str, display: &str) -> Result<Vec<i32>, String
 
 /// 车道号是否存在于**该车当前路段**（原版 `setSingleVehicleTargetLane` 的校验）。
 fn lane_on_road(sim: &Simulator, edge: i32, lane: i32) -> bool {
-    sim.net.roads.get(&edge).is_some_and(|r| lane_exists(r, lane))
+    sim.protocol_lane_exists(edge, lane)
 }
 
 /// `setSingleVehicleTargetLane`（#9）：只写 `final_target_lane`（**永不清**），不搬车。
@@ -629,15 +602,13 @@ fn set_single_vehicle_target_lane(params: &Value, sim: &mut Simulator) -> String
         Err(e) => return fail_with(prefix::SET_TARGET_LANE, e),
     };
     let id = id_param(params);
-    let Some(edge) = sim.vehicles.get(&id).map(|v| v.edge) else {
+    let Some(edge) = sim.protocol_vehicle_edge(&id) else {
         return fail_with(prefix::SET_TARGET_LANE, format_args!("车辆{id}不在路网中"));
     };
     if !lane_on_road(sim, edge, lane) {
         return fail_with(prefix::SET_TARGET_LANE, format_args!("车辆所在路段不存在车道{lane}"));
     }
-    if let Some(v) = sim.vehicles.get_mut(&id) {
-        v.set_final_target_lane(Some(lane));
-    }
+    sim.protocol_set_vehicle_target_lane(&id, lane);
     "设置车辆目标车道成功".to_string()
 }
 
@@ -666,8 +637,8 @@ fn set_multiple_vehicles_target_lane(params: &Value, sim: &mut Simulator) -> Str
     }
     let mut failed: Vec<&str> = Vec::new();
     for (id, lane) in ids.iter().zip(lanes.iter()) {
-        let edge = match sim.vehicles.get(id.as_str()) {
-            Some(v) => v.edge,
+        let edge = match sim.protocol_vehicle_edge(id.as_str()) {
+            Some(edge) => edge,
             None => {
                 failed.push(id.as_str());
                 continue;
@@ -677,9 +648,7 @@ fn set_multiple_vehicles_target_lane(params: &Value, sim: &mut Simulator) -> Str
             failed.push(id.as_str());
             continue;
         }
-        if let Some(v) = sim.vehicles.get_mut(id.as_str()) {
-            v.set_final_target_lane(Some(*lane));
-        }
+        sim.protocol_set_vehicle_target_lane(id.as_str(), *lane);
     }
     if failed.is_empty() {
         "设置车辆目标车道成功".to_string()
@@ -746,7 +715,7 @@ fn route_plan(text: &str) -> Result<Option<BTreeMap<i32, i32>>, String> {
 fn set_single_vehicle_route(params: &Value, sim: &mut Simulator) -> String {
     let fail = |e: String| fail_with(prefix::SET_ROUTE, e);
     let id = id_param(params);
-    if !sim.vehicles.contains_key(&id) {
+    if !sim.protocol_has_vehicle(&id) {
         return fail(format!("车辆{id}不在路网中"));
     }
     let text = params.get("route").and_then(|v| v.as_str()).unwrap_or("");
@@ -759,10 +728,7 @@ fn set_single_vehicle_route(params: &Value, sim: &mut Simulator) -> String {
         // 缺键 NPE，与 `id_param` 同口径）
         return "设置车辆路径成功".to_string();
     };
-    if let Some(v) = sim.vehicles.get_mut(&id) {
-        v.set_route_plan(plan);
-    }
-    sim.refresh_route(&id);
+    sim.protocol_set_vehicle_route_plan(&id, plan);
     "设置车辆路径成功".to_string()
 }
 
@@ -790,7 +756,7 @@ fn set_multiple_vehicles_route(params: &Value, sim: &mut Simulator) -> String {
     }
     let mut failed: Vec<&str> = Vec::new();
     for (id, text) in ids.iter().zip(routes.iter()) {
-        if !sim.vehicles.contains_key(id.as_str()) {
+        if !sim.protocol_has_vehicle(id.as_str()) {
             failed.push(id.as_str());
             continue;
         }
@@ -804,10 +770,7 @@ fn set_multiple_vehicles_route(params: &Value, sim: &mut Simulator) -> String {
                 continue;
             }
         };
-        if let Some(v) = sim.vehicles.get_mut(id.as_str()) {
-            v.set_route_plan(plan);
-        }
-        sim.refresh_route(id);
+        sim.protocol_set_vehicle_route_plan(id, plan);
     }
     if failed.is_empty() {
         "设置车辆路径成功".to_string()
@@ -828,13 +791,6 @@ fn set_multiple_vehicles_route(params: &Value, sim: &mut Simulator) -> String {
 /// 调用顺序与源码一致：先 [`project_to_lane`]（车道带），未命中再 [`project_to_connector`]
 /// （连接器走廊）；本路网无节点多边形，落在路口的输入由走廊分支覆盖（共识 §4.5）。
 /// 两处反解都在 `geom.rs`（T-101 已交付），本函数只做「选哪个分支 + 换算成落位」。
-fn landing_at_xy(net: &Network, x: f64, y: f64) -> Option<Landing> {
-    if let Some((edge, lane, pos)) = project_to_lane(net, x, y) {
-        return Some(Landing::on_road(edge, lane, pos));
-    }
-    project_to_connector(net, x, y).map(|(conn, progress)| Landing::on_connector(conn, progress))
-}
-
 /// 坐标错误串（`坐标[x,y,z]不在路网上`）：`z` 只参与文案，不参与判定。
 ///
 /// 数值文本走 [`java_double_text`]（T-801-02 升格为公共入口，本文件的私有副本
@@ -883,7 +839,7 @@ fn add_precheck(sim: &Simulator, id: &str, type_id: i32) -> Option<String> {
     if id.is_empty() {
         return Some(fail_with(prefix::ADD, "车辆不在路网中"));
     }
-    if sim.vehicles.contains_key(id) {
+    if sim.protocol_has_vehicle(id) {
         return Some(fail_with(prefix::ADD, format_args!("车辆{id}已存在于路网中")));
     }
     None
@@ -924,7 +880,7 @@ fn add_vehicle(params: &Value, sim: &mut Simulator) -> String {
         Ok(v) => v,
         Err(e) => return fail_with(prefix::ADD, e),
     };
-    let Some(road) = sim.net.roads.get(&edge) else {
+    let Some(road) = sim.protocol_road(edge) else {
         return fail_with(prefix::ADD, format_args!("路段{edge}不存在"));
     };
     let lane = match int_param(params, "laneId") {
@@ -962,7 +918,7 @@ fn add_vehicle_xy(params: &Value, sim: &mut Simulator) -> String {
         Ok(v) => v,
         Err(e) => return fail_with(prefix::ADD, e),
     };
-    let Some(landing) = landing_at_xy(&sim.net, x, y) else {
+    let Some(landing) = sim.protocol_landing_at_xy(x, y) else {
         return fail_with(prefix::ADD, coord_error(x, y, z));
     };
     add_vehicle_core(sim, &id, type_id, landing)
@@ -975,14 +931,14 @@ fn add_vehicle_xy(params: &Value, sim: &mut Simulator) -> String {
 /// `spike-orig-online.md` §Q3）。
 fn move_single_vehicle(params: &Value, sim: &mut Simulator) -> String {
     let id = id_param(params);
-    if !sim.vehicles.contains_key(&id) {
+    if !sim.protocol_has_vehicle(&id) {
         return fail_with(prefix::MOVE, format_args!("车辆{id}不在路网中"));
     }
     let (x, y, z) = match xy_param(params) {
         Ok(v) => v,
         Err(e) => return fail_with(prefix::MOVE, e),
     };
-    let Some(landing) = landing_at_xy(&sim.net, x, y) else {
+    let Some(landing) = sim.protocol_landing_at_xy(x, y) else {
         return fail_with(prefix::MOVE, coord_error(x, y, z));
     };
     sim.move_vehicle_to(&id, landing);
@@ -1015,7 +971,7 @@ fn move_multiple_vehicles(params: &Value, sim: &mut Simulator) -> String {
     }
     let mut failed: Vec<&str> = Vec::new();
     for (i, id) in ids.iter().enumerate() {
-        let Some(landing) = landing_at_xy(&sim.net, columns[0][i], columns[1][i]) else {
+        let Some(landing) = sim.protocol_landing_at_xy(columns[0][i], columns[1][i]) else {
             failed.push(id.as_str());
             continue;
         };
@@ -1068,7 +1024,7 @@ const VEHICLE_STAT_ATTRS: [&str; 4] = [
 /// 源码依据 `VehicleValueRetrieval.getDepartedVehicleIdList` 读 `departed` 表；外部
 /// `addVehicle` 后**未 step** 即可见（实测 `spike §Q1(c)`：`departed=[1_10_1, EXT_A]`）。
 fn get_departed_vehicle_id_list(sim: &Simulator) -> String {
-    java_list(&sim.departed_tick)
+    java_list(sim.protocol_departed_ids())
 }
 
 /// `getArrivedVehicleIdList`（#13）：**本步**驶出路网的增量。
@@ -1076,7 +1032,7 @@ fn get_departed_vehicle_id_list(sim: &Simulator) -> String {
 /// 只有「终点边走到头且无下一连接」才入表（`update_vehicles` 的 `next_hop == None` 分支）；
 /// `removeVehicle` 移除的车**不在**此表（共识 §4.6 / research §2.12）。
 fn get_arrived_vehicle_id_list(sim: &Simulator) -> String {
-    java_list(&sim.arrived_tick)
+    java_list(sim.protocol_arrived_ids())
 }
 
 /// `getAllVehiclesStatistics`（#14）：`{id: {attr: {edge: value}}}`，覆盖**曾出现过**的全部车辆。
@@ -1098,7 +1054,7 @@ fn get_all_vehicles_statistics(params: &Value, sim: &Simulator) -> String {
         return fail_with(prefix::GET_STATS, format_args!("未知车辆统计参数请求: {bad}"));
     }
     let mut out = Map::new();
-    for (id, stats) in &sim.veh_stats {
+    for (id, stats) in sim.protocol_veh_stats_iter() {
         let mut per_car = Map::new();
         for key in VEHICLE_STAT_ATTRS {
             if !names.iter().any(|n| n == key) {
@@ -1137,7 +1093,7 @@ fn get_all_vehicles_statistics(params: &Value, sim: &Simulator) -> String {
 ///    与 `setSingleVehicleTargetLane` 的 `车辆所在路段不存在车道{lane}`（不带边号）不同）。
 fn vehicle_lane_distance(params: &Value, sim: &Simulator, boundary: LaneBoundary) -> String {
     let id = id_param(params);
-    let Some(v) = sim.vehicles.get(&id) else {
+    let Some(v) = sim.protocol_vehicle(&id) else {
         return fail_with(prefix::GET, format_args!("车辆{id}不在路网中"));
     };
     // 连接器相位先判：此时「当前路段」在协议口径上是上游边，垂距无定义
@@ -1148,10 +1104,10 @@ fn vehicle_lane_distance(params: &Value, sim: &Simulator, boundary: LaneBoundary
         Ok(v) => v,
         Err(e) => return fail_with(prefix::GET, e),
     };
-    let Some(road) = sim.net.roads.get(&v.edge) else {
+    let Some(road) = sim.protocol_road(v.edge) else {
         return fail_with(prefix::GET, format_args!("车辆所在路段{}中不存在车道{lane}", v.edge));
     };
-    let (x, y) = v.x_y(&sim.net);
+    let (x, y) = sim.protocol_vehicle_xy(v);
     match lane_boundary_distance(road, lane, v.pos, x, y, boundary) {
         Some(d) => java_float(d),
         None if !lane_exists(road, lane) => {
@@ -1181,13 +1137,13 @@ fn get_single_vehicle_forward_path_points(params: &Value, sim: &Simulator) -> St
         return fail_with(prefix::GET, "前瞻距离必须大于0");
     }
     let id = id_param(params);
-    let Some(v) = sim.vehicles.get(&id) else {
+    let Some(v) = sim.protocol_vehicle(&id) else {
         return fail_with(prefix::GET, format_args!("车辆{id}不在路网中"));
     };
     if v.conn.is_some() {
         return "[]".to_string();
     }
-    let Some(road) = sim.net.roads.get(&v.edge) else {
+    let Some(road) = sim.protocol_road(v.edge) else {
         return fail_with(prefix::GET, format_args!("车辆{id}不在车道上"));
     };
     if road.lane(v.lane).is_none() {
@@ -1249,7 +1205,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::network::{CarInput, ConnKind, Connector, Road, VehicleType};
+    use crate::network::{CarInput, ConnKind, Connector, Network, Road, VehicleType};
     use crate::sim::{Conn, LaneChange, SpawnHold, VehicleParams};
 
     /// 合成路网：一条沿 +x 的直线路（`lanes` 条 3.5 m 车道）+ 一条投放需求源。

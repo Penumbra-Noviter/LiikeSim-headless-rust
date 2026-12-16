@@ -206,14 +206,14 @@ fn place_person(params: &Value, sim: &mut Simulator) -> Result<(), PeopleError> 
     // 的 `findPedestrianById` 遍历 `Simulation.pedestrians2`）⇒ 同一窗口两次 add(1) 都通过。
     // 回显用**原始字符串**（源码是字符串拼接 `"行人 " + peopleId + " 已存在…"`）：
     // 传 `"01"` 时报的是 `行人 01 已存在…`，而比较键是解析后的 i32。
-    if sim.people.has_id(id) {
+    if sim.protocol_people_has_id(id) {
         return Err(PeopleError::Add(format!(
             "行人 {raw_id} 已存在，无法重复生成"
         )));
     }
     // 段 5：入队（**不落地**）。落地归 `Simulator::step()` 末尾的
     // `PeopleTable::process_pending`（原版 `Simulation.step:166`）。
-    sim.people.push_add(id, x, y);
+    sim.protocol_people_push_add(id, x, y);
     Ok(())
 }
 
@@ -258,11 +258,11 @@ fn move_person(params: &Value, sim: &mut Simulator) -> Result<(), PeopleError> {
     let Ok(id) = raw_id.parse::<i32>() else {
         return Err(PeopleError::Move(format!("行人 {raw_id} 不在路网中")));
     };
-    if !sim.people.has_id(id) {
+    if !sim.protocol_people_has_id(id) {
         return Err(PeopleError::Move(format!("行人 {raw_id} 不在路网中")));
     }
     // 段 4：入队（不落地）。
-    sim.people.push_move(id, x, y, angle);
+    sim.protocol_people_push_move(id, x, y, angle);
     Ok(())
 }
 
@@ -292,11 +292,11 @@ fn remove_person(params: &Value, sim: &mut Simulator) -> Result<(), PeopleError>
     let Ok(id) = raw_id.parse::<i32>() else {
         return Err(PeopleError::Remove(format!("行人 {raw_id} 不在路网中，无法移除")));
     };
-    if !sim.people.has_id(id) {
+    if !sim.protocol_people_has_id(id) {
         return Err(PeopleError::Remove(format!("行人 {raw_id} 不在路网中，无法移除")));
     }
     // 去重在状态层：**原始串**判等（`"1"` 与 `"01"` 是两条），重复入队静默忽略。
-    sim.people.push_remove(raw_id.to_string());
+    sim.protocol_people_push_remove(raw_id.to_string());
     Ok(())
 }
 
@@ -328,7 +328,7 @@ fn remove_person(params: &Value, sim: &mut Simulator) -> Result<(), PeopleError>
 /// **抛不出异常** ⇒ `获取行人列表失败：`（`:1770`）不可达（`CONSENSUS.md` §1.3 第 1 行）。
 /// 本函数因此**不接收 `params`** —— 签名即「不读任何参数」的类型级证据。
 fn get_people_id_list(sim: &Simulator) -> String {
-    java_list(&sim.people.ids())
+    java_list(&sim.protocol_people_ids())
 }
 
 /// `getSinglePeopleInfo`（`ClientRequest.java:1785-1806` +
@@ -391,7 +391,7 @@ fn single_people_info_for(params: &Value, sim: &Simulator) -> Result<Value, Peop
     // 段 2：存在性 —— **先于** attributes 的任何形态校验。解析失败与查不到合并成同一个
     // 分支（源码 `findPedestrianById` 对不可解析串返回 null ⇒ 报「不在路网中」）。
     let person = match raw_id.parse::<i32>() {
-        Ok(id) => sim.people.get(id),
+        Ok(id) => sim.protocol_people_get(id),
         Err(_) => None,
     };
     let Some(person) = person else {
