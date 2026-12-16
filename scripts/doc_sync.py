@@ -400,7 +400,7 @@ class DocSync:
         for doc in DOCS:
             path = self.root / doc
             if not path.exists():
-                if self.skip_private_docs and doc in PRIVATE_DOCS:
+                if self.skip_private_docs and (doc in PRIVATE_DOCS or doc.startswith("devlog/")):
                     continue
                 problems.append(f"缺少文档 {doc}")
                 continue
