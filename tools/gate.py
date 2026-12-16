@@ -180,7 +180,11 @@ PROTO_SMOKE_ASSERTS, CORPUS_COUNT = 211, 5
 HUMAN_LINE_MAX, ESTIMATE_RATIO = 1000, 1.5
 #: §4 第 7 条「`Cargo.toml`/`Cargo.lock` 零 diff」的**批基线**（「零 diff」相对批基线而言，见
 #: `CONSENSUS.md` §1 第 6 条）。换批时改这一行 —— 本脚本唯一的日期敏感常量。
-DEP_BASE_COMMIT = "97bf0b1d6245be6dd1227700b73cbb8b3371dafa"
+#: **2026-12-17 重定（批次 116 T-116A / TD-184）**：旧值 `97bf0b1d6…` 已不在当前 git 历史
+#: （`git cat-file -t 97bf0b1d6` 报 Not a valid object name；本库现存最早提交 = 初始提交 `0fb455f`，
+#: 也是 `Cargo.toml`/`Cargo.lock` 的唯一改动提交）。取下面这个完整 hash 作新基线：
+#: `git diff 0fb455f82ed7.. -- Cargo.toml Cargo.lock` 实跑为空（零 diff）。
+DEP_BASE_COMMIT = "0fb455f82ed77bbd62e350b2f0518bfe3cb1f49c"
 DEP_FILES = ("Cargo.toml", "Cargo.lock")
 #: `doc_sync --write` 派生的机械语料目录（§4 第 8 条：不进人写分母）；`MARKER_FILES` = 带标记块的文档，
 #: 块**内**的重算行按机械计、块外叙述仍按人写计。
