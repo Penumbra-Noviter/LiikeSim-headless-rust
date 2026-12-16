@@ -16,12 +16,14 @@
 | VSL 共享车型上限 + 进区 apply/出区 clear | `update_vsl_switch` | 见 `wiki/vsl.md` §5 |
 | 车型/路径/需求解析 | `network.rs` | `docs/04` |
 
-> `docs/` 指逆向事实源仓库 `F:\rs\docs`（不在本项目内）。
-> 原版类名均在 `F:\rs\decompiled`（CFR）下，本文引用行号以该份为准。
+> **外部逆向事实源**：本文与项目其它文档里的 `<RS>` 是逆向事实源的逻辑根目录——
+> 本开发机上即 `F:\rs`（含 `docs/`、`decompiled/`、`evidence/`、`inventory/` 等），
+> **不在本仓库内、也不随仓库 / 交付包分发**。锚点（jar SHA256、CFR 版本、清单）见 `PROJECT_REFERENCE.md` §7。
+> `docs/` 指 `<RS>\docs`；原版类名均在 `<RS>\decompiled`（CFR）下，本文引用行号以该份为准。
 
 ### 原版关键类与行号速查
 
-| 类 | 路径（相对 `F:\rs\decompiled`） | 本文件引用处 |
+| 类 | 路径（相对 `<RS>\decompiled`） | 本文件引用处 |
 |---|---|---|
 | `LC2013ModelImpl`（**实际生效的那份**） | `com/nj/simapp/simulation/car/lcmodels/Impl/` | §3.6 换道概率、§4 LC2013、`LS_LC_*` |
 | `LC2013ModelImpl`（重复副本，无调用点） | `com/nj/simapp/simulation/car/cfmodels/Impl/` | 仅用于确认 `adjustSpeed` 死代码 |

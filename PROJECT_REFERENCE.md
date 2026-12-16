@@ -12,7 +12,7 @@
 LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：复刻 7000 端口 socket 协议，
 让 `训练程序/main.py` **零改动**接入，跑 baseline / train 闭环。
 
-- **逆向事实源**：`F:\rs`（反编译 + 静态交叉检索 + 原版动态实测）
+- **逆向事实源**：`<RS>`（外部逻辑根目录，映射与说明见 `wiki/reverse-map.md`；锚点见 §7）
 - **目标路网**：`ramp_merge_2_zadao_highM.xml`（主链 1→2→3→4 + 匝道 5，3 车道合流）
 - **核心诉求**：作为 RL 环境与"无噪声基座"——**机理**对齐比单点数值对齐更重要，
   因为训练信号来自停车/走停波这类机理特征。
@@ -957,7 +957,7 @@ merge 10.303→**9.940/9.956/10.229** ⇒ 验收 3/7 → **2/7 / 2/7 / 3/7**；e
   回头对读源码，发现一条**自造机制被当成了源码行为**。
 - **前提拆解**：
   - **不可变事实**：① 原版 `LC2013ModelImpl.adjustSpeed`
-    （`F:\rs\decompiled\com\nj\simapp\simulation\car\lcmodels\Impl\LC2013ModelImpl.java:803`）
+    （`<RS>\decompiled\com\nj\simapp\simulation\car\lcmodels\Impl\LC2013ModelImpl.java:803`）
     在 823 个反编译 `.java` 里**只有定义、零调用点**（`cfmodels/Impl` 下那份是重复副本）⇒ **死代码**；
     ② 它在本实现里的触发面是「强制换道 ∧ 无安全目标 ∧ 距末端 < `LS_MAND_SLOW_DIST`（默认 1e9 = 全路段）」，
     默认档命中 **5.9%** 车步、`mge=0` 档 **7.9%**；③ 它落地为 `max(v − norm_decel·dt, 0.3·maxSpeed = 10.0)`，
@@ -1007,7 +1007,8 @@ merge 10.303→**9.940/9.956/10.229** ⇒ 验收 3/7 → **2/7 / 2/7 / 3/7**；e
 |---|---|
 | 工作区 | `D:\Desktop\ai-course\liikesim-rs` |
 | 版本控制 | **git 仓库**（`master`，2026-11-26 起有提交历史）；基线 = `git rev-parse HEAD` + `src/sim.rs` SHA256 双记 |
-| 逆向源 | `F:\rs`（`decompiled`=CFR、`decompiled_vf`=Vineflower、`decompiled_cfr_fullcp`=CFR 全类路径） |
+| 逆向源 | `<RS>` 外部逻辑根目录（本机映射与说明见 `wiki/reverse-map.md`；`decompiled`=CFR、`decompiled_vf`=Vineflower、`decompiled_cfr_fullcp`=CFR 全类路径） |
+| 事实源锚点 | 依据 jar SHA256（`evidence/hashes.tsv`）：`simapp-1.0.2.jar`=`d6975b3ba7aa6e292eec4d6f31c24015c48eb765d4401620d7b874c409792382`（282,604,911 B）、`simapp-socket.jar`=`5dbf6b7a53356fe65c0fcbe6d445ffe4d4067a2e36e4fa0632946e291d305d5d`（282,516,117 B）、`simapp-nottraj.jar`=`90a6d6477525da0b330234dc0ca7f5aa6c9824201ee3bbb6eb9615127911e118`（282,516,110 B）；反编译 CFR 0.152（JDK 17）；树清单 `<RS>\MANIFEST.sha256`：2,531 文件（不含 `_work/` 解包中间产物与清单自身）/ 348,676 B / SHA256 `c9834309803f7157bb2c1dc28889acb940f3dc697927a1043c3d91aff4dda682` |
 | 路网 | `D:\Desktop\ai-course\高速公路_RSU_学生版（本科）\训练程序\roadNet\ramp_merge_2_zadao_highM.xml`（**base64 包装的 XML**） |
 | 训练程序 | `...\训练程序\main.py`，用 `D:\Desktop\ai-course\venv38\Scripts\python.exe` |
 | 基准轨迹（**勿删**） | `runs/orig_sock_highM/`、`runs/orig_dist/`、`runs/r5/base.csv`、`runs/r5/final.csv` |

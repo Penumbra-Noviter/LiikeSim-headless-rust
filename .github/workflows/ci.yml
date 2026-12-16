@@ -54,16 +54,28 @@ jobs:
         run: python tools/gate.py --self-test
 
       - name: Check document sync
-        run: python scripts/doc_sync.py --check --skip-runs-refs
+        run: python scripts/doc_sync.py --check --skip-runs-refs --skip-private-docs
 
       - name: Check no-window spawn convention
         run: python tools/check_no_window.py .
 
-      - name: Check document standards
-        run: python scripts/doc_standards_check.py
+      # 内部开发历程文档（AGENTS / DEV_LOG / TO-TICKETS / TECH_DEBT）已 gitignore、不入库；
+      # 两项检查依赖它们，干净克隆里跳过并在日志里显式说明。
+      - name: Check document standards (requires private docs)
+        run: |
+          if [ -f AGENTS.md ] && [ -f DEV_LOG.md ] && [ -f TO-TICKETS.md ] && [ -f TECH_DEBT.md ]; then
+            python scripts/doc_standards_check.py
+          else
+            echo "private development docs are not tracked; skipped"
+          fi
 
-      - name: Check pool cleanup rules
-        run: python scripts/pool_cleanup_check.py
+      - name: Check pool cleanup rules (requires private docs)
+        run: |
+          if [ -f TO-TICKETS.md ] && [ -f TECH_DEBT.md ]; then
+            python scripts/pool_cleanup_check.py
+          else
+            echo "private development docs are not tracked; skipped"
+          fi
 
   protocol-smoke:
     name: Protocol smoke (repo fixture, Windows)

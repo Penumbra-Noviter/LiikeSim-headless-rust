@@ -24,6 +24,10 @@
 仍需要原有的训练程序环境（Python 3.8 venv 等）。若提示缺少 `VCRUNTIME140.dll`，
 安装 Microsoft Visual C++ 2015–2022 x64 运行库即可。
 
+> 文档里的 `<RS>` 是**外部逆向事实源**的逻辑根目录（开发机上本仓库外的一个本地目录），
+> 它不在本仓库、也不随本包分发；复核「原版源码事实」类引用需另行获取该事实源，映射与锚点见
+> `docs/wiki/reverse-map.md` 与 `docs/PROJECT_REFERENCE.md` §7。行为层验收不依赖它即可复验。
+
 ---
 
 ## 二、怎么用（三种方式）
@@ -130,3 +134,4 @@ $c.Close()
 | `docs/PROJECT_REFERENCE.md` | 验收标准与状态、标定取舍、已知差异 |
 | `docs/CODE_WIKI.md` | 模块、接口、环境变量开关、工具、数据格式 |
 | `docs/wiki/socket-api.md` | 68 条 socket 命令明细 |
+| `docs/wiki/reverse-map.md` | 逆向结论 ↔ 实现对应表；`<RS>` 逻辑前缀的映射说明 |

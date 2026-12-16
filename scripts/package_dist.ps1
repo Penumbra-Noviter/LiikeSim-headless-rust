@@ -33,6 +33,7 @@ $files = @(
   @{ Src = (Join-Path $root 'PROJECT_REFERENCE.md');                   Dest = 'docs\PROJECT_REFERENCE.md' },
   @{ Src = (Join-Path $root 'CODE_WIKI.md');                           Dest = 'docs\CODE_WIKI.md' },
   @{ Src = (Join-Path $root 'wiki\socket-api.md');                     Dest = 'docs\wiki\socket-api.md' },
+  @{ Src = (Join-Path $root 'wiki\reverse-map.md');                    Dest = 'docs\wiki\reverse-map.md' },
   @{ Src = (Join-Path $root 'scripts\start_sim.vbs');                  Dest = 'scripts\start_sim.vbs' },
   @{ Src = (Join-Path $root 'scripts\stop_sim.vbs');                   Dest = 'scripts\stop_sim.vbs' }
 )
@@ -65,6 +66,19 @@ try {
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $dest) | Out-Null
     Copy-Item -LiteralPath $f.Src -Destination $dest
   }
+  # 收件人没有开发机的逆向事实源目录：包内 markdown 里的本机路径统一改成逻辑前缀 <RS>
+  # （reverse-map.md 例外：它是 <RS> ↔ 本机路径映射的唯一出处）
+  $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+  $rewritten = 0
+  Get-ChildItem -LiteralPath $pkgDir -Recurse -Filter *.md -File | ForEach-Object {
+    if ($_.Name -eq 'reverse-map.md') { return }
+    $t = [IO.File]::ReadAllText($_.FullName)
+    if ($t.Contains('F:\rs')) {
+      $rewritten += ([regex]::Matches($t, [regex]::Escape('F:\rs'))).Count
+      [IO.File]::WriteAllText($_.FullName, $t.Replace('F:\rs', '<RS>'), $utf8NoBom)
+    }
+  }
+  if ($rewritten -gt 0) { Write-Host "  已将包内文档的 $rewritten 处本机路径改写为 <RS>" }
 
   # BUILD_INFO.txt
   $exeInfo = Get-Item -LiteralPath (Join-Path $pkgDir 'liikesim-rs.exe')

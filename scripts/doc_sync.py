@@ -115,14 +115,21 @@ DOCS = (
 #: 注意**不含 `docs/`**：本项目文档里的 `docs/03` 指逆向源 `F:\rs\docs`，不在本仓库内。
 SCAN_ROOTS = ("src/", "tools/", "scripts/", "bin/", "runs/")
 
+#: 仅本机保留、不入库（gitignore）的内部开发历程文档。
+#: 干净克隆/CI 里它们不存在；`--skip-private-docs` 时跳过它们的引用校验与 G1 读取检查。
+PRIVATE_DOCS = frozenset({"AGENTS.md", "DEV_LOG.md", "TO-TICKETS.md", "TECH_DEBT.md"})
+
 
 class DocSync:
     """对单个仓库根做文档机械校验与标记写回。"""
 
-    def __init__(self, root: Path, *, skip_runs_refs: bool = False) -> None:
+    def __init__(self, root: Path, *, skip_runs_refs: bool = False,
+                 skip_private_docs: bool = False) -> None:
         self.root = root
         #: CI 干净克隆没有 gitignored 的 `runs/` 本地产物；True 时跳过 `runs/` 引用存在性。
         self.skip_runs_refs = skip_runs_refs
+        #: 干净克隆没有 gitignored 的内部开发历程文档（PRIVATE_DOCS）；True 时跳过缺失检查。
+        self.skip_private_docs = skip_private_docs
         self.wiki = root / "CODE_WIKI.md"
         #: 最近一次 `check_g1_consistency` 的判定面摘要行（供 CLI 成功时打印）。
         self.g1_summary = ""
@@ -393,6 +400,8 @@ class DocSync:
         for doc in DOCS:
             path = self.root / doc
             if not path.exists():
+                if self.skip_private_docs and doc in PRIVATE_DOCS:
+                    continue
                 problems.append(f"缺少文档 {doc}")
                 continue
             text = self._strip_markers(path.read_text(encoding="utf-8"))
@@ -515,6 +524,8 @@ class DocSync:
         for rel in (auth_rel, agents_rel, readme_rel, gate_rel):
             if (self.root / rel).exists():
                 continue
+            if self.skip_private_docs and rel in PRIVATE_DOCS:
+                continue
             problems.append(f"G1 一致性段无法读取 {rel}（文件不存在）")
 
         pr_text = self._g1_doc_text(auth_rel) or ""
@@ -633,11 +644,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--verbose", action="store_true", help="打印引用自检明细")
     ap.add_argument("--skip-runs-refs", action="store_true",
                     help="跳过 `runs/` 引用存在性检查（供没有本地产物的 CI 干净克隆使用）")
+    ap.add_argument("--skip-private-docs", action="store_true",
+                    help="跳过 gitignored 的内部开发历程文档（PRIVATE_DOCS）缺失检查（CI 干净克隆用）")
     ap.add_argument("--root", default=None, help="仓库根（默认取本脚本的上一级）")
     args = ap.parse_args(argv)
 
     root = Path(args.root) if args.root else Path(__file__).resolve().parent.parent
-    sync = DocSync(root, skip_runs_refs=args.skip_runs_refs)
+    sync = DocSync(root, skip_runs_refs=args.skip_runs_refs,
+                   skip_private_docs=args.skip_private_docs)
     if not sync.wiki.exists():
         print(f"错误：找不到 {sync.wiki}", file=sys.stderr)
         return 1

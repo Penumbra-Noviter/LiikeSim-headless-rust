@@ -10,3 +10,8 @@
 __pycache__/
 *.pyc
 /.serena
+# 内部开发历程文档（仅本机保留，不入库、不公开）
+/AGENTS.md
+/DEV_LOG.md
+/TO-TICKETS.md
+/TECH_DEBT.md

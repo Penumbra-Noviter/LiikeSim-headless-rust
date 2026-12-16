@@ -279,7 +279,7 @@
 
 4. **`adjustSpeed` 那套「强制换道礼让减速」是本实现自己加的，不属于原版——批次 75 起默认关闭**：
    源码里它是死代码（第 4 轮 + 第 7 轮 + 批次 75 三次核实：
-   `F:\rs\decompiled\com\nj\simapp\simulation\car\lcmodels\Impl\LC2013ModelImpl.java:803`，
+   `<RS>\decompiled\com\nj\simapp\simulation\car\lcmodels\Impl\LC2013ModelImpl.java:803`，
    全库 823 个 `.java` 仅两处定义——`cfmodels/Impl` 下那份是重复副本——**零调用点**）。
    **为什么曾经默认开**：它压住匝道速度、换来当时对上的宏观指标（关掉后 ramp 9.466→**11.074**、
    merge→11.657，代价 halting 0.037→0.013、stops 384→246、LC 2243→**2366 出界**）；
@@ -837,7 +837,7 @@
 
 57. **需求强度 λ 的精度（默认 f64 精确值，原版取 2 位小数；`LS_DEMAND_LAMBDA_2DP=1` 可切）**。
     原版 `Init.java:341-342` 用 `CommonUtils.divideTwoDecimal(volume, duration)`
-    （`F:\rs\decompiled\…\util\CommonUtils.java:23-26`）= **float 除法 + `DecimalFormat("0.00")`**
+    （`<RS>\decompiled\…\util\CommonUtils.java:23-26`）= **float 除法 + `DecimalFormat("0.00")`**
     （默认 HALF_EVEN）⇒ λ 被取到 2 位小数。本路网 6 个 `carInput` 的差异：
     438/901 → 0.49（精确 0.48613）、1650/1801 → 0.92（0.91616）、438/911 → 0.48（0.48079）、
     150/901 → 0.17（0.16648）、500/1801 → 0.28（0.27762）、150/911 → 0.16（0.16465）
@@ -914,7 +914,7 @@
       ⇒ 任何**XML 装载的 headless 跑**（含原版自己 save→reload）都读回 `isEmergencyLane=false`；
       本实现 `network.rs` 的 `LaneInfo` 不解析该属性正是同构，且仿真核的「当前车道关/应急」闸门已在
       批次 87（TD-150）落地（`lane_open` 只查开闭覆盖层，默认无覆盖层 ⇒ 与 `emergency` 恒 `false` 等价）。
-      **判据**：`git grep -n emergency F:\rs\decompiled` 里仿真核命中只在 `LaneDto` / `VehicleManagement` /
+      **判据**：`git grep -n emergency <RS>\decompiled` 里仿真核命中只在 `LaneDto` / `VehicleManagement` /
       仿真实体 `Lane`，落盘路径（`XMLUtils` / `TollStationService`）零命中。
       ⇒ **登记为「不在范围」**（headless 服务不跑 GUI，flag 无输入路径），不是 latent 行为差，也无 A/B 意义。
 
