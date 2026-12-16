@@ -23,13 +23,13 @@
 //! 或本文件末尾的两条 `pub(crate)` 访问器。唯一新增的公开名字是 [`RsuStatus`]（T-111B 的
 //! `rsu_status` 返回类型，见下），字段面仍全部是 `pub(super)`。
 //!
-//! **状态自持（TD-167 / TD-177）**：`VslControl` 状态的**构造**（[`VslControl::default`]）、
-//! **复位**（[`VslControl::reset`]，实现为 `*self = Self::default()`）与 BSM 的**读面**
-//! （[`Simulator::last_bsm_sequence`] / [`Simulator::first_available_bsm_sequence`]，与写面
-//! `emit_bsms` / `trim_bsms` 相邻）都已内聚在本文件；`src/sim.rs` 只剩「持有 `pub(crate) vsl`
-//! 字段 + 在 `reset()` 里调一次 `self.vsl.reset()` + 调 `build_vsl_zone()` 重建派生字段」。
-//! 加第 13 个字段时，编译器会在 `Default` 的结构体字面量处点名；`reset()` 复用同一默认值 ⇒
-//! 新字段自动纳入复位，不再靠人肉记得清（派生 4 字段仍由 `build_vsl_zone()` 重建）。
+//! **状态自持（TD-167 / TD-177 / T-112D）**：`VslControl` 状态的**构造**（[`VslControl::default`]）
+//! 与 BSM 的**读面**（[`Simulator::last_bsm_sequence`] / [`Simulator::first_available_bsm_sequence`]，
+//! 与写面 `emit_bsms` / `trim_bsms` 相邻）都已内聚在本文件；`src/sim.rs` 只剩「持有 `pub(crate) vsl`
+//! 字段 + `new_with_config` 里 `VslControl::default()` + 调 `build_vsl_zone()` 重建派生字段」。
+//! 加第 13 个字段时，编译器会在 `Default` 的结构体字面量处点名；`Simulator::reset()` 为重建式
+//! （T-112D：`*self = Self::new_with_config(..)`）⇒ 自动复用同一默认值，新字段自动纳入复位，
+//! 不再靠人肉记得清（派生 4 字段仍由 `build_vsl_zone()` 重建）。
 
 use std::collections::HashMap;
 
@@ -89,25 +89,6 @@ impl Default for VslControl {
             type_base_max_speed: HashMap::new(),
             vsl_latched: HashMap::new(),
         }
-    }
-}
-
-impl VslControl {
-    /// 复位到「未提交 / 未广播 / 无 BSM / 无 latch」的初始态（`simulationRestart`）。
-    ///
-    /// 复位全部 12 个字段：直接复用 [`VslControl::default`]（`*self = Self::default()`）——
-    /// **初值单源**。加第 13 个字段时编译器只会在 `Default` 的字面量处点名，本函数经同一默认值
-    /// 自动纳入复位，不会再出现「新字段只在构造里设了、`reset` 漏清」的跨回合污染
-    /// （M1 实测过的 `vsl_latched` / `type_max_speed` 失效形态）。
-    ///
-    /// **4 个派生字段**（`vsl_zone_edges` / `vsl_upstream` / `type_max_speed` / `type_base_max_speed`）
-    /// 这里虽归零，仍由调用方（[`Simulator::reset`]）随后照原位置调 [`Simulator::build_vsl_zone`]
-    /// 从路网**整表重建**——顺序不能变，否则第 1 回合的 RSU 限速会污染第 2 回合起的自由流上限。
-    ///
-    /// 语义与搬移前 `Simulator::reset` 里那 8 行逐字段清**逐项相同**，包括
-    /// `bsm_first_seq = 1`（不是 0）。
-    pub(super) fn reset(&mut self) {
-        *self = Self::default();
     }
 }
 

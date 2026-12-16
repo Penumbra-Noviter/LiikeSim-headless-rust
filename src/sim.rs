@@ -2387,10 +2387,22 @@ impl Simulator {
 
     /// 回到初始状态（`simulationRestart`）。
     ///
+    /// **单源重建（T-112D / TD-165）**：`reset()` 不再手工逐项复位字段，而是用同一份
+    /// `net` / `dt` / `cfg` 重建一个全新的 `Simulator`（[`Self::new_with_config`]）整体替换自己 ——
+    /// 「回合初态」只有一个定义处：**新增回合态字段只改 `new_with_config`，这里自动覆盖**
+    /// （TD-167 把 `VslControl` 收成 `Default` + `reset()`，本票把整机收成同一纪律）。
+    /// 旧实现手工清约 20 项（历史上 M1 漏 5 字段、M3 漏 4 项），漏登记即跨回合污染。
+    ///
+    /// 等价性：本函数不改 `net` ⇒ `type_class_name` / `merges` / `conn_index` 由静态 `net` 推导、
+    /// 重建同值；`rng = cfg.seed`、`obstacle_rng = OBSTACLE_RNG_SEED`、`vsl = VslControl::default()`、
+    /// 信号表 / 采集点表由 `new_with_config` 整表重建、时间序列表 / 车道覆盖层 / 障碍物表 /
+    /// 行人表（含 3 个 pending 队列）取 `Default` = 空 ⇒ 终态逐项等于旧手写复位
+    /// （8 条 reset 回归测试 + G1 逐字节背书）。
+    ///
     /// **M1 补全（共识 §4.8）**：此前漏清 `type_max_speed` / `type_base_max_speed` /
     /// `vsl_latched` / `stats`，于是第 1 回合的 RSU 限速会污染
-    /// 第 2 回合起的自由流上限（**既有 bug 的修复**，不是 M1 引入）。现在统一走
-    /// `build_vsl_zone()` 重建车型上限表，并清空 M1 的三张新表。
+    /// 第 2 回合起的自由流上限（**既有 bug 的修复**，不是 M1 引入）。现在由重建自动覆盖：
+    /// `build_vsl_zone()` 重建车型上限表，M1 的三张新表默认为空。
     /// `traj_diag` 不调用 `reset()`，故默认轨迹 hash 不受影响。
     ///
     /// **M3 补全（T-303，`CONSENSUS.md` §3.7）**：清空路段时间序列表
@@ -2400,43 +2412,10 @@ impl Simulator {
     /// ⇒ 三条写入命令（改限速/开闭/限行）的效果**全部丢失**、时间序列也随 `EdgeDto`
     /// 重建而归零。漏清覆盖层会让「重启后限速还在」，那是与原版不符的可观测行为。
     pub fn reset(&mut self) {
-        self.time = 0.0;
-        self.time_step = 0.0;
-        self.vehicles.clear();
-        self.next_id = 0;
-        // RSU / VSL / BSM 的字段由子结构 `reset()` 回到 `Default`（TD-167；初值单源，新增字段
-        // 自动纳入）；4 个派生字段由下面的 `build_vsl_zone()` 整表重建 —— 两步缺一：
-        // 漏清状态 = 第 1 回合限速污染下一回合，漏重建 = 车型上限表停留在上一回合的改写值。
-        self.vsl.reset();
-        self.rng = self.cfg.seed;
-        self.spawn = SpawnStats::default();
-        // M1 新增状态（全部清空）
-        self.departed_tick.clear();
-        self.arrived_tick.clear();
-        self.veh_stats.clear();
-        self.stats = SimStats::default();
-        // M3 新增状态（T-303）：时间序列表 + 车道覆盖层
-        self.edge_time_stats.clear();
-        self.lanes.clear();
-        self.rebuild_demands();
-        // 静态拓扑索引（`merges` / `conn_index`）**不重建**：两者只由 `net` 推导，本函数不改 `net`
-        // 重建 VSL 区与按车型共享的速度上限（`type_max_speed` / `type_base_max_speed`）
-        self.build_vsl_zone();
-        // 信号表**整表重建**而非逐字段复位（M1 §4.8 同一纪律）：三条写入命令
-        //（T-207/T-208）改的是表内状态，重建天然丢弃它们，`net` 全程不被改写。
-        self.signals = IntersectionTable::build(&self.net);
-        // 采集点表**整表重建**：丢弃全部样本，id 集合 = 当前路网集合（不累积）。
-        // 对应原版每次 `start` → `Init.initDataCapture` 造全新实体 ⇒ 重启后 num=0
-        // （`CONSENSUS.md` §2.2 推论 A；`spec.md` §6.5 的 `reset()` 行）。
-        self.detector.rebuild(&self.net);
-        // 障碍物表清空 + 形状种子复位（两行缺一不可：只清表不复位种子会让同参数
-        // 重新加块得到**不同**多边形 —— `obstacle_api::obstacle_rng_resets_with_simulator`
-        // 正是这条的证伪测试；来源 `CONSENSUS.md` §3-i「reset() 里必须加的两件事」）。
-        self.obstacles.clear();
-        self.obstacle_rng = OBSTACLE_RNG_SEED;
-        // 行人表**清表 + 清 pending 两半都清**（用户裁决 Q4-A：`start` 与 `simulationRestart`
-        // 都走 `reset()` ⇒ 两条命令都清空；原版 `start` 不清 `pedestrians2`，已登记为已知差异）。
-        self.people.clear();
+        let net = self.net.clone();
+        let dt = self.dt;
+        let cfg = self.cfg.clone();
+        *self = Self::new_with_config(net, dt, &cfg);
     }
 
     /// 放入一块落石（**障碍物写入的唯一内核入口**）。
@@ -7156,11 +7135,12 @@ mod tests {
     }
 
     /// **TD-167 / T-111A**：`VslControl` 的构造与复位由它自己持有 —— `Default` 的 12 个取值
-    /// 必须与搬移前 `sim.rs` 构造字面量**逐项相同**，`reset()` 必须把 8 个有状态字段送回默认。
+    /// 必须与搬移前 `sim.rs` 构造字面量**逐项相同**，`Simulator::reset()` 后 8 个有状态字段送回默认。
     ///
     /// 期望值来源：搬移前 `Simulator::new_with_config` 的 12 行构造字面量（本用例已把它整块
-    /// 变成 `VslControl::default()`），以及 `Simulator::reset` 的 8 行逐字段清（现由
-    /// `VslControl::reset` = `*self = Self::default()` 复用同一默认值）。字段语义见
+    /// 变成 `VslControl::default()`），以及 `Simulator::reset` 的 8 行逐字段清（T-111A 由
+    /// `VslControl::reset` 复用同一默认值；T-112D 起 `Simulator::reset` 改为重建式
+    /// `*self = Self::new_with_config(..)`，同样经 `VslControl::default()` ⇒ 复位仍回默认）。字段语义见
     /// `src/sim/vsl.rs` 的 `struct VslControl` 注释。另 4 个派生字段（`vsl_zone_edges` /
     /// `vsl_upstream` / `type_max_speed` / `type_base_max_speed`）由 `build_vsl_zone()` 重建，
     /// 故 `reset()` 后只断言 8 个有状态字段回到默认，不断言派生字段（它们在 `reset()` 内已归零、
