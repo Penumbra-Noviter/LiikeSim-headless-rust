@@ -12,6 +12,7 @@
 
 用法：
     python scripts/doc_sync.py --check     # 漂移则非零退出（收尾/CI 用）
+    python scripts/doc_sync.py --check --skip-runs-refs  # CI 干净克隆：跳过 gitignored 的 runs/ 引用存在性
     python scripts/doc_sync.py --write     # 重算并写回机械标记
     python scripts/doc_sync.py --verbose   # 额外打印引用自检明细
 
@@ -118,8 +119,10 @@ SCAN_ROOTS = ("src/", "tools/", "scripts/", "bin/", "runs/")
 class DocSync:
     """对单个仓库根做文档机械校验与标记写回。"""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, skip_runs_refs: bool = False) -> None:
         self.root = root
+        #: CI 干净克隆没有 gitignored 的 `runs/` 本地产物；True 时跳过 `runs/` 引用存在性。
+        self.skip_runs_refs = skip_runs_refs
         self.wiki = root / "CODE_WIKI.md"
         #: 最近一次 `check_g1_consistency` 的判定面摘要行（供 CLI 成功时打印）。
         self.g1_summary = ""
@@ -401,6 +404,9 @@ class DocSync:
                     continue
                 # 去掉 `:行号` 后缀（`src/network.rs:599` → `src/network.rs`）
                 ref_file = ref.split(":", 1)[0]
+                # CI 干净克隆没有 `runs/`（gitignored 的本地产物）；显式开关才跳过。
+                if self.skip_runs_refs and ref_file.startswith("runs/"):
+                    continue
                 # `bin/x.rs` 在仓库里实际是 `src/bin/x.rs`
                 target = self.root / ("src/" + ref_file if ref_file.startswith("bin/")
                                       else ref_file)
@@ -625,11 +631,13 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--write", action="store_true", help="重算并写回机械标记")
     ap.add_argument("--check", action="store_true", help="只校验，非零退出表示漂移")
     ap.add_argument("--verbose", action="store_true", help="打印引用自检明细")
+    ap.add_argument("--skip-runs-refs", action="store_true",
+                    help="跳过 `runs/` 引用存在性检查（供没有本地产物的 CI 干净克隆使用）")
     ap.add_argument("--root", default=None, help="仓库根（默认取本脚本的上一级）")
     args = ap.parse_args(argv)
 
     root = Path(args.root) if args.root else Path(__file__).resolve().parent.parent
-    sync = DocSync(root)
+    sync = DocSync(root, skip_runs_refs=args.skip_runs_refs)
     if not sync.wiki.exists():
         print(f"错误：找不到 {sync.wiki}", file=sys.stderr)
         return 1

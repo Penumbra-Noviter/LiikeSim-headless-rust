@@ -723,6 +723,7 @@ python accept_error.py ..\runs\a.csv:A ..\runs\b.csv:B
 
 ```powershell
 python scripts/doc_sync.py --check    # CI/pre-commit 用；漂移则非零退出
+python scripts/doc_sync.py --check --skip-runs-refs  # CI 干净克隆：无 gitignored 的 runs/ 本地产物
 python scripts/doc_sync.py --write    # 重算并写回机械标记
 ```
 

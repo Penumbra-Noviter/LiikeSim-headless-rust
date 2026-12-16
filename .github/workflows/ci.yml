@@ -54,7 +54,7 @@ jobs:
         run: python tools/gate.py --self-test
 
       - name: Check document sync
-        run: python scripts/doc_sync.py --check
+        run: python scripts/doc_sync.py --check --skip-runs-refs
 
       - name: Check no-window spawn convention
         run: python tools/check_no_window.py .
