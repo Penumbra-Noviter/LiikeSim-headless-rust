@@ -1,5 +1,5 @@
 //! RSU / VSL / BSM 子系统（仿真核 `sim` 的**后代模块**）：RSU 目标限速的提交与广播记账、
-//! VSL 控制区的推导与占用刷新、车型共享限速表的「进区 apply / 出区 clear」开关、
+//! VSL 控制区的推导、车型共享限速表的「进区 apply / 出区 clear」开关、
 //! BSM 的产生 / 游标读取 / 缓存淘汰。
 //!
 //! **为什么是子模块 + 子结构**：12 个状态字段原本平铺在仿真核字段表里，其中「共享车型限速表」
@@ -9,8 +9,8 @@
 //!
 //! 选子模块而非平铺 `pub mod`：仿真核 `Simulator` 的其余状态字段是私有的，外部模块读不到；
 //! 但子模块是 `sim` 的**后代模块**，可直接访问父模块私有字段（`net` / `lanes` / `vehicles` /
-//! `time_step` / `dt` / `current_time()` / `merge_area_occupied` 均经父模块私有可见性访问）。
-//! 因此 13 个方法搬进来后**调用点一个都没改名**，diff 面收到最小（后加 2 条 BSM 读面，现 15 个）。
+//! `time_step` / `dt` / `current_time()` 均经父模块私有可见性访问）。
+//! 因此 13 个方法搬进来后**调用点一个都没改名**，diff 面收到最小（后加 2 条 BSM 读面、T-112A 删 1 个死方法，现 14 个）。
 //!
 //! **搬移来源（TD-162 / T-110B）**：内容整块搬自 `src/sim.rs`，是纯搬移 ——
 //! 没有改任何算术表达式、项序、调用次序、阈值，也没有改注释里的数字与口径。
@@ -22,10 +22,6 @@
 //! [`Simulator::rsu_status`] / [`Simulator::bsms_after`] / [`Simulator::has_vsl_zone`] 等方法，
 //! 或本文件末尾的两条 `pub(crate)` 访问器。唯一新增的公开名字是 [`RsuStatus`]（T-111B 的
 //! `rsu_status` 返回类型，见下），字段面仍全部是 `pub(super)`。
-//!
-//! **与「合流区域占用」的边界**：`merge_area_occupied`（`refresh_vsl_zone_occupancy` 的唯一写入目标）
-//! **留在仿真核**，不搬进本模块 —— 它与合流放行（`zipper` 规则）共享语义，归合流侧所有；
-//! 本模块只经父模块私有可见性写它，不复制第二份状态。
 //!
 //! **状态自持（TD-167 / TD-177）**：`VslControl` 状态的**构造**（[`VslControl::default`]）、
 //! **复位**（[`VslControl::reset`]，实现为 `*self = Self::default()`）与 BSM 的**读面**
@@ -175,25 +171,6 @@ impl Simulator {
                 self.vsl.type_base_max_speed.insert(t.id, t.max_speed);
             }
         }
-    }
-
-    /// 刷新「VSL 控制区是否有车」标志（控制区 = 加速车道所在路段 + 上游 100 m）。
-    pub(super) fn refresh_vsl_zone_occupancy(&mut self) {
-        let mut occupied = false;
-        for v in self.vehicles.values() {
-            if self.vsl.vsl_zone_edges.contains(&v.edge) {
-                occupied = true;
-                break;
-            }
-            if let Some(&(_, tail)) = self.vsl.vsl_upstream.iter().find(|&&(e, _)| e == v.edge) {
-                let len = self.net.roads.get(&v.edge).map(|r| r.length).unwrap_or(0.0);
-                if v.pos >= len - tail {
-                    occupied = true;
-                    break;
-                }
-            }
-        }
-        self.merge_area_occupied = occupied;
     }
 
     /// 车道限速上限（`CalculateSpeed`：目标速度 = min(车道限速, 车型 maxSpeed)）。

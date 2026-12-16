@@ -1060,8 +1060,6 @@ pub struct Simulator {
     /// 现在读配置一律经 `self.cfg.<name>`：配置只有一个来源，加一个配置项只改
     /// [`SimConfig`] 一处。字段级 doc（含源码依据与实测结论）也随之下沉到 `SimConfig` 侧。
     pub cfg: SimConfig,
-    /// 当前是否有车在 VSL 控制区（加速车道所在路段 + 上游 100 m）内
-    pub merge_area_occupied: bool,
     // ---- M1 车辆实体族的三张新表（全部默认空 ⇒ 默认轨迹零影响，共识 §4.1）----
     /// 本步**出发**的车辆 id 增量（`getDepartedVehicleIdList`）。
     ///
@@ -2344,7 +2342,6 @@ impl Simulator {
             spawn: SpawnStats::default(),
             // 配置**整对象持有**，不再逐字段拷贝（TD-55）：`Simulator` 读配置只有一个路径。
             cfg: cfg.clone(),
-            merge_area_occupied: false,
             departed_tick: Vec::new(),
             arrived_tick: Vec::new(),
             veh_stats: BTreeMap::new(),
@@ -2391,7 +2388,7 @@ impl Simulator {
     /// 回到初始状态（`simulationRestart`）。
     ///
     /// **M1 补全（共识 §4.8）**：此前漏清 `type_max_speed` / `type_base_max_speed` /
-    /// `vsl_latched` / `stats` / `merge_area_occupied`，于是第 1 回合的 RSU 限速会污染
+    /// `vsl_latched` / `stats`，于是第 1 回合的 RSU 限速会污染
     /// 第 2 回合起的自由流上限（**既有 bug 的修复**，不是 M1 引入）。现在统一走
     /// `build_vsl_zone()` 重建车型上限表，并清空 M1 的三张新表。
     /// `traj_diag` 不调用 `reset()`，故默认轨迹 hash 不受影响。
@@ -2418,7 +2415,6 @@ impl Simulator {
         self.arrived_tick.clear();
         self.veh_stats.clear();
         self.stats = SimStats::default();
-        self.merge_area_occupied = false;
         // M3 新增状态（T-303）：时间序列表 + 车道覆盖层
         self.edge_time_stats.clear();
         self.lanes.clear();
@@ -3605,7 +3601,6 @@ impl Simulator {
     }
 
     fn update_vehicles(&mut self) {
-        self.refresh_vsl_zone_occupancy();
         self.update_vsl_switch();
         let index = self.build_lane_index();
         let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
@@ -6237,7 +6232,6 @@ mod tests {
         sim.arrived_tick.push("y".to_string());
         sim.vsl.vsl_latched.insert(id.clone(), true);
         sim.stats.veh_steps = 12;
-        sim.merge_area_occupied = true;
         assert!(!sim.veh_stats.is_empty(), "前置：统计表里有车");
 
         for round in 0..2 {
@@ -6250,7 +6244,6 @@ mod tests {
             assert!(sim.arrived_tick.is_empty(), "round {round}");
             assert!(sim.vehicles.is_empty(), "round {round}");
             assert_eq!(sim.stats.veh_steps, 0, "round {round}");
-            assert!(!sim.merge_area_occupied, "round {round}");
             // 再污染一次，验证第二轮 reset 依然清得干净（重复调用不得累加/错序）
             sim.vsl.type_max_speed.insert(3, 5.0);
             sim.vsl.vsl_latched.insert("z".to_string(), true);
@@ -6258,7 +6251,6 @@ mod tests {
             sim.departed_tick.push("x".to_string());
             sim.arrived_tick.push("y".to_string());
             sim.stats.veh_steps = 3;
-            sim.merge_area_occupied = true;
         }
     }
 
