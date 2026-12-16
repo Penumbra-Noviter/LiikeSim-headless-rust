@@ -31,7 +31,7 @@
 //! （T-112D：`*self = Self::new_with_config(..)`）⇒ 自动复用同一默认值，新字段自动纳入复位，
 //! 不再靠人肉记得清（派生 4 字段仍由 `build_vsl_zone()` 重建）。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 
 use super::{Bsm, Simulator, VehicleParams};
 
@@ -49,7 +49,10 @@ pub(crate) struct VslControl {
     /// 上一次广播的仿真时刻。
     pub(super) last_broadcast_time: f64,
     /// RSU 收到的 BSM 缓存（10 Hz 每步一条，超出 [`BSM_CAP`] 淘汰最旧）。
-    pub(super) bsms: Vec<Bsm>,
+    ///
+    /// `VecDeque` 而非 `Vec`：缓存稳定在 10 万条时每步淘汰 `drop` 条，`Vec::drain(..drop)`
+    /// 要搬移剩余 ~10 万条（实测占 `traj_diag` 总耗时约 74%），`VecDeque::drain` 是 O(drop)。
+    pub(super) bsms: VecDeque<Bsm>,
     /// 已发出的最后一条 BSM 序号（原版 `lastSequence`）。
     pub(super) next_bsm_seq: u64,
     /// 仍可读取的最早 BSM 序号（更早的已被缓存淘汰，对应原版 truncated 语义）
@@ -80,7 +83,7 @@ impl Default for VslControl {
             rsu_has_broadcast: false,
             rsu_last_broadcast_kmh: None,
             last_broadcast_time: 0.0,
-            bsms: Vec::new(),
+            bsms: VecDeque::new(),
             next_bsm_seq: 0,
             bsm_first_seq: 1,
             vsl_zone_edges: Vec::new(),
@@ -288,7 +291,7 @@ impl Simulator {
                     .map(|road| crate::geom::segment_longitudinal_radian(road, pos))
                     .unwrap_or(0.0);
                 self.vsl.next_bsm_seq += 1;
-                self.vsl.bsms.push(Bsm {
+                self.vsl.bsms.push_back(Bsm {
                     sequence: self.vsl.next_bsm_seq,
                     vehicle_id: id,
                     generation_time: now,
@@ -330,7 +333,7 @@ impl Simulator {
         }
         let drop = self.vsl.bsms.len() - BSM_CAP;
         self.vsl.bsms.drain(..drop);
-        if let Some(first) = self.vsl.bsms.first() {
+        if let Some(first) = self.vsl.bsms.front() {
             self.vsl.bsm_first_seq = first.sequence;
         }
     }
@@ -384,7 +387,7 @@ impl Simulator {
     /// 生产路径不写本缓冲区：BSM 只由 [`Simulator::emit_bsms`] 追加、[`Simulator::trim_bsms`]
     /// 淘汰。`pub(crate)` 而非 `pub`：字段本身是 `pub(super)`，协议层生产代码读不到它。
     #[cfg(test)]
-    pub(crate) fn bsms_mut(&mut self) -> &mut Vec<Bsm> {
+    pub(crate) fn bsms_mut(&mut self) -> &mut VecDeque<Bsm> {
         &mut self.vsl.bsms
     }
 
@@ -551,7 +554,7 @@ mod tests {
         sim.trim_bsms();
         let buf = sim.bsms_mut();
         assert_eq!(buf.len(), BSM_CAP, "超一条 ⇒ 恰好淘汰一条");
-        assert_eq!(buf.first().map(|b| b.sequence), Some(2), "淘汰的是最旧的 1 号");
+        assert_eq!(buf.front().map(|b| b.sequence), Some(2), "淘汰的是最旧的 1 号");
         assert_eq!(sim.first_available_bsm_sequence(), 2, "游标推进到新的最早序号");
     }
 
@@ -643,7 +646,7 @@ mod tests {
         let mut sim = Simulator::new(net, 0.1);
         assert!(sim.try_spawn(0, 1), "前置：投放应成功");
         sim.step();
-        let b = sim.vsl.bsms.last().expect("step 后应至少有一条 BSM");
+        let b = sim.vsl.bsms.back().expect("step 后应至少有一条 BSM");
         assert!(b.speed_ms > 0.0, "BSM speed 应 > 0，实得 {}", b.speed_ms);
         assert!(
             (b.vx.hypot(b.vy) - b.speed_ms).abs() < 1e-9,

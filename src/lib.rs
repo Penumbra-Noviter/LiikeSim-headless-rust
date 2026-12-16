@@ -15,6 +15,7 @@ pub mod obstacle_api;
 pub mod people;
 pub mod people_api;
 pub mod proto_util;
+pub mod prof;
 pub mod protocol;
 pub mod queue_stat;
 pub mod result;

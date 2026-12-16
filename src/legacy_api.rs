@@ -334,7 +334,7 @@ mod tests {
         let (state, _tmp) = state_and_dir(net_with_rsu_and_accel_lane());
         {
             let mut sim = state.sim.lock().unwrap();
-            sim.bsms_mut().push(Bsm {
+            sim.bsms_mut().push_back(Bsm {
                 sequence: 1,
                 vehicle_id: "v1".to_string(),
                 generation_time: 0.1,
@@ -397,7 +397,7 @@ mod tests {
         {
             let mut sim = state.sim.lock().unwrap();
             for seq in 1..=3u64 {
-                sim.bsms_mut().push(Bsm {
+                sim.bsms_mut().push_back(Bsm {
                     sequence: seq,
                     vehicle_id: format!("v{seq}"),
                     generation_time: seq as f64 / 10.0,

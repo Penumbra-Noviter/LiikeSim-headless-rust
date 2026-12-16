@@ -66,6 +66,7 @@ src/
                  `移动行人失败：` / `移除行人失败：` / `获取行人信息失败：`）；四属性回读走 `round_double`
   nmv_api.rs     非机动车族 5 条命令装配（**零状态**：只复刻参数校验顺序，全部通过后一律
                  `请求失败：非机动车运行管理器尚未绑定`）；**不实现** runtime / 属性白名单（原版不可达）
+  prof.rs        可选性能分段计时（`LIIKESIM_PROFILE=1` 开启、默认关闭；非 `LS_*` 开关，不改任何输出）
   proto_util.rs  TD-51 协议工具模块（`java_list` / `fail_with` / `int_param` / `finite_f32_param` /
                  `string_list` / `int_list` / `round_float` / `round_double` /
                  `java_float_text` / `java_double_text`）；当前消费者 =
@@ -84,7 +85,7 @@ src/
   bin/
     parse_diag.rs  路网解析诊断（打印 road/connector/carInput 摘要）
     sim_diag.rs    车辆数增长曲线
-    traj_diag.rs   轨迹导出（与 tools/flow_compare.py 配套），stderr 打全部诊断计数器
+    traj_diag.rs   轨迹导出（与 tools/flow_compare.py 配套），stderr 打全部诊断计数器；`LIIKESIM_PROFILE=1` 时末尾另打分段计时
 tools/         诊断/对照工具，见 §7
 scripts/       doc_sync.py（文档机械防漂移）
 runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
@@ -97,7 +98,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 |---|---|
 | `src/bin/parse_diag.rs` | 37 |
 | `src/bin/sim_diag.rs` | 23 |
-| `src/bin/traj_diag.rs` | 57 |
+| `src/bin/traj_diag.rs` | 70 |
 | `src/detector.rs` | 477 |
 | `src/detector_api.rs` | 1277 |
 | `src/geom.rs` | 1342 |
@@ -106,7 +107,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/lane_api.rs` | 1524 |
 | `src/lane_state.rs` | 348 |
 | `src/legacy_api.rs` | 437 |
-| `src/lib.rs` | 28 |
+| `src/lib.rs` | 29 |
 | `src/main.rs` | 432 |
 | `src/network.rs` | 2038 |
 | `src/nmv_api.rs` | 757 |
@@ -114,6 +115,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/obstacle_api.rs` | 1184 |
 | `src/people.rs` | 443 |
 | `src/people_api.rs` | 1588 |
+| `src/prof.rs` | 144 |
 | `src/proto_util.rs` | 966 |
 | `src/protocol.rs` | 768 |
 | `src/queue_stat.rs` | 428 |
@@ -125,10 +127,10 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1672 |
 | `src/sim/demand.rs` | 576 |
-| `src/sim/vsl.rs` | 840 |
-| `src/sim.rs` | 12918 |
+| `src/sim/vsl.rs` | 843 |
+| `src/sim.rs` | 12983 |
 | `src/vehicle_api.rs` | 3586 |
-| **合计** | **43188** |
+| **合计** | **43414** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -732,3 +734,8 @@ python scripts/doc_sync.py --write    # 重算并写回机械标记
 ## 10. 调试
 
 > **2026-12-15 分卷**：调试开关与 M1 状态字段/访问器清单已移至 `wiki/debugging.md`。
+>
+> **性能分段计时（默认关）**：`LIIKESIM_PROFILE=1 target/release/traj_diag.exe <net> <end> <out.csv>`
+> 会在 stderr 末尾追加 `[profile] <section>,<ms>,<calls>` 汇总（槽位定义在 `src/prof.rs`；
+> `Simulator::new_with_config` 构造时读一次环境变量，关闭时零行为改变）。`csv_write` 是
+> `traj_diag` 自己的导出耗时（不属于仿真核）。实测口径与热点见 `DEV_LOG.md`〈批次 114〉。

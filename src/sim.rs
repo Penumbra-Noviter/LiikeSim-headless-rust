@@ -2313,6 +2313,7 @@ impl Simulator {
     ///
     /// 字段赋值一律来自 `cfg`，字段名与 `SimConfig` 同名：接线错误在构造处即可看出。
     pub fn new_with_config(net: Network, dt: f64, cfg: &SimConfig) -> Self {
+        crate::prof::init_from_env();
         let merges = build_merge_points(&net);
         let conn_index = build_conn_index(&net);
         let mut sim = Self {
@@ -2616,22 +2617,37 @@ impl Simulator {
             whole_second = true;
         }
         if whole_second {
-            self.activate_vehicles();
+            {
+                let _g = crate::prof::guard(crate::prof::ACTIVATE);
+                self.activate_vehicles();
+            }
             // 先 activate 再 phaseChange（原版 `SimulationScene.simulationStep:110-145`
             // 的顺序）。两语句分开写：`phase_change` 借 `self.signals`，
             // `activate_vehicles` 借整个 `self`，嵌套会撞借用检查。
             self.signals.phase_change();
         }
-        self.update_vehicles();
-        self.emit_bsms();
+        {
+            let _g = crate::prof::guard(crate::prof::UPDATE_VEHICLES);
+            self.update_vehicles();
+        }
+        {
+            let _g = crate::prof::guard(crate::prof::EMIT_BSMS);
+            self.emit_bsms();
+        }
         // 最后一步写每步的速度/加速度时间序列（原版 `SimulationScene.simulationStep:157`
         // 在 `director.vehicleCalculate()` 之后调 `vehicleCountStatistics()`，顺序同此）。
         // 放在 `update_vehicles` 之后：统计的是**本步位移后**的在网车状态。
-        self.stat_edge_time_series();
+        {
+            let _g = crate::prof::guard(crate::prof::STAT_EDGE_SERIES);
+            self.stat_edge_time_series();
+        }
         // 最后消化行人 pending 队列（原版 `SetSimulation:186-192` 里 `Simulation.step()` 在
         // 车辆步**之后**执行，`Simulation.step:166-168` 才清理三个 pending 队列）。
         // 默认路径队列恒空 ⇒ 零次迭代、不碰任何字段 ⇒ G1 逐字节不变（`CONSENSUS.md` §4 第 3 条）。
-        self.people.process_pending();
+        {
+            let _g = crate::prof::guard(crate::prof::STEP_OTHER);
+            self.people.process_pending();
+        }
     }
 
     // ---------------------------------------------------------------- 需求层
@@ -3583,31 +3599,58 @@ impl Simulator {
     }
 
     fn update_vehicles(&mut self) {
-        self.update_vsl_switch();
-        let index = self.build_lane_index();
-        let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
-        ids.sort();
+        {
+            let _g = crate::prof::guard(crate::prof::UV_VSL_SWITCH);
+            self.update_vsl_switch();
+        }
+        let index = {
+            let _g = crate::prof::guard(crate::prof::UV_BUILD_INDEX);
+            self.build_lane_index()
+        };
+        let ids: Vec<String> = {
+            let _g = crate::prof::guard(crate::prof::UV_IDS);
+            let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
+            ids.sort();
+            ids
+        };
 
         // 1) 换道决策（LC2013）——可能开启新的换道
-        let lc_stats = self.lane_change_decisions(&ids, &index);
+        let lc_stats = {
+            let _g = crate::prof::guard(crate::prof::UV_LC_DECISIONS);
+            self.lane_change_decisions(&ids, &index)
+        };
 
         // 2) 合流控速表（zipper merge）：(车辆的额外虚拟前车, gap)
-        let zip = if self.cfg.enable_zip { self.zipper_constraints() } else { HashMap::new() };
+        let zip = {
+            let _g = crate::prof::guard(crate::prof::UV_ZIPPER);
+            if self.cfg.enable_zip { self.zipper_constraints() } else { HashMap::new() }
+        };
 
         // 2b) 换道执行期目标车道后车让行（`calculateFollowerSpeedWhenChangingLane`）：
         //     原版在 `mainLaneChange` 里先写好后车的 `speedAdjustment`，同一物理步的
         //     `calculateSpeed` 末尾才取 min。这里同样先建表、再在速度循环里取 min。
-        let lc_yield = if self.cfg.enable_lc_yield { self.lane_change_yield_caps(&index) } else { HashMap::new() };
+        let lc_yield = {
+            let _g = crate::prof::guard(crate::prof::UV_LC_YIELD);
+            if self.cfg.enable_lc_yield { self.lane_change_yield_caps(&index) } else { HashMap::new() }
+        };
 
         // 3) 计算下一步速度
         let mut next_speed: HashMap<String, f64> = HashMap::with_capacity(ids.len());
         let mut stats_delta = lc_stats;
+        {
+        let _g = crate::prof::guard(crate::prof::UV_SPEED_LOOP);
         for id in &ids {
-            let Some(v) = self.vehicles.get(id).cloned() else { continue };
+            let Some(v) = ({
+                let _g = crate::prof::guard(crate::prof::SL_VEH_CLONE);
+                self.vehicles.get(id).cloned()
+            }) else { continue };
             let params = v.params;
-            let road = match self.net.roads.get(&v.edge) {
-                Some(r) => r.clone(),
-                None => continue,
+            let road = {
+                let _g = crate::prof::guard(crate::prof::SL_ROAD_CLONE);
+                match self.net.roads.get(&v.edge) {
+                    Some(r) => r,
+                    None => continue,
+                }
             };
             stats_delta.veh_steps += 1;
             // 保持期「不超当前速度」的 cap（源码语义，见下方保持期分支）；`None` = 无保持期。
@@ -3677,19 +3720,22 @@ impl Simulator {
             // * **连接器上**（`conn == Some`）：只跟**同一连接器**的前车（原版 transfer 分支），
             //   没有则看下游车道的第一辆车（原版 transfer 分支的第二段）。
             // * **路段上**：本车道前车；没有则跨连接器前视。
-            let own_leader = if let Some(c) = v.conn {
-                let progress = Self::conn_progress(v.pos, c.len);
-                match self.conn_leader(c.from_edge, c.from_lane, progress, params.length, id) {
-                    Some(l) => Some(l),
-                    None => {
-                        // 落到下游车道：缺口 = 连接器剩余 + 下游车道里程
-                        let rest = c.len - progress;
-                        self.leader_in_lane(&index, c.to_edge, c.to_lane, 0.0, id)
-                            .map(|(g, ps, pd)| (g + rest, ps, pd))
+            let own_leader = {
+                let _g = crate::prof::guard(crate::prof::SL_LEADER);
+                if let Some(c) = v.conn {
+                    let progress = Self::conn_progress(v.pos, c.len);
+                    match self.conn_leader(c.from_edge, c.from_lane, progress, params.length, id) {
+                        Some(l) => Some(l),
+                        None => {
+                            // 落到下游车道：缺口 = 连接器剩余 + 下游车道里程
+                            let rest = c.len - progress;
+                            self.leader_in_lane(&index, c.to_edge, c.to_lane, 0.0, id)
+                                .map(|(g, ps, pd)| (g + rest, ps, pd))
+                        }
                     }
+                } else {
+                    self.leader_of(&index, &v)
                 }
-            } else {
-                self.leader_of(&index, &v)
             };
             // ── 速度约束链（**次序即语义**，TD-45）────────────────────────────────────
             // 下面 9 站**按固定次序**依次对 `speed` 取 min（第 ⑨ 站直接置 0）。次序不是行文顺序，
@@ -3710,7 +3756,7 @@ impl Simulator {
             let ctx = SpeedChainCtx {
                 id,
                 v: &v,
-                road: &road,
+                road,
                 params: &params,
                 cap,
                 own_leader,
@@ -3719,37 +3765,43 @@ impl Simulator {
                 index: &index,
             };
             // ⓪ 基准（唯一会抬高速度的一站）
-            let mut speed = self.speed_base(&ctx, &mut stats_delta);
+            let mut speed = {
+                let _g = crate::prof::guard(crate::prof::SL_SPEED_BASE);
+                self.speed_base(&ctx, &mut stats_delta)
+            };
             let base_speed = speed;
             // ①→④、⑥→⑧：全部只能进一步降速；次序即语义（见函数头的 ⓪–⑧ 契约）
-            if let Some(c) = self.cap_lookahead(&ctx, &mut stats_delta) {
-                speed = speed.min(c);
-            }
-            if let Some(c) = self.cap_lc_target(&ctx) {
-                speed = speed.min(c);
-            }
-            if let Some(c) = self.cap_lc_yield(&ctx, speed, &mut stats_delta) {
-                speed = speed.min(c);
-            }
-            if let Some(c) = self.cap_zip(&ctx, speed, &mut stats_delta) {
-                speed = speed.min(c);
-            }
-            // ⑤ LC2013 adjustSpeed（见 [`Self::mandatory_slow_constraint`] 的契约）
-            if let Some(cap) = self.mandatory_slow_constraint(id, &v, &road, &params, &index) {
-                stats_delta.mandatory_slow += 1;
-                if let Some(c) = cap {
+            {
+                let _g = crate::prof::guard(crate::prof::SL_CHAIN);
+                if let Some(c) = self.cap_lookahead(&ctx, &mut stats_delta) {
                     speed = speed.min(c);
                 }
-            }
-            if let Some(c) = self.cap_signal_stop(&ctx) {
-                speed = speed.min(c);
-            }
-            if let Some(c) = self.cap_conn_admission(&ctx, speed, &mut stats_delta) {
-                speed = speed.min(c);
-            }
-            if self.conn_hold_hit(&ctx) {
-                stats_delta.conn_hold_trigger += 1;
-                speed = 0.0;
+                if let Some(c) = self.cap_lc_target(&ctx) {
+                    speed = speed.min(c);
+                }
+                if let Some(c) = self.cap_lc_yield(&ctx, speed, &mut stats_delta) {
+                    speed = speed.min(c);
+                }
+                if let Some(c) = self.cap_zip(&ctx, speed, &mut stats_delta) {
+                    speed = speed.min(c);
+                }
+                // ⑤ LC2013 adjustSpeed（见 [`Self::mandatory_slow_constraint`] 的契约）
+                if let Some(cap) = self.mandatory_slow_constraint(id, &v, road, &params, &index) {
+                    stats_delta.mandatory_slow += 1;
+                    if let Some(c) = cap {
+                        speed = speed.min(c);
+                    }
+                }
+                if let Some(c) = self.cap_signal_stop(&ctx) {
+                    speed = speed.min(c);
+                }
+                if let Some(c) = self.cap_conn_admission(&ctx, speed, &mut stats_delta) {
+                    speed = speed.min(c);
+                }
+                if self.conn_hold_hit(&ctx) {
+                    stats_delta.conn_hold_trigger += 1;
+                    speed = 0.0;
+                }
             }
             // dwell 深度诊断（连接器内跟驰）：真在连接器内且速度链终值低于停驶谓词口径
             // （f32 收窄，TD-171）记一笔。只数不行为 ⇒ 默认轨迹逐字节不变。默认路径下 ⑦⑧ 两站都关，
@@ -3764,6 +3816,7 @@ impl Simulator {
             if let Some(c) = hold_cap {
                 speed = speed.min(c);
             }
+            let _commit_guard = crate::prof::guard(crate::prof::SL_POST);
             let mut state = v.clone();
             let stop_hold = state.update_pedestrian_stop_hold();
             let final_speed = if stop_hold { 0.0 } else { speed.max(0.0) };
@@ -3782,6 +3835,7 @@ impl Simulator {
             }
         }
         self.merge_stats(&stats_delta);
+        }
 
         // 4) 应用位移（路段相位 / 连接器相位分开推进）
         //
@@ -3791,6 +3845,8 @@ impl Simulator {
         // * **连接器相位**（`conn == Some`）：`pos = -(len - progress)`，进度只在本连接器内
         //   推进；进度走满 `len` 才落到下游车道（溢出量成为下游车道里程）。
         let mut exited: Vec<String> = Vec::new();
+        {
+        let _g = crate::prof::guard(crate::prof::UV_DISPLACE_LOOP);
         for id in &ids {
             let Some(v) = self.vehicles.get(id).cloned() else { continue };
             let Some(speed) = next_speed.get(id).copied() else { continue };
@@ -3965,6 +4021,7 @@ impl Simulator {
         for id in exited {
             self.vehicles.remove(&id);
         }
+        }
 
         // 4b) 每车每步一次的速度/加速度采样，记到**步后**所在边（原版 `UpdateVehicleLocation`，
         //     共识 §4.6 的 A4 口径）。
@@ -3978,6 +4035,8 @@ impl Simulator {
         // - 每车每步**只记一次**（单一遍历，不存在「静止分支 + 跨段分支」双记的可能）；
         // - 本步驶出路网的车已从 `vehicles` 移除 ⇒ 不给它本步样本（它已不在路网上）；
         // - 遍历 `ids`（`ids.sort()` 的固定顺序）⇒ 与 `HashMap` 迭代序无关（共识 §7 R1）。
+        {
+        let _g = crate::prof::guard(crate::prof::UV_VEH_STATS);
         for id in &ids {
             let Some(v) = self.vehicles.get(id) else { continue };
             let e = self.veh_stats
@@ -3991,9 +4050,13 @@ impl Simulator {
             e.accel_sum += v.accel;
             e.accel_n += 1;
         }
+        }
 
         // 5) 完成横向换道
-        self.advance_lane_changes();
+        {
+            let _g = crate::prof::guard(crate::prof::UV_ADVANCE_LC);
+            self.advance_lane_changes();
+        }
     }
 
     /// 记一次「进入某条边」：写该车该边的 `edgeEntranceTime`（原版 `setEdgeEntranceTime`）。
@@ -4158,8 +4221,10 @@ impl Simulator {
     ) -> Option<&Vehicle> {
         let list = index.get(&(edge, lane))?;
         // 严格全序：第一个 (pos', id') > (pos, me) 的元素即前车
-        let key = (pos, me.to_string());
-        let mut idx = list.partition_point(|x| (x.0, x.1.clone()) <= key);
+        // （逐字段比较，避免每次比较克隆 `me` / `id` 的 `String`；语义与元组比较等价）
+        let mut idx = list.partition_point(|x| {
+            x.0 < pos || (x.0 == pos && x.1.as_str() <= me)
+        });
         // `LS_CONN_LEADER_SAME_CONN`（默认关）：连接器相只认同**一条**连接器的前车。
         // 源码依据：`VehicleDto.findPredVehicle:192-223` 对 transfer 车先按 `getNextConnection()`
         // 等值过滤，两股合流车在节点内互不可见（跨 lane 冲突只由 zipper 仲裁）；
