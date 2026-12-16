@@ -36,7 +36,9 @@ mod protocol;
 /// 步观察者快照 seam（`src/sim/observer.rs`，TD-189 统一 x_y/方向角/排序；详见该文件头）。
 mod observer;
 
-use self::lane_change::{first_seen_candidates, lane_change_allowance, pick_lane_candidate, LaneTieBreak};
+use self::lane_change::{
+    first_seen_candidates, lane_change_allowance, pick_lane_candidate, LaneTieBreak, LcVehicle,
+};
 
 /// [`Simulator::rsu_status`] 的返回类型（TD-169）：子模块是私有的，但公共方法的返回类型必须能命名。
 pub use self::vsl::RsuStatus;
@@ -3164,9 +3166,10 @@ impl Simulator {
             let _g = crate::prof::guard(crate::prof::UV_VSL_SWITCH);
             self.update_vsl_switch();
         }
+        let recycle = std::mem::take(&mut self.step_ids);
         let index = {
             let _g = crate::prof::guard(crate::prof::UV_BUILD_INDEX);
-            self.build_lane_index()
+            self.build_lane_index_with_ids(recycle)
         };
         // `build_lane_index` 已按字典序产出 `ids`（并作为每条车道占位的 rank 空间），
         // 直接借用即可 —— 不再每步另做一次 keys 克隆 + 排序（批次 117 / TD-183）。
@@ -3295,7 +3298,7 @@ impl Simulator {
                         }
                     }
                 } else {
-                    self.leader_of(&index, &v)
+                    self.leader_of(&index, v)
                 }
             };
             // ── 速度约束链（**次序即语义**，TD-45）────────────────────────────────────
@@ -3751,8 +3754,17 @@ impl Simulator {
     /// 构建车道索引（含「换道中」车辆在目标车道的幽灵占位）。
     ///
     /// 同时产出按字典序排序的 `index.ids`（批次 117 起取代独立的 `ids_collect_sort`：
-    /// 只克隆一次 id，并直接作为 `update_vehicles` 的确定性遍历序）。
+    /// 直接作为 `update_vehicles` 的确定性遍历序；批次 124 起从上一拍 `step_ids`
+    /// 回收仍存活车辆的 `String` 分配，只有新投放车辆克隆 id）。
+    #[cfg(test)]
     fn build_lane_index(&self) -> LaneIndex {
+        self.build_lane_index_with_ids(Vec::new())
+    }
+
+    /// 同 `build_lane_index`（测试包装），但从上一拍 `step_ids`（已按字典序）回收
+    /// 仍存活车辆的 `String` 分配：命中则 `mem::take` 复用，只有新投放车辆克隆 id。
+    /// 排序/比较口径与原来 `ids.push((*id).clone())` 逐字一致（TD-185 / 批次 124）。
+    fn build_lane_index_with_ids(&self, mut recycle: Vec<String>) -> LaneIndex {
         let mut entries: Vec<(&String, &Vehicle)> = self.vehicles.iter().collect();
         {
             let _g = crate::prof::guard(crate::prof::UV_IDS);
@@ -3762,9 +3774,19 @@ impl Simulator {
         let mut lens = Vec::with_capacity(entries.len());
         let mut conns = Vec::with_capacity(entries.len());
         let mut lists: HashMap<(i32, i32), Vec<(f64, u32)>> = HashMap::new();
+        let mut rp = 0usize;
         for (rank, (id, v)) in entries.iter().enumerate() {
             let r = rank as u32;
-            ids.push((*id).clone());
+            // 两个有序表归并：旧 id 小于当前 id ⇒ 已退出，跳过；相等 ⇒ 取回旧 String 复用。
+            while rp < recycle.len() && recycle[rp].as_str() < id.as_str() {
+                rp += 1;
+            }
+            if rp < recycle.len() && recycle[rp].as_str() == id.as_str() {
+                ids.push(std::mem::take(&mut recycle[rp]));
+                rp += 1;
+            } else {
+                ids.push((*id).clone());
+            }
             lens.push(v.params.length);
             conns.push(v.conn);
             lists.entry((v.edge, v.lane)).or_default().push((v.pos, r));
@@ -3783,8 +3805,8 @@ impl Simulator {
     }
 
     /// 同车道前车：(gap, 前车速度, 前车 maxDecel)
-    fn leader_of(&self, index: &LaneIndex, v: &Vehicle) -> Option<(f64, f64, f64)> {
-        self.leader_in_lane(index, v.edge, v.lane, v.pos, &v.id)
+    fn leader_of<V: LcVehicle + ?Sized>(&self, index: &LaneIndex, v: &V) -> Option<(f64, f64, f64)> {
+        self.leader_in_lane(index, v.edge(), v.lane(), v.pos(), v.id())
     }
 
     fn leader_in_lane(

@@ -222,15 +222,17 @@ impl Simulator {
             return;
         };
         let limit_ms = target_kmh / 3.6;
-        let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
-        ids.sort();
+        // 只借 keys 做字典序遍历，不每步克隆全部 id String（TD-185 / 批次 124）；
+        // 真正需要落表 `vsl_latched` 的 id 才在 insert 时克隆。
+        let mut ids: Vec<&str> = self.vehicles.keys().map(String::as_str).collect();
+        ids.sort_unstable();
         // clear：每步（10 Hz）检查已在区外的车
         let mut clears: Vec<i32> = Vec::new();
         for id in &ids {
-            let Some(v) = self.vehicles.get(id) else { continue };
-            if self.vsl.vsl_latched.get(id).copied().unwrap_or(false) && !self.in_vsl_zone(v.edge, v.pos) {
+            let Some(v) = self.vehicles.get(*id) else { continue };
+            if self.vsl.vsl_latched.get(*id).copied().unwrap_or(false) && !self.in_vsl_zone(v.edge, v.pos) {
                 clears.push(v.params.type_id);
-                self.vsl.vsl_latched.insert(id.clone(), false);
+                self.vsl.vsl_latched.insert((*id).to_string(), false);
             }
         }
         for t in clears {
@@ -244,10 +246,10 @@ impl Simulator {
         }
         let mut applies: Vec<i32> = Vec::new();
         for id in &ids {
-            let Some(v) = self.vehicles.get(id) else { continue };
-            if !self.vsl.vsl_latched.get(id).copied().unwrap_or(false) && self.in_vsl_zone(v.edge, v.pos) {
+            let Some(v) = self.vehicles.get(*id) else { continue };
+            if !self.vsl.vsl_latched.get(*id).copied().unwrap_or(false) && self.in_vsl_zone(v.edge, v.pos) {
                 applies.push(v.params.type_id);
-                self.vsl.vsl_latched.insert(id.clone(), true);
+                self.vsl.vsl_latched.insert((*id).to_string(), true);
             }
         }
         for t in applies {

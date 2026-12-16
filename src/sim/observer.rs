@@ -63,8 +63,9 @@ impl Simulator {
     /// 步内热路径：复用 `update_vehicles` 已按字典序收集好的 `step_ids`（零排序）。
     ///
     /// 已在本步被移除的 id 由 `vehicle_sample` 的 `get` 跳过，与旧实现「只遍历在网车」
-    /// 同序等价。
-    pub(super) fn vehicle_samples_from_step_ids(
+    /// 同序等价。`traj_diag` 等逐步全量观察者同样直接复用该顺序（TD-185 / 批次 124），
+    /// 不再每步 `keys()` 收集 + 排序。
+    pub fn vehicle_samples_from_step_ids(
         &self,
     ) -> impl Iterator<Item = VehicleSample<'_>> + '_ {
         self.step_ids

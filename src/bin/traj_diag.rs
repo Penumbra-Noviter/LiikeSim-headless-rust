@@ -100,7 +100,7 @@ fn main() {
         let t = sim.current_time();
         let t_str = format!("{t}");
         let io_t0 = profiling.then(std::time::Instant::now);
-        for sample in sim.vehicle_samples() {
+        for sample in sim.vehicle_samples_from_step_ids() {
             let (x, y) = sample.x_y();
             let v = sample.vehicle;
             line.clear();

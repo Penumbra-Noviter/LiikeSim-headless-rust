@@ -307,8 +307,11 @@ impl Simulator {
     /// id 形态 = `{路段}_{计划秒}_{桶内序号}`（`TrafficUtils.generateVehicleId:19-26`），
     /// 与默认路径的 `{路段}_{全局序号}_1` **同形异义** —— 开关开时才是原版语义。
     fn try_spawn_planned(&mut self, _src_idx: usize, road_no: i32, pd: &PlannedVehicle) -> bool {
-        let Some(road) = self.net.roads.get(&road_no).cloned() else { return true };
-        let lane_num = road.lane_num.max(1) as i32;
+        // 只取 lane_num，不克隆整条 Road（含 points / lanes / name 等 Vec/String 字段）。
+        let lane_num = match self.net.roads.get(&road_no) {
+            Some(road) => road.lane_num.max(1) as i32,
+            None => return true,
+        };
         let mut available: Vec<i32> = Vec::new();
         for cand in 1..=lane_num {
             let new_len = if self.cfg.entry_clear_type_len { pd.vehicle_type.length } else { 5.0 };
@@ -343,15 +346,19 @@ impl Simulator {
 
     /// 尝试投放一辆车；返回 false 表示入口车道全部受阻（需顺延）。
     pub(super) fn try_spawn(&mut self, src_idx: usize, road_no: i32) -> bool {
-        let Some(road) = self.net.roads.get(&road_no).cloned() else { return true };
-        let lane_num = road.lane_num.max(1) as i32;
+        // 只取 lane_num，不克隆整条 Road（TD-185 / 批次 124）。
+        let lane_num = match self.net.roads.get(&road_no) {
+            Some(road) => road.lane_num.max(1) as i32,
+            None => return true,
+        };
         // 可用出发车道：车道上第一辆车离入口 >= seenDistance（LaneDto.isAvailableDepartureForVehicle）
         //
         // **T-306 消费点 ①**：先过 [`Self::lane_open`]（**只查开闭、不查限行** ——
         // 源码 `LaneDto.isAvailableDepartureForVehicle:90-103` 只看 `isAvailable` +
         // `isEmergencyLane`，故原版「有限行也可能从受限车道出生」）。
         //
-        let types = self.demands[src_idx].vehicle_types.clone();
+        // 车型表按借用读取，不每车克隆一份 `Vec<VehicleType>`（TD-185 / 批次 124）。
+        let types = &self.demands[src_idx].vehicle_types;
 
         // #64 第 3 子项：入口判据新车长。默认 5.0（硬编码现行为，LS_ENTRY_CLEAR_TYPE_LEN 关）；
         // 开关开时先抽车型、用其 length，与原版 isAvailableDepartureForVehicle（VehicleDto

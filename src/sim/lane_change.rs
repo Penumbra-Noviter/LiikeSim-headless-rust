@@ -326,16 +326,89 @@ pub(super) fn classify_forced_lc(
     }
 }
 
+/// 换道决策读取的车辆字段集合（**轻量值快照**，不克隆 `Vehicle` 本体）。
+///
+/// TD-185 / 批次 124：旧实现对每辆车 `self.vehicles.get(id).cloned()`，深克隆
+/// `id` String / `route` Vec / `route_map` BTreeMap，只为了绕开 `LcStepCtx.v: &Vehicle`
+/// 与四步方法 `&mut self`（写回 `willing`/`mandatory`/增益/`change`）的借用冲突。
+/// 这里改为只复制决策实际读取的标量字段，写回仍按 `id` 走 `self.vehicles.get_mut(id)`。
+#[derive(Clone, Copy)]
+pub(super) struct LcVehicleView<'a> {
+    id: &'a str,
+    edge: i32,
+    lane: i32,
+    pos: f64,
+    speed: f64,
+    params: VehicleParams,
+    final_target_lane: Option<i32>,
+}
+
+/// 换道辅助函数所需的车辆只读视图：同时覆盖 `Vehicle` 本体与 [`LcVehicleView`]。
+///
+/// 让 `leader_of` / `is_safe_to_change` / `anticipate_speed` 等既有方法在热路径
+/// （决策循环用值快照）与非热路径（速度循环/测试用 `&Vehicle`）间共享同一实现。
+pub(super) trait LcVehicle {
+    fn id(&self) -> &str;
+    fn edge(&self) -> i32;
+    fn lane(&self) -> i32;
+    fn pos(&self) -> f64;
+    fn speed(&self) -> f64;
+    fn params(&self) -> VehicleParams;
+}
+
+impl LcVehicle for Vehicle {
+    fn id(&self) -> &str {
+        &self.id
+    }
+    fn edge(&self) -> i32 {
+        self.edge
+    }
+    fn lane(&self) -> i32 {
+        self.lane
+    }
+    fn pos(&self) -> f64 {
+        self.pos
+    }
+    fn speed(&self) -> f64 {
+        self.speed
+    }
+    fn params(&self) -> VehicleParams {
+        self.params
+    }
+}
+
+impl LcVehicle for LcVehicleView<'_> {
+    fn id(&self) -> &str {
+        self.id
+    }
+    fn edge(&self) -> i32 {
+        self.edge
+    }
+    fn lane(&self) -> i32 {
+        self.lane
+    }
+    fn pos(&self) -> f64 {
+        self.pos
+    }
+    fn speed(&self) -> f64 {
+        self.speed
+    }
+    fn params(&self) -> VehicleParams {
+        self.params
+    }
+}
+
 /// 一步换道决策的共用只读输入：车辆快照 / 所在路段 / 当前车道 / 车道索引。
 ///
 /// 四个步骤方法（`lc_forced_intent` / `lc_pick_target` / `lc_safety_gate` /
 /// `lc_probability_gate`）共享这批输入。打包传递只是签名层面的整理：**不引入任何中间状态**，
-/// 各步骤仍按原顺序读取同一批快照（`v` / `road` / `cur_lane` 都是循环开头 `cloned()` 的克隆）。
+/// 各步骤仍按原顺序读取同一批快照。
+#[derive(Clone, Copy)]
 pub(super) struct LcStepCtx<'a> {
     /// 车辆 id（`self.vehicles` 的键）
     id: &'a str,
-    /// 本步决策的车辆快照
-    v: &'a Vehicle,
+    /// 本步决策的车辆值快照（只含决策读取的标量字段）
+    v: LcVehicleView<'a>,
     /// 车辆所在路段快照
     road: &'a Road,
     /// 车辆当前所在车道（`road.lane(v.lane)` 的快照）
@@ -541,27 +614,38 @@ impl Simulator {
         }
         // 每条路段每步只深克隆一次（局部表），而不是每辆车克隆一次——`road`/`cur_lane`
         // 的引用来自本地表，不占用 `&mut self`，故四个 `lc_*` 可继续取 `&mut self`（批次 115）。
+        // 车辆侧不再 `clone()` 整辆 `Vehicle`：只拷贝决策读取的标量字段到 `LcVehicleView`
+        //（TD-185 / 批次 124）。注意 `view.id` 借用的是 `ids` 里的 id，与 `self.vehicles` 无关。
         let roads: HashMap<i32, Road> = self.net.roads.iter().map(|(&k, v)| (k, v.clone())).collect();
         for id in ids {
-            let Some(v) = self.vehicles.get(id).cloned() else { continue };
-            if v.change.is_some() {
+            let Some(veh) = self.vehicles.get(id) else { continue };
+            if veh.change.is_some() {
                 continue; // 已在换道执行中
             }
             // 受控车与冻结车不参与换道决策（原版 `mainLaneChange` 的 `if (isControlled) continue`；
             // 冻结车是被外部接管的静止障碍，换道无意义）。默认两者都不存在 ⇒ 零影响。
-            if v.inject_next_speed.is_some() || v.frozen {
+            if veh.inject_next_speed.is_some() || veh.frozen {
                 continue;
             }
-            let Some(road) = roads.get(&v.edge) else { continue };
+            let Some(road) = roads.get(&veh.edge) else { continue };
             let lane_num = road.lane_num as i32;
             if lane_num < 2 {
                 continue;
             }
-            let Some(cur_lane) = road.lane(v.lane) else { continue };
-            let next_edge = v.route.first().copied();
+            let Some(cur_lane) = road.lane(veh.lane) else { continue };
+            let next_edge = veh.route.first().copied();
+            let view = LcVehicleView {
+                id: id.as_str(),
+                edge: veh.edge,
+                lane: veh.lane,
+                pos: veh.pos,
+                speed: veh.speed,
+                params: veh.params,
+                final_target_lane: veh.final_target_lane,
+            };
             let ctx = LcStepCtx {
                 id,
-                v: &v,
+                v: view,
                 road,
                 cur_lane,
                 lane_num,
@@ -687,18 +771,18 @@ impl Simulator {
         if !mandatory {
             let (mut ls, mut lsp) = (0.0, 0.0);
             let (mut rs, mut rsp) = (0.0, 0.0);
-            let cur_speed_next = self.anticipate_speed(v, v.lane, index);
+            let cur_speed_next = self.anticipate_speed(&v, v.lane, index);
             let road_len = road.length.max(1.0);
             let cur_density = self.count_lane(v.edge, v.lane, index) as f64 / road_len;
             if left_ok {
-                let left_speed_next = self.anticipate_speed(v, left_id, index);
+                let left_speed_next = self.anticipate_speed(&v, left_id, index);
                 let speed_benefit = (left_speed_next - cur_speed_next) / v.params.max_speed.max(1e-9);
                 let d = self.count_lane(v.edge, left_id, index) as f64 / road_len;
                 ls = speed_benefit;
                 lsp = (cur_density - d) / cur_density.max(0.2);
             }
             if right_ok {
-                let right_speed_next = self.anticipate_speed(v, right_id, index);
+                let right_speed_next = self.anticipate_speed(&v, right_id, index);
                 let speed_benefit = (right_speed_next - cur_speed_next) / v.params.max_speed.max(1e-9);
                 let d = self.count_lane(v.edge, right_id, index) as f64 / road_len;
                 rs = speed_benefit;
@@ -764,7 +848,7 @@ impl Simulator {
     /// 计数器归属（本步）：`lc_try_mand` / `lc_try_gain` / `lc_nt_mand` / `lc_nt_gain` /
     /// `lc_nt_both_blocked` / `lc_nt_dir_not_allowed`。
     pub(super) fn lc_pick_target(&mut self, ctx: &LcStepCtx<'_>, intent: &LcIntent, stats_delta: &mut SimStats) -> Option<LcTarget> {
-        let LcStepCtx { v, index, .. } = *ctx;
+        let LcStepCtx { v, index, next_edge, .. } = *ctx;
         let LcIntent { mandatory, forced, escape_side, left_ok, right_ok, left_benefit, right_benefit, .. } = *intent;
 
         // --- 目标车道选择（源码两段式的第一段：只回答「想去哪」）---
@@ -795,7 +879,6 @@ impl Simulator {
         // 强制分支只判方向、不查限行（`:338-345`）——两种语义不同，故快照里分开存。
         let gain_ok_left = left_ok && self.change_target_admissible(v.edge, v.lane - 1, v.params.type_id);
         let gain_ok_right = right_ok && self.change_target_admissible(v.edge, v.lane + 1, v.params.type_id);
-        let next_edge = v.route.first().copied();
         let reaches = |cand: i32| next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true);
         let inp = LcPickInput {
             lane: v.lane,
@@ -803,8 +886,8 @@ impl Simulator {
             right_ok,
             gain_ok_left,
             gain_ok_right,
-            safe_left: gain_ok_left && self.is_safe_to_change(v, v.edge, v.lane - 1, index),
-            safe_right: gain_ok_right && self.is_safe_to_change(v, v.edge, v.lane + 1, index),
+            safe_left: gain_ok_left && self.is_safe_to_change(&v, v.edge, v.lane - 1, index),
+            safe_right: gain_ok_right && self.is_safe_to_change(&v, v.edge, v.lane + 1, index),
             left_benefit,
             right_benefit,
             mandatory,
@@ -861,7 +944,7 @@ impl Simulator {
         // `isSafeToChangeLane` 决定是否真的换。**这是唯一的安全判定点**：
         // 强制分支也不再在 `pick_mandatory_target` 里预筛（T-001c），
         // 于是「强制换道但目标车道间隙不够」计为不安全，而不是无目标。
-        if !self.is_safe_to_change(v, v.edge, target, index) {
+        if !self.is_safe_to_change(&v, v.edge, target, index) {
             if from_escape {
                 stats_delta.lc_esc_unsafe += 1;
             }
@@ -895,9 +978,9 @@ impl Simulator {
         let prob = if mandatory {
             1.0
         } else if self.cfg.lc_prob_source {
-            self.lane_change_probability_source(v, road, target, index)
+            self.lane_change_probability_source(&v, road, target, index)
         } else {
-            let gap_leader = self.leader_of(index, v).map(|(g, _, _)| g).unwrap_or(1000.0);
+            let gap_leader = self.leader_of(index, &v).map(|(g, _, _)| g).unwrap_or(1000.0);
             (0.5 * (gap_leader.max(0.0) / 20.0).min(1.0)).max(0.5)
         };
         let mut rng = self.rng ^ (v.pos.to_bits() >> 3);
@@ -941,20 +1024,20 @@ impl Simulator {
     /// 注意 `exp(safeDistance − followerSpeed)`：`safeDistance` 是**米**、`followerSpeed` 是
     /// **m/s**，两者直接相减是源码原样（量纲混用）。间距 20 m、后车 10 m/s 时这一项 = e^10，
     /// 远远溢出 1 → 概率被 `max(0.5, ·)` 抬到极高值。这条只有照抄才能复现原版的车道分流。
-    pub(super) fn lane_change_probability_source(
+    pub(super) fn lane_change_probability_source<V: LcVehicle + ?Sized>(
         &self,
-        v: &Vehicle,
+        v: &V,
         road: &Road,
         target: i32,
         index: &LaneIndex,
     ) -> f64 {
         // 相邻车道是「加速车道且有车」→ 直接返回礼貌度
-        for cand in [v.lane - 1, v.lane + 1] {
+        for cand in [v.lane() - 1, v.lane() + 1] {
             if cand < 1 || cand > road.lane_num as i32 {
                 continue;
             }
             let Some(l) = road.lane(cand) else { continue };
-            if l.acceleration && self.count_lane(v.edge, cand, index) > 0 {
+            if l.acceleration && self.count_lane(v.edge(), cand, index) > 0 {
                 return LC_POLITENESS;
             }
         }
@@ -963,14 +1046,14 @@ impl Simulator {
             return 0.0;
         }
         let (follower_speed, safe_distance) =
-            match self.follower_in_lane(index, v.edge, target, v.pos, &v.id) {
+            match self.follower_in_lane(index, v.edge(), target, v.pos(), v.id()) {
                 Some((gap, sp, _dec)) => (sp, gap),
-                None => (1.0, v.pos),
+                None => (1.0, v.pos()),
             };
         let leader_gap = self
-            .leader_in_lane(index, v.edge, target, v.pos, &v.id)
+            .leader_in_lane(index, v.edge(), target, v.pos(), v.id())
             .map(|(g, _, _)| g)
-            .unwrap_or(road.length - v.pos);
+            .unwrap_or(road.length - v.pos());
         let gap2pred = self.leader_of(index, v).map(|(g, _, _)| g).unwrap_or(0.0);
         let f = LC_FACTOR_DRIVING_STYLE;
         let p = if gap2pred.abs() < 1e-9 {
@@ -983,10 +1066,16 @@ impl Simulator {
     }
 
     /// 安全性（`LC2013ModelImpl.isSafeToChangeLane` + `isSafeForTargetLane`）
-    pub(super) fn is_safe_to_change(&self, v: &Vehicle, edge: i32, target: i32, index: &LaneIndex) -> bool {
+    pub(super) fn is_safe_to_change<V: LcVehicle + ?Sized>(
+        &self,
+        v: &V,
+        edge: i32,
+        target: i32,
+        index: &LaneIndex,
+    ) -> bool {
         // 自身与前车贴得太近不宜换道：gap2pred >= max(0.6*speed, minGap)
         if let Some((gap, _, _)) = self.leader_of(index, v) {
-            if gap < (0.6 * v.speed).max(v.params.min_gap) {
+            if gap < (0.6 * v.speed()).max(v.params().min_gap) {
                 return false;
             }
         }
@@ -1002,9 +1091,15 @@ impl Simulator {
     ///
     /// 判定统一写作 `gap >= max(braker.speed − accel2speed(braker.maxDecel) − ahead.speed, 10)`，
     /// 其中 `braker` 是**需要靠自己的 maxDecel 刹住的那一方**（TD-160）。
-    pub(super) fn is_safe_for_target(&self, v: &Vehicle, edge: i32, target: i32, index: &LaneIndex) -> bool {
-        let leader = self.leader_in_lane(index, edge, target, v.pos, &v.id);
-        let follower = self.follower_in_lane(index, edge, target, v.pos, &v.id);
+    pub(super) fn is_safe_for_target<V: LcVehicle + ?Sized>(
+        &self,
+        v: &V,
+        edge: i32,
+        target: i32,
+        index: &LaneIndex,
+    ) -> bool {
+        let leader = self.leader_in_lane(index, edge, target, v.pos(), v.id());
+        let follower = self.follower_in_lane(index, edge, target, v.pos(), v.id());
         let accel2speed = |decel: f64| decel * self.dt;
         let safe = |gap: f64, braker_speed: f64, ahead_speed: f64, braker_decel: f64| {
             gap >= (braker_speed - accel2speed(braker_decel) - ahead_speed).max(LC_SAFE_DISTANCE)
@@ -1012,29 +1107,29 @@ impl Simulator {
         match (leader, follower) {
             (None, None) => true,
             // leader-only：自车要刹住对前车的接近 → 用自车 maxDecel（源码 :671）
-            (Some((g, sp, _)), None) => safe(g, v.speed, sp, v.params.max_decel),
+            (Some((g, sp, _)), None) => safe(g, v.speed(), sp, v.params().max_decel),
             // follower-only：后车要刹住对自车的接近 → 用后车 maxDecel（源码 :666）
-            (None, Some((g, sp, dec))) => safe(g, sp, v.speed, dec),
+            (None, Some((g, sp, dec))) => safe(g, sp, v.speed(), dec),
             // both：leader 支用自车 maxDecel（:677），follower 支用后车 maxDecel（:680）
             (Some((gl, spl, _)), Some((gf, spf, decf))) => {
-                safe(gl, v.speed, spl, v.params.max_decel)
-                    && safe(gf, spf, v.speed, decf)
+                safe(gl, v.speed(), spl, v.params().max_decel)
+                    && safe(gf, spf, v.speed(), decf)
             }
         }
     }
 
     /// 当前是否存在可用的换道目标（决定是否启动 `adjustSpeed` 减速等间隙）
-    pub(super) fn has_safe_change_target(&self, v: &Vehicle, index: &LaneIndex) -> bool {
-        let Some(road) = self.net.roads.get(&v.edge) else { return true };
-        let Some(cur) = road.lane(v.lane) else { return true };
+    pub(super) fn has_safe_change_target<V: LcVehicle + ?Sized>(&self, v: &V, index: &LaneIndex) -> bool {
+        let Some(road) = self.net.roads.get(&v.edge()) else { return true };
+        let Some(cur) = road.lane(v.lane()) else { return true };
         let lane_num = road.lane_num as i32;
         // 方向可用性只由 S3 一处判定；位置边界只在 `LS_LC_LINE_BOUND=1` 时传入路段长度
         // （此处不计数：命中量只在 `lane_change_decisions` 记，避免三处重复计数）
-        let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, self.cfg.lc_line_bound.then_some(road.length));
+        let allow = lane_change_allowance(v.lane(), lane_num, cur, v.pos(), self.cfg.lc_line_bound.then_some(road.length));
         // TD-150：当前车道关闭 ⇒ 没有可用的换道目标（与主决策链同一道源码闸门）。
-        let cur_open = self.lane_open(v.edge, v.lane);
-        let left_safe = cur_open && allow.left_ok && self.is_safe_for_target(v, v.edge, v.lane - 1, index);
-        let right_safe = cur_open && allow.right_ok && self.is_safe_for_target(v, v.edge, v.lane + 1, index);
+        let cur_open = self.lane_open(v.edge(), v.lane());
+        let left_safe = cur_open && allow.left_ok && self.is_safe_for_target(v, v.edge(), v.lane() - 1, index);
+        let right_safe = cur_open && allow.right_ok && self.is_safe_for_target(v, v.edge(), v.lane() + 1, index);
         left_safe || right_safe
     }
 
@@ -1142,13 +1237,13 @@ impl Simulator {
     }
 
     /// 预计下一步速度（`anticipateNextSpeed`）：用目标车道的自由流/跟驰速度估计
-    pub(super) fn anticipate_speed(&self, v: &Vehicle, lane: i32, index: &LaneIndex) -> f64 {
-        let cap = self.lane_speed_cap(v.edge, lane, &v.params);
-        match self.leader_in_lane(index, v.edge, lane, v.pos, &v.id) {
+    pub(super) fn anticipate_speed<V: LcVehicle + ?Sized>(&self, v: &V, lane: i32, index: &LaneIndex) -> f64 {
+        let cap = self.lane_speed_cap(v.edge(), lane, &v.params());
+        match self.leader_in_lane(index, v.edge(), lane, v.pos(), v.id()) {
             Some((gap, sp, dec)) => {
-                self.follow_speed_at(v.speed, gap, sp, dec, &v.params, cap)
+                self.follow_speed_at(v.speed(), gap, sp, dec, &v.params(), cap)
             }
-            None => self.free_speed_at(v.speed, cap, &v.params),
+            None => self.free_speed_at(v.speed(), cap, &v.params()),
         }
     }
 
