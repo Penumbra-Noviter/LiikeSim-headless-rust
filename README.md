@@ -70,6 +70,18 @@ D:\Desktop\ai-course\venv38\Scripts\python.exe main.py --mode baseline `
 cd tools; python r5_accept.py ..\runs\smoke.csv:smoke
 ```
 
+现场/演示用的快速健康检查（起服 → 1 回合短 baseline → 断言 → 收尾，exit `0/1/2`）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File tools\verify.ps1
+```
+
+两回合重启确定性回归冒烟（`ep2 == ep1` 逐位断言，约 10–30 s）：
+
+```powershell
+python tools/e2e_restart_smoke.py
+```
+
 ## 技术栈
 
 | 层 | 选择 |
@@ -95,7 +107,7 @@ cd tools; python r5_accept.py ..\runs\smoke.csv:smoke
 | `TECH_DEBT.md` | 未立项候选 + 复核关闭表 + 处置记录 | 提新候选前查重 |
 | `KNOWLEDGE_BASE.md` | 知识库登记（vault / `project:` 字段 / persona 路径） | 预检、蒸馏选库 |
 
-机械防漂移：`python scripts/doc_sync.py --check`（收尾必跑；已挂 `.git/hooks/pre-commit`，钩子不入库，重建见 `AGENTS.md` §5）
+机械防漂移：`python scripts/doc_sync.py --check`（收尾必跑；已挂 `.git/hooks/pre-commit`，钩子不入库，重建见 `AGENTS.md` §5；CI 干净克隆用 `--check --skip-runs-refs` 跳过无 `runs/` 本地产物的引用校验）
 
 ## 目录
 
