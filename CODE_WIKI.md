@@ -107,7 +107,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/lane_state.rs` | 348 |
 | `src/legacy_api.rs` | 437 |
 | `src/lib.rs` | 28 |
-| `src/main.rs` | 504 |
+| `src/main.rs` | 432 |
 | `src/network.rs` | 2038 |
 | `src/nmv_api.rs` | 757 |
 | `src/obstacle.rs` | 489 |
@@ -128,7 +128,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/vsl.rs` | 621 |
 | `src/sim.rs` | 13154 |
 | `src/vehicle_api.rs` | 3590 |
-| **合计** | **43249** |
+| **合计** | **43177** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -662,7 +662,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 > 历史上这两行曾同时留着 `124`/`125` 两个过期数字，而 `--check` 一直是绿的（技术债 TD-36）。
 > 测试数唯一可信来源 = 下方 `test_list` 机械标记区。
 
-> **测试数两套口径（2026-12-15 澄清）**：`wiki/test-list.md` 机械标记里的「共 **N** 个测试」按源码 `#[test] fn` **去重独立函数数**计（当前 **748**）；`cargo test --release` 的 `passed` 是**各 target 累计**（lib/bin 共同编译模块各跑一遍，当前 **1491 = 742 + 749**）。两数口径不同但都真实：验收全绿看 `cargo test --release`，清单覆盖看 `wiki/test-list.md` 的独立函数数。
+> **测试数两套口径（2026-12-15 澄清；2026-12-16 T-111E 去重后更新）**：`wiki/test-list.md` 机械标记里的「共 **N** 个测试」按源码 `#[test] fn` **去重独立函数数**计（口径不变；数值由 `doc_sync --write` 从源码重算，以该文件为准，不手抄）；`cargo test --release` 的 `passed` 是**各 target 累计**。T-111E（TD-175）后 `src/main.rs` 的 26 条私有 `mod` 改为 `use liikesim_rs::{…};` ⇒ 模块测试**只编一遍**，累计 = **762 = lib 755 + main 7**（前值 **1517 = 755 + 762** 是 lib/bin 各编一遍的双编口径；门禁地板 `tools/gate.py::TEST_MIN_PASSED = 762`）。两数口径不同但都真实：验收全绿看 `cargo test --release`，清单覆盖看 `wiki/test-list.md` 的独立函数数。
 
 ### 覆盖率口径：**替代证据，不是机器百分比**（M3 立的口径）
 

@@ -24,84 +24,12 @@
 
 use std::path::Path;
 
-// 采集点表：`rebuild` / `sample` / `is_empty` 由 `sim.rs` 消费，`id_list` / `point` / `num_at` / `avg_at` 由 `detector_api`（T-413 起）消费 ⇒ 已有消费者，不加 `#[allow(dead_code)]`（lib target 侧是 `pub mod`，本无此问题）。
-mod detector;
-mod detector_api;
-mod geom;
-// 停驶判定的唯一谓词（TD-163）：bin target 是独立编译单元 ⇒ 与 `java_number` 同型再声明一次。
-mod halt;
-// Java 数值语义（舍入两套 + float 文本）的唯一实现：**bin target 是独立编译单元**，
-// 必须在 lib 之外再声明一次（否则 `crate::java_number` 在本 target 里不存在）。
-// 判定见 `src/java_number.rs` 模块头；本行随 TD-53（T-801-11）新增。
-mod java_number;
-mod lane_api;
-mod legacy_api;
-// bin target 目前只经 `sim.lanes` 用到 `clear()`；读访问器（`speed_limit` /
-// `is_open` / `banned_types` / `is_empty`）的消费点是 T-306 的 `lane_open` /
-// `lane_admissible`，尚未接线。lib target 侧 `lane_state` 是 `pub mod`，故只有
-// bin target 会报 dead_code —— 这里显式标注（与 `signal.rs` 既有做法同型）。
-#[allow(dead_code)]
-mod lane_state;
-mod network;
-// 非机动车族协议层：**零状态**、5 条命令全认领（用户裁决 Q1-A 的忠实退化复刻）。
-// 全部条目在本 target 内都有消费者（`server.rs` 的第 8 钩子 + 族内四个参数助手），
-// 故**不加** `#[allow(dead_code)]`（与 `people` 的时点性 allow 不同）。
-mod nmv_api;
-// 障碍物状态表：bin target 经 `sim.rs` 用到 `clear()` / `push_rock()`，读访问器
-// `iter()` 由 `obstacle_api::get_all_obstacles_info` 消费 ⇒ 已有消费者。
-//
-// **T-501b 已回收 T-501a 留下的模块级 `#[allow(dead_code)]`**：读侧落地后 bin 树内
-// 只剩 `ObstacleTable::len` / `view` 两个方法无消费者（它们的判据由单测承载），
-// 故改成 `src/obstacle.rs` 里的**方法级** `#[cfg_attr(not(test), allow(dead_code))]`。
-// 回收前后 `^warning:` 都是 **18**（模块级 allow → 两个方法级 allow，净增 0）。
-mod obstacle;
-mod obstacle_api;
-// 行人状态表：bin target 经 `sim.rs` 用 `clear()` / `process_pending()`，经 `people_api` 用
-// `has_id()` / `push_add()` / `push_move()` / `push_remove()` / `ids()` / `get()`。
-// **`T-601c` 读侧（`getPeopleIdList` / `getSinglePeopleInfo`）落地 ⇒ 本处的模块级
-// `#[allow(dead_code)]` 已按回收条件删除**（回收条件见 `T-601f` 的注释版本：读访问器获得
-// 生产消费者即删）。回收前后 `^warning:` 都是 **18**：模块级 allow 换成了 `src/people.rs`
-// 里 `len()` / `pending_counts()` 两处**方法级** `#[cfg_attr(not(test), allow(dead_code))]`
-// —— 这两个访问器只有单测在读（`len()` 的消费者是 `server.rs` / `people_api.rs` 的断言，
-// `pending_counts()` 的唯一存在理由是 `clear()` 的可观测性），净警告增量 0。
-// 处置同型先例：`T-501b` 回收 `obstacle` 模块级 allow 后给 `len` / `view` 挂方法级 allow。
-// **本仓的模块级 `#[allow(dead_code)]` 现有两处**：`lane_state` 与 `result`（各自都在自己 `mod` 的**上一行**；不写行号以免随注释漂移）。
-// 数它用 `git grep -c '^#\[allow(dead_code)\]' -- src/main.rs`（行首锚点区分模块级与方法级）。
-// 历史上数错过两次：`T-601f` 的 F-01 已证伪「唯一」；另一版是 `T-801-03`
-// 新增 `result` 后没同步的旧数（`T-801-11` 订正）。
-mod people;
-mod people_api;
-mod proto_util;
-mod protocol;
-// 结果记账容器：容器 API 与两个采样结构的字段**已有生产消费者** —— T-801-04 轨迹采样 /
-// T-801-05 队列聚合接线后，`ResultRecorder::record_step` 由 `server.rs:425` 每步调用，
-// 落盘在 `result_api::show_simulation_result`。T-801-03 的「本票只落地表头 ⇒ 还没有
-// 生产消费者」已过期（T-801-11 订正）。
-//
-// **allow 为什么还不能直接删（实测，非推测）**：`ResultRecorder::is_empty`
-// （`src/result.rs:221`）与 `queue_row_count`（`:231`）在 bin target 内仍只有单测消费者
-// ⇒ 删掉本行 allow，`^warning:` **18 → 19**（rustc 1.97.1 实测；多出的唯一一条是
-// 「methods `is_empty` and `queue_row_count` are never used」—— 同一 impl 的两个未用
-// 方法由 rustc 并进**一条** warning）。评审报告与 T-801-11 票面写的「18 → 20」不成立，
-// 按实测的 19 记（见 `.scratch/t801-simresult/evidence/T-801-11.md`）。
-// **回收前置**：给这两个访问器找到 bin target 的生产消费者；或按 `obstacle.rs` /
-// `people.rs` 的先例改成方法级 `#[cfg_attr(not(test), allow(dead_code))]`
-// （后者要动 `src/result.rs`，不在本注释票范围）。
-// 队列聚合口径（TD-91，从 `result.rs` 切出的独立变化原因）：**bin target 是独立编译单元**，
-// 故与 `lib.rs` 各声明一次（同 `java_number` 的判据）。消费者是 `result::record_step` ⇒ 不加 allow。
-mod queue_stat;
-#[allow(dead_code)]
-mod result;
-// 结果族协议入口 + 落盘器：`dispatch` 由 `server.rs` 的第 9 族调用，
-// `DEFAULT_RESULT_DIR` 由 `serve()` 使用 ⇒ 全部有生产消费者，**不加** allow。
-mod result_api;
-mod road_api;
-mod server;
-mod server_state;
-mod signal;
-mod signal_api;
-mod sim;
-mod vehicle_api;
+// 模块来源（T-111E / TD-175）：bin target 复用 lib crate，不再与 `src/lib.rs` 各写一遍
+// 26 条 crate-root `mod`。旧写法把同一批模块在 lib 与 bin 各编一份 ⇒ 同一批单测跑两遍、
+// 且 bin 侧对「只被 lib 的 `pub` 面包可达」的 item 报假 `dead_code`。
+// 现在只引入 bin 实际用到的三个模块（`sim` / `server` / `network`），
+// bin 自有逻辑（CLI 参数解析 + 7 条单测）留在本文件。
+use liikesim_rs::{network, server, sim};
 
 /// `serve` 子命令的已校验参数（[`parse_serve_args`] 的产物）。
 ///

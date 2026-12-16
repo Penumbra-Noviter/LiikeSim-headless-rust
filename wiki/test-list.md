@@ -3,7 +3,7 @@
 > 2026-12-10 自 `CODE_WIKI.md` §9 分卷而来；**本文件由 `python scripts/doc_sync.py --write` 自动重写**，
 > 手改会被 `--check` 判漂移。基线与验证命令见 `CODE_WIKI.md` §9。
 > **口径**：标记区末尾「共 **N** 个测试」= 源码 `#[test] fn` 去重后的**独立测试函数数**；
-> `cargo test --release` 的 `passed` 是各 target 累计（lib/bin 共同编译的模块各跑一遍，会更大），两者不可直接互等。
+> `cargo test --release` 的 `passed` 是各 target 累计（T-111E 起 `src/main.rs` 不再双写 `mod`、模块测试只编一遍；累计与本文件的独立函数数仍是两套口径，不可直接互等——见 `CODE_WIKI.md` §9）。
 
 ### 机械标记：测试清单
 
@@ -129,13 +129,13 @@
 | `set_rsu_speed_limit_success_submits_target` | `src/legacy_api.rs:318` |
 | `get_rsu_received_bsms_projects_messages_attributes_and_status` | `src/legacy_api.rs:332` |
 | `bsm_cursor_is_exclusive_and_next_sequence_holds_when_no_new_messages` | `src/legacy_api.rs:394` |
-| `serve_args_missing_value_is_rejected_for_every_valued_flag` | `src/main.rs:327` |
-| `serve_usage_text_is_the_documented_one` | `src/main.rs:361` |
-| `serve_args_rejects_invalid_port_values` | `src/main.rs:375` |
-| `serve_args_rejects_equals_form_for_every_valued_flag` | `src/main.rs:399` |
-| `serve_args_rejects_flag_like_values_for_every_valued_flag` | `src/main.rs:427` |
-| `serve_args_keeps_single_dash_values_and_equals_inside_values` | `src/main.rs:454` |
-| `serve_args_keeps_defaults_and_accepts_port_zero` | `src/main.rs:482` |
+| `serve_args_missing_value_is_rejected_for_every_valued_flag` | `src/main.rs:255` |
+| `serve_usage_text_is_the_documented_one` | `src/main.rs:289` |
+| `serve_args_rejects_invalid_port_values` | `src/main.rs:303` |
+| `serve_args_rejects_equals_form_for_every_valued_flag` | `src/main.rs:327` |
+| `serve_args_rejects_flag_like_values_for_every_valued_flag` | `src/main.rs:355` |
+| `serve_args_keeps_single_dash_values_and_equals_inside_values` | `src/main.rs:382` |
+| `serve_args_keeps_defaults_and_accepts_port_zero` | `src/main.rs:410` |
 | `decodes_base64_and_parses_roads` | `src/network.rs:921` |
 | `route_name_attribute_is_preserved_per_road` | `src/network.rs:932` |
 | `route_name_defaults_to_empty_when_attribute_absent` | `src/network.rs:949` |
