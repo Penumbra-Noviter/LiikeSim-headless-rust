@@ -43,6 +43,11 @@ port = "7000"
 If WScript.Arguments.Count >= 1 Then netPath = WScript.Arguments(0)
 If WScript.Arguments.Count >= 2 Then port = WScript.Arguments(1)
 If WScript.Arguments.Count >= 3 Then exePath = WScript.Arguments(2)
+' 分发包（dist 解压后的布局）里 exe 在包根目录、不在 target\release：
+' 仅在没显式传第 3 个参数且默认路径不存在时，回退到 <包根>\liikesim-rs.exe
+If WScript.Arguments.Count < 3 And Not fso.FileExists(exePath) Then
+  If fso.FileExists(root & "\liikesim-rs.exe") Then exePath = root & "\liikesim-rs.exe"
+End If
 
 ' ---- 失败可见性（同时写进日志，便于无交互排查）----
 ' MsgBox 用 On Error Resume Next 包住：cscript //B（批量模式）下弹窗不可用，若不包会以「运行时错误」

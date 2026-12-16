@@ -47,6 +47,15 @@ python tools/e2e_restart_smoke.py                           # 两回合重启确
 全量门禁：`python tools/gate.py --full --estimate-added <a> --estimate-deleted <b>`（12 段）；
 文档防漂移：`python scripts/doc_sync.py --check`（CI 用 `--check --skip-runs-refs`）。
 
+## 交付打包
+
+```powershell
+pwsh -File scripts\package_dist.ps1              # 编译 release → 二进制 + 必要文档 → dist\liikesim-rs-0.1.0-win64.zip
+pwsh -File scripts\package_dist.ps1 -SkipBuild   # 跳过编译，用现有 target\release
+```
+
+产物在 `dist\`（已 gitignore）：zip + `使用说明.md` + `SHA256SUMS.txt`；收件人怎么用见 `scripts/dist_usage.md`（headless：起 `serve` 后照常跑训练程序，无 GUI）。
+
 ## 技术栈
 
 | 层 | 选择 |

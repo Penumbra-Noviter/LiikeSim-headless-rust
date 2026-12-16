@@ -1,5 +1,7 @@
 /target
 /runs
+# 交付打包输出（scripts/package_dist.ps1 生成，不入库）
+/dist
 # 原版 jar 在 CWD 的副作用（communication_log/ 与 conf/），见 AGENTS.md §6
 /communication_log/
 /conf/
