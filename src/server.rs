@@ -418,7 +418,7 @@ mod tests {
         // 缓存已淘汰到序号 5（模拟：已发出 10 条、前 4 条被淘汰）⇒ firstAvailableSequence=5，
         // truncated = (after + 1 < 5)
         {
-            let mut sim = state.sim.lock().unwrap();
+            let mut sim = state.test_sim();
             sim.set_bsm_seq_cursor(10, 5);
         }
         let resp = ask(&state, "getRsuReceivedBsms", r#"{"rsuId":"RSU_1","afterSequence":2}"#);
@@ -1019,7 +1019,7 @@ mod tests {
     /// `obstacle_api::start_path_clears_obstacles` 仍绿 ⇒ 529 全绿，契约零覆盖）。
     ///
     /// 本测试经 `dispatch` 的 `"start"` 臂真正走一遍，故**唯一**依赖
-    /// `src/legacy_api.rs` 的 `"start" => { …; state.sim.lock().unwrap().reset(); … }` 那一行。
+    /// `src/legacy_api.rs` 的 `"start" => { …; state.test_sim().reset(); … }` 那一行。
     /// 变异验证：把该行换成空语句 ⇒ 本测试必红（证据 `T-501-fix1.md` §M2）。
     ///
     /// 断言分两层：
@@ -1035,7 +1035,7 @@ mod tests {
         );
         // 前置非空断言：否则「清零后为空」恒真，本测试没有区分力
         {
-            let guard = state.sim.lock().unwrap();
+            let guard = state.test_sim();
             assert_eq!(guard.obstacles.len(), 1, "前置：加 1 块后表里必须 1 项");
         }
         assert_ne!(
@@ -1051,7 +1051,7 @@ mod tests {
         );
 
         {
-            let guard = state.sim.lock().unwrap();
+            let guard = state.test_sim();
             assert_eq!(
                 guard.obstacles.len(),
                 0,
@@ -1136,20 +1136,20 @@ mod tests {
         );
         // 前置非空断言：否则「清零后为空」恒真，本测试没有区分力
         {
-            let guard = state.sim.lock().unwrap();
+            let guard = state.test_sim();
             assert_eq!(guard.people.ids(), vec![1], "前置：id=1 已落地");
         }
 
         assert_eq!(ask(&state, "start", "{}"), "开启仿真成功", "必须走 dispatch 的 \"start\" 臂");
         {
-            let guard = state.sim.lock().unwrap();
+            let guard = state.test_sim();
             assert_eq!(guard.people.len(), 0, "start 分支必须清空行人表（漏接 reset 时此处红）");
         }
 
         // 关键一步：再走一步 —— pending 若没被清，id=2 会在新一局里复活
         assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
         {
-            let guard = state.sim.lock().unwrap();
+            let guard = state.test_sim();
             assert!(
                 guard.people.ids().is_empty(),
                 "start 之后 pending 不得复活（只清表、不清 pending 的写法会在这里红），实得 {:?}",
@@ -1196,7 +1196,7 @@ mod tests {
             "前置：pending_removals 有 1 条"
         );
         {
-            let guard = state.sim.lock().unwrap();
+            let guard = state.test_sim();
             assert_eq!(guard.people.ids(), vec![1], "前置：id=1 已落地");
             assert_eq!(guard.people.pending_counts(), (1, 1, 1), "前置：三队列各 1 条");
         }
@@ -1207,7 +1207,7 @@ mod tests {
             "必须走 dispatch 的 \"simulationRestart\" 臂"
         );
         {
-            let guard = state.sim.lock().unwrap();
+            let guard = state.test_sim();
             assert_eq!(guard.people.len(), 0, "simulationRestart 必须清空行人表");
             assert_eq!(
                 guard.people.pending_counts(),
@@ -1218,7 +1218,7 @@ mod tests {
 
         assert_eq!(ask(&state, "simulationStep", "{}"), "仿真步进成功");
         {
-            let guard = state.sim.lock().unwrap();
+            let guard = state.test_sim();
             assert!(
                 guard.people.ids().is_empty(),
                 "simulationRestart 之后 pending 不得复活，实得 {:?}",
@@ -1526,7 +1526,7 @@ mod tests {
         // T-801-04 收窄了 03 的恒写：轨迹**没有采样就不建文件** ⇒ 先放一条采样，
         // 这样「一次调用恰 2 个文件」仍是本测试要锁的副作用（空场景语义由
         // `empty_scene_does_not_create_a_trajectory_file` 单独锁）。
-        state.recorder.lock().unwrap().push_trajectory("1_1_1", sample_trajectory());
+        state.test_recorder().push_trajectory("1_1_1", sample_trajectory());
 
         assert_eq!(
             ask(&state, "showSimulationResult", "{}"),
@@ -1561,7 +1561,7 @@ mod tests {
         let (state, tmp) = state_and_dir();
         // 同 `server_routes_result_command_to_result_api`：先放一条轨迹采样，
         // 让每次调用都真的写 2 个文件（T-801-04 起「无采样不建轨迹文件」）。
-        state.recorder.lock().unwrap().push_trajectory("1_1_1", sample_trajectory());
+        state.test_recorder().push_trajectory("1_1_1", sample_trajectory());
         let variants = [
             r#"{"path":"D:\\tmp"}"#,
             r#"{"dir":".."}"#,
@@ -1589,7 +1589,7 @@ mod tests {
     /// `start` 臂必须**同时**清空结果记账（spec §4.2「清零」；原版泄漏不复刻）。
     ///
     /// 与 M5 的 `server_start_clears_obstacles` 同型：经 `dispatch` 的 `"start"` 臂真跑一遍，
-    /// 故**唯一**依赖 `"start" => { …; state.recorder.lock().unwrap().clear(); … }` 那一行。
+    /// 故**唯一**依赖 `"start" => { …; state.test_recorder().clear(); … }` 那一行。
     ///
     /// 可失败性：把该行的 `clear()` 换成空语句 ⇒ 第二条断言红；
     /// 前置非空断言保证「清零后为空」不是恒真。
@@ -1597,7 +1597,7 @@ mod tests {
     fn server_start_clears_result_recorder() {
         let (state, _tmp) = state_and_dir();
         {
-            let mut rec = state.recorder.lock().unwrap();
+            let mut rec = state.test_recorder();
             rec.push_trajectory("1_1_1", sample_trajectory());
             rec.push_queue_row(crate::result::QueueRow {
                 sim_time: 0.1,
@@ -1614,7 +1614,7 @@ mod tests {
 
         assert_eq!(ask(&state, "start", "{}"), "开启仿真成功", "必须走 dispatch 的 \"start\" 臂");
 
-        let rec = state.recorder.lock().unwrap();
+        let rec = state.test_recorder();
         assert!(rec.is_empty(), "start 必须清空结果记账（漏接 clear() 时此处红）");
         assert_eq!((rec.trajectory_row_count(), rec.queue_row_count()), (0, 0));
     }
@@ -1630,7 +1630,7 @@ mod tests {
     fn server_simulation_restart_clears_result_recorder() {
         let (state, _tmp) = state_and_dir();
         {
-            let mut rec = state.recorder.lock().unwrap();
+            let mut rec = state.test_recorder();
             rec.push_trajectory("1_1_1", sample_trajectory());
             rec.push_queue_row(crate::result::QueueRow {
                 sim_time: 0.1,
@@ -1651,7 +1651,7 @@ mod tests {
             "必须走 dispatch 的 \"simulationRestart\" 臂"
         );
 
-        let rec = state.recorder.lock().unwrap();
+        let rec = state.test_recorder();
         assert!(rec.is_empty(), "simulationRestart 必须清空结果记账");
         assert_eq!((rec.trajectory_row_count(), rec.queue_row_count()), (0, 0));
     }
@@ -1683,7 +1683,7 @@ mod tests {
 
     /// 在服务端状态里插一辆**静止**车（速度 0 ⇒ 采样值只由落位决定）。
     fn put_vehicle(state: &SharedState, id: &str, lane: i32, pos: f64) {
-        let mut sim = state.sim.lock().unwrap();
+        let mut sim = state.test_sim();
         sim.insert_external_vehicle(
             id,
             &crate::sim::VehicleParams::default(),
@@ -1816,7 +1816,7 @@ mod tests {
         let row = &lines[1];
 
         // 期望值：本步之后仍在网的那辆车的当前状态（同一实现路径，全精度）
-        let sim = state.sim.lock().unwrap();
+        let sim = state.test_sim();
         let v = sim.vehicles.get("a").expect("车仍在网");
         let (x, y) = v.x_y(&sim.net);
         assert_eq!(row[0], "0.1", "simTime 是 float 文本（0.1 而不是 0 或 0.1000）");

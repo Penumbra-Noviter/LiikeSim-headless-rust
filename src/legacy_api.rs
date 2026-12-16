@@ -15,8 +15,7 @@ pub fn dispatch(func: &str, params: &Value, state: &ServerState) -> Option<Strin
             // 重置并回 "开启仿真成功"。同一臂必须**同时**清空结果记账（spec §4.2「清零」）：
             // 上一局的轨迹不得出现在这一局的结果文件里（原版 clear() 不清 carTrajectoryMap 的
             // 泄漏不复刻，CONSENSUS D7(a)）。
-            state.sim.lock().unwrap().reset();
-            state.recorder.lock().unwrap().clear();
+            state.reset_round();
             "开启仿真成功".to_string()
         }
         "simulationStep" => {
@@ -25,22 +24,18 @@ pub fn dispatch(func: &str, params: &Value, state: &ServerState) -> Option<Strin
             // 记账是**只读观察**：`ResultRecorder::record_step` 只读 `&Simulator`，
             // 不写仿真器任何字段（`src/sim.rs` 全批零 diff）。
             // 锁序固定 sim → recorder（全文件同序 ⇒ 不会死锁）。
-            let mut sim = state.sim.lock().unwrap();
-            sim.step();
-            state.recorder.lock().unwrap().record_step(&sim);
-            drop(sim);
+            state.step_and_record();
             "仿真步进成功".to_string()
         }
         "simulationRestart" => {
             // 与 `start` 是**两个不同的匹配臂**，各自清账（M5 修复轮 M2 的教训：
             // 只接一条臂的缺陷会被另一条的绿灯掩盖 ⇒ 两条都要有自己的断言）。
-            state.sim.lock().unwrap().reset();
-            state.recorder.lock().unwrap().clear();
+            state.reset_round();
             "重启仿真成功".to_string()
         }
         "getSimulationTime" => {
             // 逆向事实（docs/02 §1.5）：返回 time + timeStep，保留 4 位小数
-            let t = state.sim.lock().unwrap().current_time();
+            let t = state.with_sim(|sim| sim.current_time());
             format!("{t:.4}")
         }
         "getSimulationSpeed" => {
@@ -63,32 +58,33 @@ pub fn dispatch(func: &str, params: &Value, state: &ServerState) -> Option<Strin
             if !kmh.is_finite() || kmh < 0.0 {
                 return Some(fail("speedLimitKmh must be finite and non-negative".to_string()));
             }
-            let mut sim = state.sim.lock().unwrap();
-            let rsu_ok = sim
-                .net
-                .rsu
-                .as_ref()
-                .map(|r| r.enabled && r.name == rsu_id)
-                .unwrap_or(false);
-            if !rsu_ok {
-                return Some(fail(format!("RSU does not exist or is inactive: {rsu_id}")));
-            }
-            if !sim.has_vsl_zone() {
-                return Some(fail(format!("RSU has no VSL control zone: {rsu_id}")));
-            }
-            sim.set_rsu_speed_limit(kmh);
-            "设置RSU目标限速成功".to_string()
+            state.with_sim(|sim| {
+                let rsu_ok = sim
+                    .net
+                    .rsu
+                    .as_ref()
+                    .map(|r| r.enabled && r.name == rsu_id)
+                    .unwrap_or(false);
+                if !rsu_ok {
+                    return fail(format!("RSU does not exist or is inactive: {rsu_id}"));
+                }
+                if !sim.has_vsl_zone() {
+                    return fail(format!("RSU has no VSL control zone: {rsu_id}"));
+                }
+                sim.set_rsu_speed_limit(kmh);
+                "设置RSU目标限速成功".to_string()
+            })
         }
         "getRsuReceivedBsms" => handle_get_bsms(params, state),
         "getAllVehiclesInfo" => handle_get_all_vehicles(params, state),
         "getVehicleCount" => {
-            let c = state.sim.lock().unwrap().vehicle_count();
+            let c = state.with_sim(|sim| sim.vehicle_count());
             format!("{c}")
         }
-        "getVehicleIdList" => {
-            let ids: Vec<String> = state.sim.lock().unwrap().vehicles.keys().cloned().collect();
+        "getVehicleIdList" => state.with_sim(|sim| {
+            let ids: Vec<String> = sim.vehicles.keys().cloned().collect();
             serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
-        }
+        }),
         "getSingleVehicleInfo" => handle_get_single_vehicle(params, state),
         _ => return None,
     })
@@ -116,7 +112,7 @@ fn handle_get_bsms(params: &serde_json::Value, state: &ServerState) -> String {
         "vxMs", "vyMs", "speedMs", "headingRad", "accelerationMs2",
     ];
     let rsu_id = params.get("rsuId").and_then(|v| v.as_str()).unwrap_or("RSU_1").to_string();
-    let sim = state.sim.lock().unwrap();
+    state.with_sim(|sim| {
     let rsu_ok = sim
         .net
         .rsu
@@ -186,6 +182,7 @@ fn handle_get_bsms(params: &serde_json::Value, state: &ServerState) -> String {
         out.insert("lastBroadcastTimeSeconds".into(), rsu.last_broadcast_time.into());
     }
     serde_json::to_string(&serde_json::Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
+    })
 }
 
 /// getAllVehiclesInfo：返回 {vehicleId: {attributes...}} dict
@@ -198,14 +195,15 @@ fn handle_get_all_vehicles(params: &serde_json::Value, state: &ServerState) -> S
         .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
 
-    let sim = state.sim.lock().unwrap();
-    let mut out = serde_json::Map::new();
-    for (id, v) in &sim.vehicles {
-        let m = vehicle_api::vehicle_attrs(&sim, v, &attributes, vehicle_api::AttrMode::Legacy)
-            .unwrap_or_default();
-        out.insert(id.clone(), serde_json::Value::Object(m));
-    }
-    serde_json::to_string(&serde_json::Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
+    state.with_sim(|sim| {
+        let mut out = serde_json::Map::new();
+        for (id, v) in &sim.vehicles {
+            let m = vehicle_api::vehicle_attrs(&sim, v, &attributes, vehicle_api::AttrMode::Legacy)
+                .unwrap_or_default();
+            out.insert(id.clone(), serde_json::Value::Object(m));
+        }
+        serde_json::to_string(&serde_json::Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
+    })
 }
 
 /// getSingleVehicleInfo：返回单辆车 dict
@@ -220,13 +218,14 @@ fn handle_get_single_vehicle(params: &serde_json::Value, state: &ServerState) ->
         .map(|arr| arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
 
-    let sim = state.sim.lock().unwrap();
-    let Some(v) = sim.vehicles.get(&vid) else {
-        return "请求失败：车辆不存在".to_string();
-    };
-    let m = vehicle_api::vehicle_attrs(&sim, v, &attributes, vehicle_api::AttrMode::Legacy)
-        .unwrap_or_default();
-    serde_json::to_string(&serde_json::Value::Object(m)).unwrap_or_else(|_| "{}".to_string())
+    state.with_sim(|sim| {
+        let Some(v) = sim.vehicles.get(&vid) else {
+            return "请求失败：车辆不存在".to_string();
+        };
+        let m = vehicle_api::vehicle_attrs(&sim, v, &attributes, vehicle_api::AttrMode::Legacy)
+            .unwrap_or_default();
+        serde_json::to_string(&serde_json::Value::Object(m)).unwrap_or_else(|_| "{}".to_string())
+    })
 }
 
 #[cfg(test)]
@@ -323,7 +322,7 @@ mod tests {
             Some("设置RSU目标限速成功"),
             "合法提交必须返回成功串"
         );
-        let status = state.sim.lock().unwrap().rsu_status();
+        let status = state.test_sim().rsu_status();
         assert!(status.has_target, "提交后 hasTargetSpeedLimit 必须为真");
         assert_eq!(status.target_kmh, 60.0, "提交只记目标值");
         assert!(!status.has_broadcast, "广播记账必须留到 1 s 相位（TD-152）");
@@ -333,7 +332,7 @@ mod tests {
     fn get_rsu_received_bsms_projects_messages_attributes_and_status() {
         let (state, _tmp) = state_and_dir(net_with_rsu_and_accel_lane());
         {
-            let mut sim = state.sim.lock().unwrap();
+            let mut sim = state.test_sim();
             sim.bsms_mut().push_back(Bsm {
                 sequence: 1,
                 vehicle_id: "v1".to_string(),
@@ -395,7 +394,7 @@ mod tests {
     fn bsm_cursor_is_exclusive_and_next_sequence_holds_when_no_new_messages() {
         let (state, _tmp) = state_and_dir(net_with_rsu_and_accel_lane());
         {
-            let mut sim = state.sim.lock().unwrap();
+            let mut sim = state.test_sim();
             for seq in 1..=3u64 {
                 sim.bsms_mut().push_back(Bsm {
                     sequence: seq,

@@ -46,8 +46,7 @@ macro_rules! family_dispatch {
         match $slf {
             $(
                 Family::$family => {
-                    let mut sim = $state.sim.lock().unwrap();
-                    crate::$module::dispatch($func, $params, &mut sim)
+                    $state.with_sim(|sim| crate::$module::dispatch($func, $params, sim))
                 }
             )+
             $(
@@ -104,8 +103,9 @@ impl Family {
             People => people_api,
             Nmv => nmv_api;
             Result => {
-                let mut recorder = state.recorder.lock().unwrap();
-                crate::result_api::dispatch(func, params, &mut recorder, &state.result_dir)
+                state.with_recorder_dir(|recorder, dir| {
+                    crate::result_api::dispatch(func, params, recorder, dir)
+                })
             },
             Legacy => { crate::legacy_api::dispatch(func, params, state) }
         )

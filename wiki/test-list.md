@@ -125,11 +125,11 @@
 | `clear_restores_all_three_fields` | `src/lane_state.rs:290` |
 | `partial_write_keeps_other_fields_on_caller_defaults` | `src/lane_state.rs:313` |
 | `hostile_keys_do_not_collide` | `src/lane_state.rs:332` |
-| `simulation_speed_and_time_texts_are_locked` | `src/legacy_api.rs:293` |
-| `get_single_vehicle_info_missing_vehicle_returns_legacy_error` | `src/legacy_api.rs:308` |
-| `set_rsu_speed_limit_success_submits_target` | `src/legacy_api.rs:318` |
-| `get_rsu_received_bsms_projects_messages_attributes_and_status` | `src/legacy_api.rs:332` |
-| `bsm_cursor_is_exclusive_and_next_sequence_holds_when_no_new_messages` | `src/legacy_api.rs:394` |
+| `simulation_speed_and_time_texts_are_locked` | `src/legacy_api.rs:292` |
+| `get_single_vehicle_info_missing_vehicle_returns_legacy_error` | `src/legacy_api.rs:307` |
+| `set_rsu_speed_limit_success_submits_target` | `src/legacy_api.rs:317` |
+| `get_rsu_received_bsms_projects_messages_attributes_and_status` | `src/legacy_api.rs:331` |
+| `bsm_cursor_is_exclusive_and_next_sequence_holds_when_no_new_messages` | `src/legacy_api.rs:393` |
 | `serve_args_missing_value_is_rejected_for_every_valued_flag` | `src/main.rs:255` |
 | `serve_usage_text_is_the_documented_one` | `src/main.rs:289` |
 | `serve_args_rejects_invalid_port_values` | `src/main.rs:303` |
@@ -421,6 +421,8 @@
 | `vehicle_id_with_newline_or_comma_does_not_break_the_command` | `src/server.rs:1907` |
 | `serve_result_dir_uses_override_or_production_default` | `src/server.rs:1927` |
 | `inc_serve_rejects_invalid_dt_before_touching_the_network` | `src/server.rs:1948` |
+| `reset_round_clears_sim_and_recorder` | `src/server_state.rs:108` |
+| `step_and_record_advances_sim_once` | `src/server_state.rs:133` |
 | `build_intersection_from_real_network` | `src/signal.rs:894` |
 | `all_six_connectors_are_green_on_default_network` | `src/signal.rs:926` |
 | `state_chars_map_by_one_based_link_index` | `src/signal.rs:955` |
@@ -778,5 +780,5 @@
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3490` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3510` |
 
-共 **767** 个测试，分布在 `src/bin/traj_diag.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/sim/demand.rs`, `src/sim/protocol.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`。
+共 **769** 个测试，分布在 `src/bin/traj_diag.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/sim/demand.rs`, `src/sim/protocol.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->

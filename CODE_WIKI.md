@@ -106,7 +106,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/java_number.rs` | 669 |
 | `src/lane_api.rs` | 1524 |
 | `src/lane_state.rs` | 348 |
-| `src/legacy_api.rs` | 437 |
+| `src/legacy_api.rs` | 436 |
 | `src/lib.rs` | 29 |
 | `src/main.rs` | 432 |
 | `src/network.rs` | 2038 |
@@ -123,7 +123,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/result_api.rs` | 1301 |
 | `src/road_api.rs` | 1955 |
 | `src/server.rs` | 1960 |
-| `src/server_state.rs` | 46 |
+| `src/server_state.rs` | 140 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1672 |
 | `src/sim/demand.rs` | 576 |
@@ -132,7 +132,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/vsl.rs` | 845 |
 | `src/sim.rs` | 11913 |
 | `src/vehicle_api.rs` | 3542 |
-| **合计** | **43928** |
+| **合计** | **44021** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
