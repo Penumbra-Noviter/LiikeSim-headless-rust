@@ -52,9 +52,10 @@ MARKER_FILES = {
 }
 
 #: 会被扫描到的文档（README 只做导航，但仍校验它的链接）。
-#: 覆盖面 = 根 8 + `devlog/` 15（含 INDEX）+ `reference/` 1 + `wiki/` 8 = **32**
+#: 覆盖面 = 根 8 + `devlog/` 16（含 INDEX）+ `reference/` 1 + `wiki/` 8 = **33**
 #: （`docgov2` 批次 2026-12-10 扩面；2026-12-15 批次 106 分卷后追加
-#: `devlog/2026-12-batches89-75.md` 与 `wiki/` 6 份新分卷）。
+#: `devlog/2026-12-batches89-75.md` 与 `wiki/` 6 份新分卷；2026-12-16 批次 112 收口追加
+#: `devlog/2026-12-batches112-108.md`）。
 #: **显式列举，不用 glob 动态发现**——动态发现会让「新增一份分卷文档」变成
 #: 静默扩面（没人 review 过覆盖面变化），且 `--root` 探针会随目录内容抖动。
 #: 新增分卷文档时必须在此显式追加一行。
@@ -94,6 +95,8 @@ DOCS = (
     # devlog/ 批次分卷 1 份（2026-12-15 分卷：DEV_LOG 批次 89–75）
     "devlog/2026-12-batches89-75.md",
     "devlog/2026-12-batches108-90.md",
+    # devlog/ 批次分卷 1 份（2026-12-16 批次 112 收口分卷：DEV_LOG 批次 108–111）
+    "devlog/2026-12-batches112-108.md",
     # reference/ 1
     "reference/known-differences.md",
     # wiki/ 8（test-list.md 见上方标记区边界说明）
