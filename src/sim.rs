@@ -428,13 +428,20 @@ impl Vehicle {
     ///
     /// advisor 在速度落位前读取当前速度：当前速度 `<= 1e-6` 时计数递增，否则清零；
     /// 计数 `1..9` 会让本步 `next_speed` 覆写为零，第 10 帧不再保持。
+    #[cfg(test)]
     fn update_pedestrian_stop_hold(&mut self) -> bool {
-        if self.speed <= 1.0e-6 {
-            self.ped_stopped_frame_count = self.ped_stopped_frame_count.saturating_add(1);
-        } else {
-            self.ped_stopped_frame_count = 0;
-        }
-        self.ped_stopped_frame_count > 0 && self.ped_stopped_frame_count < 10
+        let (next, hold) = Self::next_pedestrian_stop_hold(self.speed, self.ped_stopped_frame_count);
+        self.ped_stopped_frame_count = next;
+        hold
+    }
+
+    /// [`Self::update_pedestrian_stop_hold`] 的**无克隆**纯计算版：`(新计数, 是否停驶保持)`。
+    ///
+    /// 速度循环里旧实现为了算这一步而 `v.clone()` 整辆 `Vehicle`（含 `id` / `route` 堆分配）
+    /// 每车每步一次（批次 117 / TD-183）。本函数只依赖 `speed` 与当前计数，结果逐位等价。
+    fn next_pedestrian_stop_hold(speed: f64, count: u8) -> (u8, bool) {
+        let next = if speed <= 1.0e-6 { count.saturating_add(1) } else { 0 };
+        (next, next > 0 && next < 10)
     }
 
     /// 该车此刻是否处于**路段相位**（在路段车道上，而不是还挂在上游连接器里）。
@@ -698,8 +705,41 @@ fn parse_seed(raw: &str) -> Option<u64> {
     u64::from_str_radix(&cleaned, radix).ok()
 }
 
-/// 车道占用索引：每条车道按 (pos, id) 升序排列的车辆列表。
-type LaneIndex = HashMap<(i32, i32), Vec<(f64, String)>>;
+/// 车道占用索引：每条车道按 `(pos, id)` 升序排列的车辆列表。
+///
+/// 批次 117（TD-183）：列表元素存 `(pos, rank)`，`rank` 是 `ids` 按字典序升序的下标；
+/// `rank` 的大小顺序与 `id` 的字典序完全一致 ⇒ `(pos, rank)` 排序等价于 `(pos, id)`。
+/// 旧实现每个占位都克隆一份 `String` id（每车每步 1–2 次堆分配），并另有一遍
+/// `ids_collect_sort` 收集排序全部 id；现在 `ids` 只在此处收集一次（同时作为
+/// `update_vehicles` 的遍历序），占位只存 4 字节下标。
+#[derive(Default)]
+struct LaneIndex {
+    lists: HashMap<(i32, i32), Vec<(f64, u32)>>,
+    /// 按字典序升序的全部车辆 id（`rank` = 下标）。
+    ids: Vec<String>,
+    /// 与 `ids` 同下标：车长（`leader_in_lane` / `follower_in_lane` 的自身车长回退用）。
+    lens: Vec<f64>,
+    /// 与 `ids` 同下标：`conn` 快照（`LS_CONN_LEADER_SAME_CONN` / 前视同连接器判定）。
+    conns: Vec<Option<Conn>>,
+}
+
+impl LaneIndex {
+    fn list(&self, edge: i32, lane: i32) -> Option<&[(f64, u32)]> {
+        self.lists.get(&(edge, lane)).map(|v| v.as_slice())
+    }
+
+    fn id(&self, rank: u32) -> &str {
+        &self.ids[rank as usize]
+    }
+
+    /// 车辆 id → 字典序 rank（不在索引里返回 `None`；测试夹具可能传未入网的 `me`）。
+    fn rank(&self, id: &str) -> Option<u32> {
+        self.ids
+            .binary_search_by(|x| x.as_str().cmp(id))
+            .ok()
+            .map(|i| i as u32)
+    }
+}
 
 /// `SimStats` 字段的**唯一清单**：结构体声明与逐字段累加都由这一处生成。
 ///
@@ -1031,6 +1071,12 @@ pub struct Simulator {
     pub(crate) time_step: f64,
     pub dt: f64,
     pub vehicles: HashMap<String, Vehicle>,
+    /// 本步 `update_vehicles` 开头收集的按字典序排列的车辆 id（`LaneIndex::ids` 移入这里）。
+    ///
+    /// 供同一步的 `emit_bsms` 复用，免掉每步再克隆排序一遍 `HashMap` keys（TD-183）。
+    /// `emit_bsms` 只在 `step()` 内、紧接 `update_vehicles` 调用；其中已驶出的 id 仍在表里，
+    /// 消费方按 `self.vehicles.get(id)` 跳过即可（与旧实现只遍历在网车逐项等价）。
+    step_ids: Vec<String>,
     next_id: u64,
     /// **RSU / VSL / BSM 三个互锁子系统的全部状态**（TD-162 / T-110B）。
     ///
@@ -2333,6 +2379,7 @@ impl Simulator {
             time_step: 0.0,
             dt,
             vehicles: HashMap::new(),
+            step_ids: Vec::new(),
             next_id: 0,
             // RSU / VSL / BSM 状态整块交给子结构（TD-162 / T-110B）：12 个默认值由
             // `VslControl::default()` 唯一持有（TD-167）—— 取值与搬移时的构造字面量逐项相同
@@ -3065,15 +3112,15 @@ impl Simulator {
     /// 看目标车道上 `[position, position+50]` 内的车——只要有一辆速度 > 1 m/s 就不算阻塞；
     /// 低速车不足 6 辆也不算阻塞。返回最近一辆低速车的 `pos - position`，未阻塞返回 -1。
     fn blockage(&self, edge: i32, lane: i32, position: f64, index: &LaneIndex) -> f64 {
-        let Some(list) = index.get(&(edge, lane)) else { return -1.0 };
+        let Some(list) = index.list(edge, lane) else { return -1.0 };
         let mut blocked = true;
         let mut cnt = 0usize;
         let mut nearest = f64::INFINITY;
-        for (pos, id) in list {
+        for (pos, rank) in list {
             if *pos < position || *pos > position + 50.0 {
                 continue;
             }
-            let speed = self.vehicles.get(id).map(|v| v.speed).unwrap_or(0.0);
+            let speed = self.vehicles.get(index.id(*rank)).map(|v| v.speed).unwrap_or(0.0);
             if speed > 1.0 {
                 blocked = false;
                 break;
@@ -3607,17 +3654,14 @@ impl Simulator {
             let _g = crate::prof::guard(crate::prof::UV_BUILD_INDEX);
             self.build_lane_index()
         };
-        let ids: Vec<String> = {
-            let _g = crate::prof::guard(crate::prof::UV_IDS);
-            let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
-            ids.sort();
-            ids
-        };
+        // `build_lane_index` 已按字典序产出 `ids`（并作为每条车道占位的 rank 空间），
+        // 直接借用即可 —— 不再每步另做一次 keys 克隆 + 排序（批次 117 / TD-183）。
+        let ids = &index.ids;
 
         // 1) 换道决策（LC2013）——可能开启新的换道
         let lc_stats = {
             let _g = crate::prof::guard(crate::prof::UV_LC_DECISIONS);
-            self.lane_change_decisions(&ids, &index)
+            self.lane_change_decisions(ids, &index)
         };
 
         // 2) 合流控速表（zipper merge）：(车辆的额外虚拟前车, gap)
@@ -3700,13 +3744,13 @@ impl Simulator {
             // 自然投放车默认**也**进入本分支（`spawn_hold_steps` 默认 = `INJECT_SPAWN_HOLD_STEPS`）；
             // 只有 `LS_SPAWN_HOLD_STEPS=0` 的显式关闭跑法才会跳过。
             if v.spawn_hold.steps() > 0 {
-                let mut state = v.clone();
-                let stop_hold = state.update_pedestrian_stop_hold();
+                let (next_ped, stop_hold) =
+                    Vehicle::next_pedestrian_stop_hold(v.speed, v.ped_stopped_frame_count);
                 if self.cfg.spawn_hold_freeze {
                     next_speed[idx] = Some(if stop_hold { 0.0 } else { v.speed.max(0.0) });
                     if let Some(veh) = self.vehicles.get_mut(id) {
                         veh.spawn_hold.decrement();
-                        veh.ped_stopped_frame_count = state.ped_stopped_frame_count;
+                        veh.ped_stopped_frame_count = next_ped;
                     }
                     continue;
                 }
@@ -3819,8 +3863,9 @@ impl Simulator {
                 speed = speed.min(c);
             }
             let _commit_guard = crate::prof::guard(crate::prof::SL_POST);
-            let mut state = v.clone();
-            let stop_hold = state.update_pedestrian_stop_hold();
+            // 行人停稳计时器：用纯计算版代替 `v.clone()` 整辆克隆（批次 117 / TD-183）。
+            let (next_ped, stop_hold) =
+                Vehicle::next_pedestrian_stop_hold(v.speed, v.ped_stopped_frame_count);
             let final_speed = if stop_hold { 0.0 } else { speed.max(0.0) };
             // 速度链诊断（批次 57）：把「⓪ 基准」与「终值」分别累加，用来回答
             // 「0.67 m/s 的落差是链上某站压的，还是基准本身就不是这条公式」。
@@ -3833,7 +3878,7 @@ impl Simulator {
             }
             next_speed[idx] = Some(final_speed);
             if let Some(veh) = self.vehicles.get_mut(id) {
-                veh.ped_stopped_frame_count = state.ped_stopped_frame_count;
+                veh.ped_stopped_frame_count = next_ped;
             }
         }
         self.merge_stats(&stats_delta);
@@ -4039,7 +4084,7 @@ impl Simulator {
         // - 遍历 `ids`（`ids.sort()` 的固定顺序）⇒ 与 `HashMap` 迭代序无关（共识 §7 R1）。
         {
         let _g = crate::prof::guard(crate::prof::UV_VEH_STATS);
-        for id in &ids {
+        for id in ids {
             let Some(v) = self.vehicles.get(id) else { continue };
             let e = if let Some(stat) = self.veh_stats.get_mut(id) {
                 stat.edges.entry(v.edge).or_default()
@@ -4063,6 +4108,8 @@ impl Simulator {
             let _g = crate::prof::guard(crate::prof::UV_ADVANCE_LC);
             self.advance_lane_changes();
         }
+        // `LaneIndex::ids` 移交给同一步的 `emit_bsms` 复用（批次 117 / TD-183）。
+        self.step_ids = index.ids;
     }
 
     /// 记一次「进入某条边」：写该车该边的 `edgeEntranceTime`（原版 `setEdgeEntranceTime`）。
@@ -4170,23 +4217,38 @@ impl Simulator {
         Some((gap, pred.speed, pred.params.max_decel))
     }
 
-    /// 构建车道索引（含「换道中」车辆在目标车道的幽灵占位）
+    /// 构建车道索引（含「换道中」车辆在目标车道的幽灵占位）。
+    ///
+    /// 同时产出按字典序排序的 `index.ids`（批次 117 起取代独立的 `ids_collect_sort`：
+    /// 只克隆一次 id，并直接作为 `update_vehicles` 的确定性遍历序）。
     fn build_lane_index(&self) -> LaneIndex {
-        let mut map: LaneIndex = HashMap::new();
-        for (id, v) in &self.vehicles {
-            map.entry((v.edge, v.lane)).or_default().push((v.pos, id.clone()));
+        let mut entries: Vec<(&String, &Vehicle)> = self.vehicles.iter().collect();
+        {
+            let _g = crate::prof::guard(crate::prof::UV_IDS);
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+        }
+        let mut ids = Vec::with_capacity(entries.len());
+        let mut lens = Vec::with_capacity(entries.len());
+        let mut conns = Vec::with_capacity(entries.len());
+        let mut lists: HashMap<(i32, i32), Vec<(f64, u32)>> = HashMap::new();
+        for (rank, (id, v)) in entries.iter().enumerate() {
+            let r = rank as u32;
+            ids.push((*id).clone());
+            lens.push(v.params.length);
+            conns.push(v.conn);
+            lists.entry((v.edge, v.lane)).or_default().push((v.pos, r));
             if let Some(lc) = v.change {
-                map.entry((v.edge, lc.target)).or_default().push((v.pos, id.clone()));
+                lists.entry((v.edge, lc.target)).or_default().push((v.pos, r));
             }
         }
-        for list in map.values_mut() {
+        for list in lists.values_mut() {
             list.sort_by(|a, b| {
                 a.0.partial_cmp(&b.0)
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.1.cmp(&b.1))
             });
         }
-        map
+        LaneIndex { lists, ids, lens, conns }
     }
 
     /// 同车道前车：(gap, 前车速度, 前车 maxDecel)
@@ -4204,7 +4266,8 @@ impl Simulator {
     ) -> Option<(f64, f64, f64)> {
         let pred = self.leader_vehicle_in_lane(index, edge, lane, pos, me)?;
         let length = pred.params.length;
-        let gap = (pred.pos - pos) - 0.5 * (self.vehicles.get(me).map(|x| x.params.length).unwrap_or(5.0) + length);
+        let my_len = index.rank(me).map(|r| index.lens[r as usize]).unwrap_or(5.0);
+        let gap = (pred.pos - pos) - 0.5 * (my_len + length);
         Some((gap, pred.speed, pred.params.max_decel))
     }
 
@@ -4225,25 +4288,31 @@ impl Simulator {
         pos: f64,
         me: &str,
     ) -> Option<&Vehicle> {
-        let list = index.get(&(edge, lane))?;
+        let list = index.list(edge, lane)?;
         // 严格全序：第一个 (pos', id') > (pos, me) 的元素即前车
-        // （逐字段比较，避免每次比较克隆 `me` / `id` 的 `String`；语义与元组比较等价）
+        // （逐字段比较，且条目只存字典序 rank，零分配）
         let mut idx = list.partition_point(|x| {
-            x.0 < pos || (x.0 == pos && x.1.as_str() <= me)
+            x.0 < pos || (x.0 == pos && index.id(x.1) <= me)
         });
         // `LS_CONN_LEADER_SAME_CONN`（默认关）：连接器相只认同**一条**连接器的前车。
         // 源码依据：`VehicleDto.findPredVehicle:192-223` 对 transfer 车先按 `getNextConnection()`
         // 等值过滤，两股合流车在节点内互不可见（跨 lane 冲突只由 zipper 仲裁）；
         // 本实现按 `(edge,lane)` 建索引，两条 3→4 连接器都落在 `(4,2)` ⇒ 默认会把另一股车
         // 当成本车道前车（缺口少减 5 m）⇒ 跨 lane 冲突被双重计数。开关打开后跳过这些候选项。
-        let mine_conn = self.vehicles.get(me).and_then(|v| v.conn);
+        let same_conn = self.cfg.conn_leader_same_conn;
+        let mine_conn = if same_conn {
+            index.rank(me).and_then(|r| index.conns[r as usize])
+        } else {
+            None
+        };
         loop {
-            let (_, lid) = list.get(idx)?;
+            let (_, lrank) = list.get(idx)?;
+            let lid = index.id(*lrank);
             if lid == me {
                 return None;
             }
-            let skip = match (self.cfg.conn_leader_same_conn, mine_conn) {
-                (true, Some(mc)) => match self.vehicles.get(lid).and_then(|o| o.conn) {
+            let skip = match (same_conn, mine_conn) {
+                (true, Some(mc)) => match index.conns[*lrank as usize] {
                     Some(oc) => (oc.from_edge, oc.from_lane) != (mc.from_edge, mc.from_lane),
                     // 下游路段车（`pos > 0`）按源码是**允许**的回落前车，不剔
                     None => false,
@@ -4280,12 +4349,13 @@ impl Simulator {
         to_lane: i32,
         conn_len: f64,
     ) -> Option<(f64, f64, f64)> {
-        let list = index.get(&(to_edge, to_lane))?;
+        let list = index.list(to_edge, to_lane)?;
         // 从最近的开始找第一个 pos > -conn_len 的车
         let skip_conn = !self.cfg.enable_conn_leader;
-        let mut best: Option<(f64, &String)> = None;
-        for (pos, id) in list {
-            if id == &v.id {
+        let mut best: Option<(f64, u32)> = None;
+        for (pos, rank) in list {
+            let lid = index.id(*rank);
+            if lid == v.id.as_str() {
                 continue;
             }
             if skip_conn && *pos < 0.0 {
@@ -4294,7 +4364,7 @@ impl Simulator {
             // 原版 `findPredVehicle` 的跨节点前视只认**同一个 nextConnection** 上的车：
             // 3-2→4-2 与 3-3→4-2 两股车在连接器里互不可见（合流由 zipper 仲裁）。
             if *pos < 0.0 {
-                let same_conn = self.vehicles.get(id).and_then(|o| o.conn)
+                let same_conn = index.conns[*rank as usize]
                     .map(|c| c.from_edge == v.edge && c.from_lane == v.lane)
                     .unwrap_or(false);
                 if !same_conn {
@@ -4304,12 +4374,12 @@ impl Simulator {
             if *pos > -conn_len {
                 match best {
                     Some((bp, _)) if bp <= *pos => {}
-                    _ => best = Some((*pos, id)),
+                    _ => best = Some((*pos, *rank)),
                 }
             }
         }
-        let (lpos, lid) = best?;
-        let Other { speed, decel, length } = self.other_info(lid)?;
+        let (lpos, lrank) = best?;
+        let Other { speed, decel, length } = self.other_info(index.id(lrank))?;
         let gap = (road.length - v.pos) + conn_len + lpos - 0.5 * (v.params.length + length);
         Some((gap, speed, decel))
     }
@@ -5075,23 +5145,25 @@ impl Simulator {
         pos: f64,
         me: &str,
     ) -> Option<(f64, f64, f64)> {
-        let list = index.get(&(edge, lane))?;
-        let key = (pos, me.to_string());
-        let idx = list.partition_point(|x| (x.0, x.1.clone()) <= key);
+        let list = index.list(edge, lane)?;
+        let idx = list.partition_point(|x| {
+            x.0 < pos || (x.0 == pos && index.id(x.1) <= me)
+        });
         if idx == 0 {
             return None;
         }
-        let (fpos, fid) = &list[idx - 1];
+        let (fpos, frank) = list[idx - 1];
+        let fid = index.id(frank);
         if fid == me {
             return None;
         }
         let Other { speed, decel, length } = self.other_info(fid)?;
-        let my_len = self.vehicles.get(me).map(|x| x.params.length).unwrap_or(5.0);
+        let my_len = index.rank(me).map(|r| index.lens[r as usize]).unwrap_or(5.0);
         Some(((pos - fpos) - 0.5 * (my_len + length), speed, decel))
     }
 
     fn count_lane(&self, edge: i32, lane: i32, index: &LaneIndex) -> usize {
-        index.get(&(edge, lane)).map(|l| l.len()).unwrap_or(0)
+        index.list(edge, lane).map(|l| l.len()).unwrap_or(0)
     }
 
     /// 同车道后车（返回 `(后车 id, gap)`；gap 口径与 `follower_in_lane` 一致）。
@@ -5103,19 +5175,21 @@ impl Simulator {
         pos: f64,
         me: &str,
     ) -> Option<(String, f64)> {
-        let list = index.get(&(edge, lane))?;
-        let key = (pos, me.to_string());
-        let idx = list.partition_point(|x| (x.0, x.1.clone()) <= key);
+        let list = index.list(edge, lane)?;
+        let idx = list.partition_point(|x| {
+            x.0 < pos || (x.0 == pos && index.id(x.1) <= me)
+        });
         if idx == 0 {
             return None;
         }
-        let (fpos, fid) = &list[idx - 1];
+        let (fpos, frank) = list[idx - 1];
+        let fid = index.id(frank);
         if fid == me {
             return None;
         }
         let follower = self.vehicles.get(fid)?;
-        let my_len = self.vehicles.get(me).map(|x| x.params.length).unwrap_or(5.0);
-        Some((fid.clone(), (pos - fpos) - 0.5 * (my_len + follower.params.length)))
+        let my_len = index.rank(me).map(|r| index.lens[r as usize]).unwrap_or(5.0);
+        Some((fid.to_string(), (pos - fpos) - 0.5 * (my_len + follower.params.length)))
     }
 
     /// 换道执行期的「目标车道后车让行」速度上限表。
@@ -5181,17 +5255,24 @@ impl Simulator {
     /// 偏移达到车道宽度即完成（`executeLaneChange`）。
     fn advance_lane_changes(&mut self) {
         let mut done: Vec<String> = Vec::new();
-        let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
+        // 只处理正在换道的车：旧实现每步克隆全部车辆 id 并排序、再逐车 `v.clone()` 整辆
+        // `Vehicle`（明知 `v.change == None` 直接跳过）—— 批次 117（TD-183）改为先筛出
+        // `change.is_some()` 的 id（通常十几辆）排序，循环内只读 `change/edge/lane` 字段，
+        // 不再克隆车辆本体。遍历序仍是字典序（确定性加固，见下），行为逐字节等价。
+        let mut ids: Vec<String> = self
+            .vehicles
+            .iter()
+            .filter(|(_, v)| v.change.is_some())
+            .map(|(id, _)| id.clone())
+            .collect();
         // **确定性加固**（TD 2026-12-09）：`self.vehicles` 是 `std::collections::HashMap`
         // （`RandomState` hasher），不加 `.sort()` 时 `ids` 的遍历顺序跨进程/跨种子不稳定。
-        // 当前两个消费点恰好顺序无关（每车独立推进横向轨迹、`done` 的状态变更不交叉），
-        // 所以默认路径逐字节可复现——但这是靠当前代码结构的「幸运」，任何引入顺序敏感的
-        // 后续改动都会无声破坏确定性。排序成本 O(n log n) 一次，换来「顺序敏感即立刻破
-        // G1」的机械判据，是纯保险（加固不改行为，G1 逐字节）。
+        // 排序成本 O(n log n) 一次，换来「顺序敏感即立刻破 G1」的机械判据（G1 逐字节）。
         ids.sort();
         for id in ids {
-            let Some(v) = self.vehicles.get(&id).cloned() else { continue };
+            let Some(v) = self.vehicles.get(&id) else { continue };
             let Some(mut lc) = v.change else { continue };
+            let (edge, lane) = (v.edge, v.lane);
             lc.exec_time += self.dt;
             let t = lc.exec_time;
             lc.offset = LC_LATERAL_COEFF[0] * t.powi(5)
@@ -5205,12 +5286,12 @@ impl Simulator {
             let width = if self.cfg.lc_lane_width {
                 self.net
                     .roads
-                    .get(&v.edge)
-                    .and_then(|r| r.lane(v.lane))
+                    .get(&edge)
+                    .and_then(|r| r.lane(lane))
                     .map(|l| l.width)
                     .unwrap_or(3.5)
             } else {
-                self.net.roads.get(&v.edge).map(|r| r.width).unwrap_or(3.5)
+                self.net.roads.get(&edge).map(|r| r.width).unwrap_or(3.5)
             };
             if lc.offset.abs() >= width {
                 done.push(id);
@@ -6881,6 +6962,24 @@ mod tests {
             vehicle.ped_stopped_frame_count = u8::MAX;
             assert!(!vehicle.update_pedestrian_stop_hold(), "饱和后不回绕到保持区");
             assert_eq!(vehicle.ped_stopped_frame_count, u8::MAX);
+        }
+    }
+
+    #[test]
+    fn next_pedestrian_stop_hold_matches_stateful_helper() {
+        let mut sim = Simulator::new(straight_net(1, 500.0, 1, 0.0), 0.1);
+        put_car(&mut sim, "STOP", 1, 1, 10.0);
+        for speed in [0.0, 1.0e-6, 1.0e-6 + f64::EPSILON, 10.0] {
+            for count in [0u8, 1, 8, 9, 10, 42, u8::MAX] {
+                let v = sim.vehicles.get_mut("STOP").unwrap();
+                v.speed = speed;
+                v.ped_stopped_frame_count = count;
+                let mut stateful = v.clone();
+                let stateful_hold = stateful.update_pedestrian_stop_hold();
+                let (next, hold) = Vehicle::next_pedestrian_stop_hold(speed, count);
+                assert_eq!(stateful.ped_stopped_frame_count, next, "speed={speed}, count={count}");
+                assert_eq!(stateful_hold, hold, "speed={speed}, count={count}");
+            }
         }
     }
 
@@ -12788,7 +12887,7 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
             }
             let road: Road = sim.net.roads.get(&1).expect("路 1").clone();
             let params = sim.vehicles.get("v").expect("车在网").params;
-            let index: LaneIndex = HashMap::new();
+            let index = LaneIndex::default();
             let mut stats = SimStats::default();
             {
                 let v = sim.vehicles.get("v").expect("车在网");
@@ -12862,7 +12961,7 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
 
             let road: Road = sim.net.roads.get(&1).expect("路 1").clone();
             let params = sim.vehicles.get("v").expect("车在网").params;
-            let index: LaneIndex = HashMap::new();
+            let index = LaneIndex::default();
             let expected_capped = {
                 let v = sim.vehicles.get("v").expect("车在网");
                 let remaining = road.length - v.pos;

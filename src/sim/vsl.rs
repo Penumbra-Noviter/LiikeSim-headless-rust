@@ -268,11 +268,13 @@ impl Simulator {
             _ => return,
         };
         let now = self.current_time();
-        let mut ids: Vec<String> = self.vehicles.keys().cloned().collect();
-        ids.sort();
-        for id in ids {
+        // 复用 `update_vehicles` 已按字典序收集好的 `step_ids`（批次 117 / TD-183）：
+        // 不再每步克隆 + 排序全部 `vehicles` keys；只有落在 RSU 圆内、真要入缓存的
+        // 车才克隆一次 id 进 `Bsm.vehicle_id`。已驶出（本步被移除）的 id 按 get 跳过，
+        // 与旧实现只遍历在网车同序等价。
+        for id in &self.step_ids {
             let (x, y, speed, accel, edge, pos) = {
-                let Some(veh) = self.vehicles.get(&id) else { continue };
+                let Some(veh) = self.vehicles.get(id) else { continue };
                 let (x, y) = veh.x_y(&self.net);
                 (x, y, veh.speed, veh.accel, veh.edge, veh.pos)
             };
@@ -293,7 +295,7 @@ impl Simulator {
                 self.vsl.next_bsm_seq += 1;
                 self.vsl.bsms.push_back(Bsm {
                     sequence: self.vsl.next_bsm_seq,
-                    vehicle_id: id,
+                    vehicle_id: id.clone(),
                     generation_time: now,
                     receive_time: now,
                     x,
