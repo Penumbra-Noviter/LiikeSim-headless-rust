@@ -536,6 +536,24 @@ mod tests {
         assert_eq!(pick_vehicle_type(&types, &mut seed).id, 3, "分母是 clamp 后的 100 ⇒ 抽到 C");
     }
 
+    /// 累计侧也必须 clamp（期末四轴 Falsify 补）：负 ratio 不得倒扣 `acc`。
+    ///
+    /// 夹具：`A=10 / B=-90 / C=90 / D=100`（负项 B 后接**非末位**正桶 C，避免 fallback 掩蔽差异）。
+    /// clamp 口径 `total=200`、累计 `10/10/100/200` ⇒ `r = u*200 = 84.64…` 落 **C**（id 3）；
+    /// 未 clamp 口径 `total=110`、累计 `10/-80/10/110` ⇒ `r = u*110 = 46.55…` 落 **D**（id 4）。
+    ///
+    /// 可失败性（实测）：`:44` `acc += t.ratio.max(0.0)` → `acc += t.ratio` ⇒ 既有 4 条 demand
+    /// 测试全绿（负项在末位被 fallback 掩蔽）；本用例红（抽到 4）。
+    #[test]
+    fn negative_ratio_does_not_shrink_the_accumulator() {
+        let u = 0.423_209_170_810_878_3_f64; // = lcg(seed = 1)
+        assert!(u * 200.0 > 10.0 && u * 200.0 <= 100.0, "前提：clamp 口径落 C 桶（累计 10/10/100）");
+        assert!(u * 110.0 > 10.0 && u * 110.0 <= 110.0, "前提：未 clamp 口径落 D 桶（累计 10/-80/10/110）");
+        let types = vec![vt(1, 10.0), vt(2, -90.0), vt(3, 90.0), vt(4, 100.0)];
+        let mut seed = 1_u64;
+        assert_eq!(pick_vehicle_type(&types, &mut seed).id, 3, "累计侧 clamp：负 ratio 不得倒扣累计");
+    }
+
     /// 累计边界是**包含**的：`r` 恰等于某条 ratio 的累计边界时，归**该条**（不是下一条）。
     ///
     /// 夹具按「游标恰等于记录键」构造：`ratio_A` 直接取 `lcg(seed=1)` 的 draw 值

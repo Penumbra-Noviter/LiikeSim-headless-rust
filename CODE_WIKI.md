@@ -35,8 +35,8 @@ src/
                  整秒分支推进相位 / 速度循环信号停线 / zipper 绿灯过滤）
                  + 两个子模块（批次 110 抽出，见 `wiki/modules.md`）：
                    sim/demand.rs 需求/投放子系统（λ 口径、需求源、整秒投放、受阻顺延）
-                   sim/vsl.rs    RSU / VSL / BSM（`VslControl` 12 字段 + 13 方法，协议层只走访问器）
-  halt.rs        停驶判定的**唯一谓词** `is_halted(f64)`（f32 收窄口径；crate 内私有，`lib.rs`+`main.rs` 双写）
+                   sim/vsl.rs    RSU / VSL / BSM（`VslControl` 12 字段 + `Default`/`reset` + 15 方法；协议层只走访问器；公开类型 `RsuStatus`）
+  halt.rs        停驶判定的**唯一谓词** `is_halted(f64)`（f32 收窄口径；crate 内私有，只在 `lib.rs` 声明）
   vehicle_api.rs M1 车辆实体族 23 条命令装配（参数解析 → Simulator 调用 → 响应串）
                  + 22 属性单一装配 `vehicle_attrs`；协议侧只经 `dispatch` 一个入口
                  + 协议文本格式化 `java_list`（Java List 文本）/ `java_double`（错误串里的数字文本）
@@ -101,7 +101,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/detector.rs` | 477 |
 | `src/detector_api.rs` | 1277 |
 | `src/geom.rs` | 1342 |
-| `src/halt.rs` | 123 |
+| `src/halt.rs` | 124 |
 | `src/java_number.rs` | 669 |
 | `src/lane_api.rs` | 1524 |
 | `src/lane_state.rs` | 348 |
@@ -124,11 +124,11 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/server_state.rs` | 46 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1672 |
-| `src/sim/demand.rs` | 558 |
-| `src/sim/vsl.rs` | 621 |
-| `src/sim.rs` | 13154 |
+| `src/sim/demand.rs` | 576 |
+| `src/sim/vsl.rs` | 635 |
+| `src/sim.rs` | 13155 |
 | `src/vehicle_api.rs` | 3590 |
-| **合计** | **43177** |
+| **合计** | **43211** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -662,7 +662,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 > 历史上这两行曾同时留着 `124`/`125` 两个过期数字，而 `--check` 一直是绿的（技术债 TD-36）。
 > 测试数唯一可信来源 = 下方 `test_list` 机械标记区。
 
-> **测试数两套口径（2026-12-15 澄清；2026-12-16 T-111E 去重后更新）**：`wiki/test-list.md` 机械标记里的「共 **N** 个测试」按源码 `#[test] fn` **去重独立函数数**计（口径不变；数值由 `doc_sync --write` 从源码重算，以该文件为准，不手抄）；`cargo test --release` 的 `passed` 是**各 target 累计**。T-111E（TD-175）后 `src/main.rs` 的 26 条私有 `mod` 改为 `use liikesim_rs::{…};` ⇒ 模块测试**只编一遍**，累计 = **762 = lib 755 + main 7**（前值 **1517 = 755 + 762** 是 lib/bin 各编一遍的双编口径；门禁地板 `tools/gate.py::TEST_MIN_PASSED = 762`）。两数口径不同但都真实：验收全绿看 `cargo test --release`，清单覆盖看 `wiki/test-list.md` 的独立函数数。
+> **测试数两套口径（2026-12-15 澄清；2026-12-16 T-111E 去重后更新）**：`wiki/test-list.md` 机械标记里的「共 **N** 个测试」按源码 `#[test] fn` **去重独立函数数**计（口径不变；数值由 `doc_sync --write` 从源码重算，以该文件为准，不手抄）；`cargo test --release` 的 `passed` 是**各 target 累计**。T-111E（TD-175）后 `src/main.rs` 的 26 条私有 `mod` 改为 `use liikesim_rs::{…};` ⇒ 模块测试**只编一遍**，累计 = **764 = lib 757 + main 7**（T-111E 时 762 = lib 755 + main 7；期末四轴 Falsify 补 2 条 lib 测试；前值 **1517 = 755 + 762** 是 lib/bin 各编一遍的双编口径；门禁地板 `tools/gate.py::TEST_MIN_PASSED = 764`）。两数口径不同但都真实：验收全绿看 `cargo test --release`，清单覆盖看 `wiki/test-list.md` 的独立函数数。
 
 ### 覆盖率口径：**替代证据，不是机器百分比**（M3 立的口径）
 

@@ -28,9 +28,6 @@ mod demand;
 mod vsl;
 
 /// [`Simulator::rsu_status`] 的返回类型（TD-169）：子模块是私有的，但公共方法的返回类型必须能命名。
-// `unused_imports`：bin target 的 `mod sim` 是私有的 ⇒ re-export 无外部消费者；lib target 靠它
-// 让 `pub fn rsu_status()` 的返回类型可命名（缺它则公开 API 表面残缺）。
-#[allow(unused_imports)]
 pub use self::vsl::RsuStatus;
 
 /// 车辆动力学参数（来自路网 XML <vehicleProperty>，默认取家用小轿车真实值）
@@ -1036,7 +1033,8 @@ pub struct Simulator {
     ///
     /// 12 个字段（RSU 目标限速 / 是否广播 / 末次广播值 / 末次广播时刻、BSM 缓冲区 / 末序号 /
     /// 首可读序号、VSL 区间边界 / 上游表、车型共享限速表 / 车型基础限速表 / VSL 锁存表）
-    /// 收进 [`VslControl`]（定义在 `src/sim/vsl.rs`），13 个方法也在那个文件的 `impl Simulator` 块里。
+    /// 收进 [`VslControl`]（定义在 `src/sim/vsl.rs`），15 个方法（13 个原搬移方法 + 2 条 BSM 读面）
+    /// 也在那个文件的 `impl Simulator` 块里。
     ///
     /// `pub(crate)` 而非 `pub`：协议层只经 [`Self::rsu_status`] / [`Self::bsms_after`] /
     /// [`Self::has_vsl_zone`] / [`Self::type_max_speed`] 等方法读写，**不伸手改字段**
@@ -2409,9 +2407,9 @@ impl Simulator {
         self.time_step = 0.0;
         self.vehicles.clear();
         self.next_id = 0;
-        // RSU / VSL / BSM 的 8 个有状态字段由子结构自清（TD-167）；4 个派生字段由下面的
-        // `build_vsl_zone()` 整表重建 —— 两步缺一：漏清状态 = 第 1 回合限速污染下一回合，
-        // 漏重建 = 车型上限表停留在上一回合的改写值。
+        // RSU / VSL / BSM 的字段由子结构 `reset()` 回到 `Default`（TD-167；初值单源，新增字段
+        // 自动纳入）；4 个派生字段由下面的 `build_vsl_zone()` 整表重建 —— 两步缺一：
+        // 漏清状态 = 第 1 回合限速污染下一回合，漏重建 = 车型上限表停留在上一回合的改写值。
         self.vsl.reset();
         self.rng = self.cfg.seed;
         self.spawn = SpawnStats::default();
@@ -7169,13 +7167,16 @@ mod tests {
     /// 必须与搬移前 `sim.rs` 构造字面量**逐项相同**，`reset()` 必须把 8 个有状态字段送回默认。
     ///
     /// 期望值来源：搬移前 `Simulator::new_with_config` 的 12 行构造字面量（本用例已把它整块
-    /// 变成 `VslControl::default()`），以及 `Simulator::reset` 的 8 行逐字段清。字段语义见
+    /// 变成 `VslControl::default()`），以及 `Simulator::reset` 的 8 行逐字段清（现由
+    /// `VslControl::reset` = `*self = Self::default()` 复用同一默认值）。字段语义见
     /// `src/sim/vsl.rs` 的 `struct VslControl` 注释。另 4 个派生字段（`vsl_zone_edges` /
     /// `vsl_upstream` / `type_max_speed` / `type_base_max_speed`）由 `build_vsl_zone()` 重建，
-    /// 故只断言它们在 `Default` 里为空表，不在 `reset()` 后断言。
+    /// 故 `reset()` 后只断言 8 个有状态字段回到默认，不断言派生字段（它们在 `reset()` 内已归零、
+    /// 随后由 `build_vsl_zone()` 填回）。
     ///
-    /// 可失败性（实测）：删掉 `VslControl::reset` 里的 `vsl_latched.clear()` ⇒ 本用例红；
-    /// 把 `reset()` 的 `bsm_first_seq` 复位成 `0` ⇒ 本用例红。
+    /// 可失败性（实测）：把 `VslControl::default()` 的 `bsm_first_seq` 改成 `0`（或在 `reset()`
+    /// 里显式把该字段写回 `0`）⇒ 本用例红；另把 `reset()` 改回只清 8 个有状态字段之外的部分
+    /// 字段（漏 `vsl_latched`）⇒ 本用例红（构造侧 unaffected、复位侧被抓）。
     #[test]
     fn vsl_control_default_equals_a_fresh_round() {
         // ---- 1) 12 个字段的默认值（逐项对照搬移前的构造字面量）----

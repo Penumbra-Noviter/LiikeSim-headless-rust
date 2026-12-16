@@ -10,7 +10,7 @@
 //! 选子模块而非平铺 `pub mod`：仿真核 `Simulator` 的其余状态字段是私有的，外部模块读不到；
 //! 但子模块是 `sim` 的**后代模块**，可直接访问父模块私有字段（`net` / `lanes` / `vehicles` /
 //! `time_step` / `dt` / `current_time()` / `merge_area_occupied` 均经父模块私有可见性访问）。
-//! 因此 13 个方法搬进来后**调用点一个都没改名**，diff 面收到最小。
+//! 因此 13 个方法搬进来后**调用点一个都没改名**，diff 面收到最小（后加 2 条 BSM 读面，现 15 个）。
 //!
 //! **搬移来源（TD-162 / T-110B）**：内容整块搬自 `src/sim.rs`，是纯搬移 ——
 //! 没有改任何算术表达式、项序、调用次序、阈值，也没有改注释里的数字与口径。
@@ -20,18 +20,20 @@
 //! **可见性**：`VslControl` 的字段是 `pub(super)`（只有父模块 `sim` 及其后代 —— 即仿真核本体与
 //! 它的 `mod tests` —— 读得到）；协议层（`legacy_api` / `server`）读不到字段，只能走
 //! [`Simulator::rsu_status`] / [`Simulator::bsms_after`] / [`Simulator::has_vsl_zone`] 等方法，
-//! 或本文件末尾的两条 `pub(crate)` 访问器。**没有新增任何 `pub` 面。**
+//! 或本文件末尾的两条 `pub(crate)` 访问器。唯一新增的公开名字是 [`RsuStatus`]（T-111B 的
+//! `rsu_status` 返回类型，见下），字段面仍全部是 `pub(super)`。
 //!
 //! **与「合流区域占用」的边界**：`merge_area_occupied`（`refresh_vsl_zone_occupancy` 的唯一写入目标）
 //! **留在仿真核**，不搬进本模块 —— 它与合流放行（`zipper` 规则）共享语义，归合流侧所有；
 //! 本模块只经父模块私有可见性写它，不复制第二份状态。
 //!
 //! **状态自持（TD-167 / TD-177）**：`VslControl` 状态的**构造**（[`VslControl::default`]）、
-//! **复位**（[`VslControl::reset`]）与 BSM 的**读面**（[`Simulator::last_bsm_sequence`] /
-//! [`Simulator::first_available_bsm_sequence`]，与写面 `emit_bsms` / `trim_bsms` 相邻）都已内聚在
-//! 本文件；`src/sim.rs` 只剩「持有 `pub(crate) vsl` 字段 + 在 `reset()` 里调一次 `self.vsl.reset()`
-//! + 调 `build_vsl_zone()` 重建派生字段」。加第 13 个字段时，编译器会在 `default()` / `reset()`
-//! 两处点名，不再靠人肉记得清。
+//! **复位**（[`VslControl::reset`]，实现为 `*self = Self::default()`）与 BSM 的**读面**
+//! （[`Simulator::last_bsm_sequence`] / [`Simulator::first_available_bsm_sequence`]，与写面
+//! `emit_bsms` / `trim_bsms` 相邻）都已内聚在本文件；`src/sim.rs` 只剩「持有 `pub(crate) vsl`
+//! 字段 + 在 `reset()` 里调一次 `self.vsl.reset()` + 调 `build_vsl_zone()` 重建派生字段」。
+//! 加第 13 个字段时，编译器会在 `Default` 的结构体字面量处点名；`reset()` 复用同一默认值 ⇒
+//! 新字段自动纳入复位，不再靠人肉记得清（派生 4 字段仍由 `build_vsl_zone()` 重建）。
 
 use std::collections::HashMap;
 
@@ -97,26 +99,19 @@ impl Default for VslControl {
 impl VslControl {
     /// 复位到「未提交 / 未广播 / 无 BSM / 无 latch」的初始态（`simulationRestart`）。
     ///
-    /// 只复位 **8 个有状态字段**：`bsms` / `next_bsm_seq` / `bsm_first_seq` /
-    /// `rsu_speed_limit_kmh` / `rsu_has_broadcast` / `rsu_last_broadcast_kmh` /
-    /// `last_broadcast_time` / `vsl_latched`。
+    /// 复位全部 12 个字段：直接复用 [`VslControl::default`]（`*self = Self::default()`）——
+    /// **初值单源**。加第 13 个字段时编译器只会在 `Default` 的字面量处点名，本函数经同一默认值
+    /// 自动纳入复位，不会再出现「新字段只在构造里设了、`reset` 漏清」的跨回合污染
+    /// （M1 实测过的 `vsl_latched` / `type_max_speed` 失效形态）。
     ///
-    /// **另外 4 个派生字段**（`vsl_zone_edges` / `vsl_upstream` / `type_max_speed` /
-    /// `type_base_max_speed`）由 [`Simulator::build_vsl_zone`] 从路网**整表重建**，本函数不负责
-    /// ——调用方（[`Simulator::reset`]）必须在清完状态后照原位置调用 `build_vsl_zone()`，
-    /// 否则第 1 回合的 RSU 限速会污染第 2 回合起的自由流上限（M1 实测过的回归）。
+    /// **4 个派生字段**（`vsl_zone_edges` / `vsl_upstream` / `type_max_speed` / `type_base_max_speed`）
+    /// 这里虽归零，仍由调用方（[`Simulator::reset`]）随后照原位置调 [`Simulator::build_vsl_zone`]
+    /// 从路网**整表重建**——顺序不能变，否则第 1 回合的 RSU 限速会污染第 2 回合起的自由流上限。
     ///
-    /// 语义与搬移前的 `Simulator::reset` 里那 8 行逐字段清**逐项相同**，包括
+    /// 语义与搬移前 `Simulator::reset` 里那 8 行逐字段清**逐项相同**，包括
     /// `bsm_first_seq = 1`（不是 0）。
     pub(super) fn reset(&mut self) {
-        self.bsms.clear();
-        self.next_bsm_seq = 0;
-        self.bsm_first_seq = 1;
-        self.rsu_speed_limit_kmh = None;
-        self.rsu_has_broadcast = false;
-        self.rsu_last_broadcast_kmh = None;
-        self.last_broadcast_time = 0.0;
-        self.vsl_latched.clear();
+        *self = Self::default();
     }
 }
 
@@ -511,8 +506,13 @@ mod tests {
     /// `car_inputs` 只带一条 `volume = 0` 的源：让 `type_max_speed` 表里有默认车型
     /// （id 3、`max_speed = 33.33`），同时不投放任何自然车。
     fn vsl_upstream_net() -> Network {
+        vsl_upstream_net_with_len(300.0)
+    }
+
+    /// 同 [`vsl_upstream_net`]，上游路段 1 的长度可调（短路段判别 `min(100, len)` 的下界）。
+    fn vsl_upstream_net_with_len(upstream_len: f64) -> Network {
         let mut net = Network::default();
-        net.roads.insert(1, road(1, 300.0, 2));
+        net.roads.insert(1, road(1, upstream_len, 2));
         let mut r2 = road(2, 200.0, 2);
         r2.lanes[1].acceleration = true;
         net.roads.insert(2, r2);
@@ -594,6 +594,20 @@ mod tests {
             Some(33.33),
             "区外车不得被限速（max 口径下 pos=150 已在『区内』⇒ 16.666…）"
         );
+    }
+
+    /// **TD-174 下界（期末四轴 Falsify 补）**：短上游路段（`len = 50 < 100`）⇒ `tail = min(100, 50) = 50`。
+    ///
+    /// 判别点：把 `min` 丢掉（`tail = 100.0` 常量）时既有 3 条 vsl 测试**全绿**（夹具固定
+    /// len=300 只锁上限侧）；本用例断言 `vsl_upstream == [(1, 50.0)]` 并锁连接器相位车的
+    /// 区界：`in_vsl_zone(1, -25.0)` 在 tail=50 时 `50-50=0 > -25` ⇒ **区外**；变异 tail=100
+    /// 时 `50-100=-50 <= -25` ⇒ 误判**区内**（连接器内车会被 latch 上 VSL 限速）。
+    #[test]
+    fn build_vsl_zone_tail_is_clamped_to_a_short_upstream_road() {
+        let sim = Simulator::new(vsl_upstream_net_with_len(50.0), 0.1);
+        assert_eq!(sim.vsl.vsl_upstream, vec![(1, 50.0)], "上游延伸 = min(100, 路段 1 长 50) = 50.0");
+        assert!(sim.in_vsl_zone(1, 0.0), "路段 1 起点距末端 50 m = tail ⇒ 区内（含边界）");
+        assert!(!sim.in_vsl_zone(1, -25.0), "连接器相位车（距末端 75 m > 50）⇒ 区外；tail=100 常量会误判区内");
     }
 
     /// **TD-174 阳性对照**：同一合成网、同一 60 km/h 目标，车停在路段 1 的 `pos = 250`
