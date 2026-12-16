@@ -16,8 +16,15 @@ concurrency:
 
 jobs:
   rust:
-    name: Rust build and tests
-    runs-on: ubuntu-latest
+    name: Rust build and tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # windows-latest 不是冗余：result_api 的 write 失败分支靠 Windows 强制字节范围锁
+        # 注入（`File::lock` → LockFileEx），Linux 的 flock 是劝告式锁、构造不出该分支，
+        # 那个用例因此 `#[cfg(windows)]`。两条腿合起来才是完整覆盖面。
+        os: [ubuntu-latest, windows-latest]
     steps:
       - name: Check out repository
         uses: actions/checkout@v7

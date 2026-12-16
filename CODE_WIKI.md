@@ -118,7 +118,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/protocol.rs` | 768 |
 | `src/queue_stat.rs` | 428 |
 | `src/result.rs` | 602 |
-| `src/result_api.rs` | 1288 |
+| `src/result_api.rs` | 1301 |
 | `src/road_api.rs` | 1955 |
 | `src/server.rs` | 1960 |
 | `src/server_state.rs` | 46 |
@@ -128,7 +128,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/vsl.rs` | 840 |
 | `src/sim.rs` | 12918 |
 | `src/vehicle_api.rs` | 3586 |
-| **合计** | **43175** |
+| **合计** | **43188** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

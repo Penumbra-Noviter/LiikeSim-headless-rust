@@ -733,8 +733,10 @@ mod tests {
     /// `while now_millis() < base { spin_loop() }` —— 自旋退出后若发生一次长调度，
     /// `fresh_file_path` 取 `now_millis()` 时窗口已滑出 ⇒ 让位找到空闲名 ⇒ 写成功 ⇒ 撞上
     /// 假的「create 失败分支没被走到」。故改成兄弟用例
-    /// [`write_failure_still_returns_success_and_leaves_an_empty_file`] 的同构形态：
+    /// ``write_failure_still_returns_success_and_leaves_an_empty_file`` 的同构形态：
     /// **调用实际发生之后**立即取 `now_millis()`，超窗则 `continue` 重试。
+    /// （那个用例是 `#[cfg(windows)]`，此处刻意不用 `[...]` 文档内链接 —— 非 Windows 上
+    /// 它不存在，rustdoc 会报失效链接。）
     ///
     /// 断言四件事：① 命令仍回**逐字**成功串（R1）；② 不 panic（能走到断言即证明）；
     /// ③ 该次调用**不产生**任何文件 —— 口径是「**调用前后的文件名快照相同**」（快照而非
@@ -905,6 +907,17 @@ mod tests {
     /// 方案 A 同一手法）—— 它是「同一卷上的目录项操作有多贵」的代理指标；本用例**自己**的
     /// 建链耗时另外由下面的 `[result_api] 占位窗口：… 建链耗时 X ms` 日志打出，两者都可查。
     /// 上限刻意不设：等不到窗口只会重试，不会假绿。
+    /// # 平台门（2026-12-16 补，CI 红点实测）
+    /// 本用例的注入手法**只在 Windows 上成立**：`File::lock()` 在 Windows 落 `LockFileEx`
+    /// = **强制**字节范围锁 ⇒ 别人 `write_all` 必 `ERROR_LOCK_VIOLATION`；在 Linux/macOS 上
+    /// std 落 `flock`，那是**劝告式**锁，对另一句柄的 `write()` 毫无约束 ⇒ `write_all` 照常成功、
+    /// 前置自检当场 panic（GitHub Actions `ubuntu-latest` 实测：本文件第 970 行
+    /// `expect_err("被锁区写入必须失败…")` 失败，756 passed / 1 failed）。
+    /// 故加 `#[cfg(windows)]`：非 Windows 上它**不存在**，而不是「跑一半静默放行」——
+    /// 后者正是本仓反复拒绝的假绿（「没判成」必须与「判了且合格」分开）。
+    /// **代价**（如实记账）：Linux/macOS 上 `write` 失败分支无机器覆盖，由 CI 的
+    /// `windows-latest` job 承担；本仓 `cargo test` 的 lib 地板 757 仍在 Windows 上成立。
+    #[cfg(windows)]
     #[test]
     fn write_failure_still_returns_success_and_leaves_an_empty_file() {
         /// 余量（毫秒）：覆盖「自旋退出 → 最后一次生产调用」的全部耗时（含 2 次千名扫描；
