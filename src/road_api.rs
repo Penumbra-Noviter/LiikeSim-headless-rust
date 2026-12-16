@@ -20,7 +20,7 @@ use serde_json::{Map, Value};
 use crate::network::Road;
 use crate::java_number::{float_text, round_float};
 use crate::proto_util::{int_param, java_int_value, java_list};
-use crate::sim::{Simulator, Vehicle};
+use crate::sim::Simulator;
 
 /// 本模块认领的路段族命令（`spec.md` §5.1 前两类）。
 ///
@@ -212,7 +212,8 @@ fn road_attr_names(params: &Value) -> Result<Vec<String>, String> {
 ///   本路网五个 `<route name="">` 恰好全为空串（T-301 开放项 O3：
 ///   `open_items.O3.name_raw` = `{"name":""}`），但实现取 [`Road::name`] 的真实解析值，
 ///   非空 `name` 的路网同样正确。
-/// - `haltingNumber` / `vehicleNumber` / `vehicleAverageSpeed` 的车源口径见 [`edge_cars`]。
+/// - `haltingNumber` / `vehicleNumber` / `vehicleAverageSpeed` 的车源口径见
+///   [`Simulator::cars_on_edge`]（TD-178 的候选集唯一实现点）。
 /// - `laneNumber` 见 [`lane_number`]；4 个时间序列属性见 [`time_series_attr`]。
 fn edge_attrs(sim: &Simulator, road: &Road, names: &[String]) -> Map<String, Value> {
     let mut out = Map::new();
@@ -231,32 +232,25 @@ fn edge_attrs(sim: &Simulator, road: &Road, names: &[String]) -> Map<String, Val
     out
 }
 
-/// 该边上的**非 transfer** 车（`CONSENSUS.md` §3.1 的车源口径）。
-///
-/// 原版三项统计都取 `VehicleContainer.laneVehicleNum[edge]`，而车辆进入连接器时
-/// `UpdateVehicleLocation:213` 会把它从该表 `remove` 并移入 `intersectionVehicleNum`。
-/// 本实现没有这张表，用「`v.edge == edge` 且 [`Vehicle::on_road_phase`]」等价过滤
-/// （不在路段相位 = 连接器相位；相位判据的唯一读出点在 `sim.rs` 的 `Vehicle` 上，
-/// 见 `CODE_WIKI.md` §2.6）。
-fn edge_cars<'a>(sim: &'a Simulator, edge: i32) -> impl Iterator<Item = &'a Vehicle> {
-    sim.vehicles
-        .values()
-        .filter(move |v| v.edge == edge && v.on_road_phase())
-}
+// 车源口径（`CONSENSUS.md` §3.1）：原版三项统计都取
+// `VehicleContainer.laneVehicleNum[edge]`，而车辆进入连接器时 `UpdateVehicleLocation:213`
+// 会把它从该表 `remove` 并移入 `intersectionVehicleNum`。本实现没有这张表，候选集由
+// [`Simulator::cars_on_edge`]（TD-178 的唯一候选集定义）给出：`v.edge == edge` 且路段相位。
+// 相位判据的唯一读出点在 `sim.rs` 的 `Vehicle` 上（见 `CODE_WIKI.md` §2.6）。
 
 /// `haltingNumber`：该边非 transfer 车中 `speed < 0.1` 的数量（**严格小于**）。
 ///
 /// 判据本身（含 `f32` 比较口径）在 [`crate::halt::is_halted`]（TD-163）：原版
 /// `vehicleDto.getSpeed().floatValue() < 0.1`（`EdgeValueRetrieval.java:38`）。
 fn edge_halting_number(sim: &Simulator, edge: i32) -> i32 {
-    edge_cars(sim, edge)
+    sim.cars_on_edge(edge)
         .filter(|v| crate::halt::is_halted(v.speed))
         .count() as i32
 }
 
 /// `vehicleNumber`：该边非 transfer 车的数量。
 fn edge_vehicle_number(sim: &Simulator, edge: i32) -> i32 {
-    edge_cars(sim, edge).count() as i32
+    sim.cars_on_edge(edge).count() as i32
 }
 
 /// `vehicleAverageSpeed`：算术均值，**无车 ⇒ `-1`**（不是 0，`EdgeValueRetrieval.java:107-110`）。
@@ -269,7 +263,7 @@ fn edge_vehicle_number(sim: &Simulator, edge: i32) -> i32 {
 fn edge_average_speed(sim: &Simulator, edge: i32) -> f32 {
     let mut sum = 0.0_f32;
     let mut n = 0_u32;
-    for v in edge_cars(sim, edge) {
+    for v in sim.cars_on_edge(edge) {
         sum += v.speed as f32;
         n += 1;
     }

@@ -830,17 +830,22 @@ sim_stats_fields! {
     /// `rsu_mean_halting` 的 halting 判据是 `speed < 0.1`（`tools/flow_compare.py:161`），
     /// `< 0.5` 只算「明显减速」不算「停住」。本字段按 halting 口径重记一笔，直接回答
     /// 「zipper 触发的车有多少真的进入 halting」。纯诊断计数 ⇒ 默认轨迹逐字节不变。
+    ///
+    /// **判据口径（TD-171）**：停驶谓词（f32 收窄 + 严格小于，唯一实现在 `crate::halt`），
+    /// 不再是旧的内联 f64 `< 0.1`；两者在 `(0.09999999776, 0.1)` 窗内不同义（见 `halt.rs` 文档）。
     zip_cap_sub_tenth: u64,
-    /// 纯诊断计数：连接器入口准入（⑦ `cap_conn_admission`）触发**且**压后速度 < 0.1 m/s 的车辆步数。
+    /// 纯诊断计数：连接器入口准入（⑦ `cap_conn_admission`）触发**且**压后速度低于停驶阈值的车辆步数。
     ///
     /// `LS_CONN_GAP` 默认 0 ⇒ 默认路径本站恒不触发 ⇒ 本字段**预期恒 0**；非 0 说明有配置泄漏。
     /// 用途：证伪「连接器准入是否在默认下产生 halting dwell」。
+    /// 判据口径同 `zip_cap_sub_tenth`：停驶谓词（f32 收窄，TD-171）。
     conn_adm_sub_tenth: u64,
-    /// 纯诊断计数：**真在连接器内**（`v.conn.is_some()`）且本步速度链终值 < 0.1 m/s 的车辆步数。
+    /// 纯诊断计数：**真在连接器内**（`v.conn.is_some()`）且本步速度链终值低于停驶阈值的车辆步数。
     ///
     /// 这是「连接器内 dwell 累计」的主诊断落点——默认路径下 ⑦⑧ 两站都关，
     /// 连接器内唯一会作用的速度约束是跟驰（`own_leader` 经 `conn_leader` / `conn_tail_progress`
     /// 选出的缺口）。halting 判据 `speed < 0.1`（`tools/flow_compare.py:161`）。
+    /// 判据口径同 `zip_cap_sub_tenth`：停驶谓词（f32 收窄，TD-171）。
     conn_follow_sub_tenth: u64,
     /// 纯诊断计数：连接器驻留实验（⑧ `conn_hold_hit`）命中的车辆步数。
     ///
@@ -2463,6 +2468,36 @@ impl Simulator {
         (total_steps as f64 * self.dt * 1e4).round() / 1e4
     }
 
+    /// **停驶/数量统计的候选集（按路段）—— 唯一候选集定义（TD-178）**：该边上的路段相位车。
+    ///
+    /// 判据 = `v.edge == edge && v.on_road_phase()`（相位判据的唯一读出点是
+    /// [`Vehicle::on_road_phase`]）。对应原版 `VehicleContainer.laneVehicleNum[edge]`：
+    /// 车辆进连接器即被 `remove` ⇒ 只算路段相位车。`road_api` 的路段三项属性
+    /// （`haltingNumber` / `vehicleNumber` / `vehicleAverageSpeed`）由此取车。
+    ///
+    /// **不得把 `lane` 过滤并进本函数**（也不得让路段统计改用 [`Self::cars_on_lane`]）：
+    /// 越界 `lane` 可达（`move_vehicle_to` 不校验 `lane`），并进 lane 会让这类车被**静默漏计**
+    /// —— 那是比重复一份判据更坏的回归（见 TD-178 的独立验证证据）。
+    pub(crate) fn cars_on_edge(&self, edge: i32) -> impl Iterator<Item = &Vehicle> {
+        self.vehicles
+            .values()
+            .filter(move |v| v.edge == edge && v.on_road_phase())
+    }
+
+    /// **停驶/数量统计的候选集（按边 + 车道）—— 唯一候选集定义（TD-178）**：
+    /// 等于 [`Self::cars_on_edge`] 再加 `lane` 过滤（`cars_on_lane ⊂ cars_on_edge`）。
+    ///
+    /// 判据 = `v.edge == edge && v.lane == lane && v.on_road_phase()`，与收敛前
+    /// `lane_api::lane_vehicle_stats` / `queue_stat::record_queue` 各自 inline 的
+    /// `v.edge != edge || v.lane != lane || !v.on_road_phase()` **逐条件等价**（短路次序
+    /// 不同，但 `on_road_phase` 纯读、无副作用 ⇒ 无可观测差异）。
+    ///
+    /// **车道级闸门不进本函数**：`queue_stat` 的 `road.lane(lane).node_id != 0` 是
+    /// 「该车道参不参与统计」，与「车参不参与统计」正交。
+    pub(crate) fn cars_on_lane(&self, edge: i32, lane: i32) -> impl Iterator<Item = &Vehicle> {
+        self.cars_on_edge(edge).filter(move |v| v.lane == lane)
+    }
+
     /// 时间序列属性的**时间桶**（内部键）。
     ///
     /// 原版键是 `Float.valueOf(currentTime)`，`currentTime = time + timeStep`
@@ -3160,6 +3195,11 @@ impl Simulator {
         let h = 0.5 * n * (n - 1.0) * b * s + n * b * t;
         let r = (g - h) / (n * s + t);
         let x = n * b + r;
+        // **这不是停驶（halting）判定**（TD-171）：它是 Krauss `maximumSafeStopSpeed` 的公式
+        // 收尾，逐字照抄反编译源 `CarFollowingImpl.maximumSafeStopSpeed` 的
+        // `if (x < 0.1) { return 0.0; }`（源码用 `double x` 比 `0.1` ⇒ f64 口径才是对的）。
+        // 作用是截断 1e-9 级蠕行，且**在行为路径上**（返回值直接进速度链）⇒ 保留字面量，
+        // 不得替换成停驶谓词（那会把「公式截断」伪装成「停驶判定」）。
         if x < 0.1 {
             0.0
         } else {
@@ -3428,12 +3468,12 @@ impl Simulator {
         let out = if released { cur.min(pred_speed) } else { zipped };
         if out < cur - 1e-9 {
             stats.zip_slow += 1;
-            // dwell 深度诊断：触发后压到 < 0.5 m/s（明显减速）与 < 0.1 m/s（halting 口径）
-            // 的样本分别记一笔。只数不行为 ⇒ 默认轨迹逐字节不变。
+            // dwell 深度诊断：触发后压到 < 0.5 m/s（明显减速）与停驶谓词口径（f32 收窄，
+            // TD-171）的样本分别记一笔。只数不行为 ⇒ 默认轨迹逐字节不变。
             if out < 0.5 {
                 stats.zip_cap_sub_half += 1;
             }
-            if out < 0.1 {
+            if crate::halt::is_halted(out) {
                 stats.zip_cap_sub_tenth += 1;
             }
         }
@@ -3479,9 +3519,9 @@ impl Simulator {
         let capped = ((remaining - 0.05).max(0.0) / self.dt).min(cur);
         if capped < cur - 1e-9 {
             stats.conn_blocked += 1;
-            // dwell 深度诊断：准入压到 < 0.1 m/s（halting 口径）记一笔。只数不行为。
+            // dwell 深度诊断：准入压到停驶谓词口径（f32 收窄，TD-171）记一笔。只数不行为。
             // 默认路径本站恒不触发（`conn_entry_clear` 默认 0）⇒ 本字段预期恒 0。
-            if capped < 0.1 {
+            if crate::halt::is_halted(capped) {
                 stats.conn_adm_sub_tenth += 1;
             }
         }
@@ -3736,10 +3776,10 @@ impl Simulator {
                 stats_delta.conn_hold_trigger += 1;
                 speed = 0.0;
             }
-            // dwell 深度诊断（连接器内跟驰）：真在连接器内且速度链终值 < 0.1 m/s 记一笔。
-            // 只数不行为 ⇒ 默认轨迹逐字节不变。默认路径下 ⑦⑧ 两站都关，
+            // dwell 深度诊断（连接器内跟驰）：真在连接器内且速度链终值低于停驶谓词口径
+            // （f32 收窄，TD-171）记一笔。只数不行为 ⇒ 默认轨迹逐字节不变。默认路径下 ⑦⑧ 两站都关，
             // 连接器内唯一会作用的速度约束是跟驰（own_leader 经 conn_leader 选缺口）。
-            if v.conn.is_some() && speed < 0.1 {
+            if v.conn.is_some() && crate::halt::is_halted(speed) {
                 stats_delta.conn_follow_sub_tenth += 1;
             }
             // 原版 `yieldToPedestrians` 是 Krauss / zipper 之后的最后速度覆写：计数读取
@@ -12876,5 +12916,239 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         // 非法值 ⇒ 按未设处理，落回默认（不 panic、不静默变 0）
         assert_eq!(config_with(&[("LS_SEED", Some("abc"))]).seed, DEFAULT_SIM_SEED);
         assert_eq!(config_with(&[("LS_SEED", Some("-1"))]).seed, DEFAULT_SIM_SEED);
+    }
+
+    /// **TD-171 口径锁**：三处诊断计数（`zip_cap_sub_tenth` / `conn_adm_sub_tenth` /
+    /// `conn_follow_sub_tenth`）的「已停驶」判据统一到停驶谓词（f32 收窄口径）。
+    ///
+    /// 分歧窗 = `(0.09999999776, 0.1)`：旧写法 `x < 0.1`（f64 字面量）在半开窗内判「停驶」，
+    /// 而 `0.0999999999_f64` 收窄成 `f32` 后恰等于 `0.1f32` ⇒ 谓词判「未停驶」。
+    /// 三处计数一律不得把窗内车速计入；每组都带**对照组**（真正低于阈值 ⇒ 必须计入），
+    /// 否则「不计入」的断言可能只是分支没走到的空话。
+    ///
+    /// 可失败性（逐处实测红）：任一处改回 `< 0.1` ⇒ 对应的「= 0」断言变红。
+    #[test]
+    fn diagnostic_halt_counters_use_the_predicate_caliber() {
+        /// 分歧窗内的车速（f64 `< 0.1` 为真、收窄成 f32 恰等于 `0.1f32`）。
+        const IN_WINDOW: f64 = 0.099_999_999_9;
+
+        // 前提自检：窗坐标就是这个数，否则下面的判据失去意义。
+        assert!(IN_WINDOW < 0.1_f64, "前提：f64 内联口径判它停驶");
+        assert_eq!(IN_WINDOW as f32, 0.1_f32, "前提：收窄成 f32 恰等于阈值 ⇒ 谓词判未停驶");
+
+        // ── ① zip_cap_sub_tenth（速度链 ④ `cap_zip`）
+        {
+            let mut sim = Simulator::new(straight_net(1, 300.0, 1, 0.0), 0.1);
+            // 借「合流站放行」分支把 `out` 精确设成虚拟前车速度：
+            // 已停 ≥1 帧 ∧ 虚拟前车速度 > 0 ⇒ `out = min(cur, pred_speed)`。
+            sim.cfg.zip_release_frames = 1;
+            put_car(&mut sim, "v", 1, 1, 10.0);
+            {
+                let v = sim.vehicles.get_mut("v").expect("车在网");
+                v.ped_stopped_frame_count = 1;
+                v.speed = 1.0;
+            }
+            let road: Road = sim.net.roads.get(&1).expect("路 1").clone();
+            let params = sim.vehicles.get("v").expect("车在网").params;
+            let index: LaneIndex = HashMap::new();
+            let mut stats = SimStats::default();
+            {
+                let v = sim.vehicles.get("v").expect("车在网");
+                let ctx = SpeedChainCtx {
+                    id: "v",
+                    v,
+                    road: &road,
+                    params: &params,
+                    cap: 30.0,
+                    own_leader: None,
+                    zip: Some((100.0, IN_WINDOW, 4.0)),
+                    lc_yield: None,
+                    index: &index,
+                };
+                let out = sim.cap_zip(&ctx, 1.0, &mut stats).expect("zip 表命中");
+                assert_eq!(out, IN_WINDOW, "放行分支 out = min(cur, pred_speed)");
+            }
+            assert_eq!(stats.zip_slow, 1, "分支确已走到（out < cur）");
+            assert_eq!(stats.zip_cap_sub_half, 1, "out < 0.5 成立 ⇒ 已走到阈值判断");
+            assert_eq!(stats.zip_cap_sub_tenth, 0, "窗内车速不得计入 halting 诊断");
+            // 对照组：真正低于阈值（0.05）⇒ 必须计入（证明上面的 0 不是分支没走到）
+            {
+                let v = sim.vehicles.get("v").expect("车在网");
+                let ctx = SpeedChainCtx {
+                    id: "v",
+                    v,
+                    road: &road,
+                    params: &params,
+                    cap: 30.0,
+                    own_leader: None,
+                    zip: Some((100.0, 0.05, 4.0)),
+                    lc_yield: None,
+                    index: &index,
+                };
+                let _ = sim.cap_zip(&ctx, 1.0, &mut stats).expect("zip 表命中");
+            }
+            assert_eq!(stats.zip_cap_sub_tenth, 1, "对照组：0.05 必须计入");
+        }
+
+        // ── ② conn_adm_sub_tenth（速度链 ⑦ `cap_conn_admission`）
+        {
+            let mut net = Network::default();
+            net.roads.insert(1, straight_road_t102(1, 1.0, 1));
+            net.roads.insert(2, straight_road_t102(2, 100.0, 1));
+            net.connectors.push(Connector {
+                from_edge: 1,
+                from_lane: 1,
+                to_edge: 2,
+                to_lane: 1,
+                node_id: 0,
+                speed: 10.0,
+                length: 20.0,
+                link_index: 0,
+                kind: ConnKind::Connection,
+            });
+            net.edge_order = vec![1, 2];
+            let mut sim = Simulator::new(net, 0.1);
+            sim.cfg.conn_entry_clear = 5.0;
+            // 连接器尾部车：进度 1.0 < 5.0 ⇒ 不被 `tail >= conn_entry_clear` 闸门挡回
+            put_car(&mut sim, "tail", 2, 1, 1.0 - 20.0);
+            sim.vehicles.get_mut("tail").expect("车在网").conn = Some(Conn {
+                from_edge: 1,
+                from_lane: 1,
+                to_edge: 2,
+                to_lane: 1,
+                len: 20.0,
+            });
+            // 待判定车：距路段末端 0.0599999999 m ⇒ capped = (remaining − 0.05)/dt ∈ 分歧窗
+            put_car(&mut sim, "v", 1, 1, 0.940_000_000_1);
+            sim.vehicles.get_mut("v").expect("车在网").route = vec![2];
+
+            let road: Road = sim.net.roads.get(&1).expect("路 1").clone();
+            let params = sim.vehicles.get("v").expect("车在网").params;
+            let index: LaneIndex = HashMap::new();
+            let expected_capped = {
+                let v = sim.vehicles.get("v").expect("车在网");
+                let remaining = road.length - v.pos;
+                ((remaining - 0.05).max(0.0) / sim.dt).min(1.0)
+            };
+            assert!(
+                0.1_f64 > expected_capped,
+                "前提：f64 内联口径（`x < 0.1_f64`）判它停驶"
+            );
+            assert_eq!(expected_capped as f32, 0.1_f32, "前提：收窄后恰等于阈值");
+            let mut stats = SimStats::default();
+            {
+                let v = sim.vehicles.get("v").expect("车在网");
+                let ctx = SpeedChainCtx {
+                    id: "v",
+                    v,
+                    road: &road,
+                    params: &params,
+                    cap: 30.0,
+                    own_leader: None,
+                    zip: None,
+                    lc_yield: None,
+                    index: &index,
+                };
+                let out = sim.cap_conn_admission(&ctx, 1.0, &mut stats).expect("准入触发");
+                assert_eq!(out, expected_capped, "capped = ((remaining − 0.05)/dt).min(cur)");
+            }
+            assert_eq!(stats.conn_blocked, 1, "分支确已走到（capped < cur）");
+            assert_eq!(stats.conn_adm_sub_tenth, 0, "窗内车速不得计入 halting 诊断");
+            // 对照组：remaining < 0.05 ⇒ capped = 0.0 ⇒ 必须计入
+            sim.vehicles.get_mut("v").expect("车在网").pos = 0.97;
+            {
+                let v = sim.vehicles.get("v").expect("车在网");
+                let ctx = SpeedChainCtx {
+                    id: "v",
+                    v,
+                    road: &road,
+                    params: &params,
+                    cap: 30.0,
+                    own_leader: None,
+                    zip: None,
+                    lc_yield: None,
+                    index: &index,
+                };
+                let out = sim.cap_conn_admission(&ctx, 1.0, &mut stats).expect("准入触发");
+                assert_eq!(out, 0.0, "remaining < 0.05 ⇒ capped = 0");
+            }
+            assert_eq!(stats.conn_blocked, 2, "对照组也走到了分支");
+            assert_eq!(stats.conn_adm_sub_tenth, 1, "对照组：0.0 必须计入");
+        }
+
+        // ── ③ conn_follow_sub_tenth（`update_vehicles` 速度链终值后的阈值）
+        {
+            let mut sim = Simulator::new(straight_net(1, 300.0, 1, 0.0), 0.1);
+            put_car(&mut sim, "v", 1, 1, 10.0 - 20.0);
+            {
+                let v = sim.vehicles.get_mut("v").expect("车在网");
+                v.conn = Some(Conn {
+                    from_edge: 1,
+                    from_lane: 1,
+                    to_edge: 1,
+                    to_lane: 1,
+                    len: 20.0,
+                });
+                v.speed = IN_WINDOW;
+                v.last_speed = IN_WINDOW;
+            }
+            // 自由流基准 = 车道限速上限；把它设成分歧窗车速 ⇒ 速度链终值恰为 IN_WINDOW。
+            sim.lanes.set_speed_limit(1, 1, IN_WINDOW);
+            sim.step();
+            assert_eq!(
+                sim.vehicles.get("v").expect("车在网").speed,
+                IN_WINDOW,
+                "速度链终值确为窗内车速（证明断言打在正确输入上）"
+            );
+            assert_eq!(sim.stats.conn_follow_sub_tenth, 0, "窗内车速不得计入 halting 诊断");
+        }
+    }
+
+    /// **TD-178 候选集锁**：`cars_on_edge` / `cars_on_lane` 是路段/车道停驶与数量统计的
+    /// **唯一候选集定义**，且 `cars_on_lane` 必须**严格是** `cars_on_edge` 里同 lane 的子集。
+    ///
+    /// 布置（合成两路网，4 辆车）：
+    /// - `a`：(edge 1, lane 1) 路段相位；
+    /// - `b`：(edge 1, lane 2) 路段相位（同边不同 lane）；
+    /// - `c`：(edge 2, lane 1) 路段相位（不同边）；
+    /// - `conn`：(edge 1, lane 1) **连接器相位**（`conn: Some`、`pos < 0`）⇒ 不计入任何候选集。
+    ///
+    /// 手算：`cars_on_edge(1)` = {a, b}（2 辆）；`cars_on_lane(1, 1)` = {a}（1 辆）。
+    /// **可失败性**：`cars_on_lane` 漏掉 lane 过滤 ⇒ 得 2 ⇒ 红；候选集漏掉 `on_road_phase`
+    /// 过滤 ⇒ `cars_on_edge(1)` 得 3 ⇒ 红。
+    #[test]
+    fn cars_on_lane_is_subset_of_cars_on_edge() {
+        let mut net = Network::default();
+        net.roads.insert(1, straight_road_t102(1, 100.0, 2));
+        net.roads.insert(2, straight_road_t102(2, 100.0, 2));
+        net.edge_order = vec![1, 2];
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "a", 1, 1, 10.0);
+        put_car(&mut sim, "b", 1, 2, 10.0);
+        put_car(&mut sim, "c", 2, 1, 10.0);
+        put_car(&mut sim, "conn", 1, 1, -5.0);
+        sim.vehicles.get_mut("conn").expect("车在网").conn = Some(Conn {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 1,
+            to_lane: 1,
+            len: 20.0,
+        });
+
+        let mut on_edge: Vec<&str> = sim.cars_on_edge(1).map(|v| v.id.as_str()).collect();
+        on_edge.sort_unstable();
+        assert_eq!(
+            on_edge,
+            vec!["a", "b"],
+            "edge 1 的路段相位车 = {{a, b}}（连接器相位车不计入）"
+        );
+        assert_eq!(sim.cars_on_edge(1).count(), 2);
+        let mut on_lane: Vec<&str> = sim.cars_on_lane(1, 1).map(|v| v.id.as_str()).collect();
+        on_lane.sort_unstable();
+        assert_eq!(on_lane, vec!["a"], "lane (1,1) 的路段相位车 = {{a}}");
+        assert_eq!(sim.cars_on_lane(1, 1).count(), 1);
+        // 另一 lane / 另一 edge 各 1 辆（证明过滤不是恒空或恒满）
+        assert_eq!(sim.cars_on_lane(1, 2).count(), 1);
+        assert_eq!(sim.cars_on_edge(2).count(), 1);
     }
 }

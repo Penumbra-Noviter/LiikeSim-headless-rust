@@ -154,8 +154,8 @@ mod prefix {
 ///
 /// **车源口径**（`CONSENSUS.md` §3.1）：原版三项都从 `VehicleContainer.laneVehicleNum`
 /// 取，而车辆进入连接器时会被 `remove` ⇒ **不含连接器相位车**。本实现没有那张表，
-/// 统一按 `v.edge == e && v.lane == l` 且 [`crate::sim::Vehicle::on_road_phase`] 过滤
-/// （相位判据的唯一读出点；不在路段相位 = 连接器相位）。
+/// 候选集由 [`crate::sim::Simulator::cars_on_lane`]（TD-178 的唯一候选集定义）给出
+/// （不在路段相位 = 连接器相位；相位判据的唯一读出点是 `Vehicle::on_road_phase`）。
 ///
 /// `停车`判定照抄 `getLaneHaltingNumber`：`vehicleDto.getSpeed().floatValue() < 0.1`
 /// —— 判据（含 `f32` 比较口径）在 [`crate::halt::is_halted`]（TD-163）。
@@ -167,10 +167,7 @@ fn lane_vehicle_stats(sim: &Simulator, edge: i32, lane: i32) -> (u32, u32, f32) 
     let mut number = 0u32;
     let mut halting = 0u32;
     let mut speed_sum = 0.0f32;
-    for v in sim.vehicles.values() {
-        if v.edge != edge || v.lane != lane || !v.on_road_phase() {
-            continue;
-        }
+    for v in sim.cars_on_lane(edge, lane) {
         number += 1;
         let speed_f32 = v.speed as f32;
         if crate::halt::is_halted(v.speed) {

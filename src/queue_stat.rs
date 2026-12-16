@@ -38,8 +38,9 @@
 //!    （`road.points`）同源 + 不依赖『解析层一定用了几何长』这一上游不变量」
 //!    （旧口径下两者不同值，这段代码因此从未读过该字段）；
 //! 3. 参与条件 = `isActive() && getSpeed().floatValue() < 0.1` —— 本实现的等价判据是
-//!    「在路段相位（[`crate::sim::Vehicle::on_road_phase`]，唯一读出点）+ 速度低于停驶阈值」，
-//!    后者是 [`crate::halt::is_halted`]（TD-163）。不在路段相位 = 连接器相位（原版已移出车道表）；
+//!    「在路段相位 + 速度低于停驶阈值」：候选集由 [`crate::sim::Simulator::cars_on_lane`]
+//!    （TD-178 的唯一候选集定义，相位判据的唯一读出点是 `Vehicle::on_road_phase`），
+//!    停驶判据是 [`crate::halt::is_halted`]（TD-163）。不在路段相位 = 连接器相位（原版已移出车道表）；
 //! 4. 每步**每车道一行**（含无车的车道，值为 `0.0`）。
 //!
 //! 只读观察：不写 `Simulator` 的任何字段（`src/sim.rs` 全批零 diff 的结构性护栏）。
@@ -83,10 +84,9 @@ pub fn record_queue(rows: &mut Vec<QueueRow>, sim: &Simulator, sim_time: f32) {
                 continue;
             }
             let mut max = 0.0_f32;
-            for v in sim.vehicles.values() {
-                if v.edge != *edge || v.lane != lane || !v.on_road_phase() {
-                    continue; // 不在该车道 / 连接器相位
-                }
+            // 候选集 = 该 (edge, lane) 上的路段相位车（TD-178 的唯一候选集定义；
+            // 车道级闸门 `node_id != 0` 在上一层，与车辆候选集正交，不进候选集）。
+            for v in sim.cars_on_lane(*edge, lane) {
                 // 原版：`(double) speed.floatValue() < 0.1` ⇒ 本判据是停驶谓词的**否定**
                 if !crate::halt::is_halted(v.speed) {
                     continue;
