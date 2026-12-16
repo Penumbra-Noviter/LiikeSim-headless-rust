@@ -25,6 +25,13 @@
 //! **与「合流区域占用」的边界**：`merge_area_occupied`（`refresh_vsl_zone_occupancy` 的唯一写入目标）
 //! **留在仿真核**，不搬进本模块 —— 它与合流放行（`zipper` 规则）共享语义，归合流侧所有；
 //! 本模块只经父模块私有可见性写它，不复制第二份状态。
+//!
+//! **状态自持（TD-167 / TD-177）**：`VslControl` 状态的**构造**（[`VslControl::default`]）、
+//! **复位**（[`VslControl::reset`]）与 BSM 的**读面**（[`Simulator::last_bsm_sequence`] /
+//! [`Simulator::first_available_bsm_sequence`]，与写面 `emit_bsms` / `trim_bsms` 相邻）都已内聚在
+//! 本文件；`src/sim.rs` 只剩「持有 `pub(crate) vsl` 字段 + 在 `reset()` 里调一次 `self.vsl.reset()`
+//! + 调 `build_vsl_zone()` 重建派生字段」。加第 13 个字段时，编译器会在 `default()` / `reset()`
+//! 两处点名，不再靠人肉记得清。
 
 use std::collections::HashMap;
 
@@ -59,6 +66,58 @@ pub(crate) struct VslControl {
     pub(super) type_base_max_speed: HashMap<i32, f64>,
     /// 每辆车是否已 latch 住 VSL 限速（对应 OBU 的 currentVslLimit）
     pub(super) vsl_latched: HashMap<String, bool>,
+}
+
+/// 构造默认状态（TD-167）：**唯一的构造入口** —— `Simulator::new_with_config` 走 `Default::default()`，
+/// 本文件之外不再有 `VslControl` 构造字面量。加第 13 个字段时只需改这里。
+///
+/// 取值**逐项**等于搬移前 `src/sim.rs` 的构造字面量（TD-162 / T-110B 搬移时的原样），
+/// 每个字段的语义锚点见 [`VslControl`] 的字段注释。特别注意两处**非零**默认：
+/// `bsm_first_seq = 1`（空缓存时仍可读取的最早序号 = `lastSequence + 1`）、
+/// `last_broadcast_time = 0.0`（未广播过 ⇒ 时刻未推进）。
+impl Default for VslControl {
+    fn default() -> Self {
+        Self {
+            rsu_speed_limit_kmh: None,
+            rsu_has_broadcast: false,
+            rsu_last_broadcast_kmh: None,
+            last_broadcast_time: 0.0,
+            bsms: Vec::new(),
+            next_bsm_seq: 0,
+            bsm_first_seq: 1,
+            vsl_zone_edges: Vec::new(),
+            vsl_upstream: Vec::new(),
+            type_max_speed: HashMap::new(),
+            type_base_max_speed: HashMap::new(),
+            vsl_latched: HashMap::new(),
+        }
+    }
+}
+
+impl VslControl {
+    /// 复位到「未提交 / 未广播 / 无 BSM / 无 latch」的初始态（`simulationRestart`）。
+    ///
+    /// 只复位 **8 个有状态字段**：`bsms` / `next_bsm_seq` / `bsm_first_seq` /
+    /// `rsu_speed_limit_kmh` / `rsu_has_broadcast` / `rsu_last_broadcast_kmh` /
+    /// `last_broadcast_time` / `vsl_latched`。
+    ///
+    /// **另外 4 个派生字段**（`vsl_zone_edges` / `vsl_upstream` / `type_max_speed` /
+    /// `type_base_max_speed`）由 [`Simulator::build_vsl_zone`] 从路网**整表重建**，本函数不负责
+    /// ——调用方（[`Simulator::reset`]）必须在清完状态后照原位置调用 `build_vsl_zone()`，
+    /// 否则第 1 回合的 RSU 限速会污染第 2 回合起的自由流上限（M1 实测过的回归）。
+    ///
+    /// 语义与搬移前的 `Simulator::reset` 里那 8 行逐字段清**逐项相同**，包括
+    /// `bsm_first_seq = 1`（不是 0）。
+    pub(super) fn reset(&mut self) {
+        self.bsms.clear();
+        self.next_bsm_seq = 0;
+        self.bsm_first_seq = 1;
+        self.rsu_speed_limit_kmh = None;
+        self.rsu_has_broadcast = false;
+        self.rsu_last_broadcast_kmh = None;
+        self.last_broadcast_time = 0.0;
+        self.vsl_latched.clear();
+    }
 }
 
 /// BSM 缓存上限（原版 RSU 缓存 100000 条，docs/06）
@@ -270,6 +329,19 @@ impl Simulator {
 
     pub fn bsms_after(&self, after: u64) -> Vec<&Bsm> {
         self.vsl.bsms.iter().filter(|b| b.sequence > after).collect()
+    }
+
+    /// 已发出的最后一条 BSM 序号（原版 `lastSequence`）；用于 `getRsuReceivedBsms` 的游标校验。
+    ///
+    /// 读面与写面（[`Self::emit_bsms`] 自增、[`Self::trim_bsms`] 淘汰后改 `bsm_first_seq`）
+    /// 同在本文件（TD-177）。
+    pub fn last_bsm_sequence(&self) -> u64 {
+        self.vsl.next_bsm_seq
+    }
+
+    /// 仍可读取的最早 BSM 序号（原版 `firstAvailableSequence`；空缓存时 = `lastSequence + 1`）。
+    pub fn first_available_bsm_sequence(&self) -> u64 {
+        self.vsl.bsm_first_seq
     }
 
     /// 按上限淘汰最旧的 BSM（原版 RSU 缓存 100000 条，docs/06）。

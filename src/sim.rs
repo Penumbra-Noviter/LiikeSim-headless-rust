@@ -2323,22 +2323,10 @@ impl Simulator {
             dt,
             vehicles: HashMap::new(),
             next_id: 0,
-            // RSU / VSL / BSM 状态整块交给子结构（TD-162 / T-110B）：12 个默认值与搬移前的
-            // 平铺字段**逐项相同**（含 `bsm_first_seq: 1` 而非 0 —— 空缓存时首可读序号是 1）。
-            vsl: VslControl {
-                rsu_speed_limit_kmh: None,
-                rsu_has_broadcast: false,
-                rsu_last_broadcast_kmh: None,
-                last_broadcast_time: 0.0,
-                bsms: Vec::new(),
-                next_bsm_seq: 0,
-                bsm_first_seq: 1,
-                vsl_zone_edges: Vec::new(),
-                vsl_upstream: Vec::new(),
-                type_max_speed: HashMap::new(),
-                type_base_max_speed: HashMap::new(),
-                vsl_latched: HashMap::new(),
-            },
+            // RSU / VSL / BSM 状态整块交给子结构（TD-162 / T-110B）：12 个默认值由
+            // `VslControl::default()` 唯一持有（TD-167）—— 取值与搬移时的构造字面量逐项相同
+            //（含 `bsm_first_seq: 1` 而非 0 —— 空缓存时首可读序号是 1）。
+            vsl: VslControl::default(),
             demands: Vec::new(),
             rng: cfg.seed,
             merges,
@@ -2410,20 +2398,16 @@ impl Simulator {
         self.time_step = 0.0;
         self.vehicles.clear();
         self.next_id = 0;
-        self.vsl.bsms.clear();
-        self.vsl.next_bsm_seq = 0;
-        self.vsl.bsm_first_seq = 1;
-        self.vsl.rsu_speed_limit_kmh = None;
-        self.vsl.rsu_has_broadcast = false;
-        self.vsl.rsu_last_broadcast_kmh = None;
-        self.vsl.last_broadcast_time = 0.0;
+        // RSU / VSL / BSM 的 8 个有状态字段由子结构自清（TD-167）；4 个派生字段由下面的
+        // `build_vsl_zone()` 整表重建 —— 两步缺一：漏清状态 = 第 1 回合限速污染下一回合，
+        // 漏重建 = 车型上限表停留在上一回合的改写值。
+        self.vsl.reset();
         self.rng = self.cfg.seed;
         self.spawn = SpawnStats::default();
         // M1 新增状态（全部清空）
         self.departed_tick.clear();
         self.arrived_tick.clear();
         self.veh_stats.clear();
-        self.vsl.vsl_latched.clear();
         self.stats = SimStats::default();
         self.merge_area_occupied = false;
         // M3 新增状态（T-303）：时间序列表 + 车道覆盖层
@@ -5160,15 +5144,8 @@ impl Simulator {
         }
     }
 
-    /// 已发出的最后一条 BSM 序号（原版 `lastSequence`）；用于 `getRsuReceivedBsms` 的游标校验。
-    pub fn last_bsm_sequence(&self) -> u64 {
-        self.vsl.next_bsm_seq
-    }
-
-    /// 仍可读取的最早 BSM 序号（原版 `firstAvailableSequence`；空缓存时 = `lastSequence + 1`）。
-    pub fn first_available_bsm_sequence(&self) -> u64 {
-        self.vsl.bsm_first_seq
-    }
+    // BSM 读面（`last_bsm_sequence` / `first_available_bsm_sequence`）已移入
+    // `src/sim/vsl.rs` 的 `impl Simulator`，与写面（`emit_bsms` / `trim_bsms`）相邻（TD-177）。
 
     pub fn vehicle_count(&self) -> usize {
         self.vehicles.len()
@@ -7140,6 +7117,81 @@ mod tests {
         assert!(b.accel.is_finite(), "accel 必须有限");
         assert_eq!(sim.last_bsm_sequence(), b.sequence);
         assert_eq!(sim.first_available_bsm_sequence(), 1);
+    }
+
+    /// **TD-167 / T-111A**：`VslControl` 的构造与复位由它自己持有 —— `Default` 的 12 个取值
+    /// 必须与搬移前 `sim.rs` 构造字面量**逐项相同**，`reset()` 必须把 8 个有状态字段送回默认。
+    ///
+    /// 期望值来源：搬移前 `Simulator::new_with_config` 的 12 行构造字面量（本用例已把它整块
+    /// 变成 `VslControl::default()`），以及 `Simulator::reset` 的 8 行逐字段清。字段语义见
+    /// `src/sim/vsl.rs` 的 `struct VslControl` 注释。另 4 个派生字段（`vsl_zone_edges` /
+    /// `vsl_upstream` / `type_max_speed` / `type_base_max_speed`）由 `build_vsl_zone()` 重建，
+    /// 故只断言它们在 `Default` 里为空表，不在 `reset()` 后断言。
+    ///
+    /// 可失败性（实测）：删掉 `VslControl::reset` 里的 `vsl_latched.clear()` ⇒ 本用例红；
+    /// 把 `reset()` 的 `bsm_first_seq` 复位成 `0` ⇒ 本用例红。
+    #[test]
+    fn vsl_control_default_equals_a_fresh_round() {
+        // ---- 1) 12 个字段的默认值（逐项对照搬移前的构造字面量）----
+        let d = VslControl::default();
+        assert_eq!(d.rsu_speed_limit_kmh, None, "从未提交目标（`Some(0.0)` 是合法目标，不是默认）");
+        assert!(!d.rsu_has_broadcast, "未广播过");
+        assert_eq!(d.rsu_last_broadcast_kmh, None, "上一次广播值：未广播即 None");
+        assert_eq!(d.last_broadcast_time, 0.0, "上一次广播时刻归零");
+        assert!(d.bsms.is_empty(), "BSM 缓存空");
+        assert_eq!(d.next_bsm_seq, 0, "已发出条数 0");
+        assert_eq!(
+            d.bsm_first_seq, 1,
+            "空缓存时仍可读取的最早序号是 1（不是 0：`firstAvailableSequence = lastSequence + 1`）"
+        );
+        assert!(d.vsl_zone_edges.is_empty(), "控制区路段表由 `build_vsl_zone()` 推导");
+        assert!(d.vsl_upstream.is_empty(), "上游延伸表同理");
+        assert!(d.type_max_speed.is_empty(), "按车型共享上限表由 `build_vsl_zone()` 填");
+        assert!(d.type_base_max_speed.is_empty(), "车型原始上限表同理");
+        assert!(d.vsl_latched.is_empty(), "latch 表空");
+
+        // ---- 2) 造一个「跑过几步 + 提交过 VSL + 发过 BSM + latch 过」的脏回合 ----
+        let mut net = straight_net(1, 300.0, 1, 0.0);
+        net.rsu = Some(crate::network::Rsu {
+            name: "RSU_1".to_string(),
+            rsu_no: 1,
+            x: 0.0,
+            y: 0.0,
+            radius: 1.0e9,
+            road_no: 1,
+            enabled: true,
+        });
+        let mut sim = Simulator::new(net, 0.1);
+        // 本合成网无加速车道 ⇒ 手工声明 VSL 控制区（原版 `zoneProvider.isVslEnabled()`）
+        sim.vsl.vsl_zone_edges = vec![1];
+        assert!(sim.try_spawn(0, 1), "前置：投放应成功");
+        sim.set_rsu_speed_limit(40.0);
+        // 第 10 步跨整秒 ⇒ 广播记账 + apply 相位 latch 住区内的车
+        for _ in 0..10 {
+            sim.step();
+        }
+        // 前置断言：脏回合确实把 8 个有状态字段都推离了默认值（否则下面的断言无意义）
+        assert!(sim.vsl.next_bsm_seq > 0, "前置：应已发出 BSM");
+        assert!(!sim.vsl.bsms.is_empty(), "前置：BSM 缓存非空");
+        assert_eq!(sim.vsl.rsu_speed_limit_kmh, Some(40.0), "前置：目标已提交");
+        assert!(sim.vsl.rsu_has_broadcast, "前置：整秒相位应已记账广播");
+        assert_eq!(sim.vsl.rsu_last_broadcast_kmh, Some(40.0), "前置：广播值已记");
+        assert!(sim.vsl.last_broadcast_time > 0.0, "前置：广播时刻已推进");
+        assert!(!sim.vsl.vsl_latched.is_empty(), "前置：区内车应已 latch 住 VSL 限速");
+
+        // ---- 3) `reset()` 后 8 个有状态字段回到 `VslControl::default()` ----
+        sim.reset();
+        assert!(sim.vsl.bsms.is_empty(), "reset 后 BSM 缓存必须清空");
+        assert_eq!(sim.vsl.next_bsm_seq, 0, "reset 后已发出条数归零");
+        assert_eq!(sim.vsl.bsm_first_seq, 1, "reset 后首可读序号回到 1（不是 0）");
+        assert_eq!(sim.vsl.rsu_speed_limit_kmh, None, "reset 后目标必须清空");
+        assert!(!sim.vsl.rsu_has_broadcast, "reset 后广播标志必须清");
+        assert_eq!(sim.vsl.rsu_last_broadcast_kmh, None, "reset 后上次广播值必须清");
+        assert_eq!(sim.vsl.last_broadcast_time, 0.0, "reset 后广播时刻归零");
+        assert!(
+            sim.vsl.vsl_latched.is_empty(),
+            "reset 后 latch 表必须清空：漏清会让第 2 回合沿用第 1 回合的 VSL 限速（M1 回归）"
+        );
     }
 
     /// **批次 91 / TD-152**：`setRsuSpeedLimit` 只记目标，广播记账延到 1 s 相位（源码
