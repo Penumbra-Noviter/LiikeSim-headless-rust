@@ -3635,11 +3635,13 @@ impl Simulator {
         };
 
         // 3) 计算下一步速度
-        let mut next_speed: HashMap<String, f64> = HashMap::with_capacity(ids.len());
+        // `Vec<Option<f64>>` 按 `ids` 下标存取（速度循环与位移循环遍历同一 `ids`）：
+        // 免掉每车步一次 `String` 克隆 + 哈希插入/查找（批次 115）。
+        let mut next_speed: Vec<Option<f64>> = vec![None; ids.len()];
         let mut stats_delta = lc_stats;
         {
         let _g = crate::prof::guard(crate::prof::UV_SPEED_LOOP);
-        for id in &ids {
+        for (idx, id) in ids.iter().enumerate() {
             let Some(v) = ({
                 let _g = crate::prof::guard(crate::prof::SL_VEH_CLONE);
                 self.vehicles.get(id).cloned()
@@ -3683,7 +3685,7 @@ impl Simulator {
             // 原版 `controlled` 车的速度直接取注入值并跳过跟驰、自由流、换道礼让、合流、
             // 跨连接器前视全部分支；本步末清标记（原版 `if(!isMoved) setControlled(false)`）。
             if let Some(inject) = v.inject_next_speed {
-                next_speed.insert(id.clone(), inject.max(0.0));
+                next_speed[idx] = Some(inject.max(0.0));
                 if let Some(veh) = self.vehicles.get_mut(id) {
                     veh.inject_next_speed = None;
                 }
@@ -3701,7 +3703,7 @@ impl Simulator {
                 let mut state = v.clone();
                 let stop_hold = state.update_pedestrian_stop_hold();
                 if self.cfg.spawn_hold_freeze {
-                    next_speed.insert(id.clone(), if stop_hold { 0.0 } else { v.speed.max(0.0) });
+                    next_speed[idx] = Some(if stop_hold { 0.0 } else { v.speed.max(0.0) });
                     if let Some(veh) = self.vehicles.get_mut(id) {
                         veh.spawn_hold.decrement();
                         veh.ped_stopped_frame_count = state.ped_stopped_frame_count;
@@ -3829,7 +3831,7 @@ impl Simulator {
             if final_speed < base_speed - 1e-9 {
                 stats_delta.chain_cut_steps += 1;
             }
-            next_speed.insert(id.clone(), final_speed);
+            next_speed[idx] = Some(final_speed);
             if let Some(veh) = self.vehicles.get_mut(id) {
                 veh.ped_stopped_frame_count = state.ped_stopped_frame_count;
             }
@@ -3847,9 +3849,9 @@ impl Simulator {
         let mut exited: Vec<String> = Vec::new();
         {
         let _g = crate::prof::guard(crate::prof::UV_DISPLACE_LOOP);
-        for id in &ids {
+        for (idx, id) in ids.iter().enumerate() {
             let Some(v) = self.vehicles.get(id).cloned() else { continue };
-            let Some(speed) = next_speed.get(id).copied() else { continue };
+            let Some(speed) = next_speed[idx] else { continue };
             let d = speed * self.dt;
 
             if let Some(conn) = v.conn {
@@ -4039,12 +4041,16 @@ impl Simulator {
         let _g = crate::prof::guard(crate::prof::UV_VEH_STATS);
         for id in &ids {
             let Some(v) = self.vehicles.get(id) else { continue };
-            let e = self.veh_stats
-                .entry(id.clone())
-                .or_default()
-                .edges
-                .entry(v.edge)
-                .or_default();
+            let e = if let Some(stat) = self.veh_stats.get_mut(id) {
+                stat.edges.entry(v.edge).or_default()
+            } else {
+                self.veh_stats
+                    .entry(id.clone())
+                    .or_default()
+                    .edges
+                    .entry(v.edge)
+                    .or_default()
+            };
             e.speed_sum += v.speed;
             e.speed_n += 1;
             e.accel_sum += v.accel;
@@ -4562,6 +4568,9 @@ impl Simulator {
         if !self.cfg.enable_lc {
             return stats_delta;
         }
+        // 每条路段每步只深克隆一次（局部表），而不是每辆车克隆一次——`road`/`cur_lane`
+        // 的引用来自本地表，不占用 `&mut self`，故四个 `lc_*` 可继续取 `&mut self`（批次 115）。
+        let roads: HashMap<i32, Road> = self.net.roads.iter().map(|(&k, v)| (k, v.clone())).collect();
         for id in ids {
             let Some(v) = self.vehicles.get(id).cloned() else { continue };
             if v.change.is_some() {
@@ -4572,18 +4581,18 @@ impl Simulator {
             if v.inject_next_speed.is_some() || v.frozen {
                 continue;
             }
-            let Some(road) = self.net.roads.get(&v.edge).cloned() else { continue };
+            let Some(road) = roads.get(&v.edge) else { continue };
             let lane_num = road.lane_num as i32;
             if lane_num < 2 {
                 continue;
             }
-            let Some(cur_lane) = road.lane(v.lane).cloned() else { continue };
+            let Some(cur_lane) = road.lane(v.lane) else { continue };
             let next_edge = v.route.first().copied();
             let ctx = LcStepCtx {
                 id,
                 v: &v,
-                road: &road,
-                cur_lane: &cur_lane,
+                road,
+                cur_lane,
                 lane_num,
                 next_edge,
                 index,
