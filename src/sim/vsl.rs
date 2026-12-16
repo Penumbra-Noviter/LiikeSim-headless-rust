@@ -408,7 +408,7 @@ impl Simulator {
 /// 那就把不可达状态固化成了契约（`SPEC.md` §3 已定前提 8）。
 #[cfg(test)]
 mod tests {
-    use super::{Simulator, BSM_CAP};
+    use super::{Simulator, VslControl, BSM_CAP};
     use crate::network::{CarInput, ConnKind, Connector, LaneInfo, Network, Road, VehicleType};
     use crate::sim::{Bsm, Landing, VehicleParams};
 
@@ -456,6 +456,41 @@ mod tests {
             speed_limit: 30.0,
             name: String::new(),
         }
+    }
+
+    /// 与 `src/sim.rs` 的 `straight_road_t102` 同形：`lanes` 条 3.5 m 车道、`lanes` 表留空
+    /// （`lane_speed_cap` 走「车道限速缺省 30」分支）—— T-112B 从 `sim.rs` 迁来的 4 条 VSL
+    /// 契约测试的夹具随行，保持与原夹具逐字段一致。
+    fn straight_road(edge: i32, len: f64, lanes: usize) -> Road {
+        Road {
+            edge,
+            length: len,
+            lane_num: lanes,
+            width: 3.5 * lanes as f64,
+            points: vec![(0.0, 0.0), (len, 0.0)],
+            lane_widths: vec![3.5; lanes],
+            lane_numbers: (1..=lanes as i32).collect(),
+            lanes: Vec::new(),
+            speed_limit: 30.0,
+            name: String::new(),
+        }
+    }
+
+    /// 合成路网：一条直线路 + 一条投放需求源（同 `sim.rs::straight_net` 夹具）。
+    fn straight_net(edge: i32, len: f64, lanes: usize, volume: f64) -> Network {
+        let mut net = Network::default();
+        net.roads.insert(edge, straight_road(edge, len, lanes));
+        net.car_inputs.push(CarInput {
+            road_no: edge,
+            start_time: 0.0,
+            end_time: 10.0,
+            volume,
+            cino: 0,
+            vehicle_types: vec![VehicleType::default()],
+        });
+        net.end_time = 10.0;
+        net.edge_order = vec![edge];
+        net
     }
 
     /// 合成网（TD-174）：路段 1（长 300 m）→ 连接器 → 路段 2（车道 2 是加速车道 ⇒
@@ -588,6 +623,218 @@ mod tests {
             sim.type_max_speed(type_id),
             Some(expected_ms),
             "区内车被 VSL 限到 16.666… m/s（60/3.6）"
+        );
+    }
+
+    /// **批次 90 / TD-151**：BSM 必须带全原版 11 项属性（`ReceivedBsmRecord.java:14`），
+    /// 且 `hypot(vx,vy) == speedMs`（本实现 vx/vy 由链速 × 车道纵向角派生）。
+    #[test]
+    fn bsm_carries_source_attribute_set() {
+        let mut net = straight_net(1, 300.0, 1, 0.0);
+        net.rsu = Some(crate::network::Rsu {
+            name: "RSU_1".to_string(),
+            rsu_no: 1,
+            x: 0.0,
+            y: 0.0,
+            radius: 1.0e9,
+            road_no: 1,
+            enabled: true,
+        });
+        let mut sim = Simulator::new(net, 0.1);
+        assert!(sim.try_spawn(0, 1), "前置：投放应成功");
+        sim.step();
+        let b = sim.vsl.bsms.last().expect("step 后应至少有一条 BSM");
+        assert!(b.speed_ms > 0.0, "BSM speed 应 > 0，实得 {}", b.speed_ms);
+        assert!(
+            (b.vx.hypot(b.vy) - b.speed_ms).abs() < 1e-9,
+            "vx/vy 必须与 speedMs 自洽：hypot={} speed={}",
+            b.vx.hypot(b.vy),
+            b.speed_ms
+        );
+        assert!(b.heading.is_finite(), "heading 必须有限");
+        assert!(b.accel.is_finite(), "accel 必须有限");
+        assert_eq!(sim.last_bsm_sequence(), b.sequence);
+        assert_eq!(sim.first_available_bsm_sequence(), 1);
+    }
+
+    /// **TD-167 / T-111A**：`VslControl` 的构造与复位由它自己持有 —— `Default` 的 12 个取值
+    /// 必须与搬移前 `sim.rs` 构造字面量**逐项相同**，`Simulator::reset()` 后 8 个有状态字段送回默认。
+    ///
+    /// 期望值来源：搬移前 `Simulator::new_with_config` 的 12 行构造字面量（本用例已把它整块
+    /// 变成 `VslControl::default()`），以及 `Simulator::reset` 的 8 行逐字段清（T-111A 由
+    /// `VslControl::reset` 复用同一默认值；T-112D 起 `Simulator::reset` 改为重建式
+    /// `*self = Self::new_with_config(..)`，同样经 `VslControl::default()` ⇒ 复位仍回默认）。字段语义见
+    /// `src/sim/vsl.rs` 的 `struct VslControl` 注释。另 4 个派生字段（`vsl_zone_edges` /
+    /// `vsl_upstream` / `type_max_speed` / `type_base_max_speed`）由 `build_vsl_zone()` 重建，
+    /// 故 `reset()` 后只断言 8 个有状态字段回到默认，不断言派生字段（它们在 `reset()` 内已归零、
+    /// 随后由 `build_vsl_zone()` 填回）。
+    ///
+    /// 可失败性（实测）：把 `VslControl::default()` 的 `bsm_first_seq` 改成 `0`（或在 `reset()`
+    /// 里显式把该字段写回 `0`）⇒ 本用例红；另把 `reset()` 改回只清 8 个有状态字段之外的部分
+    /// 字段（漏 `vsl_latched`）⇒ 本用例红（构造侧 unaffected、复位侧被抓）。
+    #[test]
+    fn vsl_control_default_equals_a_fresh_round() {
+        // ---- 1) 12 个字段的默认值（逐项对照搬移前的构造字面量）----
+        let d = VslControl::default();
+        assert_eq!(d.rsu_speed_limit_kmh, None, "从未提交目标（`Some(0.0)` 是合法目标，不是默认）");
+        assert!(!d.rsu_has_broadcast, "未广播过");
+        assert_eq!(d.rsu_last_broadcast_kmh, None, "上一次广播值：未广播即 None");
+        assert_eq!(d.last_broadcast_time, 0.0, "上一次广播时刻归零");
+        assert!(d.bsms.is_empty(), "BSM 缓存空");
+        assert_eq!(d.next_bsm_seq, 0, "已发出条数 0");
+        assert_eq!(
+            d.bsm_first_seq, 1,
+            "空缓存时仍可读取的最早序号是 1（不是 0：`firstAvailableSequence = lastSequence + 1`）"
+        );
+        assert!(d.vsl_zone_edges.is_empty(), "控制区路段表由 `build_vsl_zone()` 推导");
+        assert!(d.vsl_upstream.is_empty(), "上游延伸表同理");
+        assert!(d.type_max_speed.is_empty(), "按车型共享上限表由 `build_vsl_zone()` 填");
+        assert!(d.type_base_max_speed.is_empty(), "车型原始上限表同理");
+        assert!(d.vsl_latched.is_empty(), "latch 表空");
+
+        // ---- 2) 造一个「跑过几步 + 提交过 VSL + 发过 BSM + latch 过」的脏回合 ----
+        let mut net = straight_net(1, 300.0, 1, 0.0);
+        net.rsu = Some(crate::network::Rsu {
+            name: "RSU_1".to_string(),
+            rsu_no: 1,
+            x: 0.0,
+            y: 0.0,
+            radius: 1.0e9,
+            road_no: 1,
+            enabled: true,
+        });
+        let mut sim = Simulator::new(net, 0.1);
+        // 本合成网无加速车道 ⇒ 手工声明 VSL 控制区（原版 `zoneProvider.isVslEnabled()`）
+        sim.vsl.vsl_zone_edges = vec![1];
+        assert!(sim.try_spawn(0, 1), "前置：投放应成功");
+        sim.set_rsu_speed_limit(40.0);
+        // 第 10 步跨整秒 ⇒ 广播记账 + apply 相位 latch 住区内的车
+        for _ in 0..10 {
+            sim.step();
+        }
+        // 前置断言：脏回合确实把 8 个有状态字段都推离了默认值（否则下面的断言无意义）
+        assert!(sim.vsl.next_bsm_seq > 0, "前置：应已发出 BSM");
+        assert!(!sim.vsl.bsms.is_empty(), "前置：BSM 缓存非空");
+        assert_eq!(sim.vsl.rsu_speed_limit_kmh, Some(40.0), "前置：目标已提交");
+        assert!(sim.vsl.rsu_has_broadcast, "前置：整秒相位应已记账广播");
+        assert_eq!(sim.vsl.rsu_last_broadcast_kmh, Some(40.0), "前置：广播值已记");
+        assert!(sim.vsl.last_broadcast_time > 0.0, "前置：广播时刻已推进");
+        assert!(!sim.vsl.vsl_latched.is_empty(), "前置：区内车应已 latch 住 VSL 限速");
+
+        // ---- 3) `reset()` 后 8 个有状态字段回到 `VslControl::default()` ----
+        sim.reset();
+        assert!(sim.vsl.bsms.is_empty(), "reset 后 BSM 缓存必须清空");
+        assert_eq!(sim.vsl.next_bsm_seq, 0, "reset 后已发出条数归零");
+        assert_eq!(sim.vsl.bsm_first_seq, 1, "reset 后首可读序号回到 1（不是 0）");
+        assert_eq!(sim.vsl.rsu_speed_limit_kmh, None, "reset 后目标必须清空");
+        assert!(!sim.vsl.rsu_has_broadcast, "reset 后广播标志必须清");
+        assert_eq!(sim.vsl.rsu_last_broadcast_kmh, None, "reset 后上次广播值必须清");
+        assert_eq!(sim.vsl.last_broadcast_time, 0.0, "reset 后广播时刻归零");
+        assert!(
+            sim.vsl.vsl_latched.is_empty(),
+            "reset 后 latch 表必须清空：漏清会让第 2 回合沿用第 1 回合的 VSL 限速（M1 回归）"
+        );
+    }
+
+    /// **批次 91 / TD-152**：`setRsuSpeedLimit` 只记目标，广播记账延到 1 s 相位（源码
+    /// `RSUAppLayer.java:104-112` 只写 `targetSpeedLimitKmh`；`:122-131` 在周期任务里写
+    /// `lastBroadcastSpeedLimitKmh/lastBroadcastTimeSeconds`），且 `0 km/h` 是**合法目标**。
+    #[test]
+    fn rsu_speed_limit_broadcast_is_deferred_to_whole_second_phase() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 1, 0.0), 0.1);
+        // 本网没有加速车道 ⇒ 手工声明 VSL 控制区（原版 `zoneProvider.isVslEnabled()`）
+        sim.vsl.vsl_zone_edges = vec![1];
+        assert_eq!(sim.rsu_status().has_target, false, "前置：未提交时 hasTarget=false");
+
+        sim.set_rsu_speed_limit(60.0);
+        let st = sim.rsu_status();
+        assert!(st.has_target && (st.target_kmh - 60.0).abs() < 1e-12, "目标必须立即记下");
+        assert!(
+            !st.has_broadcast && st.last_broadcast_kmh == 0.0 && st.last_broadcast_time == 0.0,
+            "提交本身**不得**置广播记账"
+        );
+
+        // 前 9 步（0.1–0.9 s）不得广播
+        for _ in 0..9 {
+            sim.step();
+        }
+        assert_eq!(sim.rsu_status().has_broadcast, false, "0.9 s 时仍未到广播相位");
+        // 第 10 步跨整秒 ⇒ 广播记账
+        sim.step();
+        let st = sim.rsu_status();
+        assert!(st.has_broadcast, "整秒相位必须广播");
+        assert!(
+            (st.last_broadcast_kmh - 60.0).abs() < 1e-12,
+            "lastBroadcast 应为 60，实得 {}",
+            st.last_broadcast_kmh
+        );
+        assert!(
+            (st.last_broadcast_time - 1.0).abs() < 1e-9,
+            "lastBroadcastTime 应为 1.0，实得 {}",
+            st.last_broadcast_time
+        );
+
+        // 0 km/h 是合法目标（不是「未提交」）
+        sim.set_rsu_speed_limit(0.0);
+        let st = sim.rsu_status();
+        assert!(st.has_target, "0 km/h 必须仍是「已提交」");
+        assert_eq!(st.target_kmh, 0.0);
+
+        // reset 清空目标与广播记账
+        sim.reset();
+        let st = sim.rsu_status();
+        assert!(
+            !st.has_target
+                && st.target_kmh == 0.0
+                && !st.has_broadcast
+                && st.last_broadcast_kmh == 0.0
+                && st.last_broadcast_time == 0.0,
+            "reset 后 RSU 状态必须回到未提交"
+        );
+    }
+
+    /// **TD-169**：`rsu_status()` 的读面是**具名字段**（[`RsuStatus`]），不是 5 元组。
+    ///
+    /// 为什么要有这条：5 元组的第 0 位 `has_target` 与第 2 位 `has_broadcast` **都是 `bool`**，
+    /// 位置解构写反时类型检查照样通过 ⇒ `legacy_api` 的 `hasBroadcast` 会被静默错标。
+    /// 断言口径 = 逐字段钉死源码态：提交 `Some(0.0)` 后跑过 1 s 相位，五个字段各有期望值，
+    /// 且「已提交、未广播」这一中间态让两个 `bool` 取**相反值**（交换赋值即红）。
+    #[test]
+    fn rsu_status_struct_fields_follow_the_source_state() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 1, 0.0), 0.1);
+        // 本网没有加速车道 ⇒ 手工声明 VSL 控制区（原版 `zoneProvider.isVslEnabled()`）
+        sim.vsl.vsl_zone_edges = vec![1];
+
+        // 初始：未提交 / 未广播
+        let st = sim.rsu_status();
+        assert!(!st.has_target, "未提交时 hasTarget=false");
+        assert_eq!(st.target_kmh, 0.0, "未提交时目标值取 0.0");
+        assert!(!st.has_broadcast, "未广播时 hasBroadcast=false");
+        assert_eq!(st.last_broadcast_kmh, 0.0, "未广播时广播值取 0.0");
+        assert_eq!(st.last_broadcast_time, 0.0, "未广播时广播时刻取 0.0");
+
+        // 提交 `Some(0.0)`：0 km/h 是**合法目标**（`RSUAppLayer.java:104-112`），且不置广播记账
+        sim.set_rsu_speed_limit(0.0);
+        let st = sim.rsu_status();
+        assert!(st.has_target, "提交后 hasTarget=true（0 km/h 仍是合法目标）");
+        assert_eq!(st.target_kmh, 0.0, "目标值逐位等于提交值");
+        assert!(!st.has_broadcast, "提交本身不得置广播记账（TD-152）");
+        assert_eq!(st.last_broadcast_kmh, 0.0, "未广播时广播值取 0.0");
+        assert_eq!(st.last_broadcast_time, 0.0, "未广播时广播时刻取 0.0");
+
+        // 跑过 1 s 相位（10 步 × 0.1 s）⇒ 广播记账（`updateAndBroadcastVsl:122-131`）
+        for _ in 0..10 {
+            sim.step();
+        }
+        let st = sim.rsu_status();
+        assert!(st.has_target, "广播后目标仍在");
+        assert_eq!(st.target_kmh, 0.0, "广播不改目标值");
+        assert!(st.has_broadcast, "整秒相位后 hasBroadcast=true");
+        assert_eq!(st.last_broadcast_kmh, 0.0, "上次广播值 = 目标 0.0");
+        assert!(
+            (st.last_broadcast_time - 1.0).abs() < 1e-9,
+            "广播时刻应为 1.0，实得 {}",
+            st.last_broadcast_time
         );
     }
 }
