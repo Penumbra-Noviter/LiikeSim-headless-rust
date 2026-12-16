@@ -153,24 +153,21 @@ impl ResultRecorder {
     /// 只读观察：不写 `Simulator` 的任何字段（`src/sim.rs` 全批零 diff 的结构性护栏）。
     pub fn record_step(&mut self, sim: &Simulator) {
         let sim_time = sim.current_time() as f32;
-        for (id, v) in &sim.vehicles {
-            let (x, y) = v.x_y(&sim.net);
+        for sample in sim.vehicle_samples() {
+            let (x, y) = sample.x_y();
             // `pos < 0` = 连接器相位：取该路**首段**方向，与 `x_y` 的向后外推所用段一致（U2 兜底）。
             // 注意这里读的是 `pos` **本身**（负值有意义），不是「是否在路段相位」——
             // 后者一律走 `Vehicle::on_road_phase`（唯一读出点），两者是不同的问题。
-            let radian = match sim.net.roads.get(&v.edge) {
-                Some(road) => crate::geom::segment_longitudinal_radian(road, v.pos),
-                None => 0.0,
-            };
+            let radian = sample.heading_radian();
             self.push_trajectory(
-                id,
+                sample.id,
                 TrajectorySample {
                     sim_time,
                     x,
                     y,
                     z: 0.0,
                     radian,
-                    speed: v.speed as f32,
+                    speed: sample.vehicle.speed as f32,
                 },
             );
         }

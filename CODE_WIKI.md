@@ -98,7 +98,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 |---|---|
 | `src/bin/parse_diag.rs` | 37 |
 | `src/bin/sim_diag.rs` | 23 |
-| `src/bin/traj_diag.rs` | 215 |
+| `src/bin/traj_diag.rs` | 213 |
 | `src/detector.rs` | 477 |
 | `src/detector_api.rs` | 1277 |
 | `src/geom.rs` | 1342 |
@@ -119,7 +119,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/proto_util.rs` | 966 |
 | `src/protocol.rs` | 768 |
 | `src/queue_stat.rs` | 428 |
-| `src/result.rs` | 602 |
+| `src/result.rs` | 599 |
 | `src/result_api.rs` | 1301 |
 | `src/road_api.rs` | 1955 |
 | `src/server.rs` | 1960 |
@@ -128,11 +128,12 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/signal_api.rs` | 1672 |
 | `src/sim/demand.rs` | 576 |
 | `src/sim/lane_change.rs` | 1223 |
+| `src/sim/observer.rs` | 74 |
 | `src/sim/protocol.rs` | 258 |
-| `src/sim/vsl.rs` | 845 |
-| `src/sim.rs` | 11913 |
+| `src/sim/vsl.rs` | 839 |
+| `src/sim.rs` | 11917 |
 | `src/vehicle_api.rs` | 3542 |
-| **合计** | **44021** |
+| **合计** | **44088** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

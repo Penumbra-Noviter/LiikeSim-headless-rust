@@ -273,11 +273,10 @@ impl Simulator {
         // 车才克隆一次 id 进 `Bsm.vehicle_id`。已驶出（本步被移除）的 id 按 get 跳过，
         // 与旧实现只遍历在网车同序等价。
         for id in &self.step_ids {
-            let (x, y, speed, accel, edge, pos) = {
-                let Some(veh) = self.vehicles.get(id) else { continue };
-                let (x, y) = veh.x_y(&self.net);
-                (x, y, veh.speed, veh.accel, veh.edge, veh.pos)
-            };
+            let Some(sample) = self.vehicle_sample(id) else { continue };
+            let (x, y) = sample.x_y();
+            let veh = sample.vehicle;
+            let (speed, accel) = (veh.speed, veh.accel);
             let dx = x - rsu.x;
             let dy = y - rsu.y;
             if dx * dx + dy * dy <= rsu.radius * rsu.radius {
@@ -286,12 +285,7 @@ impl Simulator {
                 // （原版 `VehicleDto.setCurrentPoint` 用相邻帧坐标差 ⇒ 位移角）。
                 // 本路网 5 条路全为单段直线 ⇒ 两口径不可判别（U1）；连接器内没有形状点，
                 // 按首段方向兜底（U2）。见 `geom.rs::segment_longitudinal_radian` 的 U1/U2 注记。
-                let heading = self
-                    .net
-                    .roads
-                    .get(&edge)
-                    .map(|road| crate::geom::segment_longitudinal_radian(road, pos))
-                    .unwrap_or(0.0);
+                let heading = sample.heading_radian();
                 self.vsl.next_bsm_seq += 1;
                 self.vsl.bsms.push_back(Bsm {
                     sequence: self.vsl.next_bsm_seq,

@@ -33,6 +33,9 @@ mod lane_change;
 /// 内核协议视图 / 命令 seam（`src/sim/protocol.rs`，TD-187 整块收口；详见该文件头）。
 mod protocol;
 
+/// 步观察者快照 seam（`src/sim/observer.rs`，TD-189 统一 x_y/方向角/排序；详见该文件头）。
+mod observer;
+
 use self::lane_change::{first_seen_candidates, lane_change_allowance, pick_lane_candidate, LaneTieBreak};
 
 /// [`Simulator::rsu_status`] 的返回类型（TD-169）：子模块是私有的，但公共方法的返回类型必须能命名。
@@ -2137,7 +2140,8 @@ impl Simulator {
         // 一遍遍历车辆表、按边分流累加（避免对每条边各扫一遍车表 ⇒ O(E×V)）。
         // `BTreeMap` 而非 `HashMap`：写入顺序确定，不依赖 `HashMap` 迭代序。
         let mut acc: BTreeMap<i32, (f64, f64, u32)> = BTreeMap::new();
-        for v in self.vehicles.values() {
+        for sample in self.vehicle_samples_from_step_ids() {
+            let v = sample.vehicle;
             if !v.on_road_phase() {
                 continue;
             }

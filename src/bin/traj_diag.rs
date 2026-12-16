@@ -100,15 +100,13 @@ fn main() {
         let t = sim.current_time();
         let t_str = format!("{t}");
         let io_t0 = profiling.then(std::time::Instant::now);
-        let mut ids: Vec<&String> = sim.vehicles.keys().collect();
-        ids.sort();
-        for id in ids {
-            let v = &sim.vehicles[id];
-            let (x, y) = v.x_y(&sim.net);
+        for sample in sim.vehicle_samples() {
+            let (x, y) = sample.x_y();
+            let v = sample.vehicle;
             line.clear();
             line.push_str(&t_str);
             line.push(',');
-            line.push_str(id);
+            line.push_str(sample.id);
             line.push(',');
             push_fixed(&mut line, x, 4, 10_000);
             line.push(',');
