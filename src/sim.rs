@@ -3686,10 +3686,11 @@ impl Simulator {
         {
         let _g = crate::prof::guard(crate::prof::UV_SPEED_LOOP);
         for (idx, id) in ids.iter().enumerate() {
-            let Some(v) = ({
-                let _g = crate::prof::guard(crate::prof::SL_VEH_CLONE);
-                self.vehicles.get(id).cloned()
-            }) else { continue };
+            // 直接借用 `&Vehicle` 快照，不再每车每步 `clone()` 整辆（`id`/`route` 堆分配）：
+            // 本循环中所有速度链辅助方法都是 `&self`，只需把对 `vehicles` 的写回延迟到
+            // 本车计算结束（`spawn_hold` 递减与 `ped_stopped_frame_count` 统一在尾部写）。
+            // 批次 119（TD-183）。
+            let Some(v) = self.vehicles.get(id) else { continue };
             let params = v.params;
             let road = {
                 let _g = crate::prof::guard(crate::prof::SL_ROAD_CLONE);
@@ -3701,6 +3702,7 @@ impl Simulator {
             stats_delta.veh_steps += 1;
             // 保持期「不超当前速度」的 cap（源码语义，见下方保持期分支）；`None` = 无保持期。
             let mut hold_cap: Option<f64> = None;
+            let mut decrement_spawn = false;
             if v.change.is_some() {
                 stats_delta.dual_occupy += 1;
             }
@@ -3757,9 +3759,8 @@ impl Simulator {
                 // 源码语义：照跑整条速度链，只在末尾把结果压到「不超过当前速度」。
                 // 行人停稳计时器仍由下方链尾统一更新（此处不重复写回，避免用旧快照覆盖）。
                 hold_cap = Some(v.speed.max(0.0));
-                if let Some(veh) = self.vehicles.get_mut(id) {
-                    veh.spawn_hold.decrement();
-                }
+                // 写回延迟到本车计算结束（此时 `v` 的不可变借用仍存活，不能提前 get_mut）。
+                decrement_spawn = true;
             }
             let cap = self.lane_speed_cap(v.edge, v.lane, &params);
             // 前车：连接器相位与路段相位口径不同
@@ -3878,6 +3879,9 @@ impl Simulator {
             }
             next_speed[idx] = Some(final_speed);
             if let Some(veh) = self.vehicles.get_mut(id) {
+                if decrement_spawn {
+                    veh.spawn_hold.decrement();
+                }
                 veh.ped_stopped_frame_count = next_ped;
             }
         }
@@ -3895,13 +3899,19 @@ impl Simulator {
         {
         let _g = crate::prof::guard(crate::prof::UV_DISPLACE_LOOP);
         for (idx, id) in ids.iter().enumerate() {
-            let Some(v) = self.vehicles.get(id).cloned() else { continue };
             let Some(speed) = next_speed[idx] else { continue };
+            // 只借字段快照，不再每车每步 `clone()` 整辆 `Vehicle`（批次 119 / TD-183）；
+            // 跨节点支才需要 `route` / `route_map` 的克隆（与旧实现相同，且只在跨段那一步）。
+            let Some(v) = self.vehicles.get(id) else { continue };
+            let conn = v.conn;
+            let v_edge = v.edge;
+            let v_lane = v.lane;
+            let v_pos = v.pos;
             let d = speed * self.dt;
 
-            if let Some(conn) = v.conn {
+            if let Some(conn) = conn {
                 // ---- 连接器相位 ----
-                let new_progress = Self::conn_progress(v.pos, conn.len) + d;
+                let new_progress = Self::conn_progress(v_pos, conn.len) + d;
                 // 分支条件与旧代码逐字同形（`!(x < len)` 等价于原来的 `else` 支），
                 // 避免 NaN 时的分支选择与原实现不同。
                 let landed = !(new_progress < conn.len);
@@ -3930,8 +3940,8 @@ impl Simulator {
             }
 
             // ---- 路段相位 ----
-            let Some(road_len) = self.net.roads.get(&v.edge).map(|r| r.length) else { continue };
-            let remaining = road_len - v.pos;
+            let Some(road_len) = self.net.roads.get(&v_edge).map(|r| r.length) else { continue };
+            let remaining = road_len - v_pos;
             if d <= remaining {
                 {
                     let Some(veh) = self.vehicles.get_mut(id) else { continue };
@@ -3942,16 +3952,16 @@ impl Simulator {
                     veh.pos += d;
                 }
                 // 钩子①（road 相位内推支，`pos += d` 之后）：区间 `(pos_before, pos_before + d)`。
-                // `v` 是本步前的克隆 ⇒ `v.pos` 就是 pos_before（未被上面的 `get_mut` 改动）。
+                // `v_pos` 是本步前的位置 ⇒ 就是 pos_before（上面的 `get_mut` 没有改这个局部值）。
                 // 区间宽 = `pos_after − pos_before` = `d`（本步位移），**只有这一支两者相等**；
                 // 末实参 `d` 是「本步位移」判据，不是区间宽。
-                self.sample_capture_points(v.edge, v.lane, v.pos, v.pos + d, speed, d);
+                self.sample_capture_points(v_edge, v_lane, v_pos, v_pos + d, speed, d);
                 continue;
             }
             // 跨节点：进入连接器相位（取连接器本体：分类 `Connection`/`RdConnector` 决定是否按
             // 源码 `initAllParameter` 清增益 —— TD-150 / `LS_NO_LC_RESET_HOP`）
             let reset_hop = self.cfg.lc_reset_hop;
-            let Some(conn) = self.next_conn(v.edge, v.lane, &v.route, v.params.type_id)
+            let Some(conn) = self.next_conn(v_edge, v_lane, &v.route, v.params.type_id)
             else {
                 // 驶出路网（终点边走到头且无下一连接）：入「本步驶离」表后移除。
                 // `remove_vehicle` 移除的车**不**走这支（共识 §4.6 / research §2.12）。
@@ -3964,34 +3974,41 @@ impl Simulator {
                 // 速度与 `d` 与钩子②同口径（`spec.md` §6.5「速度值」行）。
                 // 区间宽 = `pos_after − pos_before` = `road_len − pos`，**与本步位移 `d` 不是同一个数**
                 // （本支 `d > remaining` 才进来 ⇒ 区间宽恒 `< d`）；末实参 `d` 只作位移判据。
-                self.sample_capture_points(v.edge, v.lane, v.pos, road_len, speed, d);
+                self.sample_capture_points(v_edge, v_lane, v_pos, road_len, speed, d);
                 let now = self.current_time();
-                self.stat_leave_edge(id, v.edge, now);
+                self.stat_leave_edge(id, v_edge, now);
                 self.arrived_tick.push(id.clone());
                 exited.push(id.clone());
                 continue;
+            };
+            // 进入跨段写回前，把路径状态从 `v` 借出（默认 `route_map` 空 ⇒ 零分配）。
+            let mut route = v.route.clone();
+            if !route.is_empty() {
+                route.remove(0);
+            }
+            let mut route_edge = v.route_edge;
+            let route_map_nonempty = !v.route_map.is_empty();
+            let route_map = if route_map_nonempty {
+                v.route_map.clone()
+            } else {
+                BTreeMap::new()
             };
             let (to_edge, to_lane, conn_len, conn_kind) =
                 (conn.to_edge, conn.to_lane, conn.length, conn.kind);
             // 离开当前边：写 `edgeTravelTime`（进连接器那一刻，原版同点）
             let now = self.current_time();
-            self.stat_leave_edge(id, v.edge, now);
-            let mut route = v.route.clone();
-            if !route.is_empty() {
-                route.remove(0);
-            }
+            self.stat_leave_edge(id, v_edge, now);
             // 跨进新边 ⇒ 路径计划此时生效（原版 `planVehicleNextRouteWhenRunning` 的唯一触发点）：
             // 命中 `routeMap[新边]` ⇒ `route_edge` = 该目标边且 `route` 换成计划展开；未命中 ⇒
             // `route_edge = −1`（spike §Q7(a) 的 edge3/edge4），`route` 保持现状（自然续行照旧，
             // 车不得因计划用尽而提前消失）。
             // **闸门**：`route_map` 为空 ⇒ 整段不进入（默认构建零行为，G1 逐字节护栏）。
-            let mut route_edge = v.route_edge;
-            if !v.route_map.is_empty() {
-                route_edge = match v.route_map.get(&to_edge) {
+            if route_map_nonempty {
+                route_edge = match route_map.get(&to_edge) {
                     Some(t) => RouteEdge::Planned(*t),
                     None => RouteEdge::Exhausted,
                 };
-                if let Some(planned) = self.plan_route(to_edge, &v.route_map) {
+                if let Some(planned) = self.plan_route(to_edge, &route_map) {
                     route = planned;
                 }
             }
@@ -4004,8 +4021,8 @@ impl Simulator {
                 veh.accel = (speed - veh.last_speed) / self.dt;
                 veh.distance += d;
                 veh.conn = Some(Conn {
-                    from_edge: v.edge,
-                    from_lane: v.lane,
+                    from_edge: v_edge,
+                    from_lane: v_lane,
                     to_edge,
                     to_lane,
                     len: conn_len,
@@ -4046,7 +4063,7 @@ impl Simulator {
             // 连接器上的里程不采样（`spec.md` §6.5「跨节点支」行，假设 A2）。
             // 区间宽 = `pos_after − pos_before` = `road_len − pos`，**与本步位移 `d` 不是同一个数**
             // （`d > remaining` 才进本支 ⇒ 区间宽恒 `< d`）；末实参 `d` 只作位移判据。
-            self.sample_capture_points(v.edge, v.lane, v.pos, road_len, speed, d);
+            self.sample_capture_points(v_edge, v_lane, v_pos, road_len, speed, d);
             // 一步走完连接器 ⇒ 本步就落到新边（进入时刻 = 当前时刻，与 `edge_enter_time` 同点）
             if landed {
                 // 钩子④（落地支，T-419 / C2 缺口 2）：落地后剩余里程落在**新边**上，

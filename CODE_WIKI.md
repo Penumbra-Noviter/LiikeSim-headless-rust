@@ -128,9 +128,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/signal_api.rs` | 1672 |
 | `src/sim/demand.rs` | 576 |
 | `src/sim/vsl.rs` | 845 |
-| `src/sim.rs` | 13091 |
+| `src/sim.rs` | 13108 |
 | `src/vehicle_api.rs` | 3586 |
-| **合计** | **43669** |
+| **合计** | **43686** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
