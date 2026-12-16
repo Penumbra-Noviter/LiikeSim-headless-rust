@@ -1323,10 +1323,6 @@ mod tests {
         vehicle_attrs(sim, v, &names, AttrMode::Strict).expect("已知键不应报错")
     }
 
-    fn all_keys() -> Vec<String> {
-        VEHICLE_ATTRS.iter().map(|s| s.to_string()).collect()
-    }
-
     /// 验收 1：请求全部 22 个属性名 → 恰 22 键，且键集合 == 共识 §1.4 的名单。
     #[test]
     fn all_22_attributes_present() {
