@@ -459,3 +459,100 @@ impl Simulator {
         true
     }
 }
+
+/// TD-170 验证用测试（**零覆盖缺口的候选补丁**）：多车型加权抽样路径
+/// （`types.len() > 1`）的判别点 —— 抽哪个车型、是否消费一个 draw。
+///
+/// 期望值来源：`lcg` 的 3 行算术在测试内**独立复刻**（只用于求夹具前提：某个 seed 的 draw
+/// 是多少），抽样映射的期望值按 `docs/03 §2` 的桶语义手算并写死。不使用被测函数反算期望。
+#[cfg(test)]
+mod tests {
+    use super::pick_vehicle_type;
+    use crate::network::VehicleType;
+
+    /// 造一个只关心 `(id, ratio)` 的车型（其余字段用 XML 家用小轿车默认值）。
+    fn vt(id: i32, ratio: f64) -> VehicleType {
+        VehicleType { id, ratio, ..VehicleType::default() }
+    }
+
+    /// 提前返回的三条路径**都不消费 draw**（单车型 / 空表 / `total <= 0`）——
+    /// 这是默认路径 G1 逐字节不变的前提：本路网全是单车型，抽车型若额外消费一次
+    /// LCG，泊松车数序列会被扰动。
+    ///
+    /// 可失败性：`len == 1` 分支删掉提前 return（改成先 `lcg` 再取 `types[0]`）⇒ seed 断言红。
+    #[test]
+    fn early_return_paths_do_not_consume_a_draw() {
+        let mut seed = 42_u64;
+        let one = vec![vt(3, 100.0)];
+        assert_eq!(pick_vehicle_type(&one, &mut seed).id, 3, "单车型直接返回它");
+        assert_eq!(seed, 42, "单车型提前 return ⇒ 不消费 draw");
+
+        let empty: Vec<VehicleType> = Vec::new();
+        assert_eq!(pick_vehicle_type(&empty, &mut seed).id, VehicleType::default().id, "空表 ⇒ default");
+        assert_eq!(seed, 42, "空表也提前 return ⇒ 不消费 draw");
+
+        let zero = vec![vt(1, 0.0), vt(2, 0.0)];
+        assert_eq!(pick_vehicle_type(&zero, &mut seed).id, 1, "total <= 0 ⇒ types[0]");
+        assert_eq!(seed, 42, "total <= 0 也提前 return ⇒ 不消费 draw");
+    }
+
+    /// 多车型路径**每次调用恰好推进一次 LCG**，且按桶语义映射（50/50 等权）。
+    ///
+    /// 期望值手算：`seed=2024` 的 8 个 draw = `0.35925 / 0.30407 / 0.71033 / 0.25512 /
+    /// 0.91126 / 0.41580 / 0.12493 / 0.26233`，`total = 100` ⇒ `r = 35.9 / 30.4 / 71.0 /
+    /// 25.5 / 91.1 / 41.6 / 12.5 / 26.2`；A 桶边界 50 ⇒ 前两辆 A、第三辆 `71.0 > 50` ⇒ B，依此类推。
+    ///
+    /// 可失败性（实测）：把 `let r = lcg(seed) * total` 改成 `total * 0.5` ⇒ 恒 `r = 50`
+    /// 落在 A 的包含边界 ⇒ 序列全 A ⇒ 第一条断言红；不推进 seed ⇒ 第二条断言红。
+    #[test]
+    fn weighted_sampling_draws_once_per_call_and_follows_the_buckets() {
+        let types = vec![vt(1, 50.0), vt(2, 50.0)];
+        let mut seed = 2024_u64;
+        let mut got = Vec::new();
+        for _ in 0..8 {
+            got.push(pick_vehicle_type(&types, &mut seed).id);
+        }
+        assert_eq!(got, vec![1, 1, 2, 1, 2, 1, 1, 1], "等权 50/50 的桶映射（8 次 draw 手算）");
+        assert_eq!(
+            seed, 4_839_109_428_723_692_432,
+            "8 次调用 = 8 次 LCG 推进（`lcg(2024)` 连推 8 次的值）"
+        );
+    }
+
+    /// `total` 必须用 **clamp 后**的 ratio 求和：负 ratio 不得把分母缩小。
+    ///
+    /// 夹具：`A=10 / B=-90 / C=90`。clamp 口径 `total = 10+0+90 = 100`，未 clamp 口径 `= 10`。
+    /// `seed=1` 的 draw `u = 0.4232091708108783` ⇒ clamp 口径 `r = 42.32` 落在 C 桶
+    /// （累计边界 10 / 10 / 100）；未 clamp 口径 `r = 4.23` 落在 A 桶 ⇒ 判别点。
+    ///
+    /// 可失败性（实测）：`types.iter().map(|t| t.ratio)` 求和（漏掉 `.max(0.0)`）⇒ 抽到 A ⇒ 红。
+    #[test]
+    fn negative_ratios_do_not_shrink_the_sampling_total() {
+        let u = 0.423_209_170_810_878_3_f64; // = lcg(seed = 1)
+        assert!(u * 100.0 > 10.0 && u * 100.0 <= 100.0, "前提：clamp 口径落在 C 桶");
+        assert!(u * 10.0 <= 10.0, "前提：未 clamp 口径落在 A 桶 ⇒ 两种口径可判别");
+        let types = vec![vt(1, 10.0), vt(2, -90.0), vt(3, 90.0)];
+        let mut seed = 1_u64;
+        assert_eq!(pick_vehicle_type(&types, &mut seed).id, 3, "分母是 clamp 后的 100 ⇒ 抽到 C");
+    }
+
+    /// 累计边界是**包含**的：`r` 恰等于某条 ratio 的累计边界时，归**该条**（不是下一条）。
+    ///
+    /// 夹具按「游标恰等于记录键」构造：`ratio_A` 直接取 `lcg(seed=1)` 的 draw 值
+    /// `u = 0.4232091708108783`、`ratio_B = 1 - u` ⇒ `total` 恰为 `1.0`、`r = u = acc_A`
+    /// （前提断言逐条锁住）。若边界改成排他（`r < acc`），第一条不返回 ⇒ 落到 B。
+    ///
+    /// 可失败性（实测）：`if r <= acc` 改成 `if r < acc` ⇒ 抽到 B（id 2）⇒ 红。
+    /// 说明：真实路网上 `r == acc` 是测度零事件，本断言锁的是**边界语义**本身
+    /// （同「游标恰等于记录键」的纪律），不是生产可观测概率。
+    #[test]
+    fn tie_at_bucket_boundary_belongs_to_the_earlier_type() {
+        let u = 0.423_209_170_810_878_3_f64; // = lcg(seed = 1)
+        let types = vec![vt(1, u), vt(2, 1.0 - u)];
+        let total = u + (1.0 - u);
+        assert_eq!(total, 1.0, "前提：两条 ratio 之和恰为 1.0（乘积不引入舍入）");
+        assert_eq!(u * total, types[0].ratio, "前提：draw × total 恰落在 A 的累计边界上");
+        let mut seed = 1_u64;
+        assert_eq!(pick_vehicle_type(&types, &mut seed).id, 1, "r == acc ⇒ 归较早的车型（包含边界）");
+    }
+}

@@ -106,4 +106,18 @@ mod tests {
         assert!(speed_ms < 0.1_f64, "前提：f64 口径下它严格小于 0.1");
         assert!(!is_halted(speed_ms), "收窄后等于阈值 ⇒ 不停驶；省掉收窄会判停驶");
     }
+
+    /// **`NaN` 极性**（TD-172）：`NaN < 0.1` 为假 ⇒ `is_halted(NaN) == false`（判「不停驶」）。
+    ///
+    /// 这条**不是**「有序域等价性」的一部分（`halt.rs` 模块文档的「例外」节）：肯定形式
+    /// `!(x < 0.1)` 与否定形式 `x >= 0.1` 在 `NaN` 上分叉。本断言锁的是**收窄 + 严格小于**
+    /// 这一写法给出的极性 —— 原版 `getSpeed().floatValue() < 0.1` 对 `NaN` 同样为假。
+    ///
+    /// 可失败性：谓词改写成 `!(narrowed >= HALT_SPEED)`（或 `!(speed_ms >= 0.1)`）⇒
+    /// `NaN >= 0.1` 为假 ⇒ 取反成 `true` ⇒ 红。
+    #[test]
+    fn nan_speed_is_not_halted() {
+        assert!(!is_halted(f64::NAN), "NaN < 0.1 为假 ⇒ 不停驶（否定写法会翻成 true）");
+        assert!(!is_halted(f64::INFINITY), "+inf 同样不停驶");
+    }
 }

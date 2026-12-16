@@ -445,3 +445,177 @@ impl Simulator {
         self.vsl.bsm_first_seq = first_seq;
     }
 }
+
+/// 验证用测试：`trim_bsms` 的**超容淘汰路径**（TD-173）+ `build_vsl_zone` 的
+/// **上游 100 m 截断**（TD-174）。
+///
+/// 不写「恰满边界」的夹具：`bsms.len() == BSM_CAP` 时把 `<=` 改成 `<` 是**等价变异**
+/// （生产不变量 `bsms` 非空 ⇒ `bsm_first_seq == bsms[0].sequence` 成立时，变异写回的正是原值），
+/// 只有用 [`Simulator::set_bsm_seq_cursor`] 造不一致游标的**不可达**状态才能杀它 ——
+/// 那就把不可达状态固化成了契约（`SPEC.md` §3 已定前提 8）。
+#[cfg(test)]
+mod tests {
+    use super::{Simulator, BSM_CAP};
+    use crate::network::{CarInput, ConnKind, Connector, LaneInfo, Network, Road, VehicleType};
+    use crate::sim::{Bsm, Landing, VehicleParams};
+
+    fn bsm(sequence: u64) -> Bsm {
+        Bsm {
+            sequence,
+            vehicle_id: String::new(),
+            generation_time: 0.0,
+            receive_time: 0.0,
+            x: 0.0,
+            y: 0.0,
+            speed_ms: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            heading: 0.0,
+            accel: 0.0,
+        }
+    }
+
+    /// 合成路：沿 +x 的直线段（`points` 长 = `len`，几何长口径同值），车道 `1..=lanes`、
+    /// `node_id = 0`。
+    fn road(edge: i32, len: f64, lanes: usize) -> Road {
+        let lane_numbers: Vec<i32> = (1..=lanes as i32).collect();
+        let lane_infos: Vec<LaneInfo> = lane_numbers
+            .iter()
+            .map(|&no| LaneInfo {
+                no,
+                width: 3.5,
+                speed: 30.0,
+                acceleration: false,
+                solid_left: Vec::new(),
+                solid_right: Vec::new(),
+                node_id: 0,
+            })
+            .collect();
+        Road {
+            edge,
+            length: len,
+            lane_num: lanes,
+            width: 3.5 * lanes as f64,
+            points: vec![(0.0, 0.0), (len, 0.0)],
+            lane_widths: vec![3.5; lanes],
+            lane_numbers,
+            lanes: lane_infos,
+            speed_limit: 30.0,
+            name: String::new(),
+        }
+    }
+
+    /// 合成网（TD-174）：路段 1（长 300 m）→ 连接器 → 路段 2（车道 2 是加速车道 ⇒
+    /// 路段 2 进 `vsl_zone_edges`，其上游路段 1 进 `vsl_upstream`）。
+    ///
+    /// `car_inputs` 只带一条 `volume = 0` 的源：让 `type_max_speed` 表里有默认车型
+    /// （id 3、`max_speed = 33.33`），同时不投放任何自然车。
+    fn vsl_upstream_net() -> Network {
+        let mut net = Network::default();
+        net.roads.insert(1, road(1, 300.0, 2));
+        let mut r2 = road(2, 200.0, 2);
+        r2.lanes[1].acceleration = true;
+        net.roads.insert(2, r2);
+        net.connectors.push(Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 2,
+            to_lane: 1,
+            node_id: 1,
+            speed: 20.0,
+            length: 10.0,
+            link_index: 0,
+            kind: ConnKind::Connection,
+        });
+        net.edge_order = vec![1, 2];
+        net.car_inputs.push(CarInput {
+            road_no: 1,
+            start_time: 0.0,
+            end_time: 10.0,
+            volume: 0.0,
+            cino: 0,
+            vehicle_types: vec![VehicleType::default()],
+        });
+        net
+    }
+
+    /// **超一条（`len == BSM_CAP + 1`）⇒ 淘汰最旧一条、游标推进到新的 `bsms[0]`**（TD-173）。
+    ///
+    /// 这是 `trim_bsms` 淘汰路径唯一的边界样本（既有测试**零覆盖**该路径）。
+    /// 夹具只经测试专用 [`Simulator::bsms_mut`] 灌缓冲（`1..=CAP+1`），**不调**
+    /// `set_bsm_seq_cursor`：默认游标 `bsm_first_seq = 1` 与 `bsms[0].sequence = 1` 一致，
+    /// 生产不变量成立。
+    ///
+    /// 可失败性：`drop = CAP - len` ⇒ usize 下溢 panic（本轮实测：编译不报、运行 panic ⇒ 红）；
+    /// 漏写 `bsm_first_seq` ⇒ 游标停在 1 ⇒ 红。
+    #[test]
+    fn trim_bsms_drops_oldest_when_over_capacity() {
+        let mut sim = Simulator::new(Network::default(), 0.1);
+        {
+            let buf = sim.bsms_mut();
+            buf.extend((1..=BSM_CAP as u64 + 1).map(bsm));
+        }
+        sim.trim_bsms();
+        let buf = sim.bsms_mut();
+        assert_eq!(buf.len(), BSM_CAP, "超一条 ⇒ 恰好淘汰一条");
+        assert_eq!(buf.first().map(|b| b.sequence), Some(2), "淘汰的是最旧的 1 号");
+        assert_eq!(sim.first_available_bsm_sequence(), 2, "游标推进到新的最早序号");
+    }
+
+    /// **TD-174**：`build_vsl_zone` 的上游延伸是 `tail = 100.0.min(路段长)`（源码语义
+    /// `createUpstreamExtension(..., 100.0)`）。
+    ///
+    /// 夹具：上游路段 1 长 300 m > 100 ⇒ 期望 `vsl_upstream == [(1, 100.0)]`；
+    /// 活输出判别：车停在路段 1 的 `pos = 150`（距末端 150 m > 100 ⇒ **区外**）且提交了
+    /// 60 km/h 的 RSU 目标，跑满 1 s 后 `type_max_speed` 仍须是默认上限 `33.33`。
+    ///
+    /// 可失败性（实测）：`min` → `max` ⇒ `tail = 300.0` ⇒ `vsl_upstream == [(1, 300.0)]`
+    /// （第一条断言红）且 `pos = 150` 被判进区 ⇒ `type_max_speed` 掉到 `60/3.6 = 16.666…`
+    /// （第二条断言红）。
+    #[test]
+    fn build_vsl_zone_tail_is_capped_at_100m() {
+        let type_id = VehicleType::default().id;
+        let mut sim = Simulator::new(vsl_upstream_net(), 0.1);
+        assert_eq!(sim.vsl.vsl_zone_edges, vec![2], "路段 2 有加速车道 ⇒ 是控制区");
+        assert_eq!(
+            sim.vsl.vsl_upstream,
+            vec![(1, 100.0)],
+            "上游延伸 = min(100, 路段 1 长 300) = 100.0（max 口径会给 300.0）"
+        );
+        sim.set_rsu_speed_limit(60.0);
+        sim.insert_external_vehicle("far", &VehicleParams::default(), Landing::on_road(1, 1, 150.0));
+        // 冻结速度：1 s 相位（10 步）里不得前驶 50 m 以上跨进区内，判别点只落在 tail 上。
+        sim.vehicles.get_mut("far").expect("刚插入的车必须在网").speed = 0.0;
+        for _ in 0..10 {
+            sim.step();
+        }
+        assert_eq!(
+            sim.type_max_speed(type_id),
+            Some(33.33),
+            "区外车不得被限速（max 口径下 pos=150 已在『区内』⇒ 16.666…）"
+        );
+    }
+
+    /// **TD-174 阳性对照**：同一合成网、同一 60 km/h 目标，车停在路段 1 的 `pos = 250`
+    /// （距末端 50 m < 100 ⇒ **区内**）⇒ 1 s 广播相位内被限到 `60 / 3.6 = 16.666… m/s`。
+    ///
+    /// 作用：锁住上一条「区外不限速」不是空断言（若 apply 链路根本不生效，本条红）。
+    /// `min`→`max` 下本条仍绿（两种口径下 `pos = 250` 都在区内）⇒ 判别力全在上一条。
+    #[test]
+    fn build_vsl_zone_limits_vehicle_inside_the_upstream_tail() {
+        let type_id = VehicleType::default().id;
+        let mut sim = Simulator::new(vsl_upstream_net(), 0.1);
+        sim.set_rsu_speed_limit(60.0);
+        sim.insert_external_vehicle("near", &VehicleParams::default(), Landing::on_road(1, 1, 250.0));
+        sim.vehicles.get_mut("near").expect("刚插入的车必须在网").speed = 0.0;
+        for _ in 0..10 {
+            sim.step();
+        }
+        let expected_ms = 60.0 / 3.6; // 60 km/h 手算成 m/s = 16.666…
+        assert_eq!(
+            sim.type_max_speed(type_id),
+            Some(expected_ms),
+            "区内车被 VSL 限到 16.666… m/s（60/3.6）"
+        );
+    }
+}

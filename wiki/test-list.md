@@ -73,6 +73,7 @@
 | `just_below_threshold_is_halted` | `src/halt.rs:87` |
 | `negative_speed_is_halted` | `src/halt.rs:93` |
 | `narrowing_to_f32_keeps_the_original_float_value_comparison` | `src/halt.rs:102` |
+| `nan_speed_is_not_halted` | `src/halt.rs:118` |
 | `round_float_uses_f32_arithmetic_and_f32_text` | `src/java_number.rs:278` |
 | `round_float_saturates_at_java_int_max` | `src/java_number.rs:324` |
 | `round_double_matches_java_math_round_long_saturation` | `src/java_number.rs:362` |
@@ -299,7 +300,8 @@
 | `queue_length_excludes_vehicles_in_the_connector_phase` | `src/queue_stat.rs:298` |
 | `queue_columns_use_float_text_for_time_and_length` | `src/queue_stat.rs:324` |
 | `queue_aggregation_survives_degenerate_lanes_and_threshold_edges` | `src/queue_stat.rs:356` |
-| `real_network_queue_rows_cover_exactly_nine_lanes` | `src/queue_stat.rs:385` |
+| `queue_ignores_nan_speed_vehicles` | `src/queue_stat.rs:391` |
+| `real_network_queue_rows_cover_exactly_nine_lanes` | `src/queue_stat.rs:409` |
 | `headers_are_the_verbatim_source_text` | `src/result.rs:355` |
 | `both_files_are_exactly_header_plus_crlf` | `src/result.rs:372` |
 | `recorder_accumulates_then_clear_empties_both_tables` | `src/result.rs:399` |
@@ -498,6 +500,13 @@
 | `set_phase_duration_does_not_hang_on_broken_chain` | `src/signal_api.rs:1538` |
 | `set_phase_duration_keeps_lights` | `src/signal_api.rs:1566` |
 | `set_phase_duration_survives_hostile_params` | `src/signal_api.rs:1600` |
+| `early_return_paths_do_not_consume_a_draw` | `src/sim/demand.rs:483` |
+| `weighted_sampling_draws_once_per_call_and_follows_the_buckets` | `src/sim/demand.rs:507` |
+| `negative_ratios_do_not_shrink_the_sampling_total` | `src/sim/demand.rs:529` |
+| `tie_at_bucket_boundary_belongs_to_the_earlier_type` | `src/sim/demand.rs:548` |
+| `trim_bsms_drops_oldest_when_over_capacity` | `src/sim/vsl.rs:551` |
+| `build_vsl_zone_tail_is_capped_at_100m` | `src/sim/vsl.rs:575` |
+| `build_vsl_zone_limits_vehicle_inside_the_upstream_tail` | `src/sim/vsl.rs:604` |
 | `connector_position_extrapolates_upstream` | `src/sim.rs:5277` |
 | `landing_on_connector_endpoint_overlaps_conn_length` | `src/sim.rs:5299` |
 | `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim.rs:5331` |
@@ -763,5 +772,5 @@
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3538` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3558` |
 
-共 **752** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/vehicle_api.rs`。
+共 **761** 个测试，分布在 `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim.rs`, `src/sim/demand.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->

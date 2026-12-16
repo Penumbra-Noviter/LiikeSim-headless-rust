@@ -378,6 +378,30 @@ mod tests {
         );
     }
 
+    /// **`NaN` 车速不参与排队**（TD-172 的队列侧极性断言）。
+    ///
+    /// 判据是**否定形式** `!is_halted(v.speed)`（早退 = 跳过），而 `is_halted(NaN) == false`
+    /// ⇒ `NaN` 车速车被跳过。旧写法（肯定形式 `narrowed >= 0.1` 早退）在 `NaN` 上不早退
+    /// ⇒ 会参与 —— 这是 TD-163 收敛引入的**唯一**行为偏移，且更贴原版
+    /// （`getSpeed().floatValue() < 0.1` 对 `NaN` 为假 ⇒ 不参与）。
+    ///
+    /// 夹具：车在里程 70 / 车道几何长 100，速度 `NaN`；若被计入 ⇒ `floor(30) = 30.0`。
+    /// 可失败性（实测）：把 `if !crate::halt::is_halted(v.speed)` 改写成等价的肯定形式
+    /// （`v.speed as f32 >= 0.1f32`）⇒ `NaN` 不早退 ⇒ 得 `30.0` ⇒ 红。
+    #[test]
+    fn queue_ignores_nan_speed_vehicles() {
+        let net = queue_net(&[(1, 100.0, 100.0, 1, 1)]);
+        let mut sim = Simulator::new(net, 0.1);
+        put(&mut sim, "nan_speed", 1, 1, 70.0, f64::NAN);
+        let mut rec = ResultRecorder::default();
+        rec.record_step(&sim);
+        assert_eq!(
+            qrows(&rec),
+            vec![vec!["0.0", "1", "1", "0.0"]],
+            "NaN 车速判「不停驶」⇒ 不参与排队（计入会得 30.0）"
+        );
+    }
+
     /// 真实路网（**默认跳过**，设 `NET_REAL_NET=<路网.xml>` 时执行）：AC1 的「恰 9 条」。    ///
     /// 期望集合是 `runs/highM_decoded.xml` 的 `<lane nodeId>` 属性逐字摘录
     /// （road1=1 / road2=2 / road3=2 / road4=0 / road5=1）：
