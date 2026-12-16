@@ -166,7 +166,7 @@ fn handle_get_bsms(params: &serde_json::Value, state: &ServerState) -> String {
     }
     // nextSequence == 最后一条的 sequence（Python 端强校验）；无新消息时保持 cursor
     let next_seq = last_seq;
-    let (has_target, target_kmh, has_bcast, last_bcast_kmh, last_bcast_time) = sim.rsu_status();
+    let rsu = sim.rsu_status();
 
     let mut out = serde_json::Map::new();
     out.insert("rsuId".into(), rsu_id.into());
@@ -176,14 +176,14 @@ fn handle_get_bsms(params: &serde_json::Value, state: &ServerState) -> String {
     // truncated = 请求起点之前的记录已被缓存淘汰（原版 `afterSequence < firstSequence - 1`）
     out.insert("truncated".into(), (after + 1 < first_available).into());
     out.insert("messages".into(), serde_json::Value::Array(msgs));
-    out.insert("hasTargetSpeedLimit".into(), has_target.into());
-    if has_target {
-        out.insert("targetSpeedLimitKmh".into(), target_kmh.into());
+    out.insert("hasTargetSpeedLimit".into(), rsu.has_target.into());
+    if rsu.has_target {
+        out.insert("targetSpeedLimitKmh".into(), rsu.target_kmh.into());
     }
-    out.insert("hasBroadcast".into(), has_bcast.into());
-    if has_bcast {
-        out.insert("lastBroadcastSpeedLimitKmh".into(), last_bcast_kmh.into());
-        out.insert("lastBroadcastTimeSeconds".into(), last_bcast_time.into());
+    out.insert("hasBroadcast".into(), rsu.has_broadcast.into());
+    if rsu.has_broadcast {
+        out.insert("lastBroadcastSpeedLimitKmh".into(), rsu.last_broadcast_kmh.into());
+        out.insert("lastBroadcastTimeSeconds".into(), rsu.last_broadcast_time.into());
     }
     serde_json::to_string(&serde_json::Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
 }
@@ -323,10 +323,10 @@ mod tests {
             Some("设置RSU目标限速成功"),
             "合法提交必须返回成功串"
         );
-        let (has_target, target, has_bcast, _, _) = state.sim.lock().unwrap().rsu_status();
-        assert!(has_target, "提交后 hasTargetSpeedLimit 必须为真");
-        assert_eq!(target, 60.0, "提交只记目标值");
-        assert!(!has_bcast, "广播记账必须留到 1 s 相位（TD-152）");
+        let status = state.sim.lock().unwrap().rsu_status();
+        assert!(status.has_target, "提交后 hasTargetSpeedLimit 必须为真");
+        assert_eq!(status.target_kmh, 60.0, "提交只记目标值");
+        assert!(!status.has_broadcast, "广播记账必须留到 1 s 相位（TD-152）");
     }
 
     #[test]

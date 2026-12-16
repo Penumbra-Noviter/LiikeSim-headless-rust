@@ -27,6 +27,12 @@ mod demand;
 /// RSU / VSL / BSM 子系统（`src/sim/vsl.rs`，TD-162 / T-110B 整块搬入的子模块；详见该文件头）。
 mod vsl;
 
+/// [`Simulator::rsu_status`] 的返回类型（TD-169）：子模块是私有的，但公共方法的返回类型必须能命名。
+// `unused_imports`：bin target 的 `mod sim` 是私有的 ⇒ re-export 无外部消费者；lib target 靠它
+// 让 `pub fn rsu_status()` 的返回类型可命名（缺它则公开 API 表面残缺）。
+#[allow(unused_imports)]
+pub use self::vsl::RsuStatus;
+
 /// 车辆动力学参数（来自路网 XML <vehicleProperty>，默认取家用小轿车真实值）
 #[derive(Debug, Clone, Copy)]
 pub struct VehicleParams {
@@ -7202,36 +7208,98 @@ mod tests {
         let mut sim = Simulator::new(straight_net(1, 300.0, 1, 0.0), 0.1);
         // 本网没有加速车道 ⇒ 手工声明 VSL 控制区（原版 `zoneProvider.isVslEnabled()`）
         sim.vsl.vsl_zone_edges = vec![1];
-        assert_eq!(sim.rsu_status().0, false, "前置：未提交时 hasTarget=false");
+        assert_eq!(sim.rsu_status().has_target, false, "前置：未提交时 hasTarget=false");
 
         sim.set_rsu_speed_limit(60.0);
-        let (has_target, target, has_bcast, last, t) = sim.rsu_status();
-        assert!(has_target && (target - 60.0).abs() < 1e-12, "目标必须立即记下");
-        assert!(!has_bcast && last == 0.0 && t == 0.0, "提交本身**不得**置广播记账");
+        let st = sim.rsu_status();
+        assert!(st.has_target && (st.target_kmh - 60.0).abs() < 1e-12, "目标必须立即记下");
+        assert!(
+            !st.has_broadcast && st.last_broadcast_kmh == 0.0 && st.last_broadcast_time == 0.0,
+            "提交本身**不得**置广播记账"
+        );
 
         // 前 9 步（0.1–0.9 s）不得广播
         for _ in 0..9 {
             sim.step();
         }
-        assert_eq!(sim.rsu_status().2, false, "0.9 s 时仍未到广播相位");
+        assert_eq!(sim.rsu_status().has_broadcast, false, "0.9 s 时仍未到广播相位");
         // 第 10 步跨整秒 ⇒ 广播记账
         sim.step();
-        let (_, _, has_bcast, last, t) = sim.rsu_status();
-        assert!(has_bcast, "整秒相位必须广播");
-        assert!((last - 60.0).abs() < 1e-12, "lastBroadcast 应为 60，实得 {last}");
-        assert!((t - 1.0).abs() < 1e-9, "lastBroadcastTime 应为 1.0，实得 {t}");
+        let st = sim.rsu_status();
+        assert!(st.has_broadcast, "整秒相位必须广播");
+        assert!(
+            (st.last_broadcast_kmh - 60.0).abs() < 1e-12,
+            "lastBroadcast 应为 60，实得 {}",
+            st.last_broadcast_kmh
+        );
+        assert!(
+            (st.last_broadcast_time - 1.0).abs() < 1e-9,
+            "lastBroadcastTime 应为 1.0，实得 {}",
+            st.last_broadcast_time
+        );
 
         // 0 km/h 是合法目标（不是「未提交」）
         sim.set_rsu_speed_limit(0.0);
-        let (has_target, target, ..) = sim.rsu_status();
-        assert!(has_target, "0 km/h 必须仍是「已提交」");
-        assert_eq!(target, 0.0);
+        let st = sim.rsu_status();
+        assert!(st.has_target, "0 km/h 必须仍是「已提交」");
+        assert_eq!(st.target_kmh, 0.0);
 
         // reset 清空目标与广播记账
         sim.reset();
-        let (has_target, target, has_bcast, last, t) = sim.rsu_status();
-        assert!(!has_target && target == 0.0 && !has_bcast && last == 0.0 && t == 0.0,
-                "reset 后 RSU 状态必须回到未提交");
+        let st = sim.rsu_status();
+        assert!(
+            !st.has_target
+                && st.target_kmh == 0.0
+                && !st.has_broadcast
+                && st.last_broadcast_kmh == 0.0
+                && st.last_broadcast_time == 0.0,
+            "reset 后 RSU 状态必须回到未提交"
+        );
+    }
+
+    /// **TD-169**：`rsu_status()` 的读面是**具名字段**（[`RsuStatus`]），不是 5 元组。
+    ///
+    /// 为什么要有这条：5 元组的第 0 位 `has_target` 与第 2 位 `has_broadcast` **都是 `bool`**，
+    /// 位置解构写反时类型检查照样通过 ⇒ `legacy_api` 的 `hasBroadcast` 会被静默错标。
+    /// 断言口径 = 逐字段钉死源码态：提交 `Some(0.0)` 后跑过 1 s 相位，五个字段各有期望值，
+    /// 且「已提交、未广播」这一中间态让两个 `bool` 取**相反值**（交换赋值即红）。
+    #[test]
+    fn rsu_status_struct_fields_follow_the_source_state() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 1, 0.0), 0.1);
+        // 本网没有加速车道 ⇒ 手工声明 VSL 控制区（原版 `zoneProvider.isVslEnabled()`）
+        sim.vsl.vsl_zone_edges = vec![1];
+
+        // 初始：未提交 / 未广播
+        let st = sim.rsu_status();
+        assert!(!st.has_target, "未提交时 hasTarget=false");
+        assert_eq!(st.target_kmh, 0.0, "未提交时目标值取 0.0");
+        assert!(!st.has_broadcast, "未广播时 hasBroadcast=false");
+        assert_eq!(st.last_broadcast_kmh, 0.0, "未广播时广播值取 0.0");
+        assert_eq!(st.last_broadcast_time, 0.0, "未广播时广播时刻取 0.0");
+
+        // 提交 `Some(0.0)`：0 km/h 是**合法目标**（`RSUAppLayer.java:104-112`），且不置广播记账
+        sim.set_rsu_speed_limit(0.0);
+        let st = sim.rsu_status();
+        assert!(st.has_target, "提交后 hasTarget=true（0 km/h 仍是合法目标）");
+        assert_eq!(st.target_kmh, 0.0, "目标值逐位等于提交值");
+        assert!(!st.has_broadcast, "提交本身不得置广播记账（TD-152）");
+        assert_eq!(st.last_broadcast_kmh, 0.0, "未广播时广播值取 0.0");
+        assert_eq!(st.last_broadcast_time, 0.0, "未广播时广播时刻取 0.0");
+
+        // 跑过 1 s 相位（10 步 × 0.1 s）⇒ 广播记账（`updateAndBroadcastVsl:122-131`）
+        for _ in 0..10 {
+            sim.step();
+        }
+        let st = sim.rsu_status();
+        assert!(st.has_target, "广播后目标仍在");
+        assert_eq!(st.target_kmh, 0.0, "广播不改目标值");
+        assert!(st.has_broadcast, "整秒相位后 hasBroadcast=true");
+        assert_eq!(st.last_broadcast_kmh, 0.0, "上次广播值 = 目标 0.0");
+        assert!(
+            (st.last_broadcast_time - 1.0).abs() < 1e-9,
+            "广播时刻应为 1.0，实得 {}",
+            st.last_broadcast_time
+        );
     }
 
     /// **`LS_SPAWN_HOLD_STEPS` 的落点钉死（值域端点表，含坏输入）**。

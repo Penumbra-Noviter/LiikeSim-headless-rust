@@ -120,6 +120,32 @@ impl VslControl {
     }
 }
 
+/// RSU 目标限速与广播记账的**读面快照**（[`Simulator::rsu_status`] 的返回值）。
+///
+/// **为什么是具名结构体而不是 5 元组（TD-169）**：元组的第 0 位 `has_target` 与第 2 位
+/// `has_broadcast` **都是 `bool`**，位置解构写反时类型检查照样通过 ⇒ 协议层的
+/// `hasBroadcast` 会被静默错标。具名字段让编译器不再对这种交换保持沉默。
+///
+/// 源码锚点：目标限速见 `RSUAppLayer.java:104-112`（只写 `targetSpeedLimitKmh`）；
+/// 广播记账见 `updateAndBroadcastVsl:122-131`（`:128` 写 `lastBroadcastSpeedLimitKmh`）。
+pub struct RsuStatus {
+    /// 是否已提交目标限速（原版 `targetSpeedLimitKmh != null`，`RSUAppLayer.java:104-112`）。
+    ///
+    /// 用 `Option::is_some` 判定 —— `0 km/h` 是**合法目标**，不能拿 `> 0.0` 当「未提交」。
+    pub has_target: bool,
+    /// 目标限速（km/h）；未提交时取 `0.0`（原版 `targetSpeedLimitKmh`，`RSUAppLayer.java:104-112`）。
+    pub target_kmh: f64,
+    /// 是否已至少广播过一次（原版 `lastBroadcastSpeedLimitKmh != null`，
+    /// `updateAndBroadcastVsl:122-131`）。
+    pub has_broadcast: bool,
+    /// 上一次广播的限速值（km/h）；未广播过时取 `0.0`（原版 `lastBroadcastSpeedLimitKmh`，
+    /// `updateAndBroadcastVsl:128`）。
+    pub last_broadcast_kmh: f64,
+    /// 上一次广播的仿真时刻（s）；未广播过时取 `0.0`（原版 `lastBroadcastTimeSeconds`，
+    /// `updateAndBroadcastVsl:122-131`）。
+    pub last_broadcast_time: f64,
+}
+
 /// BSM 缓存上限（原版 RSU 缓存 100000 条，docs/06）
 const BSM_CAP: usize = 100_000;
 
@@ -367,18 +393,19 @@ impl Simulator {
         !self.vsl.vsl_zone_edges.is_empty() || !self.vsl.vsl_upstream.is_empty()
     }
 
-    /// 读 RSU 状态：`(hasTarget, targetKmh, hasBroadcast, lastBroadcastKmh, lastBroadcastTime)`。
+    /// 读 RSU 状态快照（[`RsuStatus`]）：目标是否已提交 / 目标值 / 是否已广播 /
+    /// 上次广播值 / 上次广播时刻。
     ///
-    /// `hasTarget` 用 `Option::is_some`（原版 `targetSpeedLimitKmh != null`）——`0 km/h` 是
+    /// `has_target` 用 `Option::is_some`（原版 `targetSpeedLimitKmh != null`）——`0 km/h` 是
     /// **合法目标**，不能像旧实现那样用 `> 0.0` 当「未提交」。
-    pub fn rsu_status(&self) -> (bool, f64, bool, f64, f64) {
-        (
-            self.vsl.rsu_speed_limit_kmh.is_some(),
-            self.vsl.rsu_speed_limit_kmh.unwrap_or(0.0),
-            self.vsl.rsu_has_broadcast,
-            self.vsl.rsu_last_broadcast_kmh.unwrap_or(0.0),
-            self.vsl.last_broadcast_time,
-        )
+    pub fn rsu_status(&self) -> RsuStatus {
+        RsuStatus {
+            has_target: self.vsl.rsu_speed_limit_kmh.is_some(),
+            target_kmh: self.vsl.rsu_speed_limit_kmh.unwrap_or(0.0),
+            has_broadcast: self.vsl.rsu_has_broadcast,
+            last_broadcast_kmh: self.vsl.rsu_last_broadcast_kmh.unwrap_or(0.0),
+            last_broadcast_time: self.vsl.last_broadcast_time,
+        }
     }
 
     /// 按车型共享的速度上限（**`maxSpeed` 属性的唯一读取口**）。
