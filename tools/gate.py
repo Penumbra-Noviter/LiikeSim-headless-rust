@@ -49,7 +49,8 @@ from _spawn import no_window
 __all__ = [
     "CORPORA", "CORPUS_COUNT", "DEP_BASE_COMMIT", "G1_BYTES", "G1_SHA256", "HUMAN_LINE_MAX",
     "LS_SWITCH_COUNT", "PROTO_SMOKE_ASSERTS", "SELF_CASES", "SEGMENTS_EXTRA", "SEGMENTS_FAST",
-    "SEGMENTS_FULL", "TEST_MIN_PASSED", "Verdict", "WARNING_MAX", "aggregate", "count_warnings",
+    "SEGMENTS_FULL", "TEST_MIN_LIB", "TEST_MIN_MAIN", "TEST_MIN_PASSED", "Verdict", "WARNING_MAX",
+    "aggregate", "count_warnings",
     "judge_churn", "judge_deps", "judge_exit", "judge_g1", "judge_smoke", "judge_switches",
     "judge_tests", "judge_warnings", "main", "parse_numstat", "render",
 ]
@@ -163,7 +164,14 @@ LS_SWITCH_COUNT = 39
 #: 判别力不变：bin target 测试全消失 ⇒ 累加掉到 755 < 762 ⇒ 仍 FAIL（见 `SELF_CASES` 那一对）。
 #: **批次 111 期末四轴 Falsify 补 2 条 lib 测试（acc 侧 clamp + 短上游 `min` 下界）**：762 → **764**
 #: （本机实测 lib 757 + main 7；模块测试仅 lib 编译 ⇒ 只 +2）。
-TEST_MIN_PASSED = 764
+#: **批次 112 T-112C（TD-181）按 target 分列地板**：此前只比总地板 —— `lib 764 passed` 独占
+#: （`main.rs` 7 条全消失）或 lib 多 7 条、main 少 7 条都仍 PASS（实测假绿已复现）。
+#: 现在 `lib` 与 `main` 各有自己的地板，总地板 = 两者之和（不手抄第二个数字，保持同口径）。
+#: 判别面在 `judge_tests`：按 `cargo test` 的 `Running unittests <路径>` 标题行归属（`src/lib.rs`
+#: ⇒ lib、`src/main.rs` ⇒ main，`\` 与 `/` 都认；其他目标与 `Doc-tests` 只计入总 passed/failed）。
+TEST_MIN_LIB, TEST_MIN_MAIN = 757, 7
+#: `cargo test --release`（**全部 target 累加**）的 passed 下限 = 分目标地板之和。
+TEST_MIN_PASSED = TEST_MIN_LIB + TEST_MIN_MAIN
 #: `proto_smoke.py` 断言项数 + 对拍语料份数（§4 第 6 条：不得带着少掉的断言通过；清单加一行 + 份数同步
 #: 改，两者必须是同一份清单）。
 PROTO_SMOKE_ASSERTS, CORPUS_COUNT = 211, 5
@@ -189,6 +197,7 @@ PASS, FAIL, UNDETERMINED, PARTIAL = "PASS", "FAIL", "无法判定", "部分"
 
 _WARNING_LINE = re.compile(r"^warning:", re.M)  # 与 §4 第 7 条 Select-String 同口径
 _TEST_RESULT = re.compile(r"test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed")
+_RUNNING_LINE = re.compile(r"^Running\b(.*)$")
 _SMOKE_PASS, _SMOKE_SUM = re.compile(r"通过 (\d+)/(\d+)"), re.compile(r"分节之和 (\d+) == 总 (\d+)：一致")
 _NUMSTAT = re.compile(r"^(\d+|-)\t(\d+|-)\t(.+)$")
 _MARKER_BEGIN, _MARKER_END = "<!-- doc_sync:begin", "<!-- doc_sync:end -->"
@@ -228,7 +237,17 @@ def judge_warnings(count: int) -> Verdict:
 
 
 def judge_tests(returncode: int, output: str) -> Verdict:
-    """exit 0 且**全部目标的** `passed ≥ TEST_MIN_PASSED` 且 `failed == 0`；找不到汇总行 ⇒ 无法判定。
+    """exit 0、全部目标 `failed == 0`、累加 `passed ≥ TEST_MIN_PASSED`，**且按 target 分列**
+    `lib ≥ TEST_MIN_LIB` / `main ≥ TEST_MIN_MAIN`；找不到汇总行或无法归属 ⇒ 无法判定。
+
+    **按 target 分列地板**（TD-181，批次 112 T-112C）：`cargo test` 会为每个 target 各打标题行
+    `Running unittests <路径> (...)` 与一行 `test result:`。旧实现只把各汇总行求和后与总地板比 ——
+    `lib 764 passed` 而 `src/main.rs` 的 7 条全消失（或 lib 多 7 条、main 少 7 条）仍 PASS（实测假绿）。
+    现在按标题行归属：路径以 `src/lib.rs` 结尾 ⇒ `lib`、以 `src/main.rs` 结尾 ⇒ `main`
+    （Windows `\\` 与 POSIX `/` 都认）；其他目标（`src/bin/*` 等）与 `Doc-tests` 行只计入总
+    passed/failed、不计入分目标地板；遇 `Doc-tests` 行清空当前目标。
+    **有汇总行但一条 `Running` 标题行都没有**（无法归属）⇒ **无法判定**（不是 FAIL：
+    「没判成」与「判了不合格」必须分开）。
 
     **按全部目标累加**（`td-cleanup` 修复轮）：`cargo test --release` 会为每个 target 各打一行
     `test result:`（lib 与 bin 各有自己的用例）。旧实现只读**第一行**，于是 `src/main.rs` 里的
@@ -238,17 +257,68 @@ def judge_tests(returncode: int, output: str) -> Verdict:
     找不到 `test result:` 行不是 PASS：那说明测试压根没跑起来（编译失败、参数错），与「跑了全绿」是两件
     事 —— 「没判成」与「判了且合格」必须分开。
     """
-    matches = list(_TEST_RESULT.finditer(output))
-    if not matches:
-        return Verdict("tests", UNDETERMINED, f"exit 0 且 passed ≥ {TEST_MIN_PASSED}",
+    passed = failed = 0
+    lib_passed = main_passed = 0
+    cur: str | None = None
+    saw_result = False
+    saw_target = False
+    for raw in output.splitlines():
+        line = raw.strip()
+        if line.startswith("Doc-tests"):
+            cur = None
+            continue
+        m_run = _RUNNING_LINE.match(line)
+        if m_run:
+            tokens = m_run.group(1).split()
+            if tokens and tokens[0] == "unittests":
+                tokens = tokens[1:]
+            path = tokens[0].replace("\\", "/") if tokens else ""
+            if path.endswith("src/lib.rs"):
+                cur = "lib"
+            elif path.endswith("src/main.rs"):
+                cur = "main"
+            else:
+                cur = None
+            saw_target = True
+            continue
+        m = _TEST_RESULT.search(line)
+        if m:
+            saw_result = True
+            p, f = int(m.group(1)), int(m.group(2))
+            passed += p
+            failed += f
+            if cur == "lib":
+                lib_passed += p
+            elif cur == "main":
+                main_passed += p
+    expected = (f"exit 0 / passed ≥ {TEST_MIN_PASSED}（lib ≥ {TEST_MIN_LIB} / main ≥ {TEST_MIN_MAIN}）"
+                f" / failed 0")
+    actual = (f"exit {returncode} / passed {passed} / failed {failed} / "
+              f"lib {lib_passed} / main {main_passed}")
+    if not saw_result:
+        return Verdict("tests", UNDETERMINED, expected,
                        f"exit {returncode}，输出里找不到 `test result:` 行",
                        "测试没跑起来 ≠ 测试全绿（编译失败/参数错都落到这里）")
-    passed = sum(int(m.group(1)) for m in matches)
-    failed = sum(int(m.group(2)) for m in matches)
-    return _v("tests", returncode == 0 and failed == 0 and passed >= TEST_MIN_PASSED,
-              f"exit 0 / passed ≥ {TEST_MIN_PASSED} / failed 0（{len(matches)} 个 target 累加）",
-              f"exit {returncode} / passed {passed} / failed {failed}",
-              "测试红或数降 ⇒ 修到全绿；测试数怎么变以 CODE_WIKI.md §9 的机械标记为准")
+    if not saw_target:
+        return Verdict("tests", UNDETERMINED, expected,
+                       f"exit {returncode} / passed {passed} / failed {failed}，"
+                       "有 `test result:` 行但找不到 `Running ...` 目标标题行（无法按 target 归属）",
+                       "目标标题行缺失 ⇒ 分目标地板（lib/main）没法判 ≠ 判了不合格")
+    shortfalls: list[str] = []
+    if returncode != 0:
+        shortfalls.append(f"exit {returncode} ≠ 0")
+    if failed != 0:
+        shortfalls.append(f"failed {failed} ≠ 0")
+    if passed < TEST_MIN_PASSED:
+        shortfalls.append(f"passed {passed} < {TEST_MIN_PASSED}")
+    if lib_passed < TEST_MIN_LIB:
+        shortfalls.append(f"lib {lib_passed} < {TEST_MIN_LIB}")
+    if main_passed < TEST_MIN_MAIN:
+        shortfalls.append(f"main {main_passed} < {TEST_MIN_MAIN}")
+    ok = not shortfalls
+    return _v("tests", ok, expected, actual,
+              f"不达标：{'；'.join(shortfalls)}。测试红或数降 ⇒ 修到全绿；"
+              "测试数怎么变以 CODE_WIKI.md §9 的机械标记为准")
 
 
 def judge_exit(name: str, expected: str, returncode: int, output: str = "") -> Verdict:
@@ -697,31 +767,85 @@ def _judge_moved_parse() -> Verdict:
               "magenta/cyan 的两侧计数；绿色新增、红色删除、无染色行都不计")
 
 
+#: `tests` 段样本共用的 `assumes`（TD-181，批次 112 T-112C）：总地板 + 两个分目标地板**三个常量逐个声明**
+#: （新增常量化判据必须补 `assumes` —— 漏声明会让该常量下次变更退回误诊）。
+_TESTS_FLOORS = {
+    "TEST_MIN_PASSED": 764,
+    "TEST_MIN_LIB": 757,
+    "TEST_MIN_MAIN": 7,
+}
+
+
 SELF_CASES = [
     ("warning 16 ≤ 18", judge_warnings(16), PASS, {"WARNING_MAX": 18}),
     ("warning 19 超限", judge_warnings(19), FAIL, {"WARNING_MAX": 18}),
-    ("tests 667 全绿（单 target）", judge_tests(0, "test result: ok. 667 passed; 0 failed;"), FAIL,
-     {"TEST_MIN_PASSED": 764}),
-    ("tests 666 降一条", judge_tests(0, "test result: ok. 666 passed; 0 failed;"), FAIL,
-     {"TEST_MIN_PASSED": 764}),
-    # **地板与累加同口径的判别力样本**（复审 N-2 的补丁；T-111E 去重后地板 = lib + main 7 = 764）：
-    # 第一行是 lib 目标（757 < 地板 764），只差第二行（bin 的 main 7 条）。
-    # 「累加达地板」必须 PASS：只读第一行的旧实现会把合法全绿误判 FAIL；
-    # 「只剩 lib」必须 FAIL：第一行单独看低于地板 ⇒ 缺失第二行被拦。
-    # 这一对同时钉住「跨 target 累加」与「地板单位」两件事（757 + 7 = 764）。
+    # ---- `tests` 段地板（TD-181，批次 112 T-112C）：总地板 = lib 757 + main 7 = 764，**按 target 分列**。
+    # 标题行用 POSIX 斜杠（Windows `\` 形态另有一条真实全目标输出样本）；无标题行的样本见最末两条。
+    ("tests 667（lib 标题行、单 target 低地板）", judge_tests(
+        0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
+           "test result: ok. 667 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
+     FAIL, _TESTS_FLOORS),
+    ("tests 666 降一条", judge_tests(
+        0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
+           "test result: ok. 666 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
+     FAIL, _TESTS_FLOORS),
+    # 地板与累加同口径的判别力样本（T-111E 去重后地板 = lib 757 + main 7 = 764）：
+    # 「lib + main 达分目标地板」必须 PASS；「只剩 lib」必须 FAIL。
     ("tests 累加达地板（lib 757 + main 7 = 764）", judge_tests(
-        0, "test result: ok. 757 passed; 0 failed;\n"
-           "test result: ok. 7 passed; 0 failed;\n"), PASS, {"TEST_MIN_PASSED": 764}),
-    ("tests 只剩 lib（bin 目标全消失）必须红", judge_tests(
-        0, "test result: ok. 757 passed; 0 failed;\n"), FAIL, {"TEST_MIN_PASSED": 764}),
+        0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
+           "test result: ok. 757 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+           "     Running unittests src/main.rs (target/release/deps/liikesim_rs-def)\n"
+           "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
+     PASS, _TESTS_FLOORS),
+    ("tests 只剩 lib 757（bin 目标全消失）必须红", judge_tests(
+        0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
+           "test result: ok. 757 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
+     FAIL, _TESTS_FLOORS),
+    # TD-181 假绿形态：旧实现按累加值判 ⇒ `lib 764` 独占（main 的 7 条全消失）仍 PASS；现在必须红。
+    ("tests lib 764 独占、无 main 标题行必须红（TD-181 假绿形态）", judge_tests(
+        0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
+           "test result: ok. 764 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
+     FAIL, _TESTS_FLOORS),
+    ("tests lib 800 + main 6（总数达地板、main 低于分目标地板）必须红", judge_tests(
+        0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
+           "test result: ok. 800 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+           "     Running unittests src/main.rs (target/release/deps/liikesim_rs-def)\n"
+           "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
+     FAIL, _TESTS_FLOORS),
+    ("tests lib 756 + main 8（总数达地板、lib 低于分目标地板）必须红", judge_tests(
+        0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
+           "test result: ok. 756 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+           "     Running unittests src/main.rs (target/release/deps/liikesim_rs-def)\n"
+           "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
+     FAIL, _TESTS_FLOORS),
     # rc=0 但第二行有 failed：证明 failed 也是全行累加，不只读第一行
     ("tests 第二行有 failed（rc=0）必须红", judge_tests(
-        0, "test result: ok. 667 passed; 0 failed;\n"
-           "test result: ok. 673 passed; 1 failed;\n"), FAIL, {"TEST_MIN_PASSED": 762}),
+        0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
+           "test result: ok. 757 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+           "     Running unittests src/main.rs (target/release/deps/liikesim_rs-def)\n"
+           "test result: ok. 673 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
+     FAIL, _TESTS_FLOORS),
     ("tests 任一 target 红", judge_tests(
-        101, "test result: ok. 667 passed; 0 failed;\n"
-             "test result: FAILED. 670 passed; 1 failed;\n"), FAIL),
+        101, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
+             "test result: ok. 757 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+             "     Running unittests src/main.rs (target/release/deps/liikesim_rs-def)\n"
+             "test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
+     FAIL, _TESTS_FLOORS),
+    # 真实输出形态（Windows `\` 斜杠 + bin 目标各 0 条 + Doc-tests 0 passed / 1 ignored）⇒ PASS。
+    ("tests 全 target 输出形态（Windows 斜杠 + bin 0 + doc 0）", judge_tests(
+        0, "     Running unittests src\\lib.rs (target\\release\\deps\\liikesim_rs-abc.exe)\n"
+           "test result: ok. 757 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.34s\n"
+           "     Running unittests src\\main.rs (target\\release\\deps\\liikesim_rs-def.exe)\n"
+           "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+           "     Running unittests src\\bin\\parse_diag.rs (target\\release\\deps\\parse_diag-ghi.exe)\n"
+           "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
+           "   Doc-tests liikesim_rs\n"
+           "test result: ok. 0 passed; 0 failed; 0 ignored; 1 measured; 0 filtered out; finished in 0.00s\n"),
+     PASS, _TESTS_FLOORS),
     ("tests 无汇总行", judge_tests(101, "error[E0308]: mismatched types"), UNDETERMINED),
+    ("tests 有汇总行但无目标标题行 ⇒ 无法判定", judge_tests(
+        0, "test result: ok. 764 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
+     UNDETERMINED, _TESTS_FLOORS),
     ("exit 0", judge_exit("build", "x", 0, ""), PASS),
     ("exit 101", judge_exit("build", "x", 101, "error: could not compile"), FAIL),
     ("g1 一致（大小写不敏感）", judge_g1(G1_SHA256.lower(), G1_BYTES, G1_SHA256, G1_BYTES), PASS),
@@ -853,7 +977,8 @@ def _self_check() -> int:
         return 2
     print(f"[OK] 自检通过：--fast {len(SEGMENTS_FAST)} 段 / --full {len(SEGMENTS_FULL)} 段 / "
           f"语料 {CORPUS_COUNT} 份 / 硬常量 G1 {G1_SHA256[:8]}… {G1_BYTES} B、warning ≤ "
-          f"{WARNING_MAX}、LS_* {LS_SWITCH_COUNT}、测试 ≥ {TEST_MIN_PASSED}、"
+          f"{WARNING_MAX}、LS_* {LS_SWITCH_COUNT}、测试 ≥ {TEST_MIN_PASSED}"
+          f"（lib ≥ {TEST_MIN_LIB} / main ≥ {TEST_MIN_MAIN}）、"
           f"冒烟 {PROTO_SMOKE_ASSERTS} 项")
     return 0
 
