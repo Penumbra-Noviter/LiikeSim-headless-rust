@@ -10,12 +10,13 @@
 //! 的 `sim.rs` 中部，改一条公式要在 3,500 行里翻找 ⇒ locality 差。
 //!
 //! **它们不是纯函数**（与架构报告的「无状态原语」表述有别，此处以实测为准）：
-//! `maximum_safe_stop_speed` / `emergency_decel` / `maximum_safe_follow_speed` /
-//! `follow_speed_at` / `follow_speed_for` / `follow_speed_with_extra` / `free_speed_at`
-//! 全部读 `self.dt`，`follow_speed_at` / `follow_speed_for` 还读 `self.cfg` 的间距余量
-//! ⇒ 它们挂在 `impl Simulator` 上、搬移时**签名零改名**（这是本票零行为变更的前提）。
-//! `brake_gap` 是唯一真无状态的（关联函数，无 `self`），保留在同一 impl 里是为了
-//! 让「Krauss 公式族」不被人为切成两半。
+//! `maximum_safe_stop_speed` / `maximum_safe_follow_speed` / `follow_speed_at` /
+//! `follow_speed_for` / `follow_speed_with_extra` / `free_speed_at` 六个读 `self.dt`
+//! （`follow_speed_at` / `follow_speed_for` 还读 `self.cfg` 的间距余量），故整组留在
+//! `impl Simulator` 上、搬移时**签名零改名**（这是本票零行为变更的前提）。
+//! 另外两个 `emergency_decel` 与 `max_speed_copy` 虽收 `&self` 却不读任何 `self` 字段
+//! （只读 `params`），`brake_gap` 则是无 `self` 的关联函数 —— 它们保留在同一 impl 里是
+//! 为了让「Krauss 公式族」不被人为切成两半（改成自由函数属于签名变更，不是本票的纯搬移）。
 //!
 //! **源码锚点**（原版类 → 方法）：`CarFollowingImpl.maximumSafeStopSpeed` / `.brakeGap`、
 //! `KraussModelImpl.calculateEmergencyDeceleration` / `.maximumSafeFollowSpeed` /

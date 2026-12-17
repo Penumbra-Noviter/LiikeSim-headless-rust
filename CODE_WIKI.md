@@ -33,9 +33,17 @@ src/
   sim.rs         仿真内核（Krauss、逐秒泊松需求、LC2013、zipper 合流、VSL 共享开关、BSM）
                  + M2 起持 `signals: IntersectionTable`（`new()` 建 / `reset()` 重建 /
                  整秒分支推进相位 / 速度循环信号停线 / zipper 绿灯过滤）
-                 + 两个子模块（批次 110 抽出，见 `wiki/modules.md`）：
+                 + 10 个子模块（见 `wiki/modules.md`；批次 110 / 120 / 125 与 TD-186/187/189 抽出）：
                    sim/demand.rs 需求/投放子系统（λ 口径、需求源、整秒投放、受阻顺延）
                    sim/vsl.rs    RSU / VSL / BSM（`VslControl` 12 字段 + `Default`/`reset` + 15 方法；协议层只走访问器；公开类型 `RsuStatus`）
+                   sim/lane_change.rs LC2013 换道（批次 120 / T-125B）
+                   sim/protocol.rs    协议视图/命令 seam（TD-187 / T-125F）
+                   sim/observer.rs    步观察者快照 seam（TD-189）
+                   sim/lane_index.rs  车道占用索引与前车查询（T-125C）
+                   sim/routing.rs     路径计划与下一跳（T-125E）
+                   sim/zipper.rs      合流表与合流准入（T-125E）
+                   sim/follow.rs      Krauss 跟驰原语（T-125G）
+                   sim/tests.rs       内核测试套件（T-125A；由 `include!` 嵌入 `mod tests`）
   halt.rs        停驶判定的**唯一谓词** `is_halted(f64)`（f32 收窄口径；crate 内私有，只在 `lib.rs` 声明）
   vehicle_api.rs M1 车辆实体族 23 条命令装配（参数解析 → Simulator 调用 → 响应串）
                  + 22 属性单一装配 `vehicle_attrs`；协议侧只经 `dispatch` 一个入口
@@ -113,7 +121,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/nmv_api.rs` | 757 |
 | `src/obstacle.rs` | 463 |
 | `src/obstacle_api.rs` | 1184 |
-| `src/people.rs` | 404 |
+| `src/people.rs` | 405 |
 | `src/people_api.rs` | 1593 |
 | `src/prof.rs` | 144 |
 | `src/proto_util.rs` | 966 |
@@ -127,18 +135,18 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1672 |
 | `src/sim/demand.rs` | 583 |
-| `src/sim/follow.rs` | 182 |
+| `src/sim/follow.rs` | 183 |
 | `src/sim/lane_change.rs` | 1955 |
-| `src/sim/lane_index.rs` | 241 |
+| `src/sim/lane_index.rs` | 243 |
 | `src/sim/observer.rs` | 75 |
-| `src/sim/protocol.rs` | 347 |
+| `src/sim/protocol.rs` | 391 |
 | `src/sim/routing.rs` | 201 |
 | `src/sim/tests.rs` | 7223 |
 | `src/sim/vsl.rs` | 841 |
 | `src/sim/zipper.rs` | 228 |
 | `src/sim.rs` | 3361 |
 | `src/vehicle_api.rs` | 3542 |
-| **合计** | **44414** |
+| **合计** | **44462** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
@@ -208,8 +216,10 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
     `connector_of_conn` 组四元组键 → 查 `conn_index` 得下标 → `self.net.connectors.get(下标)` 取本体。
     重复四元组的 winner 由 **first-wins** 语义决定（与旧线性扫描 `.find` 的首个命中同义，
     由 `conn_index_matches_linear_scan_on_real_network` 与 `conn_index_first_wins_on_duplicate_quadruple`
-    两条测试锁定）。注意 `net.connectors.iter()` 在 `sim.rs` 仍有**合法**用途
-    （建索引自身、`next_conn` 的下一跳候选选择、拓扑遍历），约束只针对「由 `Conn` 反查本体」这一种。
+    两条测试锁定）。注意 `net.connectors.iter()` 在 `sim/routing.rs`（`next_conn` 的
+    下一跳候选选择）与 `sim/zipper.rs`（`build_conn_index` 建索引自身）及拓扑遍历中仍有
+    **合法**用途，约束只针对「由 `Conn` 反查本体」这一种（批次 125 / T-125E 起这两个
+    消费点已不在 `sim.rs`）。
 14. **车道动态覆盖层的唯一入口是 `LaneOverlay`（`src/lane_state.rs`），默认值不复制**（T-302/T-305）。
     三条写入（`setLaneSpeedLimit` / `setLaneOpen` / `setLaneVehicleTypeRestriction`）全部落在
     `Simulator::lanes: LaneOverlay`，**旁挂**而非就地改 `Network`：
@@ -303,7 +313,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
     removals 先删人，moves 落在**已删的 id** 上只能静默跳过；`remove(1)`+`add(1)` 同窗口时 adds 先落地，
     下一步表里是「删掉的那条」而不是「刚加的那条」。**任意一个命令"顺手立即生效"都会破掉这两条**
     （b1 的变异 B「立即落地」实测杀 3 条、b2 的变异 A「顺序改成 moves→removals→adds」实测杀 2 条）。
-    另：`clear()`（`reset()` 内）必须**同时**清表与三队列，否则重启后残留行人会在下一回合凭空出现。
+    另：`reset()` 必须**同时**清表与三队列，否则重启后残留行人会在下一回合凭空出现
+    （实现是 `*self = Self::new_with_config(...)` 整对象重建；T-125D 起 `clear()` 已删，
+    契约由 `reset()` 层的复位断言 + `pending_counts()` 的可观测性共同承担）。
 20. **三个语义早退分支在速度约束链（⓪–⑧）**之前**，其中「启动保持期」对自然车默认生效**（TD-45 之后必须记住的一条）。
     `update_vehicles` 的每车循环里共 **5 处** `continue`：2 处**防御性跳过**（车已不在表 / 路网无此边，
     都是 `let … else { continue }` 形态）+ **3 处语义早退分支**；那 3 处全在组装
@@ -385,7 +397,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `LS_ZIP_GAP=<m>` | zipper 合流额外间距（默认 5.0 = 源码字面） |
 | `LS_ZIP_ZONE=<m>` | zipper 作用区半径，**以合流点（连接器末端）为原点**（默认 30）。⚠ **「源码字面」只对上游半边成立**：源码 `VehicleFollower:110-123` 的队列只收节点内车 + 进口尾车；「已落地下游 0–30 m」的收录是本实现的偏离（`PROJECT_REFERENCE.md` §4 **#61**，批次 34 判负仅补记账） |
 | `LS_CONN_GAP=<m>` | 连接器入口准入：同一连接器尾部车须已推进多少米才准下一辆驶入（默认 0 = 关；实测扫到 24 m 也几乎无影响，因为连接器从未饱和） |
-| `LS_CONN_LEADER_SAME_CONN=<0\|1>` | **连接器相「同车道前车」只认同一条连接器的车**（默认关 = 现行为，开 = 源码字面，`src/sim.rs::leader_vehicle_in_lane`）。源码依据：原版 `VehicleDto.findPredVehicle:192-223` 对 `isTransfer` 车先在 `intersectionVehicleNum` 里按 **`getNextConnection()` 等值**过滤再取 `transferPos` 最近者，找不到才回落到下游车道头车 ⇒ 3-2→4-2 与 3-3→4-2 两股车在节点内**互不可见**（跨 lane 只由 zipper 仲裁）。本实现的车道索引按 `(edge,lane)` 建、两条 3→4 连接器都落在 `(4,2)` ⇒ 默认会把另一股车当同车道前车（缺口只减半车长、不减 zip 5 m），跨 lane 冲突被**双重计数**。**实测判负**：默认档 `stop_events` 427→**474**（靠向原版 493）、`veh` 45.99→46.93，但 halting 0.131→**0.148**、ramp 8.243→**7.813**、merge 10.303→**9.910**、inject 0.602→**0.595**（仍是「速度 vs 密度」二选一前沿）；在源码字面成员集（`LS_ZIP_APPROACH=0`）下**零效果**（stop 52→56、3 车组占比 41.1%→39.4%、`J0` 位置 25.96 m 不变）⇒ 保留作对照，默认关 |
+| `LS_CONN_LEADER_SAME_CONN=<0\|1>` | **连接器相「同车道前车」只认同一条连接器的车**（默认关 = 现行为，开 = 源码字面，`src/sim/lane_index.rs::leader_vehicle_in_lane`）。源码依据：原版 `VehicleDto.findPredVehicle:192-223` 对 `isTransfer` 车先在 `intersectionVehicleNum` 里按 **`getNextConnection()` 等值**过滤再取 `transferPos` 最近者，找不到才回落到下游车道头车 ⇒ 3-2→4-2 与 3-3→4-2 两股车在节点内**互不可见**（跨 lane 只由 zipper 仲裁）。本实现的车道索引按 `(edge,lane)` 建、两条 3→4 连接器都落在 `(4,2)` ⇒ 默认会把另一股车当同车道前车（缺口只减半车长、不减 zip 5 m），跨 lane 冲突被**双重计数**。**实测判负**：默认档 `stop_events` 427→**474**（靠向原版 493）、`veh` 45.99→46.93，但 halting 0.131→**0.148**、ramp 8.243→**7.813**、merge 10.303→**9.910**、inject 0.602→**0.595**（仍是「速度 vs 密度」二选一前沿）；在源码字面成员集（`LS_ZIP_APPROACH=0`）下**零效果**（stop 52→56、3 车组占比 41.1%→39.4%、`J0` 位置 25.96 m 不变）⇒ 保留作对照，默认关 |
 | `LS_ENTRY_FREE_S=<s>` | 入口门控对新车的豁免窗口（默认 0；**非 0 会重叠投放并打死系统**，已被证伪的推断） |
 | `LS_ENTRY_CLEAR_EXCLUDE_TRANSFER=1` | 入口占用判据 `entry_clear` 把 transfer 车（`conn = Some`，仍在连接器内）排除出占位（**默认关 = 现行为**，把它们算作同车道前车）；#64 连接器相位占位修复开关（Prototype 对拍：缺陷成真，绑定率 23.9%）。**复核判负、保持默认关**：改造网 A/B 重复可复现——road 2 成功投放 +3.9%/重试累计 −32%，road 5 成功投放 −10.4%/重试累计 +204,099；highM 绑定 0（开关 ON 逐字节 = G1）。详见 `DEV_LOG.md`〈批次 97 复核补记〉 |
 | `LS_DEMAND_MERGE_CARINPUT=1` | 同边多条 `carInput` 的车型表按源码语义「最后一个覆盖整边」：把同一 `road_no` 上的所有 `carInput` 合并，车型表取**最后一条** `carInput` 的 `vehicle_types`（源码 `Init.calculateVehicleDistribution` 循环里 `buildVehicle(edge, carInput.getVehicleTypeHashMap())` 每次 `put(edge, ...)` 覆盖；counts 仍按各 `carInput` 的 λ 累加，与源码 `possion` 同构）。**默认关 = 现行为**（每条 `carInput` 独立建栈、各用各的车型）⇒ 默认路径逐字节不变（G1 背书）；#64 第 2 子项。默认路网 3 条 road-1 `carInput` 全用同一车型 ⇒ 绑定 0 |

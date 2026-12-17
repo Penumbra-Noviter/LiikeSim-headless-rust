@@ -119,6 +119,44 @@ impl Simulator {
         self.detector.point(id)
     }
 
+    // ------------------------------------------------------------ 车道覆盖层视图（批次 125 收尾补漏）
+    //
+    // C6 的守护清单原先只列了 `sim.vehicles`…`sim.stats` 十一个名字，**漏了
+    // `sim.lanes` / `sim.obstacles` / `sim.detector`** 三个字段：扩到 8 族时
+    // `lane_api.rs` 的 6 处 `sim.lanes.*` 直读因此一直没被扫出来（守门测试仍绿）。
+    // 收尾把三个字段名补进清单，并给这 6 处补上访问器 —— 否则「8 族生产段零直接
+    // 字段访问」这句宣称对 `lane_api` 是假的。
+
+    /// 车道覆盖层：限速（替代 `sim.lanes.speed_limit(edge, lane, default)`）。
+    pub(crate) fn protocol_lane_speed_limit(&self, edge: i32, lane: i32, default: f64) -> f64 {
+        self.lanes.speed_limit(edge, lane, default)
+    }
+
+    /// 车道覆盖层：该车道是否开放（替代 `sim.lanes.is_open(edge, lane)`）。
+    pub(crate) fn protocol_lane_is_open(&self, edge: i32, lane: i32) -> bool {
+        self.lanes.is_open(edge, lane)
+    }
+
+    /// 车道覆盖层：限行车型号表（替代 `sim.lanes.banned_types(edge, lane)`）。
+    pub(crate) fn protocol_lane_banned_types(&self, edge: i32, lane: i32) -> Option<&[i32]> {
+        self.lanes.banned_types(edge, lane)
+    }
+
+    /// 写覆盖层：车道限速（替代 `sim.lanes.set_speed_limit(edge, lane, v)`）。
+    pub(crate) fn protocol_set_lane_speed_limit(&mut self, edge: i32, lane: i32, v: f64) {
+        self.lanes.set_speed_limit(edge, lane, v);
+    }
+
+    /// 写覆盖层：车道开闭（替代 `sim.lanes.set_open(edge, lane, open)`）。
+    pub(crate) fn protocol_set_lane_open(&mut self, edge: i32, lane: i32, open: bool) {
+        self.lanes.set_open(edge, lane, open);
+    }
+
+    /// 写覆盖层：车道限行车型（替代 `sim.lanes.set_banned_types(edge, lane, types)`）。
+    pub(crate) fn protocol_set_lane_banned_types(&mut self, edge: i32, lane: i32, types: Vec<i32>) {
+        self.lanes.set_banned_types(edge, lane, types);
+    }
+
     /// 路段上是否存在指定车道（内核唯一判据）。
     pub(crate) fn protocol_lane_exists(&self, edge: i32, lane: i32) -> bool {
         self.lane_exists(edge, lane)
@@ -255,7 +293,7 @@ impl Simulator {
 
 #[cfg(test)]
 mod tests {
-    const FIELD_NEEDLES: [&str; 11] = [
+    const FIELD_NEEDLES: [&str; 14] = [
         "sim.vehicles",
         "sim.people",
         "sim.signals",
@@ -267,6 +305,12 @@ mod tests {
         "sim.arrived_tick",
         "sim.time",
         "sim.stats",
+        // 批次 125 收尾：C6 扩到 8 族时这三个漏在清单外，`lane_api.rs` 的 6 处
+        // `sim.lanes.*` 直读因此从未被判红（`obstacles` / `detector` 两族在 C6 已改走
+        // 访问器，但清单不列它们等于「改回去也不会红」）。
+        "sim.lanes",
+        "sim.obstacles",
+        "sim.detector",
     ];
 
     fn production_part(src: &str) -> String {

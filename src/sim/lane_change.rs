@@ -1317,14 +1317,14 @@ impl Simulator {
     }
     /// 原版 `LC2013ModelImpl.slowDown()` 的速度上限：
     /// `max(当前 - 舒适减速*dt, 0.3*maxSpeed)`（注意是「上限」，不是硬压到 0.3 倍）。
-    pub(super) fn slow_down_cap(speed: f64, params: &VehicleParams, dt: f64) -> f64 {
+    fn slow_down_cap(speed: f64, params: &VehicleParams, dt: f64) -> f64 {
         (speed - params.norm_decel * dt).max(0.3 * params.max_speed)
     }
 
     /// 目标车道阻塞判定（`LC2013ModelImpl.blockage`）：
     /// 看目标车道上 `[position, position+50]` 内的车——只要有一辆速度 > 1 m/s 就不算阻塞；
     /// 低速车不足 6 辆也不算阻塞。返回最近一辆低速车的 `pos - position`，未阻塞返回 -1。
-    pub(super) fn blockage(&self, edge: i32, lane: i32, position: f64, index: &LaneIndex) -> f64 {
+    fn blockage(&self, edge: i32, lane: i32, position: f64, index: &LaneIndex) -> f64 {
         let Some(list) = index.list(edge, lane) else { return -1.0 };
         let mut blocked = true;
         let mut cnt = 0usize;

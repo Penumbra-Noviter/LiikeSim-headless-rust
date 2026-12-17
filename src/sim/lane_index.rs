@@ -7,9 +7,11 @@
 //!
 //! **纯搬移**：没有改任何算术表达式、项序、阈值或计数器归属。判据是默认路径 G1 逐字节相同。
 //!
-//! **可见性**：父模块 `sim` 与 `sim::tests` 需要访问的项为 `pub(super)`（含 `LaneIndex`
-//! 的四个字段——`sim.rs` 的 `update_vehicles` 直接读 `index.ids`）；不新增对外 `pub` API。
-//! 本模块作为 `sim` 后代，可直接访问父模块的私有字段与私有函数（`self.vehicles` / `self.cfg`）。
+//! **可见性**：父模块 `sim` 与 `sim::tests` 需要访问的项为 `pub(super)`——`LaneIndex` 的
+//! 四个字段里只有 `ids`（`sim.rs` 的 `update_vehicles` 直接读）与 `lens`（`lane_change.rs`
+//! 读）被外部用到，`lists` / `conns` 仅本模块内使用故保持私有（批次 125 收尾复核收紧）；
+//! 不新增对外 `pub` API。本模块作为 `sim` 后代，可直接访问父模块的私有字段与私有函数
+//! （`self.vehicles` / `self.cfg`）。
 
 use std::collections::HashMap;
 
@@ -25,13 +27,13 @@ use super::lane_change::LcVehicle;
 /// `update_vehicles` 的遍历序），占位只存 4 字节下标。
 #[derive(Default)]
 pub(super) struct LaneIndex {
-    pub(super) lists: HashMap<(i32, i32), Vec<(f64, u32)>>,
+    lists: HashMap<(i32, i32), Vec<(f64, u32)>>,
     /// 按字典序升序的全部车辆 id（`rank` = 下标）。
     pub(super) ids: Vec<String>,
     /// 与 `ids` 同下标：车长（`leader_in_lane` / `follower_in_lane` 的自身车长回退用）。
     pub(super) lens: Vec<f64>,
     /// 与 `ids` 同下标：`conn` 快照（`LS_CONN_LEADER_SAME_CONN` / 前视同连接器判定）。
-    pub(super) conns: Vec<Option<Conn>>,
+    conns: Vec<Option<Conn>>,
 }
 
 impl LaneIndex {

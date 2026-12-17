@@ -69,7 +69,7 @@ impl Simulator {
     /// `Some(Green)` 都放行，只有 `Some(Red | Yellow)` 剔除。
     /// **绝不把 `None` 当红灯**：`RdConnector`、未知节点、`link_index <= 0`、灯位无映射
     /// 一律走 `None`，若剔掉会改变默认路网行为、直接破 G1。
-    pub(super) fn zipper_conn_admitted(&self, conn: &Connector) -> bool {
+    fn zipper_conn_admitted(&self, conn: &Connector) -> bool {
         !matches!(self.signals.light_of(conn), Some(Light::Red | Light::Yellow))
     }
     /// **连接器上的车**所踩的那条连接器本体（[`Self::zipper_conn_admitted`] 的入参）。

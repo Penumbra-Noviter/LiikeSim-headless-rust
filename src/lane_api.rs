@@ -209,7 +209,7 @@ fn lane_attr_value(
         }
         "vehicleTypeRestriction" => {
             // O1：真 JSON 数组且元素提升为 Double ⇒ `[1.0, 2.0]`（不是 `[1,2]`、不是 Java List 文本）。
-            let items: Vec<Value> = match sim.lanes.banned_types(edge, lane) {
+            let items: Vec<Value> = match sim.protocol_lane_banned_types(edge, lane) {
                 Some(types) => types.iter().map(|&t| Value::from(f64::from(t))).collect(),
                 // 无记录 ⇒ XML 默认。本路网无 `disallow` ⇒ `[]`（golden 的 11/11 全是 `[]`）。
                 None => Vec::new(),
@@ -218,7 +218,7 @@ fn lane_attr_value(
         }
         "isOpen" => {
             // `lane.isAvailable() ? 1 : 0` —— **Integer**，不是 bool（AC2 的判据）。
-            Ok(Value::from(if sim.lanes.is_open(edge, lane) { 1 } else { 0 }))
+            Ok(Value::from(if sim.protocol_lane_is_open(edge, lane) { 1 } else { 0 }))
         }
         "vehicleAverageSpeed" => {
             let (number, _, sum) = lane_vehicle_stats(sim, edge, lane);
@@ -236,7 +236,7 @@ fn lane_attr_value(
         "speedLimit" => {
             // 覆盖层优先；无记录 ⇒ XML 车道限速（`laneDto.getLane().getSpeed()`）
             let default = road.lane(lane).map(|l| l.speed).unwrap_or(road.speed_limit);
-            let v = sim.lanes.speed_limit(edge, lane, default);
+            let v = sim.protocol_lane_speed_limit(edge, lane, default);
             Ok(Value::from(crate::java_number::round_float(v, 4)))
         }
         _ => Err(format!("未知车道参数请求: {key}")),
@@ -378,7 +378,7 @@ fn set_lane_speed_limit(params: &Value, sim: &mut Simulator) -> String {
         return fail_with(prefix::SET_SPEED, "speedLimit不是数字类型");
     };
     // 与 `lane_state` 的分层约定一致：本层只判「是不是数字」，值域/截断一概不做
-    sim.lanes.set_speed_limit(edge, lane, v);
+    sim.protocol_set_lane_speed_limit(edge, lane, v);
     "设置车道限速成功".to_string()
 }
 
@@ -400,7 +400,7 @@ fn set_lane_open(params: &Value, sim: &mut Simulator) -> String {
         Ok(v) => v,
         Err(e) => return fail_with(prefix::SET_OPEN, e),
     };
-    sim.lanes.set_open(edge, lane, is_open != 0);
+    sim.protocol_set_lane_open(edge, lane, is_open != 0);
     "设置车道开闭状态成功".to_string()
 }
 
@@ -425,7 +425,7 @@ fn set_lane_vehicle_type_restriction(params: &Value, sim: &mut Simulator) -> Str
         Ok(v) => v,
         Err(e) => return fail_with(prefix::SET_RESTRICT, e),
     };
-    sim.lanes.set_banned_types(edge, lane, types);
+    sim.protocol_set_lane_banned_types(edge, lane, types);
     "设置车道限行类型成功".to_string()
 }
 
