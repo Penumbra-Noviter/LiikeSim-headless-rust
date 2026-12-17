@@ -1116,9 +1116,11 @@ mod tests {
     /// 「清表」与「清 pending」是两件事 —— 只清表时，`start` 之后的第一次 `simulationStep`
     /// 会把早先入队的行人在新一局里「复活」。这条断言是本票唯一能抓到该形态的地方。
     ///
-    /// 可失败性：把 `src/sim.rs` 的 `reset()` 里 `self.people.clear()` 换成
-    /// `self.people` 的「只清表」形态、或把 `server.rs` 的 `"start"` 臂 `reset()` 换成空语句
-    /// ⇒ 对应断言红（与 M5 的 `server_start_clears_obstacles` 同型）。
+    /// 可失败性：把 `src/sim.rs` 的 `reset()` 的整对象重建（`*self = Self::new_with_config(..)`）
+    /// 换成只复位部分字段、且**漏掉 `people` 表或它的 pending 队列**；或把 `server.rs` 的
+    /// `"start"` 臂 `reset()` 换成空语句 ⇒ 对应断言红（与 M5 的 `server_start_clears_obstacles` 同型）。
+    /// 注意 `reset()` 自 TD-165 起不再逐表调用 `clear()`：三表的复位由整对象重建完成，
+    /// 故本测试锁的是「`start` → `reset()` → 重建」这条链，不是某次 `clear()` 调用。
     #[test]
     fn server_start_clears_people() {
         let (state, _tmp) = state_and_dir();

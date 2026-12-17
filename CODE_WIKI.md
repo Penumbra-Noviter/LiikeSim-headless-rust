@@ -105,16 +105,16 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/halt.rs` | 124 |
 | `src/java_number.rs` | 669 |
 | `src/lane_api.rs` | 1524 |
-| `src/lane_state.rs` | 348 |
+| `src/lane_state.rs` | 302 |
 | `src/legacy_api.rs` | 436 |
 | `src/lib.rs` | 29 |
 | `src/main.rs` | 432 |
 | `src/network.rs` | 2038 |
 | `src/nmv_api.rs` | 757 |
-| `src/obstacle.rs` | 489 |
+| `src/obstacle.rs` | 463 |
 | `src/obstacle_api.rs` | 1184 |
-| `src/people.rs` | 443 |
-| `src/people_api.rs` | 1588 |
+| `src/people.rs` | 404 |
+| `src/people_api.rs` | 1593 |
 | `src/prof.rs` | 144 |
 | `src/proto_util.rs` | 966 |
 | `src/protocol.rs` | 768 |
@@ -122,7 +122,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/result.rs` | 599 |
 | `src/result_api.rs` | 1301 |
 | `src/road_api.rs` | 1955 |
-| `src/server.rs` | 1960 |
+| `src/server.rs` | 1962 |
 | `src/server_state.rs` | 140 |
 | `src/signal.rs` | 2296 |
 | `src/signal_api.rs` | 1672 |
@@ -135,7 +135,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/vsl.rs` | 841 |
 | `src/sim.rs` | 3891 |
 | `src/vehicle_api.rs` | 3542 |
-| **合计** | **44269** |
+| **合计** | **44165** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

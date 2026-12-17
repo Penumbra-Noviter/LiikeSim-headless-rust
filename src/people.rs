@@ -127,19 +127,6 @@ pub struct PeopleTable {
 }
 
 impl PeopleTable {
-    /// 清空**表与全部 pending 队列**（`reset()` 的唯一调用点）。
-    ///
-    /// 四半都必须清：只清表会让 pending 里的加/移/移人在下一次 `step()` 里「复活」，
-    /// 用户裁决 Q4-A（`start` 与 `simulationRestart` 都清空）就不成立。
-    /// `T-601b2` 把 b1 的两半扩到**四个容器**：漏掉任一个 pending 队列都会被
-    /// `people_api::clear_clears_table_and_all_pending` 的 `pending_counts()` 断言抓到。
-    pub fn clear(&mut self) {
-        self.people.clear();
-        self.pending_adds.clear();
-        self.pending_removals.clear();
-        self.pending_moves.clear();
-    }
-
     /// 表内是否已有该 id（**只查表，不查 pending**）。
     ///
     /// 源码依据 `ChangePedestrianState.java:35`：`findPedestrianById(id)` 遍历的是
@@ -335,32 +322,6 @@ mod tests {
         table.push_add(1, 2.0, 2.0);
         table.process_pending();
         assert_eq!(table.ids(), vec![3, 1], "顺序必须是入队序 [3, 1]");
-    }
-
-    /// 验收 AC8 的状态层（Q4-A 的一半）：`clear()` **同时**清表与**三个** pending 队列。
-    ///
-    /// 可失败性：只 `people.clear()` ⇒ 倒数第二条断言红（三队列长度不为 0）；
-    /// 只清 adds ⇒ `pending_counts()` 的另外两个分量非 0 ⇒ 红。`src/server.rs` 的
-    /// `server_start_clears_people` / `server_simulation_restart_clears_people` 锁入口接线，
-    /// 本测试锁 `clear()` 自身 —— 两者缺一不可（M5 修复轮 M2 的伪测试教训）。
-    #[test]
-    fn clear_clears_table_and_pending_queues() {
-        let mut table = PeopleTable::default();
-        table.push_add(1, 0.0, 0.0);
-        table.process_pending();
-        // 三个队列各留一条未消化的（此时表里 1 人）
-        table.push_add(2, 0.0, 0.0);
-        table.push_remove("1".to_string());
-        table.push_move(1, 5.0, 6.0, 0.0);
-        assert_eq!(table.len(), 1, "前置：1 人已落地");
-        assert_eq!(table.pending_counts(), (1, 1, 1), "前置：三队列各 1 条");
-
-        table.clear();
-        assert_eq!(table.len(), 0, "清空后表必须空");
-        assert!(!table.has_id(1), "清空后按 id 也查不到");
-        assert_eq!(table.pending_counts(), (0, 0, 0), "三个 pending 队列都必须清空");
-        table.process_pending();
-        assert_eq!(table.len(), 0, "清空后 pending 不得复活（只清表的写法会在这里红）");
     }
 
     // ============ T-601b2：moves / removals 的状态层 ============

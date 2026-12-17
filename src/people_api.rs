@@ -1048,10 +1048,15 @@ mod tests {
     /// 验收 AC7（T-601b2，Q4-A）：混合 `add`/`step`/`move`/`remove` 之后 `sim.reset()`
     /// ⇒ 表空 **且三个 pending 队列全空**。
     ///
-    /// 可失败性：`clear()` 只清表或漏清某个队列 ⇒ `pending_counts()` 非 `(0,0,0)` ⇒ 红
-    /// （尤其 `moves` 漏清时没有第二处可观测 —— 它不新建任何行）。
+    /// 可失败性：`reset()` 的整对象重建只复位部分字段、漏掉某个 pending 队列 ⇒
+    /// `pending_counts()` 非 `(0,0,0)` ⇒ 红（尤其 `moves` 漏清时没有第二处可观测 ——
+    /// 它不新建任何行）。
+    ///
+    /// **命名（T-125D）**：原名 `clear_clears_table_and_all_pending`——`PeopleTable::clear()`
+    /// 已随本票删除（零生产调用点），名字里的 `clear` 会指向不存在的方法。本测试一直走的是
+    /// `sim.reset()`，改名后名实一致。
     #[test]
-    fn clear_clears_table_and_all_pending() {
+    fn reset_clears_table_and_all_pending() {
         let mut sim = new_sim();
         land(&mut sim, "1", 0.0, 0.0);
         // 三队列各留一条未消化的（`add` 用新 id=2，否则会被「已存在」挡下）

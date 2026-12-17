@@ -173,15 +173,6 @@ impl ObstacleTable {
         });
     }
 
-    /// 清空列表（`reset()` / `start` / `simulationRestart` 的唯一入口）。
-    ///
-    /// 源码依据 `SimulationScene.clear():249` → `EmergencyEventManager.clear()`，
-    /// 而 `clear()` 被 `end()` / `reStart()` / `startWithGui` 三处调用 ⇒ 重启与开始都清空
-    /// （`CONSENSUS.md` §1.2 否证 8）。
-    pub fn clear(&mut self) {
-        self.list.clear();
-    }
-
     /// 列表长度（**不是**视图的键数：同 id 多块时两者不等，见类型文档）。
     ///
     /// **bin target 里没有消费者**（唯一的消费点是 AC4 的
@@ -469,21 +460,4 @@ mod tests {
         assert_eq!(table.view("Rock_1"), None, "Rock_1 这个键在原版从未出现");
     }
 
-    /// 状态表生命周期：`clear()` 同时清空列表与视图（`reset()` 的唯一底层入口）。
-    ///
-    /// 可失败性：只清视图不清列表（或反之）⇒ 两条断言之一红。
-    #[test]
-    fn clear_empties_the_list_and_the_view() {
-        let mut table = ObstacleTable::default();
-        let mut rng = SEED;
-        table.push_rock(&mut rng, [1.0, 2.0], 1.0);
-        assert_eq!(table.len(), 1);
-        assert!(table.view(ROCK_ID).is_some());
-
-        table.clear();
-        assert_eq!(table.len(), 0, "clear 之后列表必须为空");
-        assert!(table.view(ROCK_ID).is_none(), "clear 之后视图必须为空");
-        // 默认表就是空表（`Simulator` 构造用 `Default`）
-        assert_eq!(ObstacleTable::default().len(), 0);
-    }
 }

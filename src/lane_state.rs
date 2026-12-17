@@ -24,7 +24,8 @@ use std::collections::BTreeMap;
 ///
 /// 为什么不是「复制默认值进来」：`reset()` 必须恢复到「XML 默认」，而默认值只有
 /// `Network` 一处是权威。三字段全 `None` 表示「这条车道没有任何运行期写入」，
-/// 于是复位只需丢掉整条记录（[`LaneOverlay::clear`]）——不存在第二份默认值。
+/// 于是复位只需丢掉整条记录（`reset()` 的整对象重建把 `LaneOverlay` 一并换成空表）
+/// ——不存在第二份默认值。
 ///
 /// 字段语义与原版 entity `Lane` 一一对应：
 /// - [`Self::speed_limit`] ← `Lane.speed`（`entity/Lane.java:27`）
@@ -164,19 +165,6 @@ impl LaneOverlay {
         }
     }
 
-    /// 清空全部覆盖值，使三条命令的效果**全部丢失**。
-    ///
-    /// 对应原版 `simulationRestart` → `SimulationScene.clear()` → `Director.clear()` →
-    /// `initSprite()` 从 XML 模型重建 entity `Lane`（`CONSENSUS.md` §3.7）。本实现
-    /// `Simulator::reset()` 必须调用本方法（T-303 接线），否则「重启后限速还在」——
-    /// 那是与原版不符的可观测行为。
-    ///
-    /// 这是**唯一**复位手段：没有任何「逐字段恢复默认」的路径，因为默认值不在本层
-    /// （三字段全 `None` = 用 `Network` 的 XML 值）。
-    pub fn clear(&mut self) {
-        self.map.clear();
-    }
-
     /// 取 `(edge, lane)` 的可变记录，不存在则插入**全 `None`** 的空记录。
     ///
     /// 用 `LaneState::default()`（三字段全 `None`）而不是复制任何默认值：
@@ -227,20 +215,6 @@ mod tests {
         assert!(ov.is_open(1, 1), "显式写回 true 即恢复开放");
     }
 
-    /// 验收 6（AC4 的 reset 语义）：`set_open(1,1,false)` 后 `clear()` ⇒ `is_open(1,1) == true`。
-    ///
-    /// `clear()` 是唯一复位手段 —— 对应原版 `simulationRestart`/`start` 的重建
-    /// （`CONSENSUS.md` §3.7）。本测试锁「复位后回默认」这条语义。
-    #[test]
-    fn clear_restores_default_after_set_open() {
-        let mut ov = LaneOverlay::default();
-        ov.set_open(1, 1, false);
-        assert!(!ov.is_open(1, 1), "前置：关闭生效");
-        ov.clear();
-        assert!(ov.is_open(1, 1), "clear() 后必须回到默认开放");
-        assert!(ov.is_empty(), "clear() 后覆盖层必须为空");
-    }
-
     /// 验收 5（限行语义，`CONSENSUS.md` §3.6）：写 `[1,2]` 后 `is_banned(..,1) == true`、
     /// `is_banned(..,3) == false`；写 `[]` 后全部 `false` 且 `banned_types() == Some(&[])`。
     ///
@@ -284,26 +258,6 @@ mod tests {
         assert_eq!(ov.speed_limit(1, 4, 30.0), 0.0, "0 是合法覆盖值，不得被当成「未设置」");
         ov.set_speed_limit(1, 5, f64::INFINITY);
         assert_eq!(ov.speed_limit(1, 5, 30.0), f64::INFINITY, "∞ 原样存取");
-    }
-
-    /// 验收 4（AC4）：`clear()` 后**三者**全部回默认（不只是 `open`）。
-    #[test]
-    fn clear_restores_all_three_fields() {
-        let mut ov = LaneOverlay::default();
-        ov.set_speed_limit(1, 1, 22.5);
-        ov.set_open(1, 1, false);
-        ov.set_banned_types(1, 1, vec![1, 2]);
-        assert!(!ov.is_empty(), "前置：三条写入都在");
-
-        ov.clear();
-        assert!(ov.is_empty());
-        assert_eq!(ov.speed_limit(1, 1, 30.0), 30.0, "限速回默认");
-        assert!(ov.is_open(1, 1), "开闭回默认");
-        assert_eq!(ov.banned_types(1, 1), None, "限行回默认");
-
-        // 幂等：空表上再 clear 一次不得 panic
-        ov.clear();
-        assert!(ov.is_empty());
     }
 
     /// 部分写入：只写一个字段时，另两个字段仍走调用方默认值。
