@@ -732,7 +732,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 ### 主入口冒烟（不做端到端时的最快验证）
 
 ```powershell
-# 3700 s 轨迹导出，约 53 s；stderr 会打 [stats] SimStats 全部计数器
+# 3700 s 轨迹导出，约 2–5 s（旧稿 ~53 s 已过时）；stderr 会打 [stats] SimStats 全部计数器
 .\target\release\traj_diag.exe `
   "D:\Desktop\ai-course\高速公路_RSU_学生版（本科）\训练程序\roadNet\ramp_merge_2_zadao_highM.xml" `
   3700 runs\smoke.csv

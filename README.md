@@ -2,7 +2,7 @@
 
 LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：实现 7000 端口 socket 协议，让 `训练程序/main.py` 零改动接入，跑 baseline / train 闭环。
 
-单回合 64–85 s（原版 2451–3108 s，约 **30–47×**）；100 回合连续训练中位 **64.4 s**、总计 **2.2 h**（原版链 102.7 h，约 **47×**）。
+受控配对实测（2026-12-18，3 对交替，标准 3600 s 单回合；基准二进制 `422370f`）：Rust 中位 **42.5 s**（37.6–50.3 s）vs 原版 **2231.9 s**（2221.8–2274.4 s），约 **44–61×**（中位 52.5×）；原版 GC 暂停仅占墙钟 **0.54%**。100 回合训练实测 2.2 h（中位 64.4 s/回合，含训练与客户端开销）。详见 `benchmarks/2026-12-17-paired/REPORT.md`。
 
 ## 当前状态
 
@@ -41,7 +41,7 @@ D:\Desktop\ai-course\venv38\Scripts\python.exe main.py --mode baseline --net $NE
 ```powershell
 powershell -ExecutionPolicy Bypass -File tools\verify.ps1   # 现场健康检查：起服→1 回合短 baseline→断言→收尾
 python tools/e2e_restart_smoke.py                           # 两回合重启确定性回归（ep2 == ep1）
-.\target\release\traj_diag.exe $NET 3700 runs\smoke.csv     # 无服务轨迹导出（约 53 s）
+.\target\release\traj_diag.exe $NET 3700 runs\smoke.csv     # 无服务轨迹导出（约 2–5 s；旧版约 53 s）
 ```
 
 全量门禁：`python tools/gate.py --full [--estimate-added <a> --estimate-deleted <b>]`（12 段；票面预估可选——给了会按 1.5× 阈值打「超预估」提示、不阻断；人写 ≤ 1000 行是硬上限）；
@@ -76,6 +76,7 @@ pwsh -File scripts\package_dist.ps1 -SkipBuild   # 跳过编译，用现有 targ
 | `TO-TICKETS.md` / `TECH_DEBT.md` | 工单与归档 / 技术债候选与复核关闭 |
 | `KNOWLEDGE_BASE.md` | 知识库登记（vault / persona） |
 | `research/` | 外部生态调研（一次性产物） |
+| `benchmarks/` | 一次性实验报告与可复现脚本（受控配对基准等） |
 
 ## 目录
 
@@ -84,5 +85,6 @@ src/         路网/几何/仿真内核/停驶谓词/各命令族/信号/socket/
 src/bin/     parse_diag / sim_diag / traj_diag
 tools/       诊断、对照与验收工具（全表见 CODE_WIKI.md §7）
 scripts/     doc_sync.py、start_sim.vbs / stop_sim.vbs
+benchmarks/  一次性实验报告（2026-12-17 受控配对基准）
 runs/        本地产物（勿提交；orig_*、r5/ 是基准，勿删）
 ```

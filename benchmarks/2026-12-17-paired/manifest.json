@@ -1,0 +1,79 @@
+{
+  "created_at": "2026-12-17T23:13:00+08:00",
+  "repo": "D:\\Desktop\\ai-course\\liikesim-rs",
+  "git_head": "422370f4497de56ec8d874eefc5f8ed858590600",
+  "git_status_porcelain": "",
+  "host": {
+    "platform": "Windows-11-10.0.26100-SP0",
+    "python": "3.12.10 (tags/v3.12.10:0cc8128, Apr  8 2025, 12:21:36) [MSC v.1943 64 bit (AMD64)]",
+    "cpu_count": 20,
+    "processor": "Intel64 Family 6 Model 154 Stepping 3, GenuineIntel"
+  },
+  "paths": {
+    "net": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\roadNet\\ramp_merge_2_zadao_highM.xml",
+    "train_dir": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序",
+    "main_py": "D:\\Desktop\\ai-course\\高速公路_RSU_学生版（本科）\\训练程序\\main.py",
+    "sim_dir": "D:\\Desktop\\ai-course",
+    "python": "D:\\Desktop\\ai-course\\venv38\\Scripts\\python.exe",
+    "java": "D:\\Desktop\\ai-course\\jre\\bin\\java.exe",
+    "jar": "D:\\Desktop\\ai-course\\simapp-socket.jar",
+    "exe": "D:\\Desktop\\ai-course\\liikesim-rs\\target\\release\\liikesim-rs.exe"
+  },
+  "hashes": {
+    "net_sha256": "a71a9ab5114aa5a19154411ce92ea9366afc242ae0903e581541e9e864fb24bd",
+    "main_py_sha256": "ec10633edbdbd90011cc443246cd6c24d7c0533c7736dcb75496aa15e84c2ea2",
+    "jar_sha256": "5dbf6b7a53356fe65c0fcbe6d445ffe4d4067a2e36e4fa0632946e291d305d5d",
+    "jar_bytes": 282516117,
+    "exe_sha256": "4fdb11de183f21e2bb286395f577ceaaf65a6f92e0f246d2626ae858d81ded5b",
+    "exe_bytes": 1231360,
+    "exe_mtime": "2026-12-17T23:02:57+08:00"
+  },
+  "java_version": "java version \"1.8.0_421\"\nJava(TM) SE Runtime Environment (build 1.8.0_421-b09)\nJava HotSpot(TM) 64-Bit Server VM (build 25.421-b09, mixed mode)",
+  "jvm_flags": [
+    "-Dfile.encoding=UTF-8",
+    "-Djava.awt.headless=false",
+    "-XX:+PrintGCDetails",
+    "-XX:+PrintGCDateStamps",
+    "-XX:+PrintGCTimeStamps",
+    "-XX:+PrintGCApplicationStoppedTime",
+    "-Xloggc:<run_dir>/gc.log"
+  ],
+  "python_args": {
+    "mode": "baseline",
+    "max_sim_time": 3600.0,
+    "preheat": 180,
+    "ctr_period": 30,
+    "max_episode": 1,
+    "seed": 42
+  },
+  "port": 7000,
+  "tag": "full1",
+  "pairs": 3,
+  "schedule": [
+    [
+      "orig",
+      "orig_1"
+    ],
+    [
+      "rust",
+      "rust_1"
+    ],
+    [
+      "orig",
+      "orig_2"
+    ],
+    [
+      "rust",
+      "rust_2"
+    ],
+    [
+      "orig",
+      "orig_3"
+    ],
+    [
+      "rust",
+      "rust_3"
+    ]
+  ],
+  "note": "fresh server process per run; alternating orig/rust; main.py unmodified"
+}

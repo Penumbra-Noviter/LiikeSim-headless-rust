@@ -24,7 +24,7 @@
 | `README.md` | 用户视角 | 一句话定位、怎么跑、技术栈、G1 指纹、文档导航 |
 | `KNOWLEDGE_BASE.md` | 知识库路由（项目侧登记点） | 所属 vault / 项目页 / persona / 经验路径 |
 
-**分卷产物（二级文档，不入登记集合，只做引用存在性校验）**：
+**分卷产物 / 二级文档（不入登记集合，只做引用存在性校验）**：
 
 - `devlog/` —— **十六个归档文件**（`2026-11-*.md` × 3、`2026-12-*.md` × 13）+ `devlog/INDEX.md`（归档索引），
   来源 = `DEV_LOG.md`：① 批次 23 及更早的 49 节（2026-12-10，详见 §2.2）；② 批次 74…24 的 57 节
@@ -37,6 +37,7 @@
   `wiki/modules.md`（§1 模块职责边界）、`wiki/reverse-map.md`（§4 逆向对应）、`wiki/vsl.md`（§5 VSL 语义）、
   `wiki/data-formats.md`（§8 数据格式与口径）、`wiki/test-organization.md`（§9 M1 测试手册）、
   `wiki/debugging.md`（§10 调试字段），来源 = `CODE_WIKI.md` §1/§2/§4/§5/§8/§9/§10（2026-12-15 批次 106 分卷）。
+- `benchmarks/` —— 一次性实验报告与可复现脚本（`benchmarks/2026-12-17-paired/REPORT.md` 为 Java-vs-Rust 受控配对基准）；原始 CSV/日志留本机 runs/，不入库；结论摘要归 `PROJECT_REFERENCE.md` §5.6。
 
 ## 二、格式与滚动约定
 

@@ -1,0 +1,22 @@
+gate.py：--full 共 12 段；仓库根 D:\Desktop\ai-course\liikesim-rs
+       [1/5] 默认 M2: exit 0
+       [2/5] m4_dcp.json: exit 0
+       [3/5] m4_empty.json: exit 0
+       [4/5] m5_obstacles.json: exit 0
+       [5/5] m6_people_nmv.json: exit 0
+[PASS] build        期望 exit 0（无 error） / 实际 exit 0
+[PASS] warnings     期望 ^warning: ≤ 18 / 实际 0
+[PASS] tests        期望 exit 0 / passed ≥ 764（lib ≥ 757 / main ≥ 7） / failed 0 / 实际 exit 0 / passed 769 / failed 0 / lib 761 / main 7
+[PASS] doc_sync     期望 exit 0（机械标记与文件引用一致） / 实际 exit 0
+[PASS] g1           期望 447232A8E869E9EF03A76674C119223303E93D9254E70B9DE29FD424AB920EAB / 89437420 B / 实际 447232A8E869E9EF03A76674C119223303E93D9254E70B9DE29FD424AB920EAB / 89437420 B
+[PASS] proto_smoke  期望 exit 0 / 211 项通过 / 分节之和一致 / 实际 exit 0 / 通过 211/211 / 分节之和一致=True
+[PASS] corpora      期望 5 份语料各 exit 0 / 实际 5/5 份 exit 0
+[PASS] bands        期望 原版每项进带（exit 0）且带指纹 == 024c5c7c0b66… / 实际 exit 0 / 7 项进带 / 指纹 024c5c7c0b66…
+[PASS] self_test    期望 exit 0（判据自检灵敏） / 实际 exit 0
+[PASS] switches     期望 LS_* == 39 / 实际 39（LS_CONN_GAP, LS_CONN_HOLD, LS_CONN_HOLD_GAP, LS_CONN_LEADER_SAME_CONN, LS_DEMAND_LAMBDA_2DP, LS_DEMAND_MERGE_CARINPUT, LS_DEMAND_STACK, LS_ENTRY_CLEAR_EXCLUDE_TRANSFER, LS_ENTRY_CLEAR_TYPE_LEN, LS_ENTRY_FREE_S, LS_ENTRY_GAP, LS_ENTRY_ZONE, LS_FOLLOW_LANE_CAP, LS_IGNORE_CONN_LEADER, LS_INIT_GAP_CONSISTENT, LS_INIT_SPEED, LS_LC_ACCEL_ESCAPE, LS_LC_LANE_WIDTH, LS_LC_LINE_BOUND, LS_LC_PROB, LS_LC_RESET_GAIN, LS_LC_YIELD, LS_LC_YIELD_GAP, LS_MANDATORY_SLOW, LS_MAND_SLOW_DIST, LS_MAND_STOP, LS_MIN_GAP_EXTRA, LS_NO_LC, LS_NO_LC_RESET_HOP, LS_NO_LOOKAHEAD, LS_NO_ZIP, LS_SEED, LS_SPAWN_HOLD_FREEZE, LS_SPAWN_HOLD_STEPS, LS_ZIP_APPROACH, LS_ZIP_GAP, LS_ZIP_KRAUSS_EXTRA, LS_ZIP_RELEASE_FRAMES, LS_ZIP_ZONE）
+[PASS] deps         期望 git diff 0fb455f82 -- Cargo.toml Cargo.lock 为空 / 实际 空
+[PASS] churn        期望 人写逻辑行 ≤ 1000 / 实际 +56/−22，机械 +0/−0，搬移 +0/−0 ⇒ 人写 +56/−22 = 78
+             ↳ 提示（不阻断）：未给 --estimate-added/--estimate-deleted ⇒ 1.5× 超预估提示未输出
+== 汇总：12 段 = PASS 12 / FAIL 0 / 无法判定 0 / 部分 0 ==
+== 结论：PASS ==
+EXIT=0
