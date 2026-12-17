@@ -459,261 +459,373 @@ fn capture_point_attr_diag(index: usize, attrs: &[(Vec<u8>, Vec<u8>)]) -> Option
     ))
 }
 
-/// 处理一个元素（Start 或 Empty 共用）：按标签名分派写入 net / 临时槽。
+/// XML 解析期的**唯一可变状态**（批次 127 / T-127C）。
 ///
-/// `diag` 是**非致命诊断**的去处（生产路径传 [`std::io::stderr`]，见 [`parse_xml`]）；
-/// 消费者两处：坏采集点属性（`PROJECT_REFERENCE.md` §4 #50）与退化几何的 `<route>`
-/// （几何折线长 0 / 非有限 ⇒ `Road.length` 回落 XML `length` 属性，TD-38）。
-#[allow(clippy::too_many_arguments)]
-fn handle_element(
-    net: &mut Network,
-    diag: &mut dyn std::io::Write,
-    lane_speeds: &mut HashMap<i32, Vec<f64>>,
-    lane_widths: &mut HashMap<i32, Vec<f64>>,
-    lane_nums: &mut HashMap<i32, Vec<i32>>,
-    lane_infos: &mut HashMap<i32, Vec<LaneInfo>>,
-    conn_attr_lengths: &mut HashMap<(i32, i32, i32, i32), f64>,
-    in_routes: &mut bool,
-    in_lanes: &mut bool,
-    current_car_route: &mut Option<(i32, i32, f64)>,
-    e: &quick_xml::events::BytesStart<'_>,
-) -> Result<(), String> {
-    let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-    // 属性迭代器的任何 `Err`（语法错误：未加引号/缺 `=`/缺值；或重复属性）都让整次解析
-    // fail-fast（T-105A，威胁模型 Tampering：静默丢弃 ⇒ 缺路段/错拓扑却返回 `Ok`）。
-    // `collect::<Result<Vec<_>, _>>()` 在首个 `Err` 短路；错误串只含**元素标签 + quick-xml
-    // 原始错误摘要**（位置/原因），不回显 XML 原文或属性值负载。
-    let attrs: Vec<(Vec<u8>, Vec<u8>)> = e.attributes()
-        .map(|a| a.map(|a| (a.key.as_ref().to_vec(), a.value.as_ref().to_vec())))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|attr_err| format!("[net] 属性解析失败 {name}: {attr_err}"))?;
-    match name.as_str() {
-        "routes" => *in_routes = true,
-        "lanes" => *in_lanes = true,
-        "route" if *in_routes => {
-            let edge = attr_i32(&attrs, "roadNo").unwrap_or(0);
-            // 属性 `length` **只作准入门槛**（「这条 `<route>` 是否是有效路段声明」的
-            // XML 完整性判据，与里程口径无关）；动力学用的 `Road.length` 取几何长（TD-38）。
-            let attr_length = attr_f64(&attrs, "length").unwrap_or(0.0);
-            let lane_num = attr_i32(&attrs, "laneNum").unwrap_or(0) as usize;
-            let width = attr_f64(&attrs, "width").unwrap_or(lane_num as f64 * 3.5);
-            let points = attr_val(&attrs, "geom").map(|g| parse_geom(&g)).unwrap_or_default();
-            // 几何折线长必须**在构造 `Road` 之前**算好（`length` 是它的字段）：
-            // 不接受「先按属性值构造、再回填」（会让 `Road.length` 存在瞬时错误值）。
-            let geom_len = crate::geom::lane_polyline_len(&points);
-            if edge > 0 && attr_length > 0.0 && lane_num > 0 && points.len() >= 2 {
-                // `Road.length` = `<route geom>` 几何折线长，对齐原版 `Road.java:86-105`
-                // （`calculateSegmentProperties`）末行 `:104` `this.length = totalLength`
-                // （逐段 `p1.distance(p2)` 累加）。
-                let length = if geom_len > 0.0 && geom_len.is_finite() {
-                    geom_len
-                } else {
-                    // 退化守卫：几何长 0 / 非有限 ⇒ 回落属性值 + 非致命诊断。
-                    // 不静默留 0（下游 `road.length − pos`、`pos.clamp(0.0, road.length)`、
-                    // zipper 的余量全假定正长度），也不把几何长塞进准入（那会让已声明的
-                    // 路段从网里消失 ⇒ 协议面误报「路段不存在」，比回落更糟）。不新增 `LS_*`。
-                    let _ = writeln!(
-                        diag,
-                        "[net-warn] route[{edge}] <route geom> 几何折线长为 {geom_len}（非正或非有限），\
-                         Road.length 回落 XML length 属性 {attr_length}（非致命，路段仍入网）"
-                    );
-                    attr_length
-                };
-                net.roads.insert(edge, Road {
-                    edge, length, lane_num, width, points,
-                    lane_widths: Vec::new(), lane_numbers: Vec::new(),
-                    lanes: Vec::new(),
-                    speed_limit: 30.0,
-                    name: attr_val(&attrs, "name").unwrap_or_default(),
-                });
-            }
+/// 旧实现把 10 个临时变量逐个穿过 `parse_xml_with_diag` 与 11 参数的
+/// `handle_element`；收进 builder 后解析循环只持有它，标签处理各自成为私有方法。
+/// 所有字段的初始值、读取顺序与回填时机逐字保持原逻辑。
+struct NetworkBuilder<'a> {
+    net: Network,
+    diag: &'a mut dyn std::io::Write,
+    /// 车道速度临时记录：roadsegId -> lane speeds（取 max 作为该路自由流）
+    lane_speeds: HashMap<i32, Vec<f64>>,
+    /// 车道宽度临时
+    lane_widths: HashMap<i32, Vec<f64>>,
+    lane_nums: HashMap<i32, Vec<i32>>,
+    /// 车道完整属性（含加速车道标记与实线区间）
+    lane_infos: HashMap<i32, Vec<LaneInfo>>,
+    /// 连接器 XML `length` 属性值（连接器元组 -> 属性值）：TD-118 票 A 起属性值只作
+    /// 后置 pass `resolve_connector_lengths` 的**退化回落值**，不再直接当 `Connector.length`。
+    conn_attr_lengths: HashMap<(i32, i32, i32, i32), f64>,
+    in_routes: bool,
+    in_lanes: bool,
+    current_car_route: Option<(i32, i32, f64)>,
+}
+
+impl<'a> NetworkBuilder<'a> {
+    fn new(diag: &'a mut dyn std::io::Write) -> Self {
+        Self {
+            net: Network::default(),
+            diag,
+            lane_speeds: HashMap::new(),
+            lane_widths: HashMap::new(),
+            lane_nums: HashMap::new(),
+            lane_infos: HashMap::new(),
+            conn_attr_lengths: HashMap::new(),
+            in_routes: false,
+            in_lanes: false,
+            current_car_route: None,
         }
-        "lane" if *in_lanes => {
-            let seg = attr_i32(&attrs, "roadsegId").unwrap_or(0);
-            let lane = attr_i32(&attrs, "laneNo").unwrap_or(0);
-            let speed = attr_f64(&attrs, "speed").unwrap_or(30.0);
-            let w = attr_f64(&attrs, "width").unwrap_or(3.5);
-            lane_speeds.entry(seg).or_default().push(speed);
-            lane_widths.entry(seg).or_default().push(w);
-            lane_nums.entry(seg).or_default().push(lane);
-            lane_infos.entry(seg).or_default().push(LaneInfo {
-                no: lane,
-                width: w,
-                speed,
-                acceleration: attr_bool(&attrs, "acceleration").unwrap_or(false),
-                solid_left: attr_val(&attrs, "inputLeftLine")
-                    .map(|s| parse_line_segments(&s)).unwrap_or_default(),
-                solid_right: attr_val(&attrs, "inputRightLine")
-                    .map(|s| parse_line_segments(&s)).unwrap_or_default(),
-                // `<lane nodeId>`：所属信控节点编号（坏值/缺属性 ⇒ 0，见 [`LaneInfo::node_id`]）。
-                node_id: attr_i32(&attrs, "nodeId").unwrap_or(0),
-            });
-        }
-        "connector" | "rdConnector" => {
-            let from_edge = attr_i32(&attrs, "fromEdge").unwrap_or(0);
-            let from_lane = attr_i32(&attrs, "fromLane").unwrap_or(0);
-            let to_edge = attr_i32(&attrs, "toEdge").unwrap_or(0);
-            let to_lane = attr_i32(&attrs, "toLane").unwrap_or(0);
-            let node = attr_i32(&attrs, "nodeId").unwrap_or(0);
-            let speed = attr_f64(&attrs, "speed").unwrap_or(30.0);
-            // TD-118 票 A：XML `length` 属性**不再是** `Connector.length` 的最终取值。
-            // 原版 `Connection`（构造函数 `:75-97`）忽略该属性；`Connection.length` 是运行时
-            // 从路段端点几何现算的（`extractPath()` `:132` 的 `fromEnd.distance(toStart)`）。
-            // 这里只把属性值存进 `attr_length` 作占位 + 退化回落值；真正的几何长由后置 pass
-            // `resolve_connector_lengths`（依赖两条路的几何已回填）覆盖。
-            let attr_length = attr_f64(&attrs, "length").unwrap_or(0.0);
-            // `linkIndex` 缺省或非整数 ⇒ 0（= 无灯位），信号层对 `<= 0` 一律不解析灯色。
-            let link_index = attr_i32(&attrs, "linkIndex").unwrap_or(0);
-            let kind = if name == "rdConnector" { ConnKind::RdConnector } else { ConnKind::Connection };
-            if from_edge > 0 {
-                net.connectors.push(Connector {
-                    from_edge, from_lane, to_edge, to_lane, node_id: node, speed,
-                    // 占位：`from_edge > 0` 的准入不变；pass 之后被几何长覆盖（测试 1 锁）。
-                    length: attr_length,
-                    link_index, kind,
-                });
-                // 记下属性值供后置 pass 的退化回落（连接器元组唯一，重复覆盖同值无害）。
-                conn_attr_lengths.insert(
-                    (from_edge, from_lane, to_edge, to_lane), attr_length,
-                );
-            }
-        }
-        "carInput" => {
-            let road_no = attr_i32(&attrs, "roadNo").unwrap_or(0);
-            let start = attr_f64(&attrs, "startTime").unwrap_or(0.0);
-            let end = attr_f64(&attrs, "endTime").unwrap_or(0.0);
-            let volume = attr_f64(&attrs, "volume").unwrap_or(0.0);
-            if road_no > 0 && end >= start {
-                net.car_inputs.push(CarInput {
-                    road_no, start_time: start, end_time: end, volume,
-                    cino: attr_i32(&attrs, "cino").unwrap_or(0),
-                    vehicle_types: Vec::new(),
-                });
-            }
-        }
-        "vehicleProperty" => {
-            // 归属最近的 carInput（XML 里 vehicleProperty 嵌在 carInput 内）
-            let vt = VehicleType {
-                id: attr_i32(&attrs, "id").unwrap_or(3),
-                class_name: attr_val(&attrs, "className").unwrap_or_default(),
-                max_accel: attr_f64(&attrs, "maxAccel").unwrap_or(7.0),
-                norm_accel: attr_f64(&attrs, "normAccel").unwrap_or(1.47),
-                max_decel: attr_f64(&attrs, "maxDecel").unwrap_or(9.0),
-                norm_decel: attr_f64(&attrs, "normDecel").unwrap_or(1.47),
-                apparent_decel: attr_f64(&attrs, "apparentDecel").unwrap_or(9.0),
-                emergency_decel: attr_f64(&attrs, "emergencyDecel").unwrap_or(8.0),
-                max_speed: attr_f64(&attrs, "maxSpeed").unwrap_or(33.33),
-                norm_speed: attr_f64(&attrs, "normSpeed").unwrap_or(16.67),
-                desired_speed: attr_f64(&attrs, "desiredSpeed").unwrap_or(13.9),
-                length: attr_f64(&attrs, "length").unwrap_or(5.0),
-                width: attr_f64(&attrs, "width").unwrap_or(1.8),
-                min_gap: attr_f64(&attrs, "minGap").unwrap_or(2.5),
-                tau: attr_f64(&attrs, "tau").unwrap_or(2.0),
-                ratio: attr_val(&attrs, "ratio")
-                    .and_then(|s| s.trim_end_matches('%').parse().ok()).unwrap_or(100.0),
-                load_obu: attr_bool(&attrs, "loadOBU").unwrap_or(true),
-            };
-            if let Some(ci) = net.car_inputs.last_mut() {
-                ci.vehicle_types.push(vt);
-            }
-        }
-        "staticCarRoutes" => {
-            let des_road = attr_i32(&attrs, "desRoadNo").unwrap_or(0);
-            let volume = attr_f64(&attrs, "volume").unwrap_or(0.0);
-            let des_loc = attr_f64(&attrs, "location").unwrap_or(0.0);
-            if des_road > 0 {
-                let (cr_no, from_road, from_loc) = current_car_route.unwrap_or((0, 0, 0.0));
-                net.static_routes.push(StaticRoute {
-                    car_route_no: attr_i32(&attrs, "carRouteNo").unwrap_or(cr_no),
-                    from_road_no: from_road,
-                    from_location: from_loc,
-                    des_road_no: des_road,
-                    des_location: des_loc,
-                    volume,
-                });
-            }
-        }
-        "carRoute" => {
-            let road_no = attr_i32(&attrs, "roadNo").unwrap_or(0);
-            let loc = attr_f64(&attrs, "location").unwrap_or(0.0);
-            let cr_no = attr_i32(&attrs, "carRouteNo").unwrap_or(0);
-            if road_no > 0 {
-                *current_car_route = Some((cr_no, road_no, loc));
-            }
-        }
-        "node" => {
-            let num = attr_i32(&attrs, "num").unwrap_or(0);
-            if num > 0 {
-                net.nodes.insert(num, Node {
-                    num,
-                    tl: attr_i32(&attrs, "tl").unwrap_or(0),
-                    node_type: attr_val(&attrs, "type").unwrap_or_default(),
-                });
-            }
-        }
-        "signalTiming" => {
-            let node_id = attr_i32(&attrs, "nodeId").unwrap_or(0);
-            let phase_no = attr_i32(&attrs, "phaseNo").unwrap_or(0);
-            // `phaseDuration` 在原版是 `int`：用 `attr_i32` 而非 `attr_f64`，
-            // 非整数 XML 值（如 `"20.5"`）按坏类型回落 0，不静默截断成 20。
-            let duration = attr_i32(&attrs, "phaseDuration").unwrap_or(0);
-            if node_id > 0 && phase_no > 0 {
-                net.signal_phases.push(SignalPhase {
-                    node_id,
-                    phase_no,
-                    phase_name: attr_val(&attrs, "phaseName").unwrap_or_default(),
-                    phase_state: attr_val(&attrs, "phaseState").unwrap_or_default(),
-                    next_phase: attr_i32(&attrs, "nxtPhaseState").unwrap_or(0),
-                    duration,
-                    offset: attr_i32(&attrs, "offset").unwrap_or(0),
-                });
-            }
-        }
-        "rsu" => {
-            let name = attr_val(&attrs, "rsuName").unwrap_or_default();
-            let loc = attr_val(&attrs, "location").unwrap_or_default();
-            let xy: Vec<f64> = loc.trim().trim_start_matches('[').trim_end_matches(']')
-                .split(',').filter_map(|v| v.trim().parse().ok()).collect();
-            let radius = attr_f64(&attrs, "radius").unwrap_or(0.0);
-            let enabled = attr_bool(&attrs, "status").unwrap_or(true);
-            let road_no = attr_i32(&attrs, "roadNo").unwrap_or(0);
-            if xy.len() >= 2 && radius > 0.0 && !name.is_empty() {
-                net.rsu = Some(Rsu {
-                    name,
-                    rsu_no: attr_i32(&attrs, "rsuNo").unwrap_or(1),
-                    x: xy[0], y: xy[1], radius, road_no, enabled,
-                });
-            }
-        }
-        "capturePoint" => {
-            // 六个属性名逐字照 `DataCapturePointService.java:315-320`。坏值（非数字
-            // `location`、缺 `dcNo`、`dcNo` 溢出 `i32`）按本文件既有的 `attr_*` 纪律回落
-            // 默认值、不 panic ——原版这里是裸 `Integer.parseInt` / `Double.parseDouble`，
-            // 会抛 `NumberFormatException`；本实现不复刻「解析期异常」（票面 AC2 明确要求回落）。
-            // 无「值必须为正」过滤：原版 `readDataCapturePoints` 无条件 `add`（`:322`），
-            // 所以坏属性的点也照旧入表。
-            //
-            // **标定项（偏离源码，已登记 `PROJECT_REFERENCE.md` §4 #50）**：原版的异常会落到
-            // XML 工具层的 `try/catch`（`XMLUtils.java:503-507`）⇒ 打印堆栈 + 弹
-            // 「路网文件为空或者内容有误！」+ **整网加载失败**；本实现只回落该字段。
-            // 不改为整网失败是**用户裁决**（改回去会毁掉路网容错）。下面那行诊断是
-            // **非致命**的：只写诊断流，加载成败 / `capture_points` 内容 / 返回的错误面都不变。
-            let index = net.capture_points.len();
-            net.capture_points.push(CapturePointSpec {
-                dc_no: attr_i32(&attrs, "dcNo").unwrap_or(0),
-                dc_name: attr_val(&attrs, "dcName").unwrap_or_default(),
-                location: attr_f64(&attrs, "location").unwrap_or(0.0),
-                node_id: attr_i32(&attrs, "nodeId").unwrap_or(0),
-                road_no: attr_i32(&attrs, "roadNo").unwrap_or(0),
-                lane_no: attr_i32(&attrs, "laneNo").unwrap_or(0),
-            });
-            if let Some(line) = capture_point_attr_diag(index, &attrs) {
-                let _ = writeln!(diag, "{line}");
-            }
-        }
-        _ => {}
     }
-    Ok(())
+
+    /// 处理一个元素（Start 或 Empty 共用）：解析标签与属性后按类别交给专用方法。
+    fn handle_element(&mut self, e: &quick_xml::events::BytesStart<'_>) -> Result<(), String> {
+        let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
+        // 属性迭代器的任何 `Err`（语法错误：未加引号/缺 `=`/缺值；或重复属性）都让整次解析
+        // fail-fast（T-105A，威胁模型 Tampering：静默丢弃 ⇒ 缺路段/错拓扑却返回 `Ok`）。
+        // `collect::<Result<Vec<_>, _>>()` 在首个 `Err` 短路；错误串只含**元素标签 + quick-xml
+        // 原始错误摘要**（位置/原因），不回显 XML 原文或属性值负载。
+        let attrs: Vec<(Vec<u8>, Vec<u8>)> = e
+            .attributes()
+            .map(|a| a.map(|a| (a.key.as_ref().to_vec(), a.value.as_ref().to_vec())))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|attr_err| format!("[net] 属性解析失败 {name}: {attr_err}"))?;
+        match name.as_str() {
+            "routes" => self.in_routes = true,
+            "lanes" => self.in_lanes = true,
+            "route" if self.in_routes => self.handle_route(&attrs),
+            "lane" if self.in_lanes => self.handle_lane(&attrs),
+            "connector" | "rdConnector" => self.handle_connector(&name, &attrs),
+            "carInput" => self.handle_car_input(&attrs),
+            "vehicleProperty" => self.handle_vehicle_property(&attrs),
+            "staticCarRoutes" => self.handle_static_car_route(&attrs),
+            "carRoute" => self.handle_car_route(&attrs),
+            "node" => self.handle_node(&attrs),
+            "signalTiming" => self.handle_signal_timing(&attrs),
+            "rsu" => self.handle_rsu(&attrs),
+            "capturePoint" => self.handle_capture_point(&attrs),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_end(&mut self, name: &str) {
+        match name {
+            "routes" => self.in_routes = false,
+            "lanes" => self.in_lanes = false,
+            _ => {}
+        }
+    }
+
+    fn handle_route(&mut self, attrs: &[(Vec<u8>, Vec<u8>)]) {
+        let edge = attr_i32(attrs, "roadNo").unwrap_or(0);
+        // 属性 `length` **只作准入门槛**（「这条 `<route>` 是否是有效路段声明」的
+        // XML 完整性判据，与里程口径无关）；动力学用的 `Road.length` 取几何长（TD-38）。
+        let attr_length = attr_f64(attrs, "length").unwrap_or(0.0);
+        let lane_num = attr_i32(attrs, "laneNum").unwrap_or(0) as usize;
+        let width = attr_f64(attrs, "width").unwrap_or(lane_num as f64 * 3.5);
+        let points = attr_val(attrs, "geom").map(|g| parse_geom(&g)).unwrap_or_default();
+        // 几何折线长必须**在构造 `Road` 之前**算好（`length` 是它的字段）：
+        // 不接受「先按属性值构造、再回填」（会让 `Road.length` 存在瞬时错误值）。
+        let geom_len = crate::geom::lane_polyline_len(&points);
+        if edge > 0 && attr_length > 0.0 && lane_num > 0 && points.len() >= 2 {
+            // `Road.length` = `<route geom>` 几何折线长，对齐原版 `Road.java:86-105`
+            // （`calculateSegmentProperties`）末行 `:104` `this.length = totalLength`
+            // （逐段 `p1.distance(p2)` 累加）。
+            let length = if geom_len > 0.0 && geom_len.is_finite() {
+                geom_len
+            } else {
+                // 退化守卫：几何长 0 / 非有限 ⇒ 回落属性值 + 非致命诊断。
+                // 不静默留 0（下游 `road.length − pos`、`pos.clamp(0.0, road.length)`、
+                // zipper 的余量全假定正长度），也不把几何长塞进准入（那会让已声明的
+                // 路段从网里消失 ⇒ 协议面误报「路段不存在」，比回落更糟）。不新增 `LS_*`。
+                let _ = writeln!(
+                    self.diag,
+                    "[net-warn] route[{edge}] <route geom> 几何折线长为 {geom_len}（非正或非有限），\
+                     Road.length 回落 XML length 属性 {attr_length}（非致命，路段仍入网）"
+                );
+                attr_length
+            };
+            self.net.roads.insert(edge, Road {
+                edge, length, lane_num, width, points,
+                lane_widths: Vec::new(), lane_numbers: Vec::new(),
+                lanes: Vec::new(),
+                speed_limit: 30.0,
+                name: attr_val(attrs, "name").unwrap_or_default(),
+            });
+        }
+    }
+
+    fn handle_lane(&mut self, attrs: &[(Vec<u8>, Vec<u8>)]) {
+        let seg = attr_i32(attrs, "roadsegId").unwrap_or(0);
+        let lane = attr_i32(attrs, "laneNo").unwrap_or(0);
+        let speed = attr_f64(attrs, "speed").unwrap_or(30.0);
+        let w = attr_f64(attrs, "width").unwrap_or(3.5);
+        self.lane_speeds.entry(seg).or_default().push(speed);
+        self.lane_widths.entry(seg).or_default().push(w);
+        self.lane_nums.entry(seg).or_default().push(lane);
+        self.lane_infos.entry(seg).or_default().push(LaneInfo {
+            no: lane,
+            width: w,
+            speed,
+            acceleration: attr_bool(attrs, "acceleration").unwrap_or(false),
+            solid_left: attr_val(attrs, "inputLeftLine")
+                .map(|s| parse_line_segments(&s)).unwrap_or_default(),
+            solid_right: attr_val(attrs, "inputRightLine")
+                .map(|s| parse_line_segments(&s)).unwrap_or_default(),
+            // `<lane nodeId>`：所属信控节点编号（坏值/缺属性 ⇒ 0，见 [`LaneInfo::node_id`]）。
+            node_id: attr_i32(attrs, "nodeId").unwrap_or(0),
+        });
+    }
+
+    fn handle_connector(&mut self, name: &str, attrs: &[(Vec<u8>, Vec<u8>)]) {
+        let from_edge = attr_i32(attrs, "fromEdge").unwrap_or(0);
+        let from_lane = attr_i32(attrs, "fromLane").unwrap_or(0);
+        let to_edge = attr_i32(attrs, "toEdge").unwrap_or(0);
+        let to_lane = attr_i32(attrs, "toLane").unwrap_or(0);
+        let node = attr_i32(attrs, "nodeId").unwrap_or(0);
+        let speed = attr_f64(attrs, "speed").unwrap_or(30.0);
+        // TD-118 票 A：XML `length` 属性**不再是** `Connector.length` 的最终取值。
+        // 原版 `Connection`（构造函数 `:75-97`）忽略该属性；`Connection.length` 是运行时
+        // 从路段端点几何现算的（`extractPath()` `:132` 的 `fromEnd.distance(toStart)`）。
+        // 这里只把属性值存进 `attr_length` 作占位 + 退化回落值；真正的几何长由后置 pass
+        // `resolve_connector_lengths`（依赖两条路的几何已回填）覆盖。
+        let attr_length = attr_f64(attrs, "length").unwrap_or(0.0);
+        // `linkIndex` 缺省或非整数 ⇒ 0（= 无灯位），信号层对 `<= 0` 一律不解析灯色。
+        let link_index = attr_i32(attrs, "linkIndex").unwrap_or(0);
+        let kind = if name == "rdConnector" { ConnKind::RdConnector } else { ConnKind::Connection };
+        if from_edge > 0 {
+            self.net.connectors.push(Connector {
+                from_edge, from_lane, to_edge, to_lane, node_id: node, speed,
+                // 占位：`from_edge > 0` 的准入不变；pass 之后被几何长覆盖（测试 1 锁）。
+                length: attr_length,
+                link_index, kind,
+            });
+            // 记下属性值供后置 pass 的退化回落（连接器元组唯一，重复覆盖同值无害）。
+            self.conn_attr_lengths.insert(
+                (from_edge, from_lane, to_edge, to_lane), attr_length,
+            );
+        }
+    }
+
+    fn handle_car_input(&mut self, attrs: &[(Vec<u8>, Vec<u8>)]) {
+        let road_no = attr_i32(attrs, "roadNo").unwrap_or(0);
+        let start = attr_f64(attrs, "startTime").unwrap_or(0.0);
+        let end = attr_f64(attrs, "endTime").unwrap_or(0.0);
+        let volume = attr_f64(attrs, "volume").unwrap_or(0.0);
+        if road_no > 0 && end >= start {
+            self.net.car_inputs.push(CarInput {
+                road_no, start_time: start, end_time: end, volume,
+                cino: attr_i32(attrs, "cino").unwrap_or(0),
+                vehicle_types: Vec::new(),
+            });
+        }
+    }
+
+    fn handle_vehicle_property(&mut self, attrs: &[(Vec<u8>, Vec<u8>)]) {
+        // 归属最近的 carInput（XML 里 vehicleProperty 嵌在 carInput 内）
+        let vt = VehicleType {
+            id: attr_i32(attrs, "id").unwrap_or(3),
+            class_name: attr_val(attrs, "className").unwrap_or_default(),
+            max_accel: attr_f64(attrs, "maxAccel").unwrap_or(7.0),
+            norm_accel: attr_f64(attrs, "normAccel").unwrap_or(1.47),
+            max_decel: attr_f64(attrs, "maxDecel").unwrap_or(9.0),
+            norm_decel: attr_f64(attrs, "normDecel").unwrap_or(1.47),
+            apparent_decel: attr_f64(attrs, "apparentDecel").unwrap_or(9.0),
+            emergency_decel: attr_f64(attrs, "emergencyDecel").unwrap_or(8.0),
+            max_speed: attr_f64(attrs, "maxSpeed").unwrap_or(33.33),
+            norm_speed: attr_f64(attrs, "normSpeed").unwrap_or(16.67),
+            desired_speed: attr_f64(attrs, "desiredSpeed").unwrap_or(13.9),
+            length: attr_f64(attrs, "length").unwrap_or(5.0),
+            width: attr_f64(attrs, "width").unwrap_or(1.8),
+            min_gap: attr_f64(attrs, "minGap").unwrap_or(2.5),
+            tau: attr_f64(attrs, "tau").unwrap_or(2.0),
+            ratio: attr_val(attrs, "ratio")
+                .and_then(|s| s.trim_end_matches('%').parse().ok()).unwrap_or(100.0),
+            load_obu: attr_bool(attrs, "loadOBU").unwrap_or(true),
+        };
+        if let Some(ci) = self.net.car_inputs.last_mut() {
+            ci.vehicle_types.push(vt);
+        }
+    }
+
+    fn handle_static_car_route(&mut self, attrs: &[(Vec<u8>, Vec<u8>)]) {
+        let des_road = attr_i32(attrs, "desRoadNo").unwrap_or(0);
+        let volume = attr_f64(attrs, "volume").unwrap_or(0.0);
+        let des_loc = attr_f64(attrs, "location").unwrap_or(0.0);
+        if des_road > 0 {
+            let (cr_no, from_road, from_loc) = self.current_car_route.unwrap_or((0, 0, 0.0));
+            self.net.static_routes.push(StaticRoute {
+                car_route_no: attr_i32(attrs, "carRouteNo").unwrap_or(cr_no),
+                from_road_no: from_road,
+                from_location: from_loc,
+                des_road_no: des_road,
+                des_location: des_loc,
+                volume,
+            });
+        }
+    }
+
+    fn handle_car_route(&mut self, attrs: &[(Vec<u8>, Vec<u8>)]) {
+        let road_no = attr_i32(attrs, "roadNo").unwrap_or(0);
+        let loc = attr_f64(attrs, "location").unwrap_or(0.0);
+        let cr_no = attr_i32(attrs, "carRouteNo").unwrap_or(0);
+        if road_no > 0 {
+            self.current_car_route = Some((cr_no, road_no, loc));
+        }
+    }
+
+    fn handle_node(&mut self, attrs: &[(Vec<u8>, Vec<u8>)]) {
+        let num = attr_i32(attrs, "num").unwrap_or(0);
+        if num > 0 {
+            self.net.nodes.insert(num, Node {
+                num,
+                tl: attr_i32(attrs, "tl").unwrap_or(0),
+                node_type: attr_val(attrs, "type").unwrap_or_default(),
+            });
+        }
+    }
+
+    fn handle_signal_timing(&mut self, attrs: &[(Vec<u8>, Vec<u8>)]) {
+        let node_id = attr_i32(attrs, "nodeId").unwrap_or(0);
+        let phase_no = attr_i32(attrs, "phaseNo").unwrap_or(0);
+        // `phaseDuration` 在原版是 `int`：用 `attr_i32` 而非 `attr_f64`，
+        // 非整数 XML 值（如 `"20.5"`）按坏类型回落 0，不静默截断成 20。
+        let duration = attr_i32(attrs, "phaseDuration").unwrap_or(0);
+        if node_id > 0 && phase_no > 0 {
+            self.net.signal_phases.push(SignalPhase {
+                node_id,
+                phase_no,
+                phase_name: attr_val(attrs, "phaseName").unwrap_or_default(),
+                phase_state: attr_val(attrs, "phaseState").unwrap_or_default(),
+                next_phase: attr_i32(attrs, "nxtPhaseState").unwrap_or(0),
+                duration,
+                offset: attr_i32(attrs, "offset").unwrap_or(0),
+            });
+        }
+    }
+
+    fn handle_rsu(&mut self, attrs: &[(Vec<u8>, Vec<u8>)]) {
+        let name = attr_val(attrs, "rsuName").unwrap_or_default();
+        let loc = attr_val(attrs, "location").unwrap_or_default();
+        let xy: Vec<f64> = loc.trim().trim_start_matches('[').trim_end_matches(']')
+            .split(',').filter_map(|v| v.trim().parse().ok()).collect();
+        let radius = attr_f64(attrs, "radius").unwrap_or(0.0);
+        let enabled = attr_bool(attrs, "status").unwrap_or(true);
+        let road_no = attr_i32(attrs, "roadNo").unwrap_or(0);
+        if xy.len() >= 2 && radius > 0.0 && !name.is_empty() {
+            self.net.rsu = Some(Rsu {
+                name,
+                rsu_no: attr_i32(attrs, "rsuNo").unwrap_or(1),
+                x: xy[0], y: xy[1], radius, road_no, enabled,
+            });
+        }
+    }
+
+    fn handle_capture_point(&mut self, attrs: &[(Vec<u8>, Vec<u8>)]) {
+        // 六个属性名逐字照 `DataCapturePointService.java:315-320`。坏值（非数字
+        // `location`、缺 `dcNo`、`dcNo` 溢出 `i32`）按本文件既有的 `attr_*` 纪律回落
+        // 默认值、不 panic ——原版这里是裸 `Integer.parseInt` / `Double.parseDouble`，
+        // 会抛 `NumberFormatException`；本实现不复刻「解析期异常」（票面 AC2 明确要求回落）。
+        // 无「值必须为正」过滤：原版 `readDataCapturePoints` 无条件 `add`（`:322`），
+        // 所以坏属性的点也照旧入表。
+        //
+        // **标定项（偏离源码，已登记 `PROJECT_REFERENCE.md` §4 #50）**：原版的异常会落到
+        // XML 工具层的 `try/catch`（`XMLUtils.java:503-507`）⇒ 打印堆栈 + 弹
+        // 「路网文件为空或者内容有误！」+ **整网加载失败**；本实现只回落该字段。
+        // 不改为整网失败是**用户裁决**（改回去会毁掉路网容错）。下面那行诊断是
+        // **非致命**的：只写诊断流，加载成败 / `capture_points` 内容 / 返回的错误面都不变。
+        let index = self.net.capture_points.len();
+        self.net.capture_points.push(CapturePointSpec {
+            dc_no: attr_i32(attrs, "dcNo").unwrap_or(0),
+            dc_name: attr_val(attrs, "dcName").unwrap_or_default(),
+            location: attr_f64(attrs, "location").unwrap_or(0.0),
+            node_id: attr_i32(attrs, "nodeId").unwrap_or(0),
+            road_no: attr_i32(attrs, "roadNo").unwrap_or(0),
+            lane_no: attr_i32(attrs, "laneNo").unwrap_or(0),
+        });
+        if let Some(line) = capture_point_attr_diag(index, attrs) {
+            let _ = writeln!(self.diag, "{line}");
+        }
+    }
+
+    /// 收尾：道路回填 → 连接器长度后置 pass → 主链推导 → end_time（顺序不可换）。
+    fn finish(self) -> Network {
+        let NetworkBuilder {
+            mut net,
+            diag,
+            lane_speeds,
+            lane_widths,
+            lane_nums,
+            mut lane_infos,
+            conn_attr_lengths,
+            ..
+        } = self;
+
+        // 回填车道信息
+        for (edge, road) in net.roads.iter_mut() {
+            if let Some(sp) = lane_speeds.get(edge) {
+                road.speed_limit = sp.iter().cloned().fold(0.0_f64, f64::max);
+            }
+            if let Some(w) = lane_widths.get(edge) {
+                road.lane_widths = if w.len() == road.lane_num { w.clone() } else { vec![3.5; road.lane_num] };
+            }
+            if let Some(n) = lane_nums.get(edge) {
+                road.lane_numbers = if n.len() == road.lane_num { n.clone() } else { (1..=road.lane_num as i32).collect() };
+            } else {
+                road.lane_numbers = (1..=road.lane_num as i32).collect();
+            }
+            if let Some(mut infos) = lane_infos.remove(edge) {
+                infos.sort_by_key(|l| l.no);
+                if infos.len() == road.lane_num {
+                    road.lanes = infos;
+                }
+            }
+            if road.lanes.is_empty() {
+                road.lanes = road.lane_numbers.iter().zip(road.lane_widths.iter())
+                    .map(|(&no, &w)| LaneInfo {
+                        no, width: w, speed: road.speed_limit,
+                        acceleration: false, solid_left: Vec::new(), solid_right: Vec::new(),
+                        // 兜底合成路径没有 `<lane>` 元素可读 ⇒ 节点编号 0（不产队列行）。
+                        node_id: 0,
+                    })
+                    .collect();
+            }
+        }
+
+        // TD-118 票 A：连接器长度后置 pass —— 把 `Connector.length` 从 XML 属性占位值回填成
+        // 路段端点几何长。必须在道路回填循环**之后**（依赖车道宽/车道号/`length` 已回填，否则
+        // 端点反解读到空车道宽 ⇒ 全部回落属性值）、`infer_edge_order` **之前**。
+        resolve_connector_lengths(&mut net, diag, &conn_attr_lengths);
+
+        // edge_order：主路链（沿 connector/rdConnector 推导）。
+        net.edge_order = infer_edge_order(&net);
+
+        // 仿真结束时刻 = 所有 carInput.endTime 最大值（docs/03 §1 Init.initEndTime）
+        net.end_time = net.car_inputs.iter().map(|c| c.end_time).fold(0.0_f64, f64::max);
+
+        net
+    }
 }
 
 fn parse_geom(s: &str) -> Vec<(f64, f64)> {
@@ -788,42 +900,17 @@ fn resolve_connector_lengths(
 /// 生产路径（[`load_network`] 与上面的 [`parse_xml`]）传 [`std::io::stderr`]；测试传
 /// `Vec<u8>` 以便断言诊断文本——**诊断的产出与写出是同一条代码路径**，不是两份实现。
 fn parse_xml_with_diag(xml: &str, diag: &mut dyn std::io::Write) -> Result<Network, String> {
-    let mut net = Network::default();
     let mut reader = Reader::from_str(xml);
     reader.config_mut().trim_text(true);
     let mut buf = Vec::new();
-
-    // 车道速度临时记录：roadsegId -> lane speeds (取 max 作为该路自由流)
-    let mut lane_speeds: HashMap<i32, Vec<f64>> = HashMap::new();
-    // 车道宽度临时
-    let mut lane_widths: HashMap<i32, Vec<f64>> = HashMap::new();
-    let mut lane_nums: HashMap<i32, Vec<i32>> = HashMap::new();
-    // 车道完整属性（含加速车道标记与实线区间）
-    let mut lane_infos: HashMap<i32, Vec<LaneInfo>> = HashMap::new();
-    // 连接器 XML `length` 属性值（连接器元组 -> 属性值）：TD-118 票 A 起属性值只作
-    // 后置 pass `resolve_connector_lengths` 的**退化回落值**，不再直接当 `Connector.length`。
-    let mut conn_attr_lengths: HashMap<(i32, i32, i32, i32), f64> = HashMap::new();
-    let mut in_routes = false;
-    let mut in_lanes = false;
-    let mut current_car_route: Option<(i32, i32, f64)> = None;
+    let mut builder = NetworkBuilder::new(diag);
 
     loop {
         match reader.read_event_into(&mut buf) {
-            Ok(Event::Start(e)) => {
-                handle_element(&mut net, diag, &mut lane_speeds, &mut lane_widths, &mut lane_nums, &mut lane_infos,
-                               &mut conn_attr_lengths, &mut in_routes, &mut in_lanes, &mut current_car_route, &e)?;
-            }
-            Ok(Event::Empty(e)) => {
-                handle_element(&mut net, diag, &mut lane_speeds, &mut lane_widths, &mut lane_nums, &mut lane_infos,
-                               &mut conn_attr_lengths, &mut in_routes, &mut in_lanes, &mut current_car_route, &e)?;
-            }
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => builder.handle_element(&e)?,
             Ok(Event::End(e)) => {
                 let name = String::from_utf8_lossy(e.name().as_ref()).to_string();
-                match name.as_str() {
-                    "routes" => in_routes = false,
-                    "lanes" => in_lanes = false,
-                    _ => {}
-                }
+                builder.handle_end(&name);
             }
             Ok(Event::Eof) => break,
             Err(e) => return Err(format!("XML 解析错误: {e}")),
@@ -832,49 +919,7 @@ fn parse_xml_with_diag(xml: &str, diag: &mut dyn std::io::Write) -> Result<Netwo
         buf.clear();
     }
 
-    // 回填车道信息
-    for (edge, road) in net.roads.iter_mut() {
-        if let Some(sp) = lane_speeds.get(edge) {
-            road.speed_limit = sp.iter().cloned().fold(0.0_f64, f64::max);
-        }
-        if let Some(w) = lane_widths.get(edge) {
-            road.lane_widths = if w.len() == road.lane_num { w.clone() } else { vec![3.5; road.lane_num] };
-        }
-        if let Some(n) = lane_nums.get(edge) {
-            road.lane_numbers = if n.len() == road.lane_num { n.clone() } else { (1..=road.lane_num as i32).collect() };
-        } else {
-            road.lane_numbers = (1..=road.lane_num as i32).collect();
-        }
-        if let Some(mut infos) = lane_infos.remove(edge) {
-            infos.sort_by_key(|l| l.no);
-            if infos.len() == road.lane_num {
-                road.lanes = infos;
-            }
-        }
-        if road.lanes.is_empty() {
-            road.lanes = road.lane_numbers.iter().zip(road.lane_widths.iter())
-                .map(|(&no, &w)| LaneInfo {
-                    no, width: w, speed: road.speed_limit,
-                    acceleration: false, solid_left: Vec::new(), solid_right: Vec::new(),
-                    // 兜底合成路径没有 `<lane>` 元素可读 ⇒ 节点编号 0（不产队列行）。
-                    node_id: 0,
-                })
-                .collect();
-        }
-    }
-
-    // TD-118 票 A：连接器长度后置 pass —— 把 `Connector.length` 从 XML 属性占位值回填成
-    // 路段端点几何长。必须在道路回填循环**之后**（依赖车道宽/车道号/`length` 已回填，否则
-    // 端点反解读到空车道宽 ⇒ 全部回落属性值）、`infer_edge_order` **之前**。
-    resolve_connector_lengths(&mut net, diag, &conn_attr_lengths);
-
-    // edge_order：主路链（沿 connector/rdConnector 推导）。
-    net.edge_order = infer_edge_order(&net);
-
-    // 仿真结束时刻 = 所有 carInput.endTime 最大值（docs/03 §1 Init.initEndTime）
-    net.end_time = net.car_inputs.iter().map(|c| c.end_time).fold(0.0_f64, f64::max);
-
-    Ok(net)
+    Ok(builder.finish())
 }
 
 /// 通过 connector/rdConnector 推导主链：从主路输入出发沿连接走。
