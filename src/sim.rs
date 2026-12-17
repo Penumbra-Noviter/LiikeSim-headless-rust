@@ -53,9 +53,9 @@ mod follow;
 // `lane_change.rs` 内部 ⇒ 父模块不再需要它们。
 // 批次 125 / T-125C（C3）之后，`LcVehicle` 的泛型约束也随前车查询搬进 `lane_index.rs`。
 use self::lane_index::LaneIndex;
-// 批次 125 / T-125E（C4）之后，合流表类型与两个构建函数在 `sim/zipper.rs`：
-// `merges` 字段要写类型、`new_with_config` 要调这两个自由函数，故父模块显式引入。
-use self::zipper::{build_conn_index, build_merge_points, MergePoint};
+// 批次 126 / T-126C（TD-195）之后，合流表与连接器索引收进 `sim/zipper.rs` 的 `MergeControl`：
+// 父模块只持有那一个子结构，`merges` / `conn_index` 不再平铺在 `Simulator` 上。
+use self::zipper::MergeControl;
 
 /// [`Simulator::rsu_status`] 的返回类型（TD-169）：子模块是私有的，但公共方法的返回类型必须能命名。
 pub use self::vsl::RsuStatus;
@@ -1085,14 +1085,11 @@ pub struct Simulator {
     pub(crate) vsl: VslControl,
     demands: Vec<DemandSource>,
     rng: u64,
-    /// 合流点：to_lane 由多条 from_lane 汇入 → (node_id, from_edge, from_lane, to_edge, to_lane, conn_len)
-    merges: Vec<MergePoint>,
-    /// 连接器四元组 `(from_edge, from_lane, to_edge, to_lane)` → `net.connectors` 下标（TD-46）。
+    /// 合流控制状态（批次 126 / T-126C，TD-195）：`merges`（合流点表）与 `conn_index`
+    /// （连接器四元组 → `net.connectors` 下标）一起住在 `sim/zipper.rs` 的 [`MergeControl`]。
     ///
-    /// 合流控速每步都要从车辆身上的四元组反查连接器本体（[`Self::connector_of_conn`]），
-    /// 本表把那次线性扫描变成常数时间查找。与 `merges` 同样**只由 `net` 推导**：
-    /// `new_with_config` 建一次，`reset()` 不重建（`reset` 全程不改 `net`）。
-    conn_index: HashMap<(i32, i32, i32, i32), usize>,
+    /// 两表**只由 `net` 推导**：`new_with_config` 建一次，`reset()` 不重建（全程不改 `net`）。
+    merge_control: MergeControl,
     pub stats: SimStats,
     /// 需求层诊断（注入成败计数）
     pub spawn: SpawnStats,
@@ -1848,8 +1845,7 @@ impl Simulator {
     /// 字段赋值一律来自 `cfg`，字段名与 `SimConfig` 同名：接线错误在构造处即可看出。
     pub fn new_with_config(net: Network, dt: f64, cfg: &SimConfig) -> Self {
         crate::prof::init_from_env();
-        let merges = build_merge_points(&net);
-        let conn_index = build_conn_index(&net);
+        let merge_control = MergeControl::new(&net);
         let mut sim = Self {
             net,
             // 建表需要 &self.net，故先放空表，结构体构造完再填（见本函数末尾）
@@ -1875,8 +1871,7 @@ impl Simulator {
             vsl: VslControl::default(),
             demands: Vec::new(),
             rng: cfg.seed,
-            merges,
-            conn_index,
+            merge_control,
             stats: SimStats::default(),
             spawn: SpawnStats::default(),
             // 配置**整对象持有**，不再逐字段拷贝（TD-55）：`Simulator` 读配置只有一个路径。
@@ -1932,8 +1927,8 @@ impl Simulator {
     /// （TD-167 把 `VslControl` 收成 `Default` + `reset()`，本票把整机收成同一纪律）。
     /// 旧实现手工清约 20 项（历史上 M1 漏 5 字段、M3 漏 4 项），漏登记即跨回合污染。
     ///
-    /// 等价性：本函数不改 `net` ⇒ `type_class_name` / `merges` / `conn_index` 由静态 `net` 推导、
-    /// 重建同值；`rng = cfg.seed`、`obstacle_rng = OBSTACLE_RNG_SEED`、`vsl = VslControl::default()`、
+    /// 等价性：本函数不改 `net` ⇒ `type_class_name` / `merge_control`（`merges` + `conn_index`）
+    /// 由静态 `net` 推导、重建同值；`rng = cfg.seed`、`obstacle_rng = OBSTACLE_RNG_SEED`、`vsl = VslControl::default()`、
     /// 信号表 / 采集点表由 `new_with_config` 整表重建、时间序列表 / 车道覆盖层 / 障碍物表 /
     /// 行人表（含 3 个 pending 队列）取 `Default` = 空 ⇒ 终态逐项等于旧手写复位
     /// （8 条 reset 回归测试 + G1 逐字节背书）。

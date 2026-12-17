@@ -11,8 +11,9 @@
 //! 搬移约定：块内容逐字节原样搬入（缩进不变 ⇒ `--color-moved` 认得出），
 //! 只把可见性改为 `pub(super)`（子模块的私有项父模块读不到，E0624）。
 //!
-//! **不做 `MergeControl` 结构体**：那是行为无关的额外重构（要改 `Simulator` 字段布局），
-//! 与本票「零行为变更」的判据冲突，留作后续候选（`CONSENSUS.md` §逐票设计决策）。
+//! **`MergeControl` 结构体（批次 126 / T-126C，TD-195）**：`merges` 与 `conn_index` 两张表
+//! 从 `Simulator` 的平铺字段收为 [`MergeControl`] 一个子结构（与 `VslControl` 同型）；
+//! 只改字段归属、不改任何算术或次序。
 
 use std::collections::HashMap;
 
@@ -29,6 +30,29 @@ pub(super) struct MergePoint {
     pub(super) to_lane: i32,
     /// 参与该合流点的进口 (edge, lane)
     pub(super) approaches: Vec<(i32, i32)>,
+}
+
+/// 合流控制状态（批次 126 / T-126C，TD-195）：`merges` 与 `conn_index` 两张表的共同宿主。
+///
+/// 两字段都**只由 `net` 推导**：`Simulator::new_with_config` 调 [`MergeControl::new`] 建一次，
+/// `reset()` 不重建（`reset` 全程不改 `net`）。字段是 `pub(super)`：父模块 `sim` 的
+/// `new_with_config` 要构造它，`sim::tests` 的既有断言要读 `merges` / `conn_index`。
+#[derive(Default)]
+pub(super) struct MergeControl {
+    /// 合流点：to_lane 由多条 from_lane 汇入 → (node_id, from_edge, from_lane, to_edge, to_lane, conn_len)
+    pub(super) merges: Vec<MergePoint>,
+    /// 连接器四元组 `(from_edge, from_lane, to_edge, to_lane)` → `net.connectors` 下标（TD-46）。
+    pub(super) conn_index: HashMap<(i32, i32, i32, i32), usize>,
+}
+
+impl MergeControl {
+    /// 从路网拓扑建齐两张表（纯 `net` 推导）。
+    pub(super) fn new(net: &Network) -> Self {
+        Self {
+            merges: build_merge_points(net),
+            conn_index: build_conn_index(net),
+        }
+    }
 }
 
 impl Simulator {
@@ -63,14 +87,14 @@ impl Simulator {
     /// `(from_edge, from_lane, to_edge, to_lane)` 在本项目数据里唯一确定一条连接器
     /// （`link_index` 是节点内的灯位号，不参与跨节点识别）。
     ///
-    /// 查表而非线性扫描（TD-46）：下标来自构造时建好的 [`Self::conn_index`]。
+    /// 查表而非线性扫描（TD-46）：下标来自构造时建好的 [`MergeControl::conn_index`]。
     /// 重复四元组的 winner 由 [`build_conn_index`] 的 first-wins 语义决定，与旧的
     /// 「首次命中」逐案一致。
     ///
     /// 查不到 ⇒ [`None`]（不剔除、按既有行为收录），与「无信控」同向 —— 宁可保留也不误剔。
     pub(super) fn connector_of_conn(&self, c: &Conn) -> Option<&Connector> {
         let key = (c.from_edge, c.from_lane, c.to_edge, c.to_lane);
-        self.net.connectors.get(*self.conn_index.get(&key)?)
+        self.net.connectors.get(*self.merge_control.conn_index.get(&key)?)
     }
     /// 合流控速：对每个合流点按「到达顺序」排序，后车以「前车 + 额外 5 m」为虚拟前车。
     ///
@@ -88,7 +112,7 @@ impl Simulator {
     /// 由下方 `windows(2)` 自然跳过。全绿时过滤逐元素不可观测（G1 前提）。
     pub(super) fn zipper_constraints(&self) -> HashMap<String, (f64, f64, f64)> {
         let mut out: HashMap<String, (f64, f64, f64)> = HashMap::new();
-        for m in &self.merges {
+        for m in &self.merge_control.merges {
             // s = 到合流点（连接器末端）的剩余距离；已过合流点为负（= -pos）
             let mut entries: Vec<(f64, String)> = Vec::new();
             for v in self.vehicles.values() {
