@@ -10,7 +10,7 @@
 //!   横向 5 次多项式轨迹（换道期同时占用两条车道）
 //! - 节点合流 = 「按到达顺序排序 + 额外间距 5 m」的 zipper 规则（`VehicleFollower.zipperMergeVehicles`）
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 
 use crate::detector::DetectorTable;
 use crate::geom::{lane_center_offset, seg_normal};
@@ -39,11 +39,20 @@ mod observer;
 /// 车道占用索引与前车查询（`src/sim/lane_index.rs`，批次 125 / T-125C 整块搬入；详见该文件头）。
 mod lane_index;
 
+/// 路径计划与下一跳选择（`src/sim/routing.rs`，批次 125 / T-125E 整块搬入；详见该文件头）。
+mod routing;
+
+/// 合流表与合流准入（`src/sim/zipper.rs`，批次 125 / T-125E 整块搬入；详见该文件头）。
+mod zipper;
+
 // 批次 125 / T-125B（C2）之后，`first_seen_candidates` / `lane_change_allowance` /
 // `pick_lane_candidate` / `LaneTieBreak` 的唯一消费点已随 `preferred_change_lane` 落回
 // `lane_change.rs` 内部 ⇒ 父模块不再需要它们。
 // 批次 125 / T-125C（C3）之后，`LcVehicle` 的泛型约束也随前车查询搬进 `lane_index.rs`。
 use self::lane_index::LaneIndex;
+// 批次 125 / T-125E（C4）之后，合流表类型与两个构建函数在 `sim/zipper.rs`：
+// `merges` 字段要写类型、`new_with_config` 要调这两个自由函数，故父模块显式引入。
+use self::zipper::{build_conn_index, build_merge_points, MergePoint};
 
 /// [`Simulator::rsu_status`] 的返回类型（TD-169）：子模块是私有的，但公共方法的返回类型必须能命名。
 pub use self::vsl::RsuStatus;
@@ -1129,14 +1138,6 @@ pub struct Simulator {
     pub(crate) lanes: crate::lane_state::LaneOverlay,
 }
 
-/// 一个合流点（多条进口车道汇入同一目标车道）
-#[derive(Debug, Clone)]
-struct MergePoint {
-    to_edge: i32,
-    to_lane: i32,
-    /// 参与该合流点的进口 (edge, lane)
-    approaches: Vec<(i32, i32)>,
-}
 
 /// 跟驰安全间距的标定余量（米）。
 ///
@@ -2445,192 +2446,14 @@ impl Simulator {
         best
     }
 
-    /// 路径（剩余路段，不含当前路段）。主链按 `net.edge_order`，匝道用 connector 跳进主链。
-    fn route_for(&self, road_no: i32) -> Vec<i32> {
-        let order = &self.net.edge_order;
-        if let Some(i) = order.iter().position(|&e| e == road_no) {
-            return order[i + 1..].to_vec();
-        }
-        // 非主链（匝道）：沿 connector 走到主链上的第一条路，再续主链
-        let mut route = Vec::new();
-        let mut cur = road_no;
-        for _ in 0..8 {
-            let nexts: Vec<i32> = self.net.connectors.iter()
-                .filter(|c| c.from_edge == cur)
-                .map(|c| c.to_edge)
-                .collect();
-            if let Some(&n) = nexts.iter().min() {
-                route.push(n);
-                if let Some(i) = order.iter().position(|&e| e == n) {
-                    route.extend_from_slice(&order[i + 1..]);
-                    break;
-                }
-                cur = n;
-            } else {
-                break;
-            }
-        }
-        route
-    }
 
-    // ------------------------------------------------- 路径计划（T-106 / 共识 §4.4）
-    //
-    // 源码依据：原版 `VehicleManagement.planVehicleNextRouteWhenRunning` 在**每次驶入新边**时用
-    // `routeMap: HashMap<边, 目标边>` 重算下一跳，并把结果写进 `VehicleDto.routeEdgeId` 字段；
-    // `ChangeVehicleState.setSingleVehicleRoute` 只写 `routeMap`，不直接改路径。
-    // 实测细节（`spike-orig-online.md` §Q7，权威）：`n<2` token 完全 no-op、不校验边存在性、
-    // 跨到 map 无 key 的边 ⇒ `routeEdgeId = −1` 而车辆**照常继续行驶**。
 
-    /// 连接器表上 `from → to` 的**最少跳**路径（不含 `from`、含 `to`；`from == to` ⇒ 空）。
-    /// 不可达 → `None`（不 panic）。
-    ///
-    /// 确定性：分层 BFS，层内与后继都按**边号升序**展开，首个到达者胜出 ⇒ 与 `HashMap`/插入序无关、
-    /// **零 RNG**。原版 `searchRoute` 每层 `Collections.shuffle`（原版此处本身不确定），本实现取
-    /// 「最少跳 + 同层边号最小」是项目 sd=0 方向的既有取舍（工单 §4 #1 已登记为偏差）。
-    ///
-    /// 边号**存在性不校验**：连接器表写什么就走什么（原版同，`"9 4"` 也成功）。
-    fn route_between(&self, from: i32, to: i32) -> Option<Vec<i32>> {
-        if from == to {
-            return Some(Vec::new());
-        }
-        // 邻接表：一边一行、后继升序（`BTreeSet`）⇒ 同层展开天然有序
-        let mut succ: BTreeMap<i32, BTreeSet<i32>> = BTreeMap::new();
-        for c in &self.net.connectors {
-            succ.entry(c.from_edge).or_default().insert(c.to_edge);
-        }
-        let mut prev: BTreeMap<i32, i32> = BTreeMap::new();
-        let mut seen: BTreeSet<i32> = BTreeSet::from([from]);
-        let mut layer: Vec<i32> = vec![from];
-        while !layer.is_empty() {
-            let mut next: Vec<i32> = Vec::new();
-            for e in &layer {
-                let Some(list) = succ.get(e) else { continue };
-                for &n in list {
-                    if n == to {
-                        // 回溯：`to ← 上一层 ← … ← from`，去掉 `from` 后返回
-                        let mut path = vec![to];
-                        let mut cur = *e;
-                        loop {
-                            path.push(cur);
-                            if cur == from {
-                                break;
-                            }
-                            match prev.get(&cur) {
-                                Some(&p) => cur = p,
-                                None => return None,
-                            }
-                        }
-                        path.reverse();
-                        path.remove(0);
-                        return Some(path);
-                    }
-                    if seen.insert(n) {
-                        prev.insert(n, *e);
-                        next.push(n);
-                    }
-                }
-            }
-            next.sort_unstable();
-            layer = next;
-        }
-        None
-    }
 
-    /// 把路径计划从 `from` 边**展开**成剩余路段序列（原版 `planVehicleNextRouteWhenRunning` 的重算）：
-    /// 逐段 `route_between(cur, routeMap[cur])` 拼接，计划用尽后用**既有自然链** `route_for` 续行。
-    ///
-    /// 用 `route_for` 续行是实测要求而不是便利：spike §Q7(a) 的 step141 记录里，车跨到计划没有 key
-    /// 的 edge3 后 `routeEdgeId` 已是 −1，**但仍驶入 edge4**（原版靠连接器/routeRate 自行续行）。
-    /// 若在这里把 `route` 清空，车会在 edge3 末端提前消失，与该记录矛盾。
-    ///
-    /// `routeMap` 无 `from` 键、或任一段不可达 ⇒ `None`（调用方回落既有链，不静默清空 —— 工单 §4 #2）。
-    /// 自环（`{2:2}`）与环状计划由 `map.len()` 轮数上限 + `next != cur` 判定兜住，不会死循环。
-    fn plan_route(&self, from: i32, map: &BTreeMap<i32, i32>) -> Option<Vec<i32>> {
-        let mut target = *map.get(&from)?;
-        let mut route: Vec<i32> = Vec::new();
-        let mut cur = from;
-        for _ in 0..map.len() {
-            let seg = self.route_between(cur, target)?;
-            route.extend_from_slice(&seg);
-            cur = target;
-            match map.get(&cur) {
-                Some(&next) if next != cur => target = next,
-                _ => break,
-            }
-        }
-        route.extend_from_slice(&self.route_for(cur));
-        Some(route)    }
-
-    /// 路径命令的**即时重算**（`setSingleVehicleRoute` 写完 `route_map` 后调用）。
-    ///
-    /// 三条语义（共识 §4.4 + spike §Q7(b)）：
-    /// 1. `route_map` **未命中当前边** ⇒ 完全不动（计划只登记未来转向：实测在 edge1 设 `"2 3"` 后
-    ///    当场 `routeEdgeId` 仍是 4）；
-    /// 2. 命中 ⇒ `route_edge = routeMap[当前边]`，`route` = 计划展开（命中即写字段，即使目标边不可达
-    ///    —— 那时 `route` 保持现状，见 `plan_route`）；
-    /// 3. 不存在的车 ⇒ 静默返回（命令层已先判存在性并报错）。
-    pub fn refresh_route(&mut self, id: &str) {
-        let Some(v) = self.vehicles.get(id) else { return };
-        if v.route_map.is_empty() {
-            return;
-        }
-        let edge = v.edge;
-        let Some(target) = v.route_map.get(&edge).copied() else { return };
-        let planned = self.plan_route(edge, &v.route_map);
-        if let Some(v) = self.vehicles.get_mut(id) {
-            v.set_route_edge(RouteEdge::Planned(target));
-            if let Some(route) = planned {
-                v.route = route;
-            }
-        }
-    }
 
     // ------------------------------------------------------------ 车道与合流
 
-    /// 下一跳：(to_edge, to_lane, conn_len)。车道无法直达时按目标路段兜底选最接近的车道。
-    ///
-    /// 选择逻辑全部收在 [`Self::next_conn`]（T-209：门控需要连接器本体来查灯色），
-    /// 本函数只做投影，行为与原实现逐位相同。
-    ///
-    /// `type_id` 只服务 T-306 的下一跳闸门（[`Self::hop_admissible`] 的限行半部）；
-    /// 默认路径（空覆盖层）该闸门恒 `true` ⇒ 与加参数前逐位相同。
-    fn next_hop(&self, edge: i32, lane: i32, route: &[i32], type_id: i32) -> Option<(i32, i32, f64)> {
-        self.next_conn(edge, lane, route, type_id)
-            .map(|c| (c.to_edge, c.to_lane, c.length))
-    }
 
-    /// 下一跳的**连接器本体**（`next_hop` 的选择逻辑的唯一实现处）。
-    ///
-    /// 与 `next_hop` 的三元组同源：先找「本车道直达下一路段」的那个连接器，
-    /// 没有则按目标路段兜底选 `to_lane` 最接近的。信号门控需要 `Connector` 本体
-    /// （`IntersectionTable::light_of` 的入参）与 `node_id`/`link_index`，故单列本函数。
-    ///
-    /// **T-306 消费点 ④**：两条分支都先过 [`Self::hop_admissible`]（开闭 + 限行）——
-    /// 原版 `setLaneOpen` 会调 `Init.initConnection()`（`:212`）把通向关闭车道的连接器
-    /// **整条从连接表剔除**，等价语义就是「选下一跳时该连接器不存在」。
-    /// 落地点选在**选择处**而非建表处：本实现没有连接表缓存，选择处过滤即等价。
-    ///
-    /// 默认路径（空覆盖层）`hop_admissible` 恒 `true` ⇒ 过滤不删任何候选，
-    /// 两条分支的遍历顺序与结果与加闸门前逐位相同（G1 逐字节护栏）。
-    fn next_conn(&self, edge: i32, lane: i32, route: &[i32], type_id: i32) -> Option<&Connector> {
-        let ne = *route.first()?;
-        if let Some(c) = self.net.connectors.iter()
-            .find(|c| c.from_edge == edge && c.from_lane == lane && c.to_edge == ne
-                && self.hop_admissible(c.to_edge, c.to_lane, type_id))
-        {
-            return Some(c);
-        }
-        self.net.connectors.iter()
-            .filter(|c| c.from_edge == edge && c.to_edge == ne
-                && self.hop_admissible(c.to_edge, c.to_lane, type_id))
-            .min_by_key(|c| (c.to_lane - lane).abs())
-    }
 
-    /// 该车道能否直达下一路段（`LC2013ModelImpl.isRightLane`）
-    fn lane_reaches(&self, edge: i32, lane: i32, next_edge: i32) -> bool {
-        self.net.connectors.iter()
-            .any(|c| c.from_edge == edge && c.from_lane == lane && c.to_edge == next_edge)
-    }
 
     // --------------------------------------------------------------- 跟驰模型
 
@@ -3523,23 +3346,6 @@ impl Simulator {
             .push(travel);
     }
 
-    /// 连接器相位下车辆的已推进里程（0 = 刚进连接器，`len` = 已驶出）。
-    ///
-    /// 记号提醒：连接器相位的 `pos` 存的是**到下游路段起点的负里程**
-    /// （`pos = progress - len`），所以 `-pos` 是「距连接器末端还有多远」，
-    /// 不是进度本身。`x_y` / `zipper_constraints` 里的 `-pos` 用的正是后者那个含义。
-    fn conn_progress(pos: f64, len: f64) -> f64 {
-        // `f64::clamp` 的 std 前置条件是 `min <= max` 且两者均非 NaN，否则 **panic**。
-        // 畸形路网可给出 `len < 0` 或 `len = NaN`（`network.rs` 的 connector 分支只校验
-        // `from_edge > 0`，未校验 `length` 的符号/有限性）⇒ 直接 clamp 会让**整个服务进程**
-        // 退出 101（期末四轴 C2 实测：`length="-5"` 的连接器 + `addVehicleXY` + 一步 = panic）。
-        // 因此这里显式兜底：非法 `len` 视为「进度 0」——畸形输入不该能杀死服务。
-        // 默认路网（真网 26 个 length 均 ≥ 0）不触发该分支 ⇒ 默认轨迹逐字节不变。
-        if !len.is_finite() || len <= 0.0 {
-            return 0.0;
-        }
-        (pos + len).clamp(0.0, len)
-    }
 
     /// 同一条连接器上「最落后」那辆车的进度（无车返回 `f64::INFINITY`）。
     ///
@@ -3689,140 +3495,8 @@ impl Simulator {
         })
     }
 
-    // -------------------------------------------------------- zipper 合流
 
-    /// 该连接器是否**允许进入合流组**（源码头：`VehicleFollower.zipperMergeVehicles:96-107`）。
-    ///
-    /// 原版字面：
-    ///
-    /// ```java
-    /// if (!Objects.equals(connection.getType(), "Connection")) { zipperMergeConnections.add(connection); continue; }
-    /// TrafficLight trafficLight = intersectionDto.getNowConnectionTrafficLight().get(connection.getLinkIndex());
-    /// if (trafficLight != TrafficLight.green) continue;
-    /// zipperMergeConnections.add(connection);
-    /// ```
-    ///
-    /// 即：`type != "Connection"`（本项目 [`crate::network::ConnKind::RdConnector`]）**无条件收录**；
-    /// 其余只收录**当前为绿灯**的。
-    ///
-    /// 本实现把这两条合成为一次判断：`None`（= 无信控，见 [`IntersectionTable::light_of`]）与
-    /// `Some(Green)` 都放行，只有 `Some(Red | Yellow)` 剔除。
-    /// **绝不把 `None` 当红灯**：`RdConnector`、未知节点、`link_index <= 0`、灯位无映射
-    /// 一律走 `None`，若剔掉会改变默认路网行为、直接破 G1。
-    fn zipper_conn_admitted(&self, conn: &Connector) -> bool {
-        !matches!(self.signals.light_of(conn), Some(Light::Red | Light::Yellow))
-    }
 
-    /// **连接器上的车**所踩的那条连接器本体（[`Self::zipper_conn_admitted`] 的入参）。
-    ///
-    /// 该车已跨过节点，`v.edge`/`v.lane` 是**下游**（`to_edge`/`to_lane`），
-    /// 故不能用 [`Self::next_conn`]（那会取再下一条连接器）。四元组
-    /// `(from_edge, from_lane, to_edge, to_lane)` 在本项目数据里唯一确定一条连接器
-    /// （`link_index` 是节点内的灯位号，不参与跨节点识别）。
-    ///
-    /// 查表而非线性扫描（TD-46）：下标来自构造时建好的 [`Self::conn_index`]。
-    /// 重复四元组的 winner 由 [`build_conn_index`] 的 first-wins 语义决定，与旧的
-    /// 「首次命中」逐案一致。
-    ///
-    /// 查不到 ⇒ [`None`]（不剔除、按既有行为收录），与「无信控」同向 —— 宁可保留也不误剔。
-    fn connector_of_conn(&self, c: &Conn) -> Option<&Connector> {
-        let key = (c.from_edge, c.from_lane, c.to_edge, c.to_lane);
-        self.net.connectors.get(*self.conn_index.get(&key)?)
-    }
-
-    /// 合流控速：对每个合流点按「到达顺序」排序，后车以「前车 + 额外 5 m」为虚拟前车。
-    ///
-    /// **作用区口径（2026-11-25 源码核实，`VehicleFollower.zipperMergeVehicles:120`）**：
-    /// 原版只把「到合流点（连接器末端）的剩余距离 < 30 m」的车纳入同一队列——
-    /// `travelPosRe < 30.0 - connection.getLength()` 等价于
-    /// `(路段长度 - pos) + 连接器长度 < 30`，即**以连接器末端为原点量 30 m**，
-    /// 不是「以路段末端为原点量 30 m」。本实现此前用 `s <= conn_len + ZIP_ZONE`，
-    /// 把进口车道的最后 30 m 也算进取，等效作用区被放大了整整一个连接器长度
-    /// （本路网 3→4 的连接器 30.29 m → 原版该合流点的进口车道根本不在作用区内，
-    /// 只有已经驶入连接器的车参与排序）。
-    ///
-    /// **T-210 绿灯过滤（同上源码 `:96-107`）**：两处收录点（进口车道候选 / 连接器内车）
-    /// 都先过 [`Self::zipper_conn_admitted`] —— 非绿连接器整条剔除，剔除后组内 ≤1 辆
-    /// 由下方 `windows(2)` 自然跳过。全绿时过滤逐元素不可观测（G1 前提）。
-    fn zipper_constraints(&self) -> HashMap<String, (f64, f64, f64)> {
-        let mut out: HashMap<String, (f64, f64, f64)> = HashMap::new();
-        for m in &self.merges {
-            // s = 到合流点（连接器末端）的剩余距离；已过合流点为负（= -pos）
-            let mut entries: Vec<(f64, String)> = Vec::new();
-            for v in self.vehicles.values() {
-                let Some(conn) = self.next_conn(v.edge, v.lane, &v.route, v.params.type_id) else { continue };
-                if v.conn.is_some() {
-                    continue; // 连接器车单独在下面那一轮入队
-                }
-                let (to_edge, to_lane, conn_len) = (conn.to_edge, conn.to_lane, conn.length);
-                if to_edge != m.to_edge || to_lane != m.to_lane {
-                    continue;
-                }
-                if !m.approaches.iter().any(|&(e, l)| e == v.edge && l == v.lane) {
-                    continue;
-                }
-                // 收录点 ①（进口车道候选）：非绿连接器整条进口不参与本合流组
-                if !self.zipper_conn_admitted(conn) {
-                    continue;
-                }
-                let road_len = self.net.roads.get(&v.edge).map(|r| r.length).unwrap_or(0.0);
-                // 进口车仍在路段上：到合流点的距离 = 到路段末端的距离 + 连接器长度
-                let s = (road_len - v.pos) + conn_len;
-                if s <= self.cfg.zip_zone || (road_len - v.pos) <= self.cfg.zip_approach_zone {
-                    entries.push((s, v.id.clone()));
-                }
-            }
-            for v in self.vehicles.values() {
-                // 合流点附近的队列成员。
-                //
-                // **偏离源码的标定项**：源码 `zipperMergeVehicles` 只把**还在节点上**的车
-                // （`intersectionVehicleNum`）+ 进口车道尾部车纳入队列，已经落到下游车道的不进。
-                // 本轮实测把下溢 30 m 的下游车也排除后（更忠于源码）：停车 384→425（更接近原版
-                // 493），但 merge 速度 11.27→11.05 跌破护栏、lane_changes 2243→2251 出界。
-                // 与第 4 轮「照抄 zipper 源码口径反而离原版更远」同方向，故保留旧口径。
-                if v.edge == m.to_edge && v.lane == m.to_lane
-                    && v.pos >= -self.cfg.zip_zone && v.pos <= self.cfg.zip_zone
-                {
-                    // 收录点 ②（连接器内车 / 合流点附近车）：与收录点 ① 同一判据。
-                    //
-                    // 只有**已在连接器上**的车才有「其所在连接器」这个概念
-                    // （`v.conn`：原版 `intersectionVehicleNum` 里的 transfer 车）；
-                    // 尚未过节点的下游车 `v.conn == None`（本实现标定口径允许它们入队，
-                    // 见上方注释），它们没有可查的连接器 ⇒ 不做灯色判定、保持既有行为。
-                    if let Some(c) = v.conn {
-                        let admitted = self.connector_of_conn(&c)
-                            .is_none_or(|conn| self.zipper_conn_admitted(conn));
-                        if !admitted {
-                            continue;
-                        }
-                    }
-                    entries.push((-v.pos, v.id.clone()));
-                }
-            }
-            entries.sort_by(|a, b| {
-                a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1))
-            });
-            for w in entries.windows(2) {
-                let (s_pred, id_pred) = &w[0];
-                let (s_cur, id_cur) = &w[1];
-                if id_pred == id_cur {
-                    continue;
-                }
-                let Some(cur) = self.vehicles.get(id_cur) else { continue };
-                let Some(pred) = self.vehicles.get(id_pred) else { continue };
-                // 受控车与冻结车不接收合流约束（原版 `zipperMergeVehicles` 的
-                // `if (isControlled) continue`）。它们**仍留在队列里当前车**，否则后车
-                // 会凭空失去前车 → 改变默认轨迹（违反 R1）。默认两者都不存在 ⇒ 零影响。
-                if cur.inject_next_speed.is_some() || cur.frozen {
-                    continue;
-                }
-                let spacing = s_cur - s_pred;
-                let gap = spacing - 0.5 * (cur.params.length + pred.params.length) - self.cfg.zip_extra_gap;
-                out.insert(id_cur.clone(), (gap, pred.speed, pred.params.max_decel));
-            }
-        }
-        out
-    }
 
 
     // BSM 读面（`last_bsm_sequence` / `first_available_bsm_sequence`）已移入
@@ -3840,50 +3514,7 @@ struct Other {
     length: f64,
 }
 
-/// 从连接器拓扑推导合流点：同一 (node, to_edge, to_lane) 由 ≥2 条不同 from_lane 汇入。
-fn build_merge_points(net: &Network) -> Vec<MergePoint> {
-    let mut groups: HashMap<(i32, i32, i32), Vec<(i32, i32)>> = HashMap::new();
-    for c in &net.connectors {
-        let key = (c.node_id, c.to_edge, c.to_lane);
-        let entry = groups.entry(key).or_default();
-        if !entry.contains(&(c.from_edge, c.from_lane)) {
-            entry.push((c.from_edge, c.from_lane));
-        }
-    }
-    let mut out = Vec::new();
-    for ((_node, to_edge, to_lane), approaches) in groups {
-        if approaches.len() >= 2 {
-            out.push(MergePoint { to_edge, to_lane, approaches });
-        }
-    }
-    out.sort_by_key(|m| (m.to_edge, m.to_lane));
-    out
-}
 
-/// 连接器四元组 `(from_edge, from_lane, to_edge, to_lane)` → `net.connectors` 下标（TD-46）。
-///
-/// 服务 [`Simulator::connector_of_conn`]：合流控速每步每车都要反查一次「这辆车踩的那条
-/// 连接器本体」，此前是 `net.connectors` 的线性扫描，本索引把它变成一次哈希查找。
-///
-/// **为什么建在 `Simulator` 侧而不是 `Network` 侧**：大量测试直接用
-/// `net.connectors.push(..)` 造 fixture，若索引在加载期构建就会**静默为空** ⇒
-/// `connector_of_conn` 恒 `None` ⇒ 行为分叉且只在部分测试可见。所有 fixture 都经
-/// `Simulator::new` ⇒ 索引永远与 `net.connectors` 一致。
-///
-/// **first-wins 去重**：四元组在真实路网里唯一（由
-/// `tests::conn_index_matches_linear_scan_on_real_network` 的 `len` 相等断言背书），
-/// 但 fixture 允许重复；旧实现是「线性扫描取首次命中」，故重复键**保留先出现的下标**，
-/// 与旧语义逐案等价。**不对重复键断言**：fixture 合法，构建期 panic 会误伤既有测试。
-fn build_conn_index(net: &Network) -> HashMap<(i32, i32, i32, i32), usize> {
-    let mut index: HashMap<(i32, i32, i32, i32), usize> =
-        HashMap::with_capacity(net.connectors.len());
-    for (i, c) in net.connectors.iter().enumerate() {
-        index
-            .entry((c.from_edge, c.from_lane, c.to_edge, c.to_lane))
-            .or_insert(i);
-    }
-    index
-}
 
 #[cfg(test)]
 mod tests {

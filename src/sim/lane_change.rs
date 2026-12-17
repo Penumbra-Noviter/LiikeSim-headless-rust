@@ -1451,7 +1451,6 @@ impl Simulator {
 /// 返回值，不构造 `Simulator`，所以归属本模块而非内核测试套件。
 #[cfg(test)]
 mod tests {
-    use super::super::*;
     use super::*;
     // ---------------- 增益分支目标选择（S1：选哪一侧 / 无目标原因分类） ----------------
     //
