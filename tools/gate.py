@@ -5,10 +5,20 @@
 污染、G1 哈希曾被手抄错）。**手抄的数字不是判据** ⇒ 硬常量全部写成本文件顶部常量、一个都不从文档读：
 否则文档漂移时判据跟着漂，等于没判据。
 
-`--fast`（提交前 ≈30 s）= build → warnings → tests → doc_sync；`--full`（收尾 ≈10 min）= `--fast` 四段
-+ g1 → proto_smoke → corpora → bands → self_test → switches → deps → churn。**`--fast` 明确不含变更量核算**：`churn` 读
+`--fast`（提交前 ≈30 s）= build → warnings → tests → doc_sync；`--full`（收尾，并发默认 4 路）=
+`--fast` 四段 + g1 → proto_smoke → corpora → bands → self_test → switches → deps → churn → api_surface。
+**`--fast` 明确不含变更量核算**：`churn` 读
 `git show --numstat HEAD`（**本票 commit**），而 `--fast` 是**提交前**跑的 —— 那时该 commit 还不存在，
 读到的是上一票的改动面，只会得到「看起来核算过」的假绿（`AGENTS.md` §4 第 8 条末段要求的分工）。
+`api_surface` 同理只在 `--full`（`scripts/api_surface_check.py` 比较 `HEAD^..HEAD` 的显式 `pub` 项，
+拦「纯搬移」偷偷收窄公共 API，/retro #3）。
+
+**并发（/retro #4，2026-12-18）**：`build`/`warnings` 先跑（一段 cargo build 同时产出两判据），
+`tests` 串行跑（保留「build FAIL / tests FAIL ⇒ 后续段跳过」的早停语义），其余互不依赖的段
+（g1 / proto_smoke / corpora / bands / self_test / switches / deps / churn / api_surface / doc_sync）
+用线程池并发执行（`--jobs N`，默认 4；`--jobs 1` 回到串行）。各段临时文件互不重名，`proto_smoke`
+在 gate 内固定用 7061/7062 端口（默认 7033/7036 会与语料 m4_dcp 的 7036 撞端口）；
+**汇总顺序仍按 `SEGMENTS_FULL`**，逐段输出缓冲后按该顺序打印。
 
 三值退出码：`0` 全 PASS；`1` 有 FAIL（逐段打印 Expected/Actual）；`2` **无法判定**（缺 `target/release`
 产物、缺 `runs/highM_decoded.xml`、缺语料、git 不可用）。两值分不开「判过了且不合格」与「压根没判成」，
@@ -40,6 +50,9 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Sequence
@@ -51,8 +64,8 @@ __all__ = [
     "LS_SWITCH_COUNT", "PROTO_SMOKE_ASSERTS", "SELF_CASES", "SEGMENTS_EXTRA", "SEGMENTS_FAST",
     "SEGMENTS_FULL", "TEST_MIN_LIB", "TEST_MIN_MAIN", "TEST_MIN_PASSED", "Verdict", "WARNING_MAX",
     "aggregate", "count_warnings",
-    "judge_churn", "judge_deps", "judge_exit", "judge_g1", "judge_smoke", "judge_switches",
-    "judge_tests", "judge_warnings", "main", "parse_numstat", "render",
+    "judge_api_surface", "judge_churn", "judge_deps", "judge_exit", "judge_g1", "judge_smoke",
+    "judge_switches", "judge_tests", "judge_warnings", "main", "parse_numstat", "render",
 ]
 
 # ---------------------------------------------------------------- 硬常量（写死，不读文档）
@@ -197,7 +210,8 @@ CORPORA: tuple[str | None, ...] = (
     "tools/golden/m5_obstacles/m5_obstacles.json", "tools/golden/m6_people_nmv/m6_people_nmv.json")
 
 SEGMENTS_FAST = ("build", "warnings", "tests", "doc_sync")
-SEGMENTS_EXTRA = ("g1", "proto_smoke", "corpora", "bands", "self_test", "switches", "deps", "churn")
+SEGMENTS_EXTRA = ("g1", "proto_smoke", "corpora", "bands", "self_test", "switches", "deps", "churn",
+                  "api_surface")
 SEGMENTS_FULL = SEGMENTS_FAST + SEGMENTS_EXTRA
 PASS, FAIL, UNDETERMINED, PARTIAL = "PASS", "FAIL", "无法判定", "部分"
 
@@ -403,6 +417,25 @@ def judge_deps(diff_text: str | None, base: str) -> Verdict:
               "零新增依赖是本批硬门（Cargo.toml / Cargo.lock 零 diff）")
 
 
+def judge_api_surface(returncode: int, output: str = "") -> Verdict:
+    """`api_surface` 段（/retro #3）：`scripts/api_surface_check.py` 的三值退出码映射。
+
+    `0` = 无未声明 public 项移除/收窄且纯搬移声明不矛盾；`1` = 有违规；`2` = **无法判定**
+    （git 不可用 / 取不到 `HEAD^` / diff 失败）—— `2` 绝不折成 PASS。
+    """
+    expected = "exit 0（无未声明 public 项移除/收窄；纯搬移票面不矛盾）"
+    tail = " ".join(ln.strip() for ln in output.splitlines() if ln.strip())[-220:]
+    if returncode == 0:
+        return _v("api_surface", True, expected, "exit 0")
+    if returncode == 2:
+        return Verdict("api_surface", UNDETERMINED, expected,
+                       "exit 2" + (f"：{tail}" if tail else ""),
+                       "git 不可用或取不到 HEAD^ ⇒ 无法判定 ≠ 通过")
+    return _v("api_surface", False, expected, f"exit {returncode}" + (f"：{tail}" if tail else ""),
+              "public 项被删除/收窄/改签名而未声明：改回签名（纯搬移只挪位置），"
+              "或在该提交说明里加 `API-SURFACE: <name>` 一行声明")
+
+
 def parse_numstat(text: str) -> list[tuple[int, int, str]]:
     """`git show --numstat --format=` 输出 → `[(新增, 删除, 路径)]`（二进制列 `-` 按 0 计）。"""
     rows: list[tuple[int, int, str]] = []
@@ -432,16 +465,24 @@ def count_moved_lines(diff_text: str) -> tuple[int, int]:
 
 def judge_churn(added: int, deleted: int, mech_added: int, mech_deleted: int,
                 estimate: tuple[int, int] | None, binaries: Sequence[str] = (),
-                moved: tuple[int, int] = (0, 0)) -> Verdict:
-    """§4 第 8 条：人写逻辑行（Σ增+Σ删−机械−**搬移**）≤ [`HUMAN_LINE_MAX`]（**阻断**）；
+                moved: tuple[int, int] = (0, 0),
+                ws: tuple[int, int] | None = None) -> Verdict:
+    """§4 第 8 条：人写逻辑行（Σ增+Σ删−机械−**搬移**−**纯空白变化**）≤ [`HUMAN_LINE_MAX`]（**阻断**）；
     超票面预估 [`ESTIMATE_RATIO`]× 与「未给预估」只作**提示**（写进 detail，不改变 PASS）。
 
     **2026-12-18 用户指示：1.5× 判据从阻断门禁降为提示**。实测依据（批次 126 T-126D）：解除
     `impl Simulator` 块须把 154 行整体左移 4 空格 + 27 处调用点机械改写 ⇒ 人写行 2.0–2.5× 预估、
     churn 判 FAIL，但**逻辑改动为零**（G1 逐字节 + 归一化等价校验）；而真正值得拦的 API 收窄 /
-    封装缺失由四轴评审抓到。⇒ 提示保留可见性，不保留阻断力；`> HUMAN_LINE_MAX` 的硬上限仍是 FAIL。
+    封装缺失由四轴评审抓到（现在另由 `api_surface` 段机械拦）。⇒ 提示保留可见性，不保留阻断力；
+    `> HUMAN_LINE_MAX` 的硬上限仍是 FAIL。
 
-    **口径：机械行两侧各自扣除，1.5× 提示也判在扣除后的人写侧**（`td-cleanup` 修复轮，D01-fix）。
+    **`ws`（/retro #4，2026-12-18）**：`git show -w --numstat` 的 (增, 删) 总数。给了它时**人写基线**
+    用 `-w` 口径（纯前导/内部空白变化的行不计增删），`added`/`deleted` 仍作为原始总数展示。
+    理由：`-w` 在 T-126D 实测把 354 行降到 144 行（154 行整体左移 4 空格全是「只改空白」）；
+    旧口径把整块去缩进/缩进当人写，1000 行硬上限遇大块 left-shift 仍可能假红。
+    `ws=None` 时退回原始总数（旧行为，自检样本兼容）。
+
+    **口径：机械行/搬移行按侧各自扣除，1.5× 提示也判在扣除后的人写侧**（`td-cleanup` 修复轮，D01-fix）。
     旧实现在这里只用 `human` 判 1000 行上限，1.5× 却判在**原始** `added`/`deleted` 上 ⇒
     任何碰 `src/sim.rs` 的票都会结构性假红：`CODE_WIKI.md` 的 `test_list` 行号随 `sim.rs` 整体位移，
     重算行全在 `<!-- doc_sync:begin/end -->` 标记块内（属机械行），却被算进分子。
@@ -457,13 +498,17 @@ def judge_churn(added: int, deleted: int, mech_added: int, mech_deleted: int,
     1.5× 降为提示后缺预估不再构成阻断）。
     """
     moved_added, moved_deleted = moved
+    base_added, base_deleted = ws if ws is not None else (added, deleted)
     # 单侧扣除不得把某侧压成负数（机械块/搬移块整段重写时理论上可能出现单侧倒挂）⇒ 夹到 0。
-    human_added = max(added - mech_added - moved_added, 0)
-    human_deleted = max(deleted - mech_deleted - moved_deleted, 0)
+    human_added = max(base_added - mech_added - moved_added, 0)
+    human_deleted = max(base_deleted - mech_deleted - moved_deleted, 0)
     human = human_added + human_deleted
-    actual = (f"+{added}/−{deleted}，机械 +{mech_added}/−{mech_deleted}，"
-              f"搬移 +{moved_added}/−{moved_deleted} ⇒ "
-              f"人写 +{human_added}/−{human_deleted} = {human}")
+    actual = f"+{added}/−{deleted}"
+    if ws is not None:
+        actual += f"（-w 略纯空白后 +{ws[0]}/−{ws[1]}）"
+    actual += (f"，机械 +{mech_added}/−{mech_deleted}，"
+               f"搬移 +{moved_added}/−{moved_deleted} ⇒ "
+               f"人写 +{human_added}/−{human_deleted} = {human}")
     if binaries:
         actual += f"；二进制（按 0 计）: {', '.join(binaries)}"  # §4 第 8 条：必须具名列出
     if human > HUMAN_LINE_MAX:
@@ -516,6 +561,19 @@ def render(verdicts: Sequence[Verdict]) -> None:
 # ---------------------------------------------------------------- 执行层
 
 
+#: 并发执行时每段自己的输出缓冲（线程局部）；`_emit` 有缓冲就暂存、无则直接打印。
+_LOG = threading.local()
+
+
+def _emit(line: str) -> None:
+    """段内进度/verbose 输出：并发时进本线程缓冲，由主线程按段序打印（避免交错）。"""
+    sink = getattr(_LOG, "sink", None)
+    if sink is not None:
+        sink.append(line)
+    else:
+        print(line, flush=True)
+
+
 def _run(cmd: Sequence[str], cwd: Path, verbose: bool) -> tuple[int, str]:
     """执行命令，返回 `(exit code, stdout+stderr 合并文本)`；**不抛异常**、不 `check=`。
 
@@ -528,7 +586,7 @@ def _run(cmd: Sequence[str], cwd: Path, verbose: bool) -> tuple[int, str]:
     `127` 沿用 shell 的 command-not-found 约定，各 `judge_*` 会据此走 UNDETERMINED/FAIL。
     """
     if verbose:
-        print(f"       $ {' '.join(cmd)}")
+        _emit(f"       $ {' '.join(cmd)}")
     try:
         proc = subprocess.run(list(cmd), cwd=str(cwd), stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, encoding="utf-8",
@@ -578,13 +636,19 @@ def _g1(root: Path, tmp: Path, verbose: bool, expect_sha: str, expect_bytes: int
 
 
 def _proto_smoke(root: Path, tmp: Path, verbose: bool) -> Verdict:
-    """`proto_smoke` 段（日志与结果目录都指临时目录：不碰 `runs/`、不碰 `C:\\simfiles\\`）。"""
+    """`proto_smoke` 段（日志与结果目录都指临时目录：不碰 `runs/`、不碰 `C:\\simfiles\\`）。
+
+    **gate 内固定用 7061/7062 端口**（/retro #4，2026-12-18）：本段与 `corpora` 并发执行时，
+    `proto_smoke` 的默认端口 7033/7036 会与 M4 语料 `m4_dcp` 的 7036 撞端口（服务起不来 ⇒ 假红）。
+    7061/7062 在仓库内无其它消费者（语料端口 7034/7036/7037/7038/7039）。
+    """
     exe = _exe(root, "liikesim-rs")
     if not exe.exists():
         return Verdict("proto_smoke", UNDETERMINED, f"exit 0 且 {PROTO_SMOKE_ASSERTS} 项通过",
                        f"缺 {exe}", "先 cargo build --release")
     return judge_smoke(*_run(
         [sys.executable, str(root / "tools" / "proto_smoke.py"), "--exe", str(exe),
+         "--port", "7061", "--port-dcp", "7062",
          "--log", str(tmp / "proto_smoke.log"), "--result-dir", str(tmp / "simfiles")],
         root, verbose))
 
@@ -609,7 +673,7 @@ def _corpora(root: Path, tmp: Path, verbose: bool) -> Verdict:
         cmd += ["--golden", str(root / rel)] if rel is not None else []
         rc, out = _run(cmd, root, verbose)
         label = "默认 M2" if rel is None else Path(rel).name
-        print(f"       [{index}/{CORPUS_COUNT}] {label}: exit {rc}")
+        _emit(f"       [{index}/{CORPUS_COUNT}] {label}: exit {rc}")
         if rc != 0:
             failed.append(f"{label}(exit {rc}: "
                           f"{' '.join(ln.strip() for ln in out.splitlines() if ln.strip())[-150:]})")
@@ -723,14 +787,24 @@ def _churn(root: Path, verbose: bool, estimate: tuple[int, int] | None) -> Verdi
     `difflib.unified_diff` 只比标记块正文：块外叙述改动仍按人写计 —— 叙述是人写的，
     不该借机械通道逃出分母）。取不到 `HEAD^` 时
     少扣机械行并**打印警告**（不静默降级；方向更严、不会更松）。
+
+    **`-w` 口径（/retro #4，2026-12-18）**：另跑一次 `git show -w --numstat` 取「忽略纯空白」的
+    总数（`ws`），机械行也按 `-w` 口径扣，人写基线用 `ws`（原始总数只作展示）。纯缩进行变化
+    不再计人写（T-126D 实测 354 → 144 行）；`-w` 跑失败 ⇒ **无法判定**（不静默退回原始口径）。
     """
     rc, out = _run(["git", "show", "--numstat", "--format=", "HEAD"], root, verbose)
     if rc != 0:
         return Verdict("churn", UNDETERMINED, f"人写逻辑行 ≤ {HUMAN_LINE_MAX}", "git show 失败",
                        "git 不可用")
+    rc_w, out_w = _run(["git", "show", "-w", "--numstat", "--format=", "HEAD"], root, verbose)
+    if rc_w != 0:
+        return Verdict("churn", UNDETERMINED, f"人写逻辑行 ≤ {HUMAN_LINE_MAX}",
+                       "git show -w 失败（无法取忽略纯空白口径的总数）",
+                       "拿不到 -w 口径 ⇒ 人写基线不可信，无法判定")
     rows = parse_numstat(out)
-    mech_added = sum(a for a, d, p in rows if any(p.startswith(x) for x in MECHANICAL_ROOTS))
-    mech_deleted = sum(d for a, d, p in rows if any(p.startswith(x) for x in MECHANICAL_ROOTS))
+    ws_rows = parse_numstat(out_w)
+    mech_added = sum(a for a, d, p in ws_rows if any(p.startswith(x) for x in MECHANICAL_ROOTS))
+    mech_deleted = sum(d for a, d, p in ws_rows if any(p.startswith(x) for x in MECHANICAL_ROOTS))
     for rel in MARKER_FILES:
         rc_old, old = _run(["git", "show", f"HEAD^:{rel}"], root, verbose)
         # **两侧都必须取 git 对象**（`td-cleanup` 修复轮 F-02）：numstat 量的是 `HEAD` vs `HEAD^`，
@@ -754,7 +828,24 @@ def _churn(root: Path, verbose: bool, estimate: tuple[int, int] | None) -> Verdi
     return judge_churn(sum(r[0] for r in rows), sum(r[1] for r in rows),
                        mech_added, mech_deleted, estimate,
                        [p for a, d, p in rows if (a, d) == (0, 0)],
-                       _moved_lines(root, verbose))
+                       _moved_lines(root, verbose),
+                       (sum(r[0] for r in ws_rows), sum(r[1] for r in ws_rows)))
+
+def _api_surface(root: Path, verbose: bool) -> Verdict:
+    """`api_surface` 段（/retro #3）：`scripts/api_surface_check.py` 比较 `HEAD^..HEAD` 的 public 项。
+
+    与 `churn` 同属「读 HEAD 这一票 commit」的段 ⇒ 只在 `--full` 里（`--fast` 是提交前跑的，
+    那时 HEAD 还不是本票）。退出码三值直接映射（0 PASS / 1 FAIL / 2 无法判定）。
+    """
+    script = root / "scripts" / "api_surface_check.py"
+    if not script.exists():
+        return Verdict("api_surface", UNDETERMINED, "exit 0（无未声明 public 项移除/收窄）",
+                       f"缺 {script.relative_to(root) if script.is_relative_to(root) else script}",
+                       "缺守卫脚本 ⇒ 无法判定 ≠ 通过")
+    rc, out = _run([sys.executable, str(script), "--root", str(root),
+                    "--base", "HEAD^", "--head", "HEAD"], root, verbose)
+    return judge_api_surface(rc, out)
+
 
 # ---------------------------------------------------------------- 自检
 
@@ -929,6 +1020,22 @@ SELF_CASES = [
     # 标记块内 169 增/168 删全属机械行）：不拆侧就报「新增 +216 > 1.5×38」假红，拆侧后应 PASS。
     ("churn 标记块机械行不触发假超预估", judge_churn(216, 168, 169, 168, (38, 2)), PASS,
      {"ESTIMATE_RATIO": 1.5}),
+    # ---- /retro #4（2026-12-18）：`-w` 忽略纯空白后的总数作人写基线（纯缩进不再算人写）
+    ("churn -w 略纯空白：354 行整块左移缩进降到 144 仍 PASS",
+     judge_churn(354, 354, 0, 0, None, ws=(144, 144)), PASS,
+     {"HUMAN_LINE_MAX": 1000}),
+    ("churn -w 略纯空白后仍 >1000 硬上限必须红",
+     judge_churn(4000, 0, 0, 0, None, ws=(1001, 0)), FAIL,
+     {"HUMAN_LINE_MAX": 1000}),
+    ("churn -w 略纯空白后 1.5× 仍只提示（不阻断）",
+     judge_churn(354, 354, 0, 0, (50, 50), ws=(144, 144)), PASS,
+     {"ESTIMATE_RATIO": 1.5, "HUMAN_LINE_MAX": 1000}),
+    # ---- /retro #3：api_surface 段的三值映射
+    ("api_surface exit 0（无未声明 public 项移除）", judge_api_surface(0, "[OK] 未发现"), PASS),
+    ("api_surface exit 1（public 项被收窄且未声明）",
+     judge_api_surface(1, "[FAIL] 以下 public 项被删除 / 收窄 / 改签名"), FAIL),
+    ("api_surface exit 2（取不到 HEAD^）⇒ 无法判定",
+     judge_api_surface(2, "[无法判定] 取不到提交 HEAD^"), UNDETERMINED),
     ("churn 同一份改动若不计机械行 ⇒ 超 1.5× 只提示（2026-12-18 起）",
      judge_churn(216, 168, 0, 0, (38, 2)), PASS,
      {"ESTIMATE_RATIO": 1.5, "HUMAN_LINE_MAX": 1000}),
@@ -996,9 +1103,10 @@ def _self_check() -> int:
         bad += 1
     if SEGMENTS_FAST != ("build", "warnings", "tests", "doc_sync") \
             or set(SEGMENTS_FULL) != set(SEGMENTS_FAST) | set(SEGMENTS_EXTRA) \
-            or len(CORPORA) != CORPUS_COUNT:
+            or len(CORPORA) != CORPUS_COUNT \
+            or "api_surface" not in SEGMENTS_EXTRA or "api_surface" in SEGMENTS_FAST:
         print(f"[BROKEN] 段清单/语料常量被改动：--fast {SEGMENTS_FAST} / --full {SEGMENTS_FULL} / "
-              f"语料 {len(CORPORA)} 份", file=sys.stderr)
+              f"语料 {len(CORPORA)} 份（api_surface 必须只在 --full）", file=sys.stderr)
         broken += 1
     if bad:
         print(f"自检失败 {bad} 项：判据已不灵敏，停止（不给出任何「通过」结论）", file=sys.stderr)
@@ -1022,6 +1130,26 @@ def _self_check() -> int:
 # ---------------------------------------------------------------- CLI
 
 
+def _run_segment(name: str, fn: Callable[[], Verdict]) -> tuple[Verdict, list[str]]:
+    """并发执行一段：返回 `(verdict, 本段缓冲输出)`；段自身抛异常折成「无法判定」。
+
+    缓冲经线程局部 `_LOG.sink` 收集（`_emit`），主线程按 todo 顺序统一打印 ⇒ 不同段的输出
+    不交错、汇总顺序保持稳定。异常折成 `无法判定` 而不是让主进程崩掉：崩掉会以 exit 1 结束，
+    与「有 FAIL」同码（`_run` 注释里同一条理由），而「段自己炸了」属于没判成。
+    """
+    buf: list[str] = []
+    _LOG.sink = buf
+    try:
+        verdict = fn()
+    except Exception:  # noqa: BLE001 —— 段崩溃属「没判成」，不静默成 PASS
+        buf.append(traceback.format_exc())
+        verdict = Verdict(name, UNDETERMINED, "该段完整执行", "段执行抛异常（traceback 见上）",
+                          "段崩溃 ⇒ 无法判定 ≠ 通过")
+    finally:
+        _LOG.sink = None
+    return verdict, buf
+
+
 def main(argv: list[str] | None = None) -> int:
     """CLI 入口。返回三值退出码（0 PASS / 1 FAIL / 2 无法判定）。"""
     ap = argparse.ArgumentParser(description=__doc__,
@@ -1031,9 +1159,12 @@ def main(argv: list[str] | None = None) -> int:
                       help="提交前：build + warning 计数 + cargo test（全 target）+ doc_sync --check")
     mode.add_argument("--full", action="store_true",
                       help="收尾：--fast 全部 + G1 + proto_smoke + 5 份语料 + 带自检/指纹 + 判据自检 "
-                           "+ 变更量核算")
+                           "+ 变更量核算 + public API 面守卫（独立段并发执行，--jobs 控制并发度）")
     ap.add_argument("--only", action="append", default=[], metavar="NAME",
-                    help=f"只跑指定段（可重复）；可选：{', '.join(SEGMENTS_FULL)}")
+                    help=f"只跑指定段（可重复，或逗号分隔 `--only g1,corpora`）；"
+                         f"可选：{', '.join(SEGMENTS_FULL)}")
+    ap.add_argument("--jobs", type=int, default=4,
+                    help="并发执行的段数上限（默认 4；1 = 串行）。build/warnings 与 tests 总是先串行")
     ap.add_argument("--root", default=None, help="仓库根（默认取本脚本的上一级）")
     ap.add_argument("--expect-g1", default=G1_SHA256, help="覆盖 G1 期望哈希（可失败性实测）")
     ap.add_argument("--expect-g1-bytes", type=int, default=G1_BYTES,
@@ -1051,16 +1182,19 @@ def main(argv: list[str] | None = None) -> int:
         return _self_check()
     if not (args.fast or args.full):
         ap.error("必须给 --fast 或 --full（或 --self-test）")
-    if unknown := [n for n in args.only if n not in SEGMENTS_FULL]:
+    only = [part.strip() for item in args.only for part in item.split(",") if part.strip()]
+    if unknown := [n for n in only if n not in SEGMENTS_FULL]:
         ap.error(f"未知段名 {unknown}；可选：{', '.join(SEGMENTS_FULL)}")
+    if args.jobs < 1:
+        ap.error("--jobs 必须 ≥ 1")
     if (args.estimate_added is None) != (args.estimate_deleted is None):
         ap.error("--estimate-added 与 --estimate-deleted 必须同时给（票面预估是 +a/−b 一对）")
 
     root = Path(args.root).resolve() if args.root else Path(__file__).resolve().parent.parent
     todo = [n for n in (SEGMENTS_FULL if args.full else SEGMENTS_FAST)
-            if not args.only or n in args.only]
+            if not only or n in only]
     if not todo:
-        ap.error(f"--only {args.only} 与所选模式无交集")
+        ap.error(f"--only {only} 与所选模式无交集")
     estimate = None if args.estimate_added is None else (args.estimate_added, args.estimate_deleted)
     tmp = Path(tempfile.mkdtemp(prefix="liikesim-gate-"))
     # 段名 → 执行函数；`build` / `warnings` 共用一次 `cargo build`（见下方 `built`）。
@@ -1081,22 +1215,50 @@ def main(argv: list[str] | None = None) -> int:
             [sys.executable, str(Path(__file__).resolve()), "--self-test"], root, args.verbose)),
         "switches": lambda: _switches(root),
         "deps": lambda: _deps(root, args.verbose),
-        "churn": lambda: _churn(root, args.verbose, estimate)}
+        "churn": lambda: _churn(root, args.verbose, estimate),
+        "api_surface": lambda: _api_surface(root, args.verbose)}
 
-    print(f"gate.py：{'--full' if args.full else '--fast'} 共 {len(todo)} 段；仓库根 {root}")
-    verdicts: list[Verdict] = []
+    print(f"gate.py：{'--full' if args.full else '--fast'} 共 {len(todo)} 段；仓库根 {root}"
+          + (f"；并发 {args.jobs} 路（build/tests 串行，其余并发）" if args.jobs > 1 else ""))
+    verdicts_by_name: dict[str, Verdict] = {}
+    order: list[str] = []
     try:
         built: dict[str, Verdict] = {}
-        for name in todo:
-            if not built and name in ("build", "warnings"):
-                built = _build(root, args.verbose)
-            verdicts.append(built[name] if name in built else steps[name]())
-            # 早停：build / tests 已 FAIL 时结论已定，后面的段（含 10 分钟的）没有信息量。
-            if verdicts[-1].status == FAIL and name in ("build", "tests"):
-                print(f"       （{name} 已 FAIL，后续段跳过 —— 结论已定）")
-                break
+        if any(n in ("build", "warnings") for n in todo):
+            built = _build(root, args.verbose)
+        for name in [n for n in todo if n in ("build", "warnings")]:
+            verdicts_by_name[name] = built[name]
+            order.append(name)
+        # 早停：build FAIL（warnings FAIL 不早停）⇒ 后面段没有信息量；tests FAIL ⇒ 同理。
+        stopped = "build" in built and built["build"].status == FAIL
+        if stopped:
+            print("       （build 已 FAIL，后续段跳过 —— 结论已定）")
+        if not stopped and "tests" in todo:
+            verdicts_by_name["tests"] = judge_tests(*_run(["cargo", "test", "--release"],
+                                                         root, args.verbose))
+            order.append("tests")
+            if verdicts_by_name["tests"].status == FAIL:
+                stopped = True
+                print("       （tests 已 FAIL，后续段跳过 —— 结论已定）")
+        if not stopped:
+            rest = [n for n in todo if n not in verdicts_by_name]
+            if args.jobs > 1 and len(rest) > 1:
+                # 并发：每个段在独立线程里跑、输出进本线程缓冲，主线程按 todo 顺序打印 ⇒ 汇总顺序不变。
+                with ThreadPoolExecutor(max_workers=min(args.jobs, len(rest))) as pool:
+                    futures = [pool.submit(_run_segment, n, steps[n]) for n in rest]
+                    collected = [f.result() for f in futures]
+                for name, (verdict, buf) in zip(rest, collected):
+                    for line in buf:
+                        print(line, flush=True)
+                    verdicts_by_name[name] = verdict
+                    order.append(name)
+            else:
+                for name in rest:
+                    verdicts_by_name[name] = steps[name]()
+                    order.append(name)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)  # 84 MB CSV 与冒烟日志一并删净，绝不留仓库里
+    verdicts = [verdicts_by_name[name] for name in order]
     render(verdicts)
     return aggregate(verdicts)
 

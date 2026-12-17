@@ -83,8 +83,9 @@
 
 - 单元/集成：`cargo build --release` 干净 + `cargo test --release` 全绿（测试数看 `wiki/test-list.md` 与
   `CODE_WIKI.md` §9 的机械标记，不写死）。
-- 一键门禁：`python tools/gate.py --full [--estimate-added <a> --estimate-deleted <b>]`（12 段：build /
-  warnings / tests / doc_sync / g1 / proto_smoke / corpora / bands / self_test / switches / deps / churn；
+- 一键门禁：`python tools/gate.py --full [--estimate-added <a> --estimate-deleted <b>]`（13 段：build /
+  warnings / tests / doc_sync / g1 / proto_smoke / corpora / bands / self_test / switches / deps / churn /
+  api_surface；build+warnings 与 tests 串行以保留早停，其余段并发执行（`--jobs`，默认 4）且按段序汇总；
   票面预估可选，给了只打「超预估」提示、不阻断）。
 - 协议面：`python tools/proto_smoke.py --exe target/release/liikesim-rs.exe` 与
   `python tools/m2_parity_diff.py`（5 份语料），两者是**独立于被测代码的第三方断言**。
@@ -96,6 +97,7 @@
 | `scripts/pool_cleanup_check.py --check --candidate-section "## 技术债候选区"` | pre-commit（`scripts/pre-commit.sh`） | TO-TICKETS/TECH_DEBT 清出机制：候选区只留开放条目、**复核关闭表**（节标题层级自适应 `##`/`###`、状态列按表头探测、无状态列变体由 J1 候选区∩关闭表编号互斥 / J2 关闭表 ≤60 行 / J3 表内编号唯一 三条补足、`\|` 转义感知）、活跃表无 ✅❌、归档索引上限、表格列数、脚注编号。门禁**成功时也打印判定面**（每道检查一行「命中（布局=X，判据=Y）/ 跳过（原因）」），未知布局仍 exit 0 |
 | `scripts/doc_sync.py --check` | pre-commit | CODE_WIKI 机械标记防漂移（`src_size` / `test_list` / 开关 / 工具四类）+ 文档里反引号包住的仓库相对路径存在性 + **文本卫生**（文档不得含 C0 控制字符（除 `\t\r\n`）或 U+FFFD —— 防 shell 转义吞字/乱码）+ **符号引用**（`src/<file>.rs::<sym>` 与「`src/<file>.rs` 的 `<sym>`」写法必须在该文件里有定义；`devlog/`、`DEV_LOG.md`、`TO-TICKETS.md`、`TECH_DEBT.md` 等历史叙述豁免）。**覆盖面 = `scripts/doc_sync.py` 的 `DOCS`` 显式列举**（根文档 + `devlog/`、`reference/`、`wiki/` 分卷；2026-12-15 分卷后追加 `devlog/2026-12-batches89-75.md`、`devlog/2026-12-batches108-90.md` 与 `wiki/` 6 份新分卷，当前共 33 份），不用 glob 动态发现。**标记区边界**：`check_refs` 对每份文档先剥离 `<!-- doc_sync:begin … end -->` 区块再取反引号引用 ⇒ `wiki/test-list.md`（**整份处于 `test_list` 标记区内**）的反引号路径**不进入校验面**；把它列进 `DOCS` 的价值是它自身作为被引用文件仍可校验存在性。去重对/出现次数随文档演进，以脚本实跑为准（不再手抄数字） |
 | `scripts/doc_standards_check.py --check` | pre-commit | 本总表合规：登记表格式与根目录 `.md` 双向覆盖、门禁表脚本存在、pre-commit 确实挂了三道；**已知差异编号一致性**（批次 92）：`PROJECT_REFERENCE.md` §4 索引编号集合 == `reference/known-differences.md` 顶级编号集合、各自无重复、并集连续 `1..N`（漏改一侧/跳号/重号即 FAIL，四类失败面已 Falsify） |
+| `scripts/api_surface_check.py --base HEAD^ --head HEAD` | `tools/gate.py --full` 的 `api_surface` 段（/retro #3，2026-12-18） | 公共 API 面收窄/删除守卫：比较两提交间 `src/` 显式 `pub` 项（保留可见性的规范化签名集合差）；被删除/收窄/改签名的项必须在提交说明用 `API-SURFACE: <name>` 行声明或在本次提交新增的 `.api-surface-allow` 行，否则 exit 1；提交说明声称「纯搬移」却删 public 项 ⇒ exit 1；`2` = 无法判定。不覆盖 `pub use` 重导出 / trait 隐式公开方法 / 宏生成项 |
 
 钩子体在 `scripts/pre-commit.sh`（入库，可 review），由 `scripts/install-hooks.bat` 复制到
 `.git/hooks/pre-commit`（**不入库** ⇒ 换机器/重 clone 必须重跑安装器）。手动自测：
