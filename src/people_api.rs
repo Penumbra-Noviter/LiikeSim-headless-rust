@@ -30,10 +30,9 @@
 use serde_json::Value;
 
 use crate::attr_query::{attr_names, unknown_attr, UnknownPolicy};
+use crate::java_number::round_double;
 use crate::people::Person;
-use crate::proto_util::{
-    fail_with, finite_f32_param, int_param, java_list, round_double,
-};
+use crate::proto_util::{fail_with, finite_f32_param, int_param, java_list};
 use crate::sim::Simulator;
 
 /// 行人族失败串前缀的**唯一声明点**。

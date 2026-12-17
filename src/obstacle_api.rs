@@ -42,7 +42,8 @@
 use serde_json::{json, Value};
 
 use crate::attr_query::{attr_names, unknown_attr, UnknownPolicy};
-use crate::proto_util::{fail_with, finite_f32_param, round_double};
+use crate::java_number::round_double;
+use crate::proto_util::{fail_with, finite_f32_param};
 use crate::sim::Simulator;
 
 /// 障碍物族失败串前缀的**唯一声明点**。

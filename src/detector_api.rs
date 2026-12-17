@@ -38,7 +38,8 @@ use serde_json::{json, Value};
 
 use crate::attr_query::{attr_names, unknown_attr, UnknownPolicy};
 use crate::detector::CapturePoint;
-use crate::proto_util::{fail_with, int_list, int_param, java_list, round_float};
+use crate::java_number::round_float;
+use crate::proto_util::{fail_with, int_list, int_param, java_list};
 use crate::sim::Simulator;
 
 /// 检测器族失败串前缀的**唯一声明点**（`spec.md` §6.2 修订日志 R-a：全族只有 1 个前缀）。

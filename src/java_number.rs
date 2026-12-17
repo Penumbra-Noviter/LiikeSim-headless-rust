@@ -19,10 +19,9 @@
 //!
 //! ## 谁还在用旧名字
 //!
-//! `crate::proto_util` 保留了 `round_float` / `round_double` / `java_float_text` 三个
-//! **同名再导出**（`pub use`，不是副本）—— 本票的文件范围不含
-//! `detector_api` / `obstacle_api` / `people_api` / `result`，那些调用点原样不动。
-//! **定义处只有本模块**：改语义只能改这里。
+//! 批次 127 / T-127E 起 `crate::proto_util` 不再保留三个**同名再导出**；调用方
+//! （`detector_api` / `obstacle_api` / `people_api` / `result`）直接
+//! `use crate::java_number::…`。**定义处只有本模块**：改语义只能改这里。
 //!
 //! ## 不过已经不是本模块的
 //!
@@ -200,7 +199,7 @@ pub(crate) fn special_text(x: f64) -> Option<&'static str> {
 /// 本函数是**全库唯一的 float 文本入口**（T-801-02 升格，T-801-11 随 TD-53 迁入本模块）：
 /// 原 `road_api::f32_text` 私有副本已删除；结果文件（T-801-04/05 的 `simTime` / `speed` /
 /// `排队长度`）也走这里，**不得**再写出第 3 份副本（TD-51/53/82 同族债）。
-/// `crate::proto_util::java_float_text` 是**同名再导出**（不是副本）。
+/// 调用方（`result.rs` 的本地别名 `java_float_text` 等）直接引用本函数。
 ///
 /// ## 语义
 ///

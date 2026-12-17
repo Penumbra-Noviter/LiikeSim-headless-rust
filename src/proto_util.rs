@@ -19,12 +19,10 @@
 //! （此处不重复写出它们：注释里出现判据字面量会给命令本身制造假阳性）。
 //!
 //! **T-801-11（TD-53）起舍入两套 + float 文本搬出本模块**：`round_float` / `round_double` /
-//! `java_float_text` 的**函数体逐字搬到 [`crate::java_number`]**，本模块保留三个**同名再导出**
-//! （`pub use`，不是副本）—— 本票文件范围不含 `detector_api` / `obstacle_api` / `people_api` /
-//! `result`，那些调用点因此零改动。**定义只有一份**；新调用一律直接
-//! `use crate::java_number::…`。
+//! `float_text` 的**唯一定义在 [`crate::java_number`]**；调用方直接引用那三个名字，
+//! 本模块不再保留再导出（批次 127 / T-127E）。
 //!
-//! **本模块现 9 个 `pub fn`（+ 3 个 `pub use` 再导出），下表即全量清单**
+//! **本模块现 9 个 `pub fn`（无再导出），下表即全量清单**
 //! （`git grep -c '^pub fn ' -- src/proto_util.rs` ⇒ 9）；
 //! 每个 helper 都与它的首个消费者同票落地（`spec.md` §8.5「每个 helper 与它的首个消费者同票落地」）：
 //!
@@ -37,10 +35,6 @@
 //! | [`java_double_text`] | `vehicle_api::coord_error`（原 `java_double`，私有副本同票删除） | T-801-02 |
 //! | [`java_string_list`] | `lane_api::get_lane_id_list`（原 `java_list(&[String])`）/ `vehicle_api` 三条 id 列表，三份私有副本同票删除 | T-801-09a |
 //! | [`java_int_value`] | `proto_util::int_list` 的元素转换 + `nmv_api::int_value` 的算术核心（后者的**唯一**实现，自身不再含算术） | T-801-09b / T-801-12 |
-//!
-//! 再导出（**不是** `pub fn`，不入上表计数，定义在 `java_number`）：
-//! `round_float`（原 T-414 落地）/ `round_double`（原 T-501b 落地）/
-//! `java_float_text`（原 T-801-02 落地）—— 三者随 TD-53 迁出。
 //!
 //! 另有 `pub const` [`REQUEST`]（`请求失败：`）—— **不是** `pub fn`，不入上表计数：
 //! T-801-09a 起四族 `mod prefix` 的 4 份副本改为 `pub use crate::proto_util::REQUEST`。
@@ -374,23 +368,11 @@ pub fn java_int_value(v: &Value) -> Option<i32> {
 
 // ---------------------------------------------------------------- Java 数值语义（TD-53 收口）
 
-// 舍入两套的**唯一实现处是 [`crate::java_number`]**（TD-53）：
-// - [`crate::java_number::round_float`] = `Utils.roundFloat`（f32 算术 + **int** 饱和 +
-//   f32 文本收敛）—— 本模块原 `round_float` 的函数体**逐字搬迁**；
-// - [`crate::java_number::round_double`] = `Utils.roundDouble`（f64 算术 + **long** 饱和）
-//   —— 本模块原 `round_double` 的函数体**逐字搬迁**。
-//
-// 两者**不可互换**：`1e9` 上差 4 个数量级（`1000000000.0` vs `214748.36`），判别对见
-// `java_number::tests::round_double_is_not_round_float`。
-//
-// 下面三个 `pub use` 是**同名再导出**，不是副本：本票（TD-53）的文件范围不含
-// `detector_api` / `obstacle_api` / `people_api` / `result`，那些调用点原样不动。
-// **定义只有一份**，判据：`git grep -c '^pub fn round_float\|^pub fn round_double' -- src`
-// ⇒ 各 1（都在 `java_number.rs`）。新调用一律直接 `use crate::java_number::…`，
-// **不要在这里加第 4 个名字**。
-pub use crate::java_number::{round_double, round_float};
-/// `f32` 的 Java `Float.toString()` 文本（历史名；定义处 = [`crate::java_number::float_text`]）。
-pub use crate::java_number::float_text as java_float_text;
+// 舍入两套 + float 文本的**唯一定义处是 [`crate::java_number`]**（TD-53；调用方直接
+// `use crate::java_number::{round_float, round_double, float_text}`）。两者不可互换：
+// `1e9` 上差 4 个数量级（`1000000000.0` vs `214748.36`），判别对见
+// `java_number::tests::round_double_is_not_round_float`。本模块不再保留同名再导出
+// （批次 127 / T-127E），避免同一语义出现两个导入路径。
 
 // ---------------------------------------------------------------- Java 数值文本（T-801-02）
 
@@ -399,8 +381,8 @@ pub use crate::java_number::float_text as java_float_text;
 // 下面的 [`java_double_text`] 直接调那一份 —— **不得**再写第 2 份
 // （「float 侧写 `Infinity`、double 侧写 `inf`」这类分叉正是它防的东西）。
 //
-// `f32` 的 `Float.toString` 入口（`java_float_text`）同样已随 TD-53 迁入
-// [`crate::java_number::float_text`]（本模块保留同名再导出，见上）：语义表、
+// `f32` 的 `Float.toString` 入口（`crate::java_number::float_text`）同样已随 TD-53 迁入
+// [`crate::java_number::float_text`]：语义表、
 // 已知差异（`|v| >= 1e7` 或 `|v| < 1e-3` 起 Java 切科学计数法、本仓恒定点）与
 // 非有限值的**可达性登记**都记在那一处的表头上，此处不复制。
 
@@ -438,10 +420,10 @@ pub use crate::java_number::float_text as java_float_text;
 ///    本仓调用点的值域不进入任何不一致带（坐标量级 1e3、`radian` 量级 1e-3–1e0、`simTime`
 ///    ≤ 3700）。**给 T-801-04/05 的提醒**：轨迹的 `radian` 若出现 `< 1e-4`（近乎轴向的路段段），
 ///    两侧就会分叉 —— 属 `spec.md` §6 第 8 条已登记差异，不要在结果票里临时打补丁。
-///    与 [`java_float_text`] 的差异也要记一笔：float 入口用 `Display`（**恒定点**），
+///    与 [`crate::java_number::float_text`] 的差异也要记一笔：float 入口用 `Display`（**恒定点**），
 ///    double 入口用 `Debug`（极端量级出指数）—— 这是两处既有实现的原样差别，
 ///    T-801-02 是纯搬迁，**不**在本票统一（统一会改变 double 入口的输出文本 = 非零行为变化）。
-/// 2. **不做 `replaceAll`**：同 [`java_float_text`] 第 2 条 —— `.0` 是契约的一部分，
+/// 2. **不做 `replaceAll`**：同 [`crate::java_number::float_text`] 第 2 条 —— `.0` 是契约的一部分，
 ///    调用方不得再跑 `Integer.parseInt(..replaceAll("\\.0*$", ""))` 那条整数路径。
 ///
 /// ## 非有限值
@@ -472,6 +454,7 @@ pub fn java_double_text(x: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::java_number::{float_text as java_float_text, round_float};
     use serde_json::json;
 
     /// 验收 6（AC6）：`java_list` 的三组**字面量逐字**契约。
@@ -839,7 +822,7 @@ mod tests {
 
     // `java_float_text_keeps_java_float_to_string_shape` 已随实现迁入
     // `crate::java_number`（TD-53）。下面两条是**双入口对照**（float vs double），
-    // 仍属本模块协议面（`java_float_text` 是再导出名）的契约。
+    // 仍属协议层数值文本的契约（本地别名 `java_float_text` 直接指向 `java_number::float_text`）。
 
     /// AC3/AC4：`java_double_text` 是 Java `Double.toString()` 的**常规量级**形态 ——
     /// 最短可回读表示，整数值带 `.0`（`format!("{x:?}")` 的既有口径，逐字搬迁）。

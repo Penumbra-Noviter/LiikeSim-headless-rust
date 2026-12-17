@@ -24,8 +24,9 @@
 //! 排队长度的四项口径（哪些车参与、几何长口径、`floor`）与源码依据的另两行在
 //! `crate::queue_stat` 的模块头 —— 那张表只登记本模块还在管的部分。
 //!
-//! 数据行的数值文本一律走 `crate::proto_util::{java_float_text, java_double_text}`
-//! （T-801-02 升格的两个全库唯一入口），**不得**在本模块新写第 N 份数值格式。
+//! 数据行的数值文本一律走 `crate::java_number::float_text`（本地别名 `java_float_text`）
+//! 与 `crate::proto_util::java_double_text`（T-801-02 升格的两个全库唯一入口），
+//! **不得**在本模块新写第 N 份数值格式。
 //!
 //! 为什么容器放在这里而不是仿真器里：`src/sim.rs` 全批零 diff 是 G1 结构性护栏
 //! （`spec.md` §4.2 / §8.1）—— 记账是**服务端构造期持有的只读观察者**，
@@ -33,7 +34,8 @@
 
 use std::collections::BTreeMap;
 
-use crate::proto_util::{java_double_text, java_float_text};
+use crate::java_number::float_text as java_float_text;
+use crate::proto_util::java_double_text;
 use crate::sim::Simulator;
 
 /// 队列结果文件的表头（逐字，`SimResultUtilsV3.java:619`）。
