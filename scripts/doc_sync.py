@@ -319,6 +319,8 @@ class DocSync:
             if actual != want:
                 problems.append(f"标记 `{name}` 漂移（跑 --write 重算）")
         problems += self.check_refs()
+        problems += self.check_text_hygiene()
+        problems += self.check_symbol_refs()
         g1_problems, self.g1_summary = self.check_g1_consistency()
         problems += g1_problems
         ls_problems, self.ls_summary = self.check_ls_consistency()
@@ -424,6 +426,107 @@ class DocSync:
                 seen.add((target, ref))
                 if not target.exists():
                     problems.append(f"{doc}: 引用不存在 `{ref}`")
+        return problems
+
+    # ---------------------------------------------------- 文本卫生与符号引用
+
+    #: 符号引用校验**不看**历史叙述文档：`devlog/` 归档与本地历程日志允许保留旧坐标
+    #: （`DEV_LOG.md` / `TO-TICKETS.md` / `TECH_DEBT.md` 是「当时做过什么」的记录）。
+    SYMBOL_REF_SKIP_DOCS = frozenset({"DEV_LOG.md", "TO-TICKETS.md", "TECH_DEBT.md"})
+    #: `src/x.rs::sym`（可带 `tests::` 之类前缀，取最后一段作符号名）。
+    _SYM_COLON_RE = re.compile(r"(src/[A-Za-z0-9_./-]+\.rs)::([A-Za-z_][A-Za-z0-9_:]*)")
+    #: 「`src/x.rs` 的 `sym`」写法（如「`src/sim.rs` 的 `zipper_constraints`」）。
+    _SYM_DE_RE = re.compile(r"`(src/[^`\n]+\.rs)`\s*的\s*`([A-Za-z_][A-Za-z0-9_]*)`")
+    #: 文档里**不允许出现**的字符：C0 控制字符（制表/换行/回车除外）与 U+FFFD 替换符。
+    #: 典型来源：PowerShell 双引号内嵌含反引号的 `python -c "…"` 被当转义吞掉（`verify` → `erify`，
+    #: 或把 `\x0b`/`\x08`/`\x0c` 写进正文）；文本被错误解码成乱码。2026-12-18 由批次 126
+    #: TECH_DEBT.md 事故引入此判据（详见 DEV_LOG〈门禁调整〉/〈文档卫生与符号引用〉）。
+    _BAD_CHARS = frozenset(chr(i) for i in range(0x20) if chr(i) not in "\t\r\n") | {"\ufffd"}
+
+    @staticmethod
+    def _symbol_defined(src_text: str, ident: str) -> bool:
+        """`ident` 在源文件里以**定义形态**出现：函数/类型/常量/模块声明、字段或变体声明、
+        或 `"ident" =>` 字符串匹配分支（XML 标签名等，如 `network.rs` 的 `"capturePoint" =>`）。"""
+        q = re.escape(ident)
+        pats = (
+            rf"\b(?:fn|struct|enum|const|static|type|mod|trait|union)\s+{q}\b",
+            rf"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?{q}\s*:",
+            rf'"{q}"\s*=>',
+        )
+        return any(re.search(p, src_text) for p in pats)
+
+    def check_text_hygiene(self) -> list[str]:
+        """所有已存在文档（`DOCS`）不得含 C0 控制字符（`\\t`/`\\r`/`\\n` 除外）或 U+FFFD。
+
+        2026-12-18 立：批次 126 收尾用 PowerShell 双引号包 `python -c "…"` 批改 `TECH_DEBT.md`，
+        反引号被 PowerShell 当转义符吃掉（`verify_t126a.py` 变 `erify_t126a.py`、`b8c70b4` 变
+        `8c70b4`，并写入 `\\x0b`/`\\x08`/`\\x0c` 控制字符），当时只有 `pool_cleanup_check` 因表格列数
+        偶然报错，**正文丢字无任何门禁**。本检查按行逐字符扫原文（不剥标记区），逐个报告字符位置。
+        """
+        problems: list[str] = []
+        for doc in DOCS:
+            path = self.root / doc
+            if not path.exists():
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except UnicodeDecodeError as e:
+                problems.append(f"{doc}: 不是合法 UTF-8（{e}）")
+                continue
+            hits: list[str] = []
+            # 不能 `splitlines()`：它会把 `\x0b`/`\x0c` 等也当换行切掉，恰恰漏掉要抓的控制字符。
+            ln, col = 1, 0
+            for ch in text:
+                if ch == "\n":
+                    ln, col = ln + 1, 0
+                    continue
+                col += 1
+                if ch in self._BAD_CHARS:
+                    hits.append(f"{doc}:{ln}:{col}: 含非法字符 U+{ord(ch):04X}（疑似被 shell 转义吞字/乱码）")
+            if hits:
+                problems.extend(hits[:5])
+                if len(hits) > 5:
+                    problems.append(f"{doc}: 另有 {len(hits) - 5} 处非法字符（同类）（共 {len(hits)} 处）")
+        return problems
+
+    def check_symbol_refs(self) -> list[str]:
+        """描述性文档里的 `src/x.rs::sym` 与「`src/x.rs` 的 `sym`」必须真在该文件里**有定义**。
+
+        2026-12-18 立：`check_refs` 只校验**路径**存在；批次 125→126 的搬移后残留多处
+        「文件对了、符号已搬走」的死指针（`reference/known-differences.md` 的 `src/sim.rs::cap_zip`
+        等 8 处、`wiki/modules.md` 的 `tests.rs` 测试数、`CODE_WIKI.md` 的私有字段直读），
+        只靠四轴评审/Neat 才抓到。这里按「定义形态」判（不按词出现判——旧文件注释里仍会提到
+        搬走的符号名）。校验范围 = `DOCS` 去掉历史叙述文档与本机私有文档（`--skip-private-docs`）；
+        `devlog/` 归档、`DEV_LOG.md` / `TO-TICKETS.md` / `TECH_DEBT.md` 允许保留旧坐标。
+        """
+        problems: list[str] = []
+        for doc in DOCS:
+            if doc in self.SYMBOL_REF_SKIP_DOCS or doc.startswith("devlog/"):
+                continue
+            if self.skip_private_docs and doc in PRIVATE_DOCS:
+                continue
+            path = self.root / doc
+            if not path.exists():
+                continue
+            text = path.read_text(encoding="utf-8")
+            checks: list[tuple[str, str, str]] = []
+            for m in self._SYM_COLON_RE.finditer(text):
+                checks.append((m.group(0), m.group(1), m.group(2).split("::")[-1]))
+            for m in self._SYM_DE_RE.finditer(text):
+                checks.append((m.group(0), m.group(1), m.group(2)))
+            reported: set[tuple[str, str]] = set()
+            for raw, rel, sym in checks:
+                if (rel, sym) in reported:
+                    continue
+                reported.add((rel, sym))
+                target = self.root / rel
+                if not target.exists():
+                    problems.append(f"{doc}: 符号引用 {raw} 的文件不存在 `{rel}`")
+                    continue
+                if not self._symbol_defined(target.read_text(encoding="utf-8"), sym):
+                    problems.append(
+                        f"{doc}: 符号引用 {raw} 在 `{rel}` 找不到 `{sym}` 的定义"
+                        f"（符号可能已搬移/改名——改指针或删旧引用）")
         return problems
 
     # ---------------------------------------------------------------- G1 副本一致性
@@ -668,7 +771,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  - {p}", file=sys.stderr)
         return 1
 
-    print("doc_sync: 通过（机械标记与引用一致）")
+    print("doc_sync: 通过（机械标记、引用、文本卫生与符号引用一致）")
     if sync.g1_summary:
         print(f"  {sync.g1_summary}")
     if sync.ls_summary:

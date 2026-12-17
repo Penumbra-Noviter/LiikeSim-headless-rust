@@ -1,7 +1,7 @@
 #!/bin/sh
 # 项目 pre-commit 钩子：三道机械检查，失败即拒绝提交（兜底拦截，不是流程的全部）。
 # 1) pool_cleanup_check.py —— TO-TICKETS/TECH_DEBT 清出机制（候选区状态 / 活跃表无 ✅❌ / 归档索引）
-# 2) doc_sync.py --check —— CODE_WIKI 机械标记与文件引用（src_size / test_list / 开关 / 工具）
+# 2) doc_sync.py --check —— CODE_WIKI 机械标记与文件引用（src_size / test_list / 开关 / 工具）+ 文本卫生（无 C0 控制字符/U+FFFD）+ 符号引用（src/x.rs::sym 有定义）
 # 3) doc_standards_check.py —— DOCUMENTATION_STANDARDS 文档登记 / 双向覆盖 / 门禁挂载
 #
 # 由 scripts/install-hooks.bat 复制到 .git/hooks/pre-commit（.git/hooks 不入库，
@@ -40,9 +40,10 @@ fi
 # 检查 2：CODE_WIKI 机械标记 + 文件引用双向覆盖。
 if ! "$PY" scripts/doc_sync.py --check; then
     echo "" >&2
-    echo "pre-commit 拦截：机械标记漂移或文件引用悬空。" >&2
+    echo "pre-commit 拦截：机械标记漂移、文件/符号引用悬空、或文档含非法控制字符。" >&2
     echo "  标记漂移 ⇒ $PY scripts/doc_sync.py --write 后重新 add。" >&2
-    echo "  引用悬空 ⇒ 改文档里的路径（产物被删/被移时同步改）。" >&2
+    echo "  引用悬空 ⇒ 改文档里的路径/符号（产物被删/符号被搬时同步改）。" >&2
+    echo "  非法控制字符 ⇒ 用编辑工具重写该行（勿用 PowerShell 内嵌 python -c 批改含反引号的文本）。" >&2
     failed=1
 fi
 

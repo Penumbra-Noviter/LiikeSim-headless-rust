@@ -960,7 +960,7 @@
 >   `(double)Math.round(x*1e4)/1e4`，而 Java `Math.round(±∞) = ±Long.MAX_VALUE`
 >   ⇒ `9223372036854775807/1e4` = **`9.223372036854776E14`**；`Math.round(NaN) = 0`。
 >   钳制阈值实测落在 `9e14`（不钳）与 `9.3e14`（钳）之间，与该预测一致。
-> - **本实现**：`src/vehicle_api.rs` 的 `round4` 已按 `Math.round` 规格逐条复刻（有限值
+> - **本实现**：`src/java_number.rs` 的 `round_double`（原 `vehicle_api` 私有副本 `round4`，TD-53 已收敛到唯一实现）已按 `Math.round` 规格逐条复刻（有限值
 >   `floor(x*1e4+0.5)` / `NaN ⇒ 0` / `±∞ 与越界 ⇒ ±Long.MAX_VALUE`），`speed`、`acceleration`
 >   及所有数值属性同走 `num()`，`position` 等同一 `roundDouble` 家族量一并一致。
 > - **因此本项不再是已知差异**（协议序列化层已与原版逐字对齐）；`G1` 轨迹哈希不变

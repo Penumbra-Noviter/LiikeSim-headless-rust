@@ -747,10 +747,17 @@ python accept_error.py ..\runs\a.csv:A ..\runs\b.csv:B
 ### 文档一致性检查
 
 ```powershell
-python scripts/doc_sync.py --check    # CI/pre-commit 用；漂移则非零退出
+python scripts/doc_sync.py --check    # CI/pre-commit 用；漂移则非零退出（标记 + 路径引用 + 文本卫生 + 符号引用）
 python scripts/doc_sync.py --check --skip-runs-refs  # CI 干净克隆：无 gitignored 的 runs/ 本地产物
 python scripts/doc_sync.py --write    # 重算并写回机械标记
 ```
+
+> **2026-12-18 新增两段检查（`doc_sync --check` 内）**：① **文本卫生**——文档（含 gitignored 的本地历程
+> 文档）不得含 C0 控制字符（`\t\r\n` 除外）或 U+FFFD；防「PowerShell 双引号内嵌 `python -c "…"` 时反引号
+> 被当转义符吞掉」（批次 126 `TECH_DEBT.md` 事故：`verify` → `erify`、`b8c70b4` → `8c70b4` 并写入
+> `\x0b`/`\x08`/`\x0c`）。② **符号引用**——`src/<file>.rs::<sym>` 与「`src/<file>.rs` 的 `<sym>`」写法须在该文件里
+> **有定义**（`devlog/`、`DEV_LOG.md`、`TO-TICKETS.md`、`TECH_DEBT.md` 历史叙述豁免）；防搬移/改名后
+> 文档死指针（批次 126 修了 `known-differences` 8 处 `src/sim.rs::…` 与 `round4` 一处）。
 
 ---
 
