@@ -760,7 +760,7 @@ mod tests {
 
     /// 验收 1（AC1·2/2）：端到端 `x = 1e9` ⇒ `obstacleCenterPoint[0] == 1000000000.0`。
     ///
-    /// 这是 R1 的**端到端**判据（单测那一半在 `proto_util::round_double_is_not_round_float`）。
+    /// 这是 R1 的**端到端**判据（单测那一半在 `java_number::tests::round_double_is_not_round_float`）。
     /// 可失败性：把三属性回读换成 `round_float` ⇒ `214748.36` ⇒ 红（差 4 个数量级）。
     #[test]
     fn large_coordinate_uses_round_double_not_round_float() {

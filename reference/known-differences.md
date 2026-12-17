@@ -158,7 +158,7 @@
     `.scratch/m5-obstacles/evidence/T-501c.md` §7（`meta.coverage_note` 原文）。
 
 33. **`obstaclePoints` / `obstacleCenterPoint` 的科学计数文本与 Gson 分叉**（M5，**与 #15 同源、影响面不同**）。
-    本实现的三属性回读走 `proto_util::round_double`（复刻 `Utils.roundDouble`：f64 + `Math.round(double)`
+    本实现的三属性回读走 `java_number::round_double`（复刻 `Utils.roundDouble`：f64 + `Math.round(double)`
     的 **long** 饱和），序列化用 `serde_json`；原版是 Gson `Double.toString`。两者在
     `|v| ∈ [1e-3, 1e7)` 内**逐字相同**（`fmtprobe` 实跑验证：`200.0` / `104.6015` / `205.0002` /
     `-12.5` / `34.25` 全对），但在 `|v| < 1e-3` 或 `|v| ≥ 1e7` 分叉：

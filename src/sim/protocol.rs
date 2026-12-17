@@ -297,6 +297,39 @@ mod tests {
     ///
     /// 旧实现手写 14 个 needle 守 25 个字段，新增字段自动落盲区；批次 125 已因漏名
     /// 让 6 处直读静默通过。派生后新增字段在存在的那一刻就进入检查集合。
+    fn strip_visibility(rest: &str) -> &str {
+        if let Some(after) = rest.strip_prefix("pub") {
+            if after.starts_with(' ') {
+                return after.trim_start();
+            }
+            if after.starts_with('(')
+                && let Some(close) = after.find(')')
+            {
+                let tail = after[close + 1..].trim_start();
+                if !tail.is_empty() {
+                    return tail;
+                }
+            }
+        }
+        rest
+    }
+
+    fn looks_like_field_start(text: &str) -> bool {
+        let text = text.trim_start();
+        if text.starts_with("pub ") || text.starts_with("pub(") {
+            return true;
+        }
+        let Some((name, tail)) = text.split_once(':') else {
+            return false;
+        };
+        let name = name.trim();
+        !name.is_empty()
+            && !tail.starts_with(':')
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
     fn simulator_fields(src: &str) -> Vec<String> {
         let normalized = src.replace("\r\n", "\n");
         let header = "pub struct Simulator {";
@@ -306,30 +339,43 @@ mod tests {
             + header.len();
         let rest = &normalized[start..];
         let end = rest.find("\n}").expect("Simulator 结构体缺少顶格 }");
-        rest[..end]
-            .lines()
-            .filter_map(|line| {
-                let rest = line.strip_prefix("    ")?;
-                let rest = rest.trim_start();
-                if rest.is_empty() || rest.starts_with("//") || rest.starts_with("#[") {
-                    return None;
+        let mut fields = Vec::new();
+        for line in rest[..end].lines() {
+            let rest = line.strip_prefix("    ").unwrap_or(line).trim();
+            if rest.is_empty() || rest.starts_with("//") {
+                continue;
+            }
+            if rest.starts_with("#[") {
+                if rest.ends_with(']') {
+                    continue;
                 }
-                let rest = rest
-                    .strip_prefix("pub(crate) ")
-                    .or_else(|| rest.strip_prefix("pub "))
-                    .unwrap_or(rest);
-                let (name, _) = rest.split_once(':')?;
-                let name = name.trim();
-                if name.is_empty()
-                    || !name
-                        .chars()
-                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                {
-                    return None;
+                panic!("Simulator 字段行无法解析（同行属性？）: {line}");
+            }
+            let rest = strip_visibility(rest);
+            let Some((name, tail)) = rest.split_once(':') else {
+                panic!("Simulator 字段行无法解析（缺少冒号）: {line}");
+            };
+            let name = name.trim();
+            if name.is_empty()
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                panic!("Simulator 字段名非法（同行多个字段？）: {line}");
+            }
+            // 同一行出现第二个字段（如 `a: u32, b: u32,`）时，逗号后的后缀会再次
+            // 呈现字段形状；类型里的逗号（`HashMap<String, Vehicle>`）不会。
+            let mut scan = tail;
+            while let Some(idx) = scan.find(',') {
+                let after = scan[idx + 1..].trim_start();
+                if looks_like_field_start(after) {
+                    panic!("Simulator 同一行多个字段（解析器不支持）: {line}");
                 }
-                Some(name.to_string())
-            })
-            .collect()
+                scan = &scan[idx + 1..];
+            }
+            fields.push(name.to_string());
+        }
+        fields
     }
 
     fn simulator_field_needles() -> Vec<String> {
@@ -411,6 +457,32 @@ mod tests {
         let src = "\npub struct Simulator {\n    // comment\n    pub net: Network,\n    pub(crate) lanes: X,\n    obstacle_rng: u64,\n}\n";
         let fields = simulator_fields(src);
         assert_eq!(fields, ["net", "lanes", "obstacle_rng"]);
+    }
+
+    /// 所有可见性形态（`pub(super)` / `pub(in path)` / `pub`）都必须剥掉。
+    #[test]
+    fn simulator_field_derivation_strips_all_pub_visibility_forms() {
+        let src = "\npub struct Simulator {\n    #[allow(dead_code)]\n    pub(super) ghost: u32,\n    pub(in crate::sim) phantom: u8,\n    pub plain: bool,\n}\n";
+        assert_eq!(
+            simulator_fields(src),
+            ["ghost", "phantom", "plain"]
+        );
+    }
+
+    /// 同行属性不能被静默跳过（否则参数字段会逃出守护）。
+    #[test]
+    #[should_panic(expected = "同行属性")]
+    fn simulator_field_derivation_rejects_same_line_attribute() {
+        let src = "\npub struct Simulator {\n    #[cfg(feature = \"x\")] pub ghost: u32,\n}\n";
+        let _ = simulator_fields(src);
+    }
+
+    /// 同一行两个字段不能被只取第一个（否则第二个字段静默逃出守护）。
+    #[test]
+    #[should_panic(expected = "同一行多个字段")]
+    fn simulator_field_derivation_rejects_multiple_fields_on_one_line() {
+        let src = "\npub struct Simulator {\n    pub a: u32, pub b: u32,\n}\n";
+        let _ = simulator_fields(src);
     }
 
     /// 边界匹配器的自检：既不能漏（`sim.net.roads` 必须命中），也不能误报
