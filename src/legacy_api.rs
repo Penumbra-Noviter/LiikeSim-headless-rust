@@ -82,7 +82,7 @@ pub fn dispatch(func: &str, params: &Value, state: &ServerState) -> Option<Strin
             format!("{c}")
         }
         "getVehicleIdList" => state.with_sim(|sim| {
-            let ids: Vec<String> = sim.vehicles.keys().cloned().collect();
+            let ids = sim.protocol_vehicle_ids();
             serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
         }),
         "getSingleVehicleInfo" => handle_get_single_vehicle(params, state),
@@ -197,7 +197,7 @@ fn handle_get_all_vehicles(params: &serde_json::Value, state: &ServerState) -> S
 
     state.with_sim(|sim| {
         let mut out = serde_json::Map::new();
-        for (id, v) in &sim.vehicles {
+        for (id, v) in sim.protocol_vehicles() {
             let m = vehicle_api::vehicle_attrs(&sim, v, &attributes, vehicle_api::AttrMode::Legacy)
                 .unwrap_or_default();
             out.insert(id.clone(), serde_json::Value::Object(m));
@@ -219,7 +219,7 @@ fn handle_get_single_vehicle(params: &serde_json::Value, state: &ServerState) ->
         .unwrap_or_default();
 
     state.with_sim(|sim| {
-        let Some(v) = sim.vehicles.get(&vid) else {
+        let Some(v) = sim.protocol_vehicle(&vid) else {
             return "请求失败：车辆不存在".to_string();
         };
         let m = vehicle_api::vehicle_attrs(&sim, v, &attributes, vehicle_api::AttrMode::Legacy)

@@ -139,7 +139,7 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
 ///
 /// **无失败路径**：无参数可校验、表空也返回 `[]`（原版同上，无异常分支）。
 fn get_data_capture_id_list(sim: &Simulator) -> String {
-    java_list(&sim.detector.id_list())
+    java_list(&sim.protocol_detector_ids())
 }
 
 // ---------------------------------------------------------------- 读 2：getSingleDataCaptureInfo
@@ -221,13 +221,13 @@ fn single_info_for_param(params: &Value, sim: &Simulator) -> Result<Value, InfoE
 /// 本函数把内层消息按 [`InfoError`] 分类后向上传，不做任何包装。
 fn single_info(id: i32, params: &Value, sim: &Simulator) -> Result<Value, InfoError> {
     // 段 1：id 必须存在（先于 attributes 与 interval）
-    let Some(point) = sim.detector.point(id) else {
+    let Some(point) = sim.protocol_detector_point(id) else {
         return Err(InfoError::Domain(format!("数据采集点{id}不存在")));
     };
     // 段 2 + 段 3：是不是数组、且**全部**元素是字符串（全量预检）
     let attributes = string_list(params, "attributes").map_err(InfoError::Domain)?;
 
-    let time = sim.time.round() as i32;
+    let time = sim.protocol_time().round() as i32;
     let mut result = serde_json::Map::new();
     for attribute in attributes {
         match attribute.as_str() {

@@ -79,6 +79,46 @@ impl Simulator {
         self.net.roads.get(&edge)
     }
 
+    /// 全部路段号，**升序**（替代 `sim.net.roads.keys()` + 就地排序，批次 125 / T-125F）。
+    ///
+    /// 排序放在这里而不是调用方：`getEdgeIdList` / `getAllEdgesInfo` / `getAllLanesInfo`
+    /// 三处都要「升序」，各排一次就把同一口径复制三份。
+    pub(crate) fn protocol_road_ids(&self) -> Vec<i32> {
+        let mut ids: Vec<i32> = self.net.roads.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// 内核时钟（替代 `sim.time` 的读，批次 125 / T-125F）。
+    pub(crate) fn protocol_time(&self) -> f64 {
+        self.time
+    }
+
+    /// 全部车辆 id（替代 `sim.vehicles.keys().cloned()`，批次 125 / T-125F）。
+    pub(crate) fn protocol_vehicle_ids(&self) -> Vec<String> {
+        self.vehicles.keys().cloned().collect()
+    }
+
+    /// 车表全量只读迭代（替代 `&sim.vehicles`，批次 125 / T-125F）。
+    pub(crate) fn protocol_vehicles(&self) -> impl Iterator<Item = (&String, &Vehicle)> {
+        self.vehicles.iter()
+    }
+
+    /// 障碍物全量只读迭代（替代 `sim.obstacles.iter()`，批次 125 / T-125F）。
+    pub(crate) fn protocol_obstacles(&self) -> impl Iterator<Item = &crate::obstacle::Obstacle> {
+        self.obstacles.iter()
+    }
+
+    /// 数据采集点 id 表（替代 `sim.detector.id_list()`，批次 125 / T-125F）。
+    pub(crate) fn protocol_detector_ids(&self) -> Vec<i32> {
+        self.detector.id_list()
+    }
+
+    /// 单个数据采集点视图（替代 `sim.detector.point(id)`，批次 125 / T-125F）。
+    pub(crate) fn protocol_detector_point(&self, id: i32) -> Option<&crate::detector::CapturePoint> {
+        self.detector.point(id)
+    }
+
     /// 路段上是否存在指定车道（内核唯一判据）。
     pub(crate) fn protocol_lane_exists(&self, edge: i32, lane: i32) -> bool {
         self.lane_exists(edge, lane)
@@ -238,21 +278,70 @@ mod tests {
             .to_string()
     }
 
+    /// 命中数（**按 Rust 标识符边界**匹配，不是裸子串）。
+    ///
+    /// 批次 125 / T-125F 修：`prod.contains("sim.time")` 这种裸子串会误命中
+    /// `sim.time_entrance_vehicle_count(...)` 这类**合法的方法调用**（方法名以字段名开头），
+    /// 3 族时代没暴露是因为那三个文件里没有同前缀的方法；扩到 8 族时 `road_api.rs`
+    /// 立刻撞上。边界定义取 Rust 的标识符字符集（`[A-Za-z0-9_]`）—— 字段名后跟
+    /// `.` / `(` / `)` / 空白 / 行尾 / 分号 都算真访问，跟 `_x` / 字母数字 就不算。
+    fn field_hits(haystack: &str, needle: &str) -> usize {
+        let bytes = haystack.as_bytes();
+        let mut hits = 0;
+        let mut from = 0;
+        while let Some(rel) = haystack[from..].find(needle) {
+            let start = from + rel;
+            let end = start + needle.len();
+            let boundary_ok = match bytes.get(end) {
+                None => true,
+                Some(&c) => !(c.is_ascii_alphanumeric() || c == b'_'),
+            };
+            if boundary_ok {
+                hits += 1;
+            }
+            from = end;
+        }
+        hits
+    }
+
     #[test]
     fn protocol_families_do_not_touch_simulator_fields_in_production() {
         let files = [
             ("vehicle_api.rs", include_str!("../vehicle_api.rs")),
             ("people_api.rs", include_str!("../people_api.rs")),
             ("signal_api.rs", include_str!("../signal_api.rs")),
+            // ---- 批次 125 / T-125F（C6）：从 3 族扩到 8 族 ----
+            ("road_api.rs", include_str!("../road_api.rs")),
+            ("lane_api.rs", include_str!("../lane_api.rs")),
+            ("obstacle_api.rs", include_str!("../obstacle_api.rs")),
+            ("detector_api.rs", include_str!("../detector_api.rs")),
+            ("legacy_api.rs", include_str!("../legacy_api.rs")),
         ];
         for (name, src) in files {
             let prod = production_part(src);
             for needle in FIELD_NEEDLES {
-                assert!(
-                    !prod.contains(needle),
+                assert_eq!(
+                    field_hits(&prod, needle),
+                    0,
                     "{name} 生产段仍直接访问内核字段 `{needle}`，应改走 Simulator::protocol_*"
                 );
             }
         }
+    }
+
+    /// 边界匹配器的自检：既不能漏（`sim.net.roads` 必须命中），也不能误报
+    /// （`sim.time_entrance_vehicle_count` 不算访问 `sim.time`）。
+    #[test]
+    fn field_matcher_respects_identifier_boundaries() {
+        assert_eq!(field_hits("let r = sim.net.roads;", "sim.net"), 1);
+        assert_eq!(field_hits("let t = sim.time;", "sim.time"), 1);
+        assert_eq!(field_hits("let t = sim.time.round();", "sim.time"), 1);
+        assert_eq!(field_hits("sim.time = 1.0;", "sim.time"), 1);
+        assert_eq!(field_hits("for b in sim.time_entrance_vehicle_count(e) {}", "sim.time"), 0);
+        assert_eq!(field_hits("for b in sim.time_exit_vehicle_travel_time(e) {}", "sim.time"), 0);
+        assert_eq!(field_hits("let s = sim.stats_x;", "sim.stats"), 0);
+        assert_eq!(field_hits("let s = sim.stats;", "sim.stats"), 1);
+        assert_eq!(field_hits("let v = sim.vehicles_x;", "sim.vehicles"), 0);
+        assert_eq!(field_hits("let v = sim.vehicles.len();", "sim.vehicles"), 1);
     }
 }

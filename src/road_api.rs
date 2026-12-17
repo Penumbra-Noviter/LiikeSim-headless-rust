@@ -81,8 +81,7 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
 ///
 /// 源码依据 `EdgeValueRetrieval.java:157-159` + `ClientRequest.java:1168-1187`。
 fn get_edge_id_list(sim: &Simulator) -> String {
-    let mut ids: Vec<i32> = sim.net.roads.keys().copied().collect();
-    ids.sort_unstable();
+    let ids = sim.protocol_road_ids();
     java_list(&ids)
 }
 
@@ -100,7 +99,7 @@ fn get_single_edge_info(params: &Value, sim: &Simulator) -> String {
         Ok(v) => v,
         Err(e) => return format!("请求失败：{e}"),
     };
-    let Some(road) = sim.net.roads.get(&edge) else {
+    let Some(road) = sim.protocol_road(edge) else {
         return fail(format_args!("路段{edge}不存在"));
     };
     let names = match road_attr_names(params) {
@@ -133,7 +132,7 @@ fn get_multiple_edges_info(params: &Value, sim: &Simulator) -> String {
     let mut out = Map::new();
     let mut missing: Vec<i32> = Vec::new();
     for id in ids {
-        let Some(road) = sim.net.roads.get(&id) else {
+        let Some(road) = sim.protocol_road(id) else {
             missing.push(id);
             continue;
         };
@@ -158,11 +157,10 @@ fn get_multiple_edges_info(params: &Value, sim: &Simulator) -> String {
 ///
 /// 键序取**升序**：原版 `HashMap.keySet()` 无序，本实现给确定序（同 `getEdgeIdList`）。
 fn get_all_edges_info(params: &Value, sim: &Simulator) -> String {
-    let mut ids: Vec<i32> = sim.net.roads.keys().copied().collect();
-    ids.sort_unstable();
+    let ids = sim.protocol_road_ids();
     let mut out = Map::new();
     for id in ids {
-        let Some(road) = sim.net.roads.get(&id) else {
+        let Some(road) = sim.protocol_road(id) else {
             continue;
         };
         let names = match road_attr_names(params) {

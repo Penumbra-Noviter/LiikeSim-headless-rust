@@ -256,7 +256,7 @@ fn get_lane_id_list(params: &Value, sim: &Simulator) -> String {
         Ok(v) => v,
         Err(e) => return fail_with(prefix::LANE_LIST, e),
     };
-    let Some(road) = sim.net.roads.get(&edge) else {
+    let Some(road) = sim.protocol_road(edge) else {
         return fail_with(prefix::LANE_LIST, format_args!("路段{edge}不存在"));
     };
     let items: Vec<String> = road.lane_numbers.iter().map(|n| n.to_string()).collect();
@@ -286,7 +286,7 @@ fn get_single_lane_info(params: &Value, sim: &Simulator) -> String {
         Ok(v) => v,
         Err(e) => return fail_with(prefix::LANE_INFO, e),
     };
-    let Some(road) = sim.net.roads.get(&edge) else {
+    let Some(road) = sim.protocol_road(edge) else {
         return fail_with(prefix::LANE_INFO, format_args!("路段{edge}不存在"));
     };
     if road.lane(lane).is_none() {
@@ -346,7 +346,7 @@ fn lane_info_map(
 fn lane_target(params: &Value, sim: &Simulator) -> Result<(i32, i32), String> {
     let edge = int_param(params, "edgeId")?;
     let lane = int_param(params, "laneId")?;
-    let Some(road) = sim.net.roads.get(&edge) else {
+    let Some(road) = sim.protocol_road(edge) else {
         return Err(format!("路段{edge}不存在"));
     };
     if road.lane(lane).is_none() {
@@ -387,7 +387,7 @@ fn set_lane_speed_limit(params: &Value, sim: &mut Simulator) -> String {
 /// 语义 `setAvailable(isOpen != 0)`：**任何非零值都是「开」**，包括 `2`（票面要求必须有测试）。
 ///
 /// **不驱逐已有车**（开放项 O5 实测：关闭 `(3,1)` 后原有车 `1_22_1` 仍在车道内，且仍能驶出）
-/// ⇒ 本函数只写覆盖层、**不碰 `sim.vehicles`**。动力学侧如何消费是 T-306 的活。
+/// ⇒ 本函数只写覆盖层、**不碰内核车表**。动力学侧如何消费是 T-306 的活。
 ///
 /// `isOpen` 的解析按原版 `Integer.parseInt(x.toString().replaceAll("\\.0*$",""))`：
 /// `1` / `1.0` / `0` 接受，`1.9` / 超 `i32` / 非数字 ⇒ 错误串（原版抛异常关 socket）。
@@ -468,10 +468,10 @@ fn int_list(params: &Value, key: &str) -> Result<Vec<i32>, String> {
 /// （`spec.md` §1「不引入 `HashMap` 迭代序依赖」）。
 fn get_all_lanes_info(params: &Value, sim: &Simulator) -> String {
     let mut out = serde_json::Map::new();
-    let mut edges: Vec<&i32> = sim.net.roads.keys().collect();
-    edges.sort();
-    for edge in edges {
-        let road = &sim.net.roads[edge];
+    for edge in sim.protocol_road_ids() {
+        let Some(road) = sim.protocol_road(edge) else {
+            continue;
+        };
         let mut lane_obj = serde_json::Map::new();
         let mut lanes: Vec<i32> = road.lane_numbers.clone();
         lanes.sort_unstable();

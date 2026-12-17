@@ -164,7 +164,7 @@ fn get_all_obstacles_info(params: &Value, sim: &Simulator) -> String {
 
     let mut result = serde_json::Map::new();
     // 段 3：遍历**全部**障碍物（本批视图恒单键，但列表可能多块 ⇒ 逐块 put 即等价顶替）
-    for obstacle in sim.obstacles.iter() {
+    for obstacle in sim.protocol_obstacles() {
         let mut info = serde_json::Map::new();
         // 段 3a：属性循环（未知属性在这里抛）
         for attribute in &attributes {
