@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use crate::network::{Connector, Network};
 use crate::signal::Light;
 
-use super::{Conn, SimStats, Simulator, SpeedChainCtx};
+use super::{follow, Conn, SimStats, Simulator, SpeedChainCtx};
 
 
 /// 一个合流点（多条进口车道汇入同一目标车道）
@@ -200,9 +200,9 @@ impl Simulator {
         let (gap, pred_speed, pred_decel) = ctx.zip?;
         let zipped = match self.cfg.zip_krauss_extra {
             Some(extra) => {
-                self.follow_speed_with_extra(ctx.v.speed, gap, pred_speed, pred_decel, ctx.params, extra)
+                follow::follow_speed_with_extra(self.dt, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params, extra)
             }
-            None => self.follow_speed_for(ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params),
+            None => follow::follow_speed_for(self.dt, &self.cfg, ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params),
         };
         // **合流站放行（`LS_ZIP_RELEASE_FRAMES`，默认 0 = 关 = 现行为，标定项）**：
         // 合流约束只负责把车停下、不负责把它一直按住。已连续停驶 `≥ N` 帧**且**虚拟前车

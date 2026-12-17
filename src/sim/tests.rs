@@ -3057,7 +3057,7 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
     #[test]
     fn krauss_stop_speed_reproduces_documented_gap10_solution() {
         let sim = Simulator::new(Network::default(), 0.1);
-        let v = sim.maximum_safe_stop_speed(10.0, 1.47, 2.0);
+        let v = follow::maximum_safe_stop_speed(sim.dt, 10.0, 1.47, 2.0);
         assert!((v - 3.2664523807142856).abs() < 1e-9, "v={v}，手算正解 3.2664524（文档 3.27）");
         // 口径反例：b 若写成 decel（1.47）而不是 decel·dt（0.147），结果会抬到 ≈ 4.731。
         assert!((v - 4.731304347391304).abs() > 1.0, "b=decel 的错误口径会给出 4.73，差 1.4 m/s，必须区分得出");
@@ -3085,13 +3085,13 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         let sim = Simulator::new(Network::default(), 0.1);
         let params = VehicleParams::default();
 
-        let no_extra = sim.maximum_safe_follow_speed(10.0, 0.0, 0.0, params.max_decel, &params, 0.0);
+        let no_extra = follow::maximum_safe_follow_speed(sim.dt, 10.0, 0.0, 0.0, params.max_decel, &params, 0.0);
         assert!((no_extra - 3.495652173478261).abs() < 1e-9, "v={no_extra}，手算 3.4956522");
         // 与停工速度函数同一口径（gap_brake = 10 − minGap = 7.5）
-        let stop = sim.maximum_safe_stop_speed(7.5, params.max_decel, params.tau);
+        let stop = follow::maximum_safe_stop_speed(sim.dt, 7.5, params.max_decel, params.tau);
         assert!((no_extra - stop).abs() < 1e-12, "闭式解生效时应与 stop(gap_brake) 逐位相同");
 
-        let extra5 = sim.maximum_safe_follow_speed(10.0, 0.0, 0.0, params.max_decel, &params, 5.0);
+        let extra5 = follow::maximum_safe_follow_speed(sim.dt, 10.0, 0.0, 0.0, params.max_decel, &params, 5.0);
         assert!((extra5 - 37.0 / 30.0).abs() < 1e-8, "v={extra5}，手算 37/30 = 1.2333…（gap_extra 多扣 5 m）");
     }
 
@@ -3124,14 +3124,14 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         let params = VehicleParams::default();
 
         // gap = 10：闭式解要求 85.18 m/s² 的减速度，被夹到 maxDecel = 9
-        let g10 = sim.maximum_safe_follow_speed(10.0, 20.0, 20.0, params.max_decel, &params, 0.0);
+        let g10 = follow::maximum_safe_follow_speed(sim.dt, 10.0, 20.0, 20.0, params.max_decel, &params, 0.0);
         assert!((g10 - 19.1).abs() < 1e-9, "v={g10}，手算 20 − 9·0.1 = 19.1");
         // 闭式解本身（11.48）确实低于该值 ⇒ 这条断言真的在测「夹紧」而不是恰好相同
-        let stop = sim.maximum_safe_stop_speed(10.0 + 400.0 / 18.0 - 2.5, params.max_decel, params.tau);
+        let stop = follow::maximum_safe_stop_speed(sim.dt, 10.0 + 400.0 / 18.0 - 2.5, params.max_decel, params.tau);
         assert!((stop - 11.481944444131944).abs() < 1e-9, "闭式解 {stop} 应远低于 19.1");
 
         // gap = 0：车型紧急减速 8 → 1.2·8 = 9.6 生效（这是 gap≤0 分支的唯一痕迹）
-        let g0 = sim.maximum_safe_follow_speed(0.0, 20.0, 20.0, params.max_decel, &params, 0.0);
+        let g0 = follow::maximum_safe_follow_speed(sim.dt, 0.0, 20.0, 20.0, params.max_decel, &params, 0.0);
         assert!((g0 - 19.04).abs() < 1e-9, "v={g0}，手算 20 − 1.2·8·0.1 = 19.04");
     }
 
@@ -3151,18 +3151,18 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         let sim = Simulator::new(Network::default(), 0.1);
         let params = VehicleParams::default();
 
-        let rest = sim.maximum_safe_follow_speed(0.0, 0.0, 0.0, params.max_decel, &params, 0.0);
+        let rest = follow::maximum_safe_follow_speed(sim.dt, 0.0, 0.0, 0.0, params.max_decel, &params, 0.0);
         assert_eq!(rest, 0.0, "贴车静止的安全速度必须是 0");
 
-        let pmd0 = sim.maximum_safe_follow_speed(10.0, 20.0, 20.0, 0.0, &params, 0.0);
+        let pmd0 = follow::maximum_safe_follow_speed(sim.dt, 10.0, 20.0, 20.0, 0.0, &params, 0.0);
         assert!(pmd0.is_finite(), "pred_max_decel = 0 不得产出 inf/NaN：{pmd0}");
         assert!((pmd0 - 19.1).abs() < 1e-9, "v={pmd0}，手算 19.1（除零保护后回落 maxDecel）");
 
-        let neg = sim.maximum_safe_follow_speed(-5.0, 20.0, 20.0, params.max_decel, &params, 0.0);
+        let neg = follow::maximum_safe_follow_speed(sim.dt, -5.0, 20.0, 20.0, params.max_decel, &params, 0.0);
         assert!(neg.is_finite() && neg >= 0.0, "负 gap 不得产出 inf/NaN/负速度：{neg}");
         assert!((neg - 19.04).abs() < 1e-9, "v={neg}，手算 19.04（gap≤0 走车型紧急减速）");
 
-        let huge = sim.maximum_safe_follow_speed(1.0e6, 20.0, 0.0, params.max_decel, &params, 0.0);
+        let huge = follow::maximum_safe_follow_speed(sim.dt, 1.0e6, 20.0, 0.0, params.max_decel, &params, 0.0);
         assert!(huge.is_finite() && huge > 1000.0, "极大 gap 必须是有限大值（闭式解不溢出）：{huge}");
     }
 
@@ -4243,7 +4243,7 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         let v = sim.vehicles.get(&id).expect("车在网").clone();
         let gap = sim.signal_stop_gap(&index, &v).expect("红灯仍应设停线");
         assert!(gap < 0.0, "前提：停线间距为负（{gap}）");
-        let safe = sim.maximum_safe_stop_speed(gap, v.params.max_decel, sim.dt);
+        let safe = follow::maximum_safe_stop_speed(sim.dt, gap, v.params.max_decel, sim.dt);
         assert_eq!(safe, 0.0, "负间距 ⇒ 安全停车速度为 0，不是负数也不是 NaN");
 
         // 真跑几步：不得 panic、速度不得为负
@@ -4273,7 +4273,7 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         let v = sim.vehicles.get("lead").expect("车在网").clone();
         let gap = sim.signal_stop_gap(&index, &v).expect("红灯仍设停线");
         assert!((gap - (-1.5)).abs() < 1e-12, "手算：4 − 2.5 − 3.0 − 0 = −1.5，实得 {gap}");
-        let safe = sim.maximum_safe_stop_speed(gap, v.params.max_decel, sim.dt);
+        let safe = follow::maximum_safe_stop_speed(sim.dt, gap, v.params.max_decel, sim.dt);
         assert_eq!(safe, 0.0, "负停线间距 ⇒ 0（不得 NaN / 负数）");
 
         for _ in 0..20 {

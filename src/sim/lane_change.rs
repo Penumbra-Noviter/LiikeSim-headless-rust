@@ -1220,9 +1220,9 @@ impl Simulator {
             let Some(follower) = self.vehicles.get(&fid) else { continue };
             // 与原版一致：后车按本换道车的速度/最大减速度算跟驰安全速度。
             let cap = match self.cfg.lc_yield_gap_extra {
-                Some(extra) => self.follow_speed_with_extra(
+                Some(extra) => follow::follow_speed_with_extra(self.dt,
                     follower.speed, gap, v.speed, v.params.max_decel, &follower.params, extra),
-                None => self.follow_speed_for(
+                None => follow::follow_speed_for(self.dt, &self.cfg,
                     follower.pos, follower.speed, gap, v.speed, v.params.max_decel, &follower.params),
             };
             caps.entry(fid)
@@ -1241,9 +1241,9 @@ impl Simulator {
         let cap = self.lane_speed_cap(v.edge(), lane, &v.params());
         match self.leader_in_lane(index, v.edge(), lane, v.pos(), v.id()) {
             Some((gap, sp, dec)) => {
-                self.follow_speed_at(v.speed(), gap, sp, dec, &v.params(), cap)
+                follow::follow_speed_at(self.dt, &self.cfg, v.speed(), gap, sp, dec, &v.params(), cap)
             }
-            None => self.free_speed_at(v.speed(), cap, &v.params()),
+            None => follow::free_speed_at(self.dt, v.speed(), cap, &v.params()),
         }
     }
 

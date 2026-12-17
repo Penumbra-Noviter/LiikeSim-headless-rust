@@ -2416,7 +2416,7 @@ impl Simulator {
             } else {
                 0.0
             };
-            let next = self.follow_speed_with_extra(mid, gap, pv.speed, pv.params.max_decel, params, gap_extra);
+            let next = follow::follow_speed_with_extra(self.dt, mid, gap, pv.speed, pv.params.max_decel, params, gap_extra);
             if next >= mid {
                 best = mid;
                 low = mid;
@@ -2475,7 +2475,7 @@ impl Simulator {
     fn speed_base(&self, ctx: &SpeedChainCtx<'_>, stats: &mut SimStats) -> f64 {
         match ctx.own_leader {
             Some((gap, pred_speed, pred_decel)) => {
-                let v = self.follow_speed_for(ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params);
+                let v = follow::follow_speed_for(self.dt, &self.cfg, ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params);
                 // `LS_FOLLOW_LANE_CAP`：原版 `CalculateSpeed:91` 把车道限速当 `desSpeed` 传入，
                 // 再在 `:115` 用 `Math.min(kraussFollowSpeed, desSpeed)` 封顶。本实现的
                 // `follow_speed_with_extra` 只夹 `maxSpeedCopy`（33.33），故此处补同源封顶。
@@ -2487,7 +2487,7 @@ impl Simulator {
             }
             None => {
                 stats.free += 1;
-                self.free_speed_at(ctx.v.speed, ctx.cap, ctx.params)
+                follow::free_speed_at(self.dt, ctx.v.speed, ctx.cap, ctx.params)
             }
         }
     }
@@ -2505,7 +2505,7 @@ impl Simulator {
         let (gap, pred_speed, pred_decel) =
             self.lookahead_leader(ctx.index, ctx.v, ctx.road, to_edge, to_lane, conn_len)?;
         stats.lookahead_lead += 1;
-        Some(self.follow_speed_for(
+        Some(follow::follow_speed_for(self.dt, &self.cfg,
             ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params))
     }
 
@@ -2514,7 +2514,7 @@ impl Simulator {
         let lc = ctx.v.change?;
         let (gap, pred_speed, pred_decel) =
             self.leader_in_lane(ctx.index, ctx.v.edge, lc.target, ctx.v.pos, ctx.id)?;
-        Some(self.follow_speed_for(
+        Some(follow::follow_speed_for(self.dt, &self.cfg,
             ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params))
     }
 
@@ -2542,7 +2542,7 @@ impl Simulator {
     /// 本路网 4 条 `<signalTiming>` 全 `GGG` ⇒ `signal_stop_gap` 恒 `None` ⇒ 本站在默认下恒不生效。
     fn cap_signal_stop(&self, ctx: &SpeedChainCtx<'_>) -> Option<f64> {
         let gap = self.signal_stop_gap(ctx.index, ctx.v)?;
-        Some(self.maximum_safe_stop_speed(gap, ctx.params.max_decel, self.dt))
+        Some(follow::maximum_safe_stop_speed(self.dt, gap, ctx.params.max_decel, self.dt))
     }
 
     /// ⑦ **连接器入口准入**（`LS_CONN_GAP`，默认 0 = 关）。
@@ -3120,7 +3120,7 @@ impl Simulator {
     /// 停线位置 = 本车道长度 − 车长/2 − 3.0（源码 `:350` 的
     /// `getTravelPosRe() − length/2 − 3.0`，`getTravelPosRe` = `车道长 − pos`，`:104-108`），
     /// 故 `gap2stopLine` = 停线位置 − `pos` = `(车道长 − pos) − 车长/2 − 3.0`。
-    /// 返回值直接喂 [`Self::maximum_safe_stop_speed`]（**复用既有 primitive，不新写公式**）。
+    /// 返回值直接喂 [`follow::maximum_safe_stop_speed`]（**复用既有 primitive，不新写公式**）。
     ///
     /// 四道闸门（顺序即语义，全部来自 `VehicleDto.findStopLine` 字面）：
     ///
