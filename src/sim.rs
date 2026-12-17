@@ -2475,7 +2475,7 @@ impl Simulator {
     fn speed_base(&self, ctx: &SpeedChainCtx<'_>, stats: &mut SimStats) -> f64 {
         match ctx.own_leader {
             Some((gap, pred_speed, pred_decel)) => {
-                let v = follow::follow_speed_for(self.dt, &self.cfg, ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params);
+                let v = follow::follow_speed_for(self.dt, self.cfg.min_gap_extra, self.cfg.entry_zone, self.cfg.entry_gap_extra, ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params);
                 // `LS_FOLLOW_LANE_CAP`：原版 `CalculateSpeed:91` 把车道限速当 `desSpeed` 传入，
                 // 再在 `:115` 用 `Math.min(kraussFollowSpeed, desSpeed)` 封顶。本实现的
                 // `follow_speed_with_extra` 只夹 `maxSpeedCopy`（33.33），故此处补同源封顶。
@@ -2505,7 +2505,7 @@ impl Simulator {
         let (gap, pred_speed, pred_decel) =
             self.lookahead_leader(ctx.index, ctx.v, ctx.road, to_edge, to_lane, conn_len)?;
         stats.lookahead_lead += 1;
-        Some(follow::follow_speed_for(self.dt, &self.cfg,
+        Some(follow::follow_speed_for(self.dt, self.cfg.min_gap_extra, self.cfg.entry_zone, self.cfg.entry_gap_extra,
             ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params))
     }
 
@@ -2514,7 +2514,7 @@ impl Simulator {
         let lc = ctx.v.change?;
         let (gap, pred_speed, pred_decel) =
             self.leader_in_lane(ctx.index, ctx.v.edge, lc.target, ctx.v.pos, ctx.id)?;
-        Some(follow::follow_speed_for(self.dt, &self.cfg,
+        Some(follow::follow_speed_for(self.dt, self.cfg.min_gap_extra, self.cfg.entry_zone, self.cfg.entry_gap_extra,
             ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params))
     }
 

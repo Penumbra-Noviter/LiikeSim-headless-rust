@@ -1222,7 +1222,7 @@ impl Simulator {
             let cap = match self.cfg.lc_yield_gap_extra {
                 Some(extra) => follow::follow_speed_with_extra(self.dt,
                     follower.speed, gap, v.speed, v.params.max_decel, &follower.params, extra),
-                None => follow::follow_speed_for(self.dt, &self.cfg,
+                None => follow::follow_speed_for(self.dt, self.cfg.min_gap_extra, self.cfg.entry_zone, self.cfg.entry_gap_extra,
                     follower.pos, follower.speed, gap, v.speed, v.params.max_decel, &follower.params),
             };
             caps.entry(fid)
@@ -1241,7 +1241,7 @@ impl Simulator {
         let cap = self.lane_speed_cap(v.edge(), lane, &v.params());
         match self.leader_in_lane(index, v.edge(), lane, v.pos(), v.id()) {
             Some((gap, sp, dec)) => {
-                follow::follow_speed_at(self.dt, &self.cfg, v.speed(), gap, sp, dec, &v.params(), cap)
+                follow::follow_speed_at(self.dt, self.cfg.min_gap_extra, v.speed(), gap, sp, dec, &v.params())
             }
             None => follow::free_speed_at(self.dt, v.speed(), cap, &v.params()),
         }

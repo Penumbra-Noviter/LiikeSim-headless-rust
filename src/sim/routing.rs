@@ -214,7 +214,7 @@ impl Simulator {
     ///
     /// **硬约束**（票面 AC1）：必须是 [`Self::lane_open`] 与
     /// [`Self::change_target_admissible`] 的组合，不得在此重写任一判定。
-    pub(super) fn hop_admissible(&self, edge: i32, lane: i32, type_id: i32) -> bool {
+    pub fn hop_admissible(&self, edge: i32, lane: i32, type_id: i32) -> bool {
         self.lane_open(edge, lane) && self.change_target_admissible(edge, lane, type_id)
     }
 }

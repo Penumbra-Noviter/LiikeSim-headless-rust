@@ -35,14 +35,14 @@ pub(super) struct MergePoint {
 /// 合流控制状态（批次 126 / T-126C，TD-195）：`merges` 与 `conn_index` 两张表的共同宿主。
 ///
 /// 两字段都**只由 `net` 推导**：`Simulator::new_with_config` 调 [`MergeControl::new`] 建一次，
-/// `reset()` 不重建（`reset` 全程不改 `net`）。字段是 `pub(super)`：父模块 `sim` 的
-/// `new_with_config` 要构造它，`sim::tests` 的既有断言要读 `merges` / `conn_index`。
-#[derive(Default)]
+/// `reset()` 不重建（`reset` 全程不改 `net`）。字段私有 + 只读访问方法（批次 126 收尾评审）：
+/// 外部（含 `sim::tests`）只能读，构造只有 [`MergeControl::new`] 一条路 ⇒ 不能凭空 `default()`
+/// 出空表（`zipper_constraints` 会静默返回空、`connector_of_conn` 会恒 `None`）。
 pub(super) struct MergeControl {
     /// 合流点：to_lane 由多条 from_lane 汇入 → (node_id, from_edge, from_lane, to_edge, to_lane, conn_len)
-    pub(super) merges: Vec<MergePoint>,
+    merges: Vec<MergePoint>,
     /// 连接器四元组 `(from_edge, from_lane, to_edge, to_lane)` → `net.connectors` 下标（TD-46）。
-    pub(super) conn_index: HashMap<(i32, i32, i32, i32), usize>,
+    conn_index: HashMap<(i32, i32, i32, i32), usize>,
 }
 
 impl MergeControl {
@@ -52,6 +52,22 @@ impl MergeControl {
             merges: build_merge_points(net),
             conn_index: build_conn_index(net),
         }
+    }
+
+    /// 合流点表（只读）。
+    pub(super) fn merges(&self) -> &[MergePoint] {
+        &self.merges
+    }
+
+    /// 四元组 → 连接器下标（只读）。
+    pub(super) fn conn_index_get(&self, key: &(i32, i32, i32, i32)) -> Option<usize> {
+        self.conn_index.get(key).copied()
+    }
+
+    /// 索引条目数（只读；测试用它锁 first-wins 去重）。
+    #[cfg(test)]
+    pub(super) fn conn_index_len(&self) -> usize {
+        self.conn_index.len()
     }
 }
 
@@ -94,7 +110,7 @@ impl Simulator {
     /// 查不到 ⇒ [`None`]（不剔除、按既有行为收录），与「无信控」同向 —— 宁可保留也不误剔。
     pub(super) fn connector_of_conn(&self, c: &Conn) -> Option<&Connector> {
         let key = (c.from_edge, c.from_lane, c.to_edge, c.to_lane);
-        self.net.connectors.get(*self.merge_control.conn_index.get(&key)?)
+        self.net.connectors.get(self.merge_control.conn_index_get(&key)?)
     }
     /// 合流控速：对每个合流点按「到达顺序」排序，后车以「前车 + 额外 5 m」为虚拟前车。
     ///
@@ -112,7 +128,7 @@ impl Simulator {
     /// 由下方 `windows(2)` 自然跳过。全绿时过滤逐元素不可观测（G1 前提）。
     pub(super) fn zipper_constraints(&self) -> HashMap<String, (f64, f64, f64)> {
         let mut out: HashMap<String, (f64, f64, f64)> = HashMap::new();
-        for m in &self.merge_control.merges {
+        for m in self.merge_control.merges() {
             // s = 到合流点（连接器末端）的剩余距离；已过合流点为负（= -pos）
             let mut entries: Vec<(f64, String)> = Vec::new();
             for v in self.vehicles.values() {
@@ -202,7 +218,8 @@ impl Simulator {
             Some(extra) => {
                 follow::follow_speed_with_extra(self.dt, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params, extra)
             }
-            None => follow::follow_speed_for(self.dt, &self.cfg, ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params),
+            None => follow::follow_speed_for(self.dt, self.cfg.min_gap_extra, self.cfg.entry_zone, self.cfg.entry_gap_extra,
+                ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params),
         };
         // **合流站放行（`LS_ZIP_RELEASE_FRAMES`，默认 0 = 关 = 现行为，标定项）**：
         // 合流约束只负责把车停下、不负责把它一直按住。已连续停驶 `≥ N` 帧**且**虚拟前车

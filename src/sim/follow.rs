@@ -1,18 +1,19 @@
 //! Krauss 跟驰原语（`CarFollowingImpl` / `KraussModelImpl` 的公式层）。
 //!
 //! 批次 125 / T-125G（C7）从 `sim.rs` 整块搬入（当时保留 `impl Simulator` 包裹、逐字节搬移）；
-//! 批次 126 / T-126D（TD-194）解除 `impl Simulator` 块、改为**自由函数**并把 `dt` / `cfg`
-//! 提到显式形参 —— 公式层不再依赖 `Simulator`。算术、次序、阈值逐字未动。
+//! 批次 126 / T-126D（TD-194）解除 `impl Simulator` 块、改为**自由函数**并把 `dt` / 间距余量
+//! 提到显式形参 —— 公式层不再依赖 `Simulator` 或 `SimConfig`。算术、次序、阈值逐字未动。
 //!
 //! **为什么单独成文件**：这 9 个函数是「给定几何与参数、算出速度」的公式层，与主推进循环、
-//! 换道、合流、路由的**状态机**职责不同类。调用者跨三处（投放初速二分、主推进循环的速度链、
+//! 换道、合流、路由的**状态机**职责不同类。调用者跨四处（投放初速二分、主推进循环的速度链、
 //! `lane_change` 的让行、合流 `cap_zip`），此前散在 3,500 行的 `sim.rs` 中部。
 //!
-//! **显式依赖**：`dt` 是显式形参；`follow_speed_at` / `follow_speed_for` 还收 `cfg: &SimConfig`
-//! 去读间距余量（`min_gap_extra` / `entry_zone` / `entry_gap_extra`）。6 个读 `dt` 的
+//! **显式依赖**：`dt` 与间距余量都是显式形参（`follow_speed_at` 收 `min_gap_extra`；
+//! `follow_speed_for` 收 `min_gap_extra` / `entry_zone` / `entry_gap_extra`），不读 `SimConfig`
+//! 聚合，也没有未用形参（原 `_cap` 已随批次 126 收尾评审删除）。6 个读 `dt` 的
 //! （`maximum_safe_stop_speed` / `maximum_safe_follow_speed` / `follow_speed_at` /
 //! `follow_speed_for` / `follow_speed_with_extra` / `free_speed_at`）；`emergency_decel` 与
-//! `max_speed_copy` 不读 `dt` 也不读 `cfg`，`brake_gap` 是纯函数。
+//! `max_speed_copy` 不读 `dt`，`brake_gap` 是纯函数。
 //!
 //! **源码锚点**（原版类 → 方法）：`CarFollowingImpl.maximumSafeStopSpeed` / `.brakeGap`、
 //! `KraussModelImpl.calculateEmergencyDeceleration` / `.maximumSafeFollowSpeed` /
@@ -102,17 +103,18 @@ pub(super) fn maximum_safe_follow_speed(dt: f64, gap: f64, ego: f64, pred: f64, 
 /// `:91` 作为 `desSpeed` 传入 `followSpeed`，`:115` 用 `Math.min(..., desSpeed)` 封顶。
 /// 实测对照即本实现 `>30 m/s` 占 2.90% 而原版 0 例。
 /// 这一层封顶现由 `LS_FOLLOW_LANE_CAP` 提供（**默认关**，见 `SimConfig::follow_lane_cap`）。
-pub(super) fn follow_speed_at(dt: f64, cfg: &SimConfig, ego: f64, gap: f64, pred: f64, pred_max_decel: f64, params: &VehicleParams, _cap: f64) -> f64 {
-    follow_speed_with_extra(dt, ego, gap, pred, pred_max_decel, params, cfg.min_gap_extra)
+pub(super) fn follow_speed_at(dt: f64, min_gap_extra: f64, ego: f64, gap: f64, pred: f64, pred_max_decel: f64, params: &VehicleParams) -> f64 {
+    follow_speed_with_extra(dt, ego, gap, pred, pred_max_decel, params, min_gap_extra)
 }
 
 /// 与 `follow_speed_at` 同，但安全间距余量按**车辆所在位置**取。
 ///
 /// 入口区（车心距路段起点 < `entry_zone`）用 `entry_gap_extra`，其余用 `min_gap_extra`。
 /// 两个余量都是标定项，取值依据见 `DEFAULT_ENTRY_GAP_EXTRA` 的注释。
-pub(super) fn follow_speed_for(dt: f64, cfg: &SimConfig, pos: f64, ego: f64, gap: f64, pred: f64, pred_max_decel: f64,
+pub(super) fn follow_speed_for(dt: f64, min_gap_extra: f64, entry_zone: f64, entry_gap_extra: f64,
+                    pos: f64, ego: f64, gap: f64, pred: f64, pred_max_decel: f64,
                     params: &VehicleParams) -> f64 {
-    let extra = if pos < cfg.entry_zone { cfg.entry_gap_extra } else { cfg.min_gap_extra };
+    let extra = if pos < entry_zone { entry_gap_extra } else { min_gap_extra };
     follow_speed_with_extra(dt, ego, gap, pred, pred_max_decel, params, extra)
 }
 

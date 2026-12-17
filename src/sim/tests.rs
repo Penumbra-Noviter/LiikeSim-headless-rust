@@ -4653,8 +4653,8 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         let mut after = Simulator::new(highm_topology_net(true), 0.1);
 
         // 前提 ①：本路网只有一个合流点（节点 2 → 4-2），两条进口都是 `Connection`
-        assert_eq!(after.merge_control.merges.len(), 1, "本路网唯一合流点：{:?}", after.merge_control.merges);
-        let m = &after.merge_control.merges[0];
+        assert_eq!(after.merge_control.merges().len(), 1, "本路网唯一合流点：{:?}", after.merge_control.merges());
+        let m = &after.merge_control.merges()[0];
         assert_eq!((m.to_edge, m.to_lane), (4, 2), "合流点目标车道");
         let mut approaches = m.approaches.clone();
         approaches.sort_unstable();
@@ -4728,10 +4728,9 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
                     .iter()
                     .position(|x| (x.from_edge, x.from_lane, x.to_edge, x.to_lane) == key)
                     .expect("该连接器自己就在表里 ⇒ 扫描必然命中");
-                let idx = *sim
+                let idx = sim
                     .merge_control
-                    .conn_index
-                    .get(&key)
+                    .conn_index_get(&key)
                     .unwrap_or_else(|| panic!("{source}: 连接器 #{i} 的四元组 {key:?} 未进索引"));
                 assert_eq!(idx, scan, "{source}: {key:?} 的索引下标必须等于线性扫描首次命中");
                 // 方法级：旧扫描的消费者 `connector_of_conn` 必须返回同一条
@@ -4751,7 +4750,7 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
                 );
             }
             assert_eq!(
-                sim.merge_control.conn_index.len(),
+                sim.merge_control.conn_index_len(),
                 net.connectors.len(),
                 "{source}: 真实路网的四元组必须唯一（出现重复 ⇒ 停下回报，不得静默去重）"
             );
@@ -4798,7 +4797,7 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
 
         let sim = Simulator::new(net, 0.1);
         assert_eq!(sim.net.connectors.len(), 3, "fixture 前提：3 条连接器（其中 2 条四元组重复）");
-        assert_eq!(sim.merge_control.conn_index.len(), 2, "重复四元组只占 1 个 key（first-wins 去重，不是剔除）");
+        assert_eq!(sim.merge_control.conn_index_len(), 2, "重复四元组只占 1 个 key（first-wins 去重，不是剔除）");
 
         let dup = Conn { from_edge: 1, from_lane: 1, to_edge: 2, to_lane: 1, len: 10.0 };
         let got = sim.connector_of_conn(&dup).expect("重复四元组仍须命中（去重不得变 None）");
