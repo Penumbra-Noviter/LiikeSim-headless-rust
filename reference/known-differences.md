@@ -118,7 +118,7 @@
       （`x,y` 混连接器负 pos，不可当里程读），「放行环节具体贡献」需同口径剔样重读或交线 H 几何切分。
 
 - **【2026-12-11 批次 30】成对救济（收录范围 × 连接器准入）已实测判负（F2）**：两个旋钮都已是 `LS_*`（`LS_ZIP_APPROACH` 默认 30 / `LS_CONN_GAP` 默认 0），故**零源码改动**跑 8 格矩阵（`{30,0} × {0,3,5,8}`）。
-  ① **`LS_CONN_GAP` 零效果**：6 个 `>0` 格 `conn_blocked` 全 **0**，且 `gap3/5/8` 与 `gap0` 产物 **SHA256 完全相同**（zap30 组四份 = G1 `5B3D9D77…`，见 `PROJECT_REFERENCE` §2.3；zap0 组四份同 `002251DF…`）⇒ **打开准入站也没有一辆车被压**。`conn_adm_sub_tenth` **不算第二条证据**（`sim.rs:3493` 它只在 `conn_blocked>0` 后自增、构造上恒随之为 0）。该站零触发的机理（连接器长约 30 m，后车到路段末端时前车尾部已越过 3–8 m 阈值 ⇒ `tail >= conn_entry_clear` 恒成立 ⇒ 恒 `return None`）是**从 `conn_blocked=0` 反推的推测**，`tail` 分布未实测。要触发需阈值接近连接器长度，那就不是「准入」而是「驻留」语义（`LS_CONN_HOLD` 已实测形状不对）。
+  ① **`LS_CONN_GAP` 零效果**：6 个 `>0` 格 `conn_blocked` 全 **0**，且 `gap3/5/8` 与 `gap0` 产物 **SHA256 完全相同**（zap30 组四份 = G1 `5B3D9D77…`，见 `PROJECT_REFERENCE` §2.3；zap0 组四份同 `002251DF…`）⇒ **打开准入站也没有一辆车被压**。`conn_adm_sub_tenth` **不算第二条证据**（`sim.rs:2576` 它只在 `conn_blocked>0` 后自增、构造上恒随之为 0）。该站零触发的机理（连接器长约 30 m，后车到路段末端时前车尾部已越过 3–8 m 阈值 ⇒ `tail >= conn_entry_clear` 恒成立 ⇒ 恒 `return None`）是**从 `conn_blocked=0` 反推的推测**，`tail` 分布未实测。要触发需阈值接近连接器长度，那就不是「准入」而是「驻留」语义（`LS_CONN_HOLD` 已实测形状不对）。
   ② **8 格 halting 全不进带**（最高 = 默认 0.043），切 `LS_ZIP_APPROACH 30→0` 虽换回 merge(11.086→11.477)/inject(0.616→0.626) 两项 ✗→✓，但 **stop_events 410→35 崩塌 + halting 0.043→0**，归一化误差 4.90→12.53 净亏。与 2026-11-25 旧实测（RSU 停车 0.027→0.001）同向。
   ⇒ **真因不在「入口准入阈值」这一层**（适用域）：本次只扫了 `conn_entry_clear` 一个旋钮 × 2 个 zip 值 ⇒ 否证的**仅是「入口准入阈值」层**；**「连接器内物理空间竞争 / 队列放行时机」完全未测、保持未否证**。要复现原版那个「连接器内 1.00 s 整停」，得重建**连接器内部的物理空间竞争**（原版把跨节点建成真实空间，两条 3→4 连接器按 `transferPos` 排队、互相挤压），那是大机理改动，且历史已示「照抄 zipper 源码口径反而离原版更远」。
   ③ **halting 与 stop_events 是同一批上游停车事件的两面**：唯一能动 halting 的旋钮一动就把 stop_events 打崩 ⇒ 抬一个必动另一个，印证本文件 #2「在网车辆数偏低 + RSU 停车偏低同源」。
@@ -154,7 +154,7 @@
      ⇒ **数值（起停/放行间距、包络宽、时长分布、样本数、进带所需样本量）唯一处 = `DEV_LOG.md`〈批次 33〉§4 / §4.1**；
      本节只留结论与判据，不复抄数字（本批已因双写抄错过一次：把 `−0.07/−0.29` 写成 `9.68`）。
   4. **`findPredVehicle` 的进口→连接器尾车支路：疑点判负（结构上不缺）**——本实现有且默认**启用**
-     （`src/sim.rs::lookahead_leader`；`LS_IGNORE_CONN_LEADER` 未设 = 启用，默认即开）。
+     （`src/sim/lane_index.rs::lookahead_leader`；`LS_IGNORE_CONN_LEADER` 未设 = 启用，默认即开）。
      即「本实现看不见连接器尾车所以要补支路」这个猜想**不成立**；剩余差异在 2、3 两段，不在链路缺失。
      （spec 修订日志、`DEV_LOG.md`〈批次 33〉否证清单 #1、`TO-TICKETS.md` 批次 33 三处同源登记。）
 
@@ -331,7 +331,7 @@
    旧表述为「恒空（训练未用 `--throughput_edge` 时无影响）」，**该表述已于 M3 失效**：
    T-303 在 `stat_leave_edge`（`src/sim.rs::stat_leave_edge`）实现了 `exit_travel` 写入
    （`travel = 离开时刻 − 进入时刻`，按 10 Hz 分桶 `push`），`reset()` 一并清空
-   （`src/sim.rs` 的 `exit_travel` 写入处），并由 `exit_travel_time_equals_leave_minus_enter`（`src/sim.rs` 的 `exit_travel_time_equals_leave_minus_enter`）
+   （`src/sim.rs` 的 `exit_travel` 写入处），并由 `exit_travel_time_equals_leave_minus_enter`（`src/sim/tests.rs` 的 `exit_travel_time_equals_leave_minus_enter`）
    与「reset 后清空」两层测试锁定。
    **剩余的实际差异**不是「空 vs 非空」，而是**值与键集合依赖车流**：本实现与原版的
    `vehicleNumber` 类动态量同理，跨实现不可比 ⇒ `tools/m3_parity_diff.py` 把它的**键集合**归
@@ -787,7 +787,7 @@
     ⇒ 判据是「单步累加够不到整秒阈值」，界值 `dt >= 1.0 − WHOLE_SECOND_EPS ⇒ Err`（等号落 `Err` 侧）。
     **默认路径零影响**：默认值与既有端到端脚本都用 `0.1`（`r5` 系脚本同）⇒ G1 轨迹逐字节不变。
     **不加 `LS_*` 开关**：这是输入定义域校验，不是「两种都正当」的行为标定项（对照 §3 的标定项）。
-    断言见 `src/sim.rs::tests::inc_dt_upper_bound_is_strictly_below_one_second`（含阈值紧邻三点）。
+    断言见 `src/sim/tests.rs::inc_dt_upper_bound_is_strictly_below_one_second`（含阈值紧邻三点）。
 
 54. **`Connector.length` = 三分支端点几何口径（TD-118 + TD-119，2026-12-10 已对齐原版）**。
     原版 `Connection.length` 既不取 XML `length` 属性、也不取 `<shape>` 折线（`<shape>` 在
@@ -857,7 +857,7 @@
 59. **VSL 控制区的横向覆盖：原版是「edge3 整幅 + 3.5 m × 100 m 上游带」，本实现按 edge/pos 判、上游三车道全宽**。
     源码依据 `VehicleInterface:42-63,:150-171` 与 `LiikeSimVslZoneProvider:44-48`：限速区实际只覆盖
     edge3 整幅与 edge2 **lane3 后段**一条 3.5 m 宽的带；本实现 `build_vsl_zone`/`in_vsl_zone`
-    （`src/sim.rs` 的 `merge_gap` 判据）按 `(edge, pos)` 判、上游按**整条边三车道**全宽。
+    （`src/sim/vsl.rs` 的限速区判据）按 `(edge, pos)` 判、上游按**整条边三车道**全宽。
     绑定（批次 86 只读统计 `runs/b84_default.csv`）：自由流帧 **94,226 vs 源 ≈2.4 万**（约 3.9×）、
     区内容量 196,057 vs 67,529（≥2.9×）。**只压自由流** ⇒ 生效时把主线 lane1/2 也压慢，动作杠杆大于原版。
     **但 `traj_diag` 不调用 VSL ⇒ 7 项轨迹零影响**，收益只可能在 e2e（ADR-11 已拍板维持）⇒ 只登记、不动默认。
@@ -871,7 +871,7 @@
 
 61. **合流队列收录「已落地下游 0–30 m 的车」——本实现比源码宽**（批次 34 判负，仅补记账）。
     源码 `VehicleFollower.java:110-123` 只收**节点内**车 + 进口车道尾车；本实现 `zipper_constraints`
-    （`src/sim.rs` 的 `zipper_constraints`）额外把「已落地下游 0–30 m」的车也当合流前车。批次 34 探针 F 实测判负
+    （`src/sim/zipper.rs` 的 `zipper_constraints`）额外把「已落地下游 0–30 m」的车也当合流前车。批次 34 探针 F 实测判负
     （`LS_ZIP_APPROACH=0` 等价改写时停车 384→425、merge 11.27→11.05 破护栏）⇒ 保留现状。
     ⚠ 由此 `CODE_WIKI.md` §6.2 里 `LS_ZIP_ZONE` 的「默认 30 = 源码字面」只对**上游半边**成立；
     下游 0–30 m 的收录是本实现的偏离（README 层措辞已订正）。
@@ -879,7 +879,7 @@
 62. **换道安全闸门前车侧的减速能力取「前车」`maxDecel`（源码取本车）**（单车型零绑定，latent）。
     源码 `LC2013ModelImpl.java:659-681`：仅前车/双车分支的 `max(ego.speed − accel2speed(ego.maxDecel) −
     leader.speed, 10)` 用的是 **ego** 的减速能力，只有「仅后车」分支用目标后车自己的。
-    本实现 `is_safe_for_target`（`src/sim.rs::is_safe_for_target`）前车侧传的是前车 `maxDecel`。
+    本实现 `is_safe_for_target`（`src/sim/lane_change.rs::is_safe_for_target`）前车侧传的是前车 `maxDecel`。
     本路网 `carInput` 全为单车型（`maxDecel=9.0`）⇒ **两种取法数值恒等、零绑定**；异构车型路网才分叉（<1 m）。
 
 63. **投放初速未按车道限速封顶（源码 `desSpeed=30`）**。源码 `VehicleManagement.java:359-360`
@@ -922,7 +922,7 @@
     - **VSL 目标「变化」不向已在区车重施**：源码 `OBUAppLayer.java:53-58` 每 1 s 广播按「值变化」重施；
       本实现 `vsl_latched` 是布尔、只出区清零 ⇒ 目标从 108 改 60 时已在区车保持旧 latch，靠进出区事件
       （≈0.3–1 s，稀疏时可达数秒）才生效。属**亚秒迟滞**，只在 e2e 可见（ADR-11 已拍板维持）⇒ 只登记。
-    - **BSM `speedMs` = 纵向链速**（`src/sim.rs` 的 `emit_bsms`），原版是位移差分 `hypot(Δx,Δy)/dt`
+    - **BSM `speedMs` = 纵向链速**（`src/sim/vsl.rs` 的 `emit_bsms`），原版是位移差分 `hypot(Δx,Δy)/dt`
       （`VehicleDto.java:128-138`）⇒ 换道执行期样本高 1–2%；停驶时两者同为 0，`stop_speed_threshold` 不受影响。
       **批次 90 补全属性集后**：`vxMs/vyMs` = 链速 × `cos/sin(车道纵向角)`、`headingRad` = 折线纵向角
       （多段折线在段交界处是段角、非位移角；连接器内无形状点按首段兜底）⇒ 这 3 项是**近似**，

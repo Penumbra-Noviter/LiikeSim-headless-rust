@@ -212,9 +212,10 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
     `Intersection` 的字段仍 `pub`，但读它们的新代码属退步。
 13. **连接器反查走 `conn_index`（O(1)，first-wins），不扫 `net.connectors`**（TD-46 处置，T-726）。
     `MergeControl::conn_index: HashMap<(from_edge, from_lane, to_edge, to_lane), usize>`（`sim/zipper.rs`，
-    批次 126 / T-126C 起与 `merges` 一起收在 `Simulator::merge_control` 子结构里）在构造时由
+    批次 126 / T-126C 起与 `merges` 一起收在 `Simulator::merge_control` 子结构里；两字段私有，只经
+    `merges()` / `conn_index_get(&key)` / `conn_index_len()` 只读访问）在构造时由
     `build_conn_index(&net)` 建好（`reset()` **不重建**——它只由 `net` 推导，`reset` 不改 `net`），
-    `connector_of_conn` 组四元组键 → 查 `self.merge_control.conn_index` 得下标 →
+    `connector_of_conn` 组四元组键 → `self.merge_control.conn_index_get(&key)` 得下标 →
     `self.net.connectors.get(下标)` 取本体。
     重复四元组的 winner 由 **first-wins** 语义决定（与旧线性扫描 `.find` 的首个命中同义，
     由 `conn_index_matches_linear_scan_on_real_network` 与 `conn_index_first_wins_on_duplicate_quadruple`
