@@ -211,9 +211,11 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
     ⇒ **改信号计算逻辑去 `signal.rs`，不要回头在 `sim.rs` 里读那几个映射**；
     `Intersection` 的字段仍 `pub`，但读它们的新代码属退步。
 13. **连接器反查走 `conn_index`（O(1)，first-wins），不扫 `net.connectors`**（TD-46 处置，T-726）。
-    `Simulator::conn_index: HashMap<(from_edge, from_lane, to_edge, to_lane), usize>` 在构造时由
+    `MergeControl::conn_index: HashMap<(from_edge, from_lane, to_edge, to_lane), usize>`（`sim/zipper.rs`，
+    批次 126 / T-126C 起与 `merges` 一起收在 `Simulator::merge_control` 子结构里）在构造时由
     `build_conn_index(&net)` 建好（`reset()` **不重建**——它只由 `net` 推导，`reset` 不改 `net`），
-    `connector_of_conn` 组四元组键 → 查 `conn_index` 得下标 → `self.net.connectors.get(下标)` 取本体。
+    `connector_of_conn` 组四元组键 → 查 `self.merge_control.conn_index` 得下标 →
+    `self.net.connectors.get(下标)` 取本体。
     重复四元组的 winner 由 **first-wins** 语义决定（与旧线性扫描 `.find` 的首个命中同义，
     由 `conn_index_matches_linear_scan_on_real_network` 与 `conn_index_first_wins_on_duplicate_quadruple`
     两条测试锁定）。注意 `net.connectors.iter()` 在 `sim/routing.rs`（`next_conn` 的
@@ -228,7 +230,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
     `Simulator::reset()` 必须清空覆盖层（原版 `simulationRestart` → `clear()` → `initSprite()`
     从 XML 模型重建 `Lane` ⇒ 三条写入全部丢失，`CONSENSUS.md` §3.7）。
     空表有 `is_empty()` 快路径 ⇒ 默认路径开销可忽略，G1 逐字节不变由此背书。
-15. **车道可用性判定收敛为三个组合谓词，不是单一 `lane_usable`**（T-306，`src/sim.rs` 的 `lane_open` / `change_target_admissible` / `hop_admissible`）。
+15. **车道可用性判定收敛为三个组合谓词，不是单一 `lane_usable`**（T-306，`lane_open` / `change_target_admissible` 在 `src/sim.rs`、`hop_admissible` 在 `src/sim/routing.rs`（批次 126 / T-126B））。
     原版的三个消费点判据**不同质**，一个函数无法同时服务：
 
     | 谓词 | 该查什么 | 消费点 | 源码依据 |
