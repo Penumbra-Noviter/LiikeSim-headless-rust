@@ -2345,23 +2345,6 @@ impl Simulator {
         self.lane_exists(edge, lane) && !self.lanes.is_banned(edge, lane, type_id)
     }
 
-    /// 「能不能选这条车道作**下一跳**」—— 开闭 + 限行**都查**。
-    ///
-    /// 消费点：下一跳连接器过滤（[`Self::next_conn`] 的 `to_lane`）。
-    ///
-    /// 源码依据（两处语义叠加，故这里是前两个谓词的组合而非独立实现）：
-    /// - `Init.initConnection:212`：`setLaneOpen` 重建连接表时把 `!isAvailable()`
-    ///   **目标车道**的连接器整条剔除 ⇒ 关闭的车道不可达；
-    /// - `VehicleManagement.randomRoute:459-494`：`isAvailableForVehicleWithType`
-    ///   （`LaneDto:109-111` = `isAvailable() && !isEmergencyLane() && !disallowed.contains(id)`）
-    ///   ⇒ 关闭与限行都拦。
-    ///
-    /// **硬约束**（票面 AC1）：必须是 [`Self::lane_open`] 与
-    /// [`Self::change_target_admissible`] 的组合，不得在此重写任一判定。
-    pub fn hop_admissible(&self, edge: i32, lane: i32, type_id: i32) -> bool {
-        self.lane_open(edge, lane) && self.change_target_admissible(edge, lane, type_id)
-    }
-
     /// 入口是否可投放：车道上没有「车中心 - (新车长+旧车长)/2 < seenDistance」的车。
     /// 与 `LaneDto.isAvailableDepartureForVehicle` 一致（seenDistance = 10 m，本路网 L=5 → 阈值 15 m）。
     ///
@@ -2553,53 +2536,6 @@ impl Simulator {
         Some(cap)
     }
 
-    /// ④ **zipper merge（合流）**：把虚拟前车（两条汇入车道按到合流点距离排序）当约束。
-    ///
-    /// `zip_krauss_extra` 可覆盖间距余量（`None` = 沿用位置相关余量）。`cur` 仅用于
-    /// 「这一站是否真的压低了速度」的绑定率计数。
-    fn cap_zip(&self, ctx: &SpeedChainCtx<'_>, cur: f64, stats: &mut SimStats) -> Option<f64> {
-        let (gap, pred_speed, pred_decel) = ctx.zip?;
-        let zipped = match self.cfg.zip_krauss_extra {
-            Some(extra) => {
-                self.follow_speed_with_extra(ctx.v.speed, gap, pred_speed, pred_decel, ctx.params, extra)
-            }
-            None => self.follow_speed_for(ctx.v.pos, ctx.v.speed, gap, pred_speed, pred_decel, ctx.params),
-        };
-        // **合流站放行（`LS_ZIP_RELEASE_FRAMES`，默认 0 = 关 = 现行为，标定项）**：
-        // 合流约束只负责把车停下、不负责把它一直按住。已连续停驶 `≥ N` 帧**且**虚拟前车
-        // 当前速度 `> 0`（伙伴在动 ⇒ 不是真队列）时，本站不再输出合流跟驰值（常为 0），
-        // 改输出 `min(链上当前速度, 虚拟前车速度)`；伙伴停着时行为不变。
-        //
-        // **标定项而非源码事实**：原版 `zipperMergeVehicles` 的合流约束没有帧数上限。
-        // 依据 = `DEV_LOG.md`〈批次 50A〉：`≥20` 帧的停驶尾巴 `real_queue` 0.0%，
-        // 直行道 3-1 本实现 46 段 / 原版 0 段。
-        //
-        // 停驶帧数**复用** `Vehicle::ped_stopped_frame_count`（原版停稳计时器），不新增逐车
-        // 字段。读到的值是**上一帧结算后**的值 —— 计时器在本速度链之后才结算（`update_vehicles`
-        // 末尾的 `update_pedestrian_stop_hold`），因此本帧判「已停 N 帧」实际用的是截至上一帧
-        // 的连续停驶帧数。
-        let release = self.cfg.zip_release_frames;
-        let released = release > 0
-            && ctx.v.ped_stopped_frame_count >= release
-            && pred_speed > 0.0;
-        if released {
-            stats.zip_release_hit += 1;
-        }
-        let out = if released { cur.min(pred_speed) } else { zipped };
-        if out < cur - 1e-9 {
-            stats.zip_slow += 1;
-            // dwell 深度诊断：触发后压到 < 0.5 m/s（明显减速）与停驶谓词口径（f32 收窄，
-            // TD-171）的样本分别记一笔。只数不行为 ⇒ 默认轨迹逐字节不变。
-            if out < 0.5 {
-                stats.zip_cap_sub_half += 1;
-            }
-            if crate::halt::is_halted(out) {
-                stats.zip_cap_sub_tenth += 1;
-            }
-        }
-        Some(out)
-    }
-
     /// ⑥ **信号停线**（T-209）。原版这条分支**整体取代**自由流/跟驰结果
     /// （`CalculateSpeed:83-85`：`haveStopLine` 时用 `stopSpeed` 顶替）；本实现取 `min`，
     /// 在本步速度上与「顶替」等价，但不会掩盖别的约束。
@@ -2646,25 +2582,6 @@ impl Simulator {
             }
         }
         Some(capped)
-    }
-
-    /// ⑧ **连接器驻留实验**（`LS_CONN_HOLD`，默认 0 = 关）：命中则**直接置 0**，不是取 min。
-    ///
-    /// 原版实测：停驶恰 1.00 s、起点 `transferPos` 3.4–5.5 m、96% 的停车对应目标车道头车
-    /// 总距 < 50 m（机理已由 `DEVLogger` §5.9 结案为 `zipperMergeVehicles`）。复刻实验的
-    /// 形状不对（§5.6），故只保留为实验开关。
-    fn conn_hold_hit(&self, ctx: &SpeedChainCtx<'_>) -> bool {
-        if !(self.cfg.conn_hold > 0.0) {
-            return false;
-        }
-        let Some(c) = ctx.v.conn else { return false };
-        let progress = Self::conn_progress(ctx.v.pos, c.len);
-        let head_gap = self
-            .leader_in_lane(ctx.index, c.to_edge, c.to_lane, 0.0, ctx.id)
-            .map(|(g, _, _)| g + (c.len - progress))
-            .unwrap_or(f64::INFINITY);
-        (self.current_time() - ctx.v.conn_t0) < self.cfg.conn_hold
-            && head_gap < self.cfg.conn_hold_gap
     }
 
     fn update_vehicles(&mut self) {

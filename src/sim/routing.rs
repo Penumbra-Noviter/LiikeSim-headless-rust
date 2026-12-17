@@ -198,4 +198,23 @@ impl Simulator {
         self.net.connectors.iter()
             .any(|c| c.from_edge == edge && c.from_lane == lane && c.to_edge == next_edge)
     }
+
+    // ---------------------------------------------- 下一跳可达性（批次 126 / T-126B，TD-191）
+
+    /// 「能不能选这条车道作**下一跳**」—— 开闭 + 限行**都查**。
+    ///
+    /// 消费点：下一跳连接器过滤（[`Self::next_conn`] 的 `to_lane`）。
+    ///
+    /// 源码依据（两处语义叠加，故这里是前两个谓词的组合而非独立实现）：
+    /// - `Init.initConnection:212`：`setLaneOpen` 重建连接表时把 `!isAvailable()`
+    ///   **目标车道**的连接器整条剔除 ⇒ 关闭的车道不可达；
+    /// - `VehicleManagement.randomRoute:459-494`：`isAvailableForVehicleWithType`
+    ///   （`LaneDto:109-111` = `isAvailable() && !isEmergencyLane() && !disallowed.contains(id)`）
+    ///   ⇒ 关闭与限行都拦。
+    ///
+    /// **硬约束**（票面 AC1）：必须是 [`Self::lane_open`] 与
+    /// [`Self::change_target_admissible`] 的组合，不得在此重写任一判定。
+    pub(super) fn hop_admissible(&self, edge: i32, lane: i32, type_id: i32) -> bool {
+        self.lane_open(edge, lane) && self.change_target_admissible(edge, lane, type_id)
+    }
 }
