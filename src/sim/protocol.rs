@@ -293,25 +293,56 @@ impl Simulator {
 
 #[cfg(test)]
 mod tests {
-    const FIELD_NEEDLES: [&str; 14] = [
-        "sim.vehicles",
-        "sim.people",
-        "sim.signals",
-        "sim.net",
-        "sim.dt",
-        "sim.veh_stats",
-        "sim.type_class_name",
-        "sim.departed_tick",
-        "sim.arrived_tick",
-        "sim.time",
-        "sim.stats",
-        // 批次 125 收尾：C6 扩到 8 族时这三个漏在清单外，`lane_api.rs` 的 6 处
-        // `sim.lanes.*` 直读因此从未被判红（`obstacles` / `detector` 两族在 C6 已改走
-        // 访问器，但清单不列它们等于「改回去也不会红」）。
-        "sim.lanes",
-        "sim.obstacles",
-        "sim.detector",
-    ];
+    /// 从 `pub struct Simulator` 的源码派生全部字段名（批次 127 / T-127B）。
+    ///
+    /// 旧实现手写 14 个 needle 守 25 个字段，新增字段自动落盲区；批次 125 已因漏名
+    /// 让 6 处直读静默通过。派生后新增字段在存在的那一刻就进入检查集合。
+    fn simulator_fields(src: &str) -> Vec<String> {
+        let normalized = src.replace("\r\n", "\n");
+        let header = "pub struct Simulator {";
+        let start = normalized
+            .find(header)
+            .expect("sim.rs 必须定义 pub struct Simulator")
+            + header.len();
+        let rest = &normalized[start..];
+        let end = rest.find("\n}").expect("Simulator 结构体缺少顶格 }");
+        rest[..end]
+            .lines()
+            .filter_map(|line| {
+                let rest = line.strip_prefix("    ")?;
+                let rest = rest.trim_start();
+                if rest.is_empty() || rest.starts_with("//") || rest.starts_with("#[") {
+                    return None;
+                }
+                let rest = rest
+                    .strip_prefix("pub(crate) ")
+                    .or_else(|| rest.strip_prefix("pub "))
+                    .unwrap_or(rest);
+                let (name, _) = rest.split_once(':')?;
+                let name = name.trim();
+                if name.is_empty()
+                    || !name
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    return None;
+                }
+                Some(name.to_string())
+            })
+            .collect()
+    }
+
+    fn simulator_field_needles() -> Vec<String> {
+        let fields = simulator_fields(include_str!("../sim.rs"));
+        // canary：解析失败（空集合/切错块）时必须当场红，不能空跑守卫测试。
+        for required in ["net", "vehicles", "vsl", "rng", "edge_time_stats", "obstacle_rng"] {
+            assert!(
+                fields.iter().any(|f| f == required),
+                "字段派生漏掉 `{required}`（解析边界变了？）；实际 {fields:?}"
+            );
+        }
+        fields.into_iter().map(|f| format!("sim.{f}")).collect()
+    }
 
     fn production_part(src: &str) -> String {
         let normalized = src.replace("\r\n", "\n");
@@ -361,9 +392,10 @@ mod tests {
             ("detector_api.rs", include_str!("../detector_api.rs")),
             ("legacy_api.rs", include_str!("../legacy_api.rs")),
         ];
+        let needles = simulator_field_needles();
         for (name, src) in files {
             let prod = production_part(src);
-            for needle in FIELD_NEEDLES {
+            for needle in &needles {
                 assert_eq!(
                     field_hits(&prod, needle),
                     0,
@@ -371,6 +403,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 派生器自检：新增字段必须自动进入集合（T-127B 的 Falsify 面）。
+    #[test]
+    fn simulator_field_derivation_picks_up_a_new_field() {
+        let src = "\npub struct Simulator {\n    // comment\n    pub net: Network,\n    pub(crate) lanes: X,\n    obstacle_rng: u64,\n}\n";
+        let fields = simulator_fields(src);
+        assert_eq!(fields, ["net", "lanes", "obstacle_rng"]);
     }
 
     /// 边界匹配器的自检：既不能漏（`sim.net.roads` 必须命中），也不能误报
