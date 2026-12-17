@@ -764,7 +764,8 @@ mod tests {
     #[test]
     fn real_network_lane_midpoints_project_back_to_themselves() {
         let Ok(path) = std::env::var("GEOM_REAL_NET") else { return };
-        let net = crate::network::load_network(std::path::Path::new(&path)).expect("路网可解析");
+        let text = std::fs::read_to_string(&path).expect("读路网文件");
+        let net = crate::network::parse_network_text(&text).expect("路网可解析");
         let mut checked = 0;
         let mut edges: Vec<i32> = net.roads.keys().copied().collect();
         edges.sort_unstable();

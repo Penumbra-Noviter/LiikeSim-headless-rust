@@ -4762,7 +4762,8 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
             p.exists().then(|| p.to_string_lossy().into_owned())
         });
         if let Some(path) = file {
-            let net = crate::network::load_network(std::path::Path::new(&path))
+            let text = std::fs::read_to_string(&path).expect("真实路网文件可读");
+            let net = crate::network::parse_network_text(&text)
                 .expect("真实路网必须可解析");
             let n = net.connectors.len();
             let sim = Simulator::new(net, 0.1);

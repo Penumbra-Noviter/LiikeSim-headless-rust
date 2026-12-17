@@ -2071,7 +2071,8 @@ mod tests {
     #[test]
     fn real_network_build_matches_embedded_facts() {
         let Ok(path) = std::env::var("NET_REAL_XML") else { return };
-        let net = crate::network::load_network(std::path::Path::new(&path)).expect("路网可解析");
+        let text = std::fs::read_to_string(&path).expect("读路网文件");
+        let net = crate::network::parse_network_text(&text).expect("路网可解析");
         let table = IntersectionTable::build(&net);
 
         let ids: Vec<i32> = table.intersections().keys().copied().collect();
@@ -2091,6 +2092,45 @@ mod tests {
             .count();
         assert_eq!(greens, 6, "六个连接器全绿");
         eprintln!("[signal] 真实路网：交叉口 {ids:?}，6 个连接器全绿");
+    }
+
+    /// C8 字符串 seam 的**跨模块采用**（批次 126 / T-126E，TD-193）：**不依赖磁盘**地经
+    /// `crate::network::parse_network_text` 喂一段内联路网 XML 建表。
+    ///
+    /// 与上面的 `real_network_build_matches_embedded_facts` 的区别：那条按 `NET_REAL_XML`
+    /// 门控（真实数据只在磁盘上）；这条**恒跑**，证明字符串入口从 `signal` 模块也可用，
+    /// 且建表结果与 XML 字面量一致。XML 是合成的最小路网（节点 1 + 3 条 connector +
+    /// 两条相位 1↔2、各 20 s），期望值取自字面量、不重算实现表达式。
+    #[test]
+    fn signal_table_builds_from_an_inline_network_text_string() {
+        let xml = r#"<root>
+  <nodes>
+    <node num="1" tl="1" type="priority"/>
+  </nodes>
+  <connectors>
+    <connector nodeId="1" num="0" fromEdge="1" fromLane="1" toEdge="2" toLane="1" length="20.0" speed="30.0" linkIndex="1"/>
+    <connector nodeId="1" num="0" fromEdge="1" fromLane="2" toEdge="2" toLane="2" length="20.0" speed="30.0" linkIndex="2"/>
+    <connector nodeId="1" num="0" fromEdge="1" fromLane="3" toEdge="2" toLane="3" length="20.0" speed="30.0" linkIndex="3"/>
+  </connectors>
+  <signalTimings>
+    <signalTiming nodeId="1" phaseNo="1" phaseState="GGG" nxtPhaseState="2" phaseDuration="20" offset="0"/>
+    <signalTiming nodeId="1" phaseNo="2" phaseState="GGG" nxtPhaseState="1" phaseDuration="20" offset="0"/>
+  </signalTimings>
+</root>"#;
+        let net = crate::network::parse_network_text(xml).expect("内联路网文本应能解析");
+        let table = IntersectionTable::build(&net);
+        let ids: Vec<i32> = table.intersections().keys().copied().collect();
+        assert_eq!(ids, vec![1], "只有节点 1");
+        let inter = table.intersection(1).expect("交叉口");
+        assert_eq!(inter.cycle_time, 40, "两相位各 20 秒");
+        assert_eq!(inter.now_phase, 1);
+        assert_eq!(inter.now_cycle_time, 0);
+        assert!(table.warnings().is_empty(), "合法内联路网不该降级：{:?}", table.warnings());
+        let greens = net.connectors.iter()
+            .filter(|c| c.kind == ConnKind::Connection)
+            .filter(|c| table.light_of(c) == Some(Light::Green))
+            .count();
+        assert_eq!(greens, 3, "3 个连接器全绿（phaseState=GGG）");
     }
 
     // ---------------- 相位环走查合一（TD-43 / T-725） ----------------

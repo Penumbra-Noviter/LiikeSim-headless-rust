@@ -109,7 +109,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/bin/traj_diag.rs` | 213 |
 | `src/detector.rs` | 477 |
 | `src/detector_api.rs` | 1277 |
-| `src/geom.rs` | 1342 |
+| `src/geom.rs` | 1343 |
 | `src/halt.rs` | 124 |
 | `src/java_number.rs` | 669 |
 | `src/lane_api.rs` | 1524 |
@@ -117,7 +117,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/legacy_api.rs` | 436 |
 | `src/lib.rs` | 29 |
 | `src/main.rs` | 432 |
-| `src/network.rs` | 2120 |
+| `src/network.rs` | 2127 |
 | `src/nmv_api.rs` | 757 |
 | `src/obstacle.rs` | 463 |
 | `src/obstacle_api.rs` | 1184 |
@@ -126,13 +126,13 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/prof.rs` | 144 |
 | `src/proto_util.rs` | 966 |
 | `src/protocol.rs` | 768 |
-| `src/queue_stat.rs` | 428 |
+| `src/queue_stat.rs` | 429 |
 | `src/result.rs` | 599 |
 | `src/result_api.rs` | 1301 |
 | `src/road_api.rs` | 1953 |
 | `src/server.rs` | 1962 |
 | `src/server_state.rs` | 140 |
-| `src/signal.rs` | 2296 |
+| `src/signal.rs` | 2336 |
 | `src/signal_api.rs` | 1672 |
 | `src/sim/demand.rs` | 583 |
 | `src/sim/follow.rs` | 183 |
@@ -141,12 +141,12 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/observer.rs` | 75 |
 | `src/sim/protocol.rs` | 391 |
 | `src/sim/routing.rs` | 220 |
-| `src/sim/tests.rs` | 7223 |
+| `src/sim/tests.rs` | 7224 |
 | `src/sim/vsl.rs` | 841 |
 | `src/sim/zipper.rs` | 280 |
 | `src/sim.rs` | 3224 |
 | `src/vehicle_api.rs` | 3542 |
-| **合计** | **44474** |
+| **合计** | **44524** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

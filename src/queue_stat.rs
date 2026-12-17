@@ -409,7 +409,8 @@ mod tests {
     #[test]
     fn real_network_queue_rows_cover_exactly_nine_lanes() {
         let Ok(path) = std::env::var("NET_REAL_NET") else { return };
-        let net = crate::network::load_network(std::path::Path::new(&path)).expect("路网可解析");
+        let text = std::fs::read_to_string(&path).expect("读路网文件");
+        let net = crate::network::parse_network_text(&text).expect("路网可解析");
         let sim = Simulator::new(net, 0.1);
         let mut rec = ResultRecorder::default();
         rec.record_step(&sim);

@@ -356,6 +356,11 @@ pub fn load_network(path: &Path) -> Result<Network, String> {
 /// 抽出本函数后，路网解析有两个适配器——文件与字符串——都落到同一段 `parse_xml` 上；
 /// 测试可以直接喂 `&str`，不必先写一个临时文件。
 ///
+/// **跨模块采用（批次 126 / T-126E，TD-193）**：`geom.rs` / `queue_stat.rs` / `signal.rs`
+/// 与 `sim/tests.rs` 的真实路网桩改读文件文本后走本函数；`signal.rs` 另有一条**不依赖
+/// 磁盘**的内联 XML 测试走本函数（`signal_table_builds_from_an_inline_network_text_string`）。
+/// 注意：真实路网桩仍按 env 门控——真值只在磁盘上（`runs/` 不入库），换入口不改变这一点。
+///
 /// **不读盘、不读环境变量**；`String::from_utf8_lossy` 的替换字符语义仍留在
 /// `load_network`（那是**字节→文本**这一层的，不是本函数的事）。非致命诊断与
 /// `load_network` 同路（`parse_xml` 写 stderr），故行为与旧实现逐字一致。
@@ -1372,7 +1377,8 @@ mod tests {
     #[test]
     fn real_network_connector_signal_facts_match_sample() {
         let Ok(path) = std::env::var("NET_REAL_XML") else { return };
-        let net = load_network(std::path::Path::new(&path)).expect("路网可解析");
+        let text = std::fs::read_to_string(&path).expect("读路网文件");
+        let net = parse_network_text(&text).expect("路网可解析");
 
         let connections: Vec<(i32, i32)> = {
             let mut v: Vec<(i32, i32)> = net.connectors.iter()
@@ -1577,7 +1583,8 @@ mod tests {
     #[test]
     fn real_network_lane_node_id_set_matches_the_ticket() {
         let Ok(path) = std::env::var("NET_REAL_NET") else { return };
-        let net = load_network(std::path::Path::new(&path)).expect("路网可解析");
+        let text = std::fs::read_to_string(&path).expect("读路网文件");
+        let net = parse_network_text(&text).expect("路网可解析");
         let all: Vec<(i32, i32)> = net
             .roads
             .iter()
@@ -1840,8 +1847,8 @@ mod tests {
     #[test]
     fn real_network_connector_lengths_are_geometric() {
         let Ok(path) = std::env::var("NET_REAL_NET") else { return };
-        let net = load_network(std::path::Path::new(&path)).expect("路网可解析");
         let xml = std::fs::read_to_string(&path).expect("路网 XML 可读（属性值对照源）");
+        let net = parse_network_text(&xml).expect("路网可解析");
         assert_eq!(net.connectors.len(), 9, "本路网恰 9 条连接器（6 connector + 3 rdConnector）");
 
         eprintln!("[td119-a] from->to(lane) | 属性值 | 长度 | 差 | 夹角° | 分支");
