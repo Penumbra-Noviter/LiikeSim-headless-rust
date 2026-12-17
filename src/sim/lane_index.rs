@@ -240,4 +240,82 @@ impl Simulator {
         let gap = (road.length - v.pos) + conn_len + lpos - 0.5 * (v.params.length + length);
         Some((gap, speed, decel))
     }
+
+    // ---------------------------------------------- 连接器前车查询（批次 126 / T-126A，TD-190）
+    //
+    // 三个函数整块搬自 `sim.rs`（`conn_tail_progress` / `conn_leader`）与 `sim/zipper.rs`
+    // （`conn_progress`）：它们与 `leader_*` 同属「谁在本车前方」的查询族，按 TD-190 归位
+    // 到本模块。函数体逐字节未改，只把跨模块调用所需的可见性放宽到 `pub(super)`。
+
+    /// 连接器相位下车辆的已推进里程（0 = 刚进连接器，`len` = 已驶出）。
+    ///
+    /// 记号提醒：连接器相位的 `pos` 存的是**到下游路段起点的负里程**
+    /// （`pos = progress - len`），所以 `-pos` 是「距连接器末端还有多远」，
+    /// 不是进度本身。`x_y` / `zipper_constraints` 里的 `-pos` 用的正是后者那个含义。
+    pub(super) fn conn_progress(pos: f64, len: f64) -> f64 {
+        // `f64::clamp` 的 std 前置条件是 `min <= max` 且两者均非 NaN，否则 **panic**。
+        // 畸形路网可给出 `len < 0` 或 `len = NaN`（`network.rs` 的 connector 分支只校验
+        // `from_edge > 0`，未校验 `length` 的符号/有限性）⇒ 直接 clamp 会让**整个服务进程**
+        // 退出 101（期末四轴 C2 实测：`length="-5"` 的连接器 + `addVehicleXY` + 一步 = panic）。
+        // 因此这里显式兜底：非法 `len` 视为「进度 0」——畸形输入不该能杀死服务。
+        // 默认路网（真网 26 个 length 均 ≥ 0）不触发该分支 ⇒ 默认轨迹逐字节不变。
+        if !len.is_finite() || len <= 0.0 {
+            return 0.0;
+        }
+        (pos + len).clamp(0.0, len)
+    }
+
+    /// 同一条连接器上「最落后」那辆车的进度（无车返回 `f64::INFINITY`）。
+    ///
+    /// 对应原版节点车表 `intersectionVehicleNum` 的用途：一条连接器是一段单车宽物理空间，
+    /// 出口处的准入要看到它当前的尾部。仅统计**同一 (from_edge, from_lane) 连接器**上的车
+    /// （原版 transfer 分支只比同一个 `nextConnection`，两股匝道车在连接器内互不可见）。
+    pub(super) fn conn_tail_progress(&self, from_edge: i32, from_lane: i32, me: &str) -> f64 {
+        let mut best = f64::INFINITY;
+        for (id, v) in &self.vehicles {
+            if id == me {
+                continue;
+            }
+            let Some(c) = v.conn else { continue };
+            if c.from_edge != from_edge || c.from_lane != from_lane {
+                continue;
+            }
+            let progress = Self::conn_progress(v.pos, c.len);
+            if progress < best {
+                best = progress;
+            }
+        }
+        best
+    }
+
+    /// 同一连接器上的前车：(缺口, 前车速度, 前车 maxDecel)。
+    ///
+    /// 原版 `findPredVehicle`（transfer 分支）：在 `intersectionVehicleNum[nodeId]` 里找
+    /// `nextConnection` 相同、`transferPos` 更大且最近的车；没有则退到下游车道的第一辆。
+    pub(super) fn conn_leader(
+        &self,
+        from_edge: i32,
+        from_lane: i32,
+        progress: f64,
+        my_len: f64,
+        me: &str,
+    ) -> Option<(f64, f64, f64)> {
+        let mut best: Option<(&Vehicle, f64)> = None;
+        for (id, v) in &self.vehicles {
+            if id == me {
+                continue;
+            }
+            let Some(c) = v.conn else { continue };
+            if c.from_edge != from_edge || c.from_lane != from_lane {
+                continue;
+            }
+            let p = Self::conn_progress(v.pos, c.len);
+            if p > progress && best.map(|(_, bp)| p < bp).unwrap_or(true) {
+                best = Some((v, p));
+            }
+        }
+        let (pred, p) = best?;
+        let gap = (p - progress) - 0.5 * (my_len + pred.params.length);
+        Some((gap, pred.speed, pred.params.max_decel))
+    }
 }

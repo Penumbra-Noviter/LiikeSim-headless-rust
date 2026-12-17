@@ -32,23 +32,7 @@ pub(super) struct MergePoint {
 }
 
 impl Simulator {
-    /// 连接器相位下车辆的已推进里程（0 = 刚进连接器，`len` = 已驶出）。
-    ///
-    /// 记号提醒：连接器相位的 `pos` 存的是**到下游路段起点的负里程**
-    /// （`pos = progress - len`），所以 `-pos` 是「距连接器末端还有多远」，
-    /// 不是进度本身。`x_y` / `zipper_constraints` 里的 `-pos` 用的正是后者那个含义。
-    pub(super) fn conn_progress(pos: f64, len: f64) -> f64 {
-        // `f64::clamp` 的 std 前置条件是 `min <= max` 且两者均非 NaN，否则 **panic**。
-        // 畸形路网可给出 `len < 0` 或 `len = NaN`（`network.rs` 的 connector 分支只校验
-        // `from_edge > 0`，未校验 `length` 的符号/有限性）⇒ 直接 clamp 会让**整个服务进程**
-        // 退出 101（期末四轴 C2 实测：`length="-5"` 的连接器 + `addVehicleXY` + 一步 = panic）。
-        // 因此这里显式兜底：非法 `len` 视为「进度 0」——畸形输入不该能杀死服务。
-        // 默认路网（真网 26 个 length 均 ≥ 0）不触发该分支 ⇒ 默认轨迹逐字节不变。
-        if !len.is_finite() || len <= 0.0 {
-            return 0.0;
-        }
-        (pos + len).clamp(0.0, len)
-    }
+
     // -------------------------------------------------------- zipper 合流
 
     /// 该连接器是否**允许进入合流组**（源码头：`VehicleFollower.zipperMergeVehicles:96-107`）。

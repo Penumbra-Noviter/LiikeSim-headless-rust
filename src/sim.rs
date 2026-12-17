@@ -3186,60 +3186,6 @@ impl Simulator {
     }
 
 
-    /// 同一条连接器上「最落后」那辆车的进度（无车返回 `f64::INFINITY`）。
-    ///
-    /// 对应原版节点车表 `intersectionVehicleNum` 的用途：一条连接器是一段单车宽物理空间，
-    /// 出口处的准入要看到它当前的尾部。仅统计**同一 (from_edge, from_lane) 连接器**上的车
-    /// （原版 transfer 分支只比同一个 `nextConnection`，两股匝道车在连接器内互不可见）。
-    fn conn_tail_progress(&self, from_edge: i32, from_lane: i32, me: &str) -> f64 {
-        let mut best = f64::INFINITY;
-        for (id, v) in &self.vehicles {
-            if id == me {
-                continue;
-            }
-            let Some(c) = v.conn else { continue };
-            if c.from_edge != from_edge || c.from_lane != from_lane {
-                continue;
-            }
-            let progress = Self::conn_progress(v.pos, c.len);
-            if progress < best {
-                best = progress;
-            }
-        }
-        best
-    }
-
-    /// 同一连接器上的前车：(缺口, 前车速度, 前车 maxDecel)。
-    ///
-    /// 原版 `findPredVehicle`（transfer 分支）：在 `intersectionVehicleNum[nodeId]` 里找
-    /// `nextConnection` 相同、`transferPos` 更大且最近的车；没有则退到下游车道的第一辆。
-    fn conn_leader(
-        &self,
-        from_edge: i32,
-        from_lane: i32,
-        progress: f64,
-        my_len: f64,
-        me: &str,
-    ) -> Option<(f64, f64, f64)> {
-        let mut best: Option<(&Vehicle, f64)> = None;
-        for (id, v) in &self.vehicles {
-            if id == me {
-                continue;
-            }
-            let Some(c) = v.conn else { continue };
-            if c.from_edge != from_edge || c.from_lane != from_lane {
-                continue;
-            }
-            let p = Self::conn_progress(v.pos, c.len);
-            if p > progress && best.map(|(_, bp)| p < bp).unwrap_or(true) {
-                best = Some((v, p));
-            }
-        }
-        let (pred, p) = best?;
-        let gap = (p - progress) - 0.5 * (my_len + pred.params.length);
-        Some((gap, pred.speed, pred.params.max_decel))
-    }
-
     // ------------------------------------------------ 信号门控（T-209，共识 §4.3/§5.3）
 
     /// 该车**下一个连接器**此刻的灯色；`None` = **不门控**。
