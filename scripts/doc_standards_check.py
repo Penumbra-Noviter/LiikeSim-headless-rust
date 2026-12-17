@@ -23,9 +23,13 @@ pool_cleanup_check（清出机制），DOCUMENTATION_STANDARDS.md 作为「文�
    （pool_cleanup_check / doc_sync / doc_standards_check）——新增门禁忘挂钩被拦截
    （与检查 3 互补：表里写了但钩子没挂）。
 5. **已知差异编号一致性**（批次 92）：`PROJECT_REFERENCE.md` §4 索引表的编号集合与
-   `reference/known-differences.md` 的顶级编号条目集合必须**逐号相同、各自无重复、
+   `reference/known-differences*.md`（主文件 + 分卷）的顶级编号条目集合必须**逐号相同、各自无重复、
    并集连续 1..N** —— 手工追加 #N 时漏改一侧 / 跳号 / 重号由本检查拦截
    （此前只靠人工，2026-12-14 批次 86–91 一次性追加 #58–#65 时没有任何机械背书）。
+6. **文档体量阈值**（/retro #6，2026-12-18）：`DOCUMENTATION_STANDARDS.md` §2.1 的硬顶
+   （≤ 2000 行且 ≤ 100 KB = 102400 B）⇒ 超限 **FAIL**；`DEV_LOG.md` 滚动阈值（500 行 / 60 KB = 61440 B）
+   超限 ⇒ **提示**（不阻断，让滚动成为显式待办）；任意非 `devlog/` 归档文档 > 1600 行或 > 80 KB ⇒ **提示**「分卷候选」。
+   扫描面 = 根 `*.md` + `wiki/` + `reference/` + `devlog/` + `research/` + `benchmarks/**`。
 
 表格解析契约：单元格不得含未转义 `|`（Markdown 表格列分隔符）；含则列数错位，
 由检查 1 报格式异常并在提交前修复，而非误读文档名列。
@@ -39,6 +43,7 @@ import sys
 from pathlib import Path
 
 __all__ = ["REQUIRED_HOOKS", "check_standards", "main"]
+
 
 STANDARDS_FILE = "DOCUMENTATION_STANDARDS.md"
 PRE_COMMIT = "scripts/pre-commit.sh"
@@ -203,9 +208,15 @@ def _check_gate_scripts(text: str, root: Path) -> list[str]:
     return violations
 
 
-#: 已知差异两侧（批次 92）：索引表宿主 / 详情宿主 / §4 节标题 / 行与条目形态。
+#: 文档体量阈值（/retro #6，2026-12-18）：单位用 KiB（1024）并在报错文案里写出字节数，避免歧义。
+HARD_LINE_MAX, HARD_BYTE_MAX = 2000, 100 * 1024          # 硬顶：超限 FAIL（§2.1）
+DEVLOG_ROLL_LINES, DEVLOG_ROLL_BYTES = 500, 60 * 1024    # DEV_LOG 滚动阈值：超限提示（§2.2）
+NEAR_LINE_MAX, NEAR_BYTE_MAX = 1600, 80 * 1024           # 接近硬顶 / 分卷候选：提示
+
+#: 已知差异两侧（批次 92）：索引表宿主 / 详情宿主（主文件 + 分卷）/ §4 节标题 / 行与条目形态。
 KD_INDEX_FILE = "PROJECT_REFERENCE.md"
 KD_DETAIL_FILE = "reference/known-differences.md"
+KD_DETAIL_GLOB = "reference/known-differences*.md"
 KD_SECTION = "## 4. 已知差异"
 _KD_INDEX_ROW_RE = re.compile(r"^\|\s*(\d+)\s*\|")
 _KD_DETAIL_RE = re.compile(r"^(\d+)\. ")
@@ -241,11 +252,84 @@ def _known_difference_ids(root: Path) -> tuple[list[tuple[int, int]], list[int],
     det_path = root / KD_DETAIL_FILE
     if not det_path.is_file():
         return index_ids, detail_ids, [f"缺少 {KD_DETAIL_FILE}（已知差异详情宿主）"]
-    for line in det_path.read_text(encoding="utf-8").splitlines():
-        m = _KD_DETAIL_RE.match(line)
-        if m:
-            detail_ids.append(int(m.group(1)))
+    # 2026-12-18（/retro #6）：主文件超 100 KB 硬顶 ⇒ 拆出 `reference/known-differences-<区间>.md` 分卷；
+    # 编号集合按「主文件 + 全部分卷」求并集（每份仍只认 `^N. ` 顶格条目；分卷指针行不是编号条目）。
+    detail_files = sorted(root.glob(KD_DETAIL_GLOB))
+    if det_path not in detail_files:
+        detail_files.insert(0, det_path)
+    for path in detail_files:
+        for line in path.read_text(encoding="utf-8").splitlines():
+            m = _KD_DETAIL_RE.match(line)
+            if m:
+                detail_ids.append(int(m.group(1)))
     return index_ids, detail_ids, violations
+
+
+def _size_findings(rel: str, lines: int, nbytes: int) -> tuple[str | None, list[str]]:
+    """单份文档的体量判定 → `(超硬顶的违规描述或 None, 提示列表)`。纯函数，`--self-test` 覆盖。"""
+    if lines > HARD_LINE_MAX or nbytes > HARD_BYTE_MAX:
+        return (f"文档体量超硬顶: {rel} {lines} 行 / {nbytes} B"
+                f"（上限 {HARD_LINE_MAX} 行且 ≤ {HARD_BYTE_MAX // 1024} KB = {HARD_BYTE_MAX} B）"
+                f" —— 按 `DOCUMENTATION_STANDARDS.md` §2.1 分卷"), []
+    warnings: list[str] = []
+    if rel == "DEV_LOG.md" and (lines > DEVLOG_ROLL_LINES or nbytes > DEVLOG_ROLL_BYTES):
+        warnings.append(
+            f"DEV_LOG.md 超滚动阈值：{lines} 行 / {nbytes} B"
+            f"（阈值 {DEVLOG_ROLL_LINES} 行 / {DEVLOG_ROLL_BYTES // 1024} KB = {DEVLOG_ROLL_BYTES} B）"
+            f" —— 按 §2.2 把除维护节与最新一节外的历史节滚入 `devlog/`")
+    if not rel.startswith("devlog/") and (lines > NEAR_LINE_MAX or nbytes > NEAR_BYTE_MAX):
+        warnings.append(
+            f"{rel} 接近硬顶 / 分卷候选：{lines} 行 / {nbytes} B"
+            f"（提示阈值 {NEAR_LINE_MAX} 行 / {NEAR_BYTE_MAX // 1024} KB = {NEAR_BYTE_MAX} B）")
+    return None, warnings
+
+
+def _doc_size_findings(root: Path) -> tuple[list[str], list[str]]:
+    """扫仓库内全部文档的体量 → `(违规, 提示)`。扫描面见模块 docstring 第 6 条。"""
+    violations: list[str] = []
+    warnings: list[str] = []
+    seen: set[Path] = set()
+    for pattern in ("*.md", "wiki/*.md", "reference/*.md", "devlog/*.md", "research/*.md",
+                    "benchmarks/**/*.md"):
+        for path in sorted(root.glob(pattern)):
+            if path in seen or not path.is_file():
+                continue
+            seen.add(path)
+            rel = path.relative_to(root).as_posix()
+            text = path.read_text(encoding="utf-8")
+            bad, notes = _size_findings(rel, len(text.splitlines()), path.stat().st_size)
+            if bad:
+                violations.append(bad)
+            warnings += notes
+    return violations, warnings
+
+
+def _size_self_test() -> int:
+    """体量判据自检（/retro #6）：阈值两侧 + 提示不冒充违规。返回 0 通过 / 1 失败。"""
+    cases = [
+        # (标签, 文件, 行, 字节, 期望违规?, 期望提示条数)
+        ("恰在上限内（2000 行 / 100 KB）", "X.md", 2000, 100 * 1024, False, 1),  # 2000>1600 提示分卷候选
+        ("超行数上限", "X.md", 2001, 100, True, 0),
+        ("超字节上限", "X.md", 2000, 100 * 1024 + 1, True, 0),
+        ("普通文档 1601 行 ⇒ 仅提示", "X.md", 1601, 100, False, 1),
+        ("普通文档 700 行 / 50 KB ⇒ 无提示", "X.md", 700, 50 * 1024, False, 0),
+        ("DEV_LOG 501 行 ⇒ 滚动提示", "DEV_LOG.md", 501, 1000, False, 1),
+        ("DEV_LOG 500 行 / 60 KB ⇒ 无提示", "DEV_LOG.md", 500, 60 * 1024, False, 0),
+        ("DEV_LOG 2001 行 ⇒ 硬顶违规", "DEV_LOG.md", 2001, 1000, True, 0),
+    ]
+    bad = 0
+    for label, rel, lines, nbytes, want_bad, want_warn in cases:
+        violation, warnings = _size_findings(rel, lines, nbytes)
+        if bool(violation) != want_bad or len(warnings) != want_warn:
+            print(f"[FAIL] 体量自检 {label}: 实得违规={violation!r} 提示={warnings}，"
+                  f"期望违规={want_bad} 提示数={want_warn}", file=sys.stderr)
+            bad += 1
+    if bad:
+        print(f"体量自检失败 {bad} 项", file=sys.stderr)
+        return 1
+    print(f"[OK] 体量自检通过：{len(cases)} 组（硬顶 2000 行/100 KB、DEV_LOG 滚动 500 行/60 KB、"
+          f"接近硬顶 1600 行/80 KB）")
+    return 0
 
 
 def _check_known_difference_numbering(root: Path) -> list[str]:
@@ -321,6 +405,7 @@ def check_standards(root: Path) -> list[str]:
     violations += _check_gate_scripts(text, root)
     violations += _check_precommit_hooks(text, root)
     violations += _check_known_difference_numbering(root)
+    violations += _doc_size_findings(root)[0]
     return violations
 
 
@@ -330,18 +415,28 @@ def main(argv: list[str] | None = None) -> int:
     )
     # --check 为兼容既有 hook 引用而保留：恒执行检查，不改变行为
     ap.add_argument("--check", action="store_true", help="执行检查（默认即执行，兼容显式调用）")
+    ap.add_argument("--self-test", action="store_true", help="只跑体量判据自检（不碰仓库）")
     args = ap.parse_args(argv)
+    if args.self_test:
+        return _size_self_test()
     root = Path(__file__).resolve().parent.parent
     violations = check_standards(root)
+    warnings = _doc_size_findings(root)[1]
+    if warnings:
+        print(f"[doc-standards] 提示（不阻断）{len(warnings)} 条：")
+        for w in warnings:
+            print(f"  - {w}")
     if violations:
         print(f"[doc-standards] {len(violations)} 项不通过：")
         for v in violations:
             print(f"  - {v}")
         print("处置指引：文档清单表按 `Xxx.md` 格式登记全部根级核心文档（含角色/单一事实来源）；")
         print("          门禁表引用真实存在的 scripts/*.py；pre-commit.sh 调用三道门禁后重装钩子；")
+        print("          文档体量超硬顶按 DOCUMENTATION_STANDARDS.md §2.1 分卷；")
         print("          可 git commit --no-verify 临时绕过，但请随后补上。")
         return 1
-    print("[doc-standards] OK：文档清单登记 / 双向覆盖 / 门禁脚本 / pre-commit 挂载全部合规")
+    print("[doc-standards] OK：文档清单登记 / 双向覆盖 / 门禁脚本 / pre-commit 挂载 / "
+          "已知差异编号 / 文档体量硬顶全部合规")
     return 0
 
 
