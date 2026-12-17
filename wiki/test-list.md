@@ -128,11 +128,11 @@
 | `speed_limit_stores_hostile_values_verbatim` | `src/lane_state.rs:244` |
 | `partial_write_keeps_other_fields_on_caller_defaults` | `src/lane_state.rs:267` |
 | `hostile_keys_do_not_collide` | `src/lane_state.rs:286` |
-| `simulation_speed_and_time_texts_are_locked` | `src/legacy_api.rs:292` |
-| `get_single_vehicle_info_missing_vehicle_returns_legacy_error` | `src/legacy_api.rs:307` |
-| `set_rsu_speed_limit_success_submits_target` | `src/legacy_api.rs:317` |
-| `get_rsu_received_bsms_projects_messages_attributes_and_status` | `src/legacy_api.rs:331` |
-| `bsm_cursor_is_exclusive_and_next_sequence_holds_when_no_new_messages` | `src/legacy_api.rs:393` |
+| `simulation_speed_and_time_texts_are_locked` | `src/legacy_api.rs:302` |
+| `get_single_vehicle_info_missing_vehicle_returns_legacy_error` | `src/legacy_api.rs:317` |
+| `set_rsu_speed_limit_success_submits_target` | `src/legacy_api.rs:327` |
+| `get_rsu_received_bsms_projects_messages_attributes_and_status` | `src/legacy_api.rs:341` |
+| `bsm_cursor_is_exclusive_and_next_sequence_holds_when_no_new_messages` | `src/legacy_api.rs:403` |
 | `serve_args_missing_value_is_rejected_for_every_valued_flag` | `src/main.rs:255` |
 | `serve_usage_text_is_the_documented_one` | `src/main.rs:289` |
 | `serve_args_rejects_invalid_port_values` | `src/main.rs:303` |

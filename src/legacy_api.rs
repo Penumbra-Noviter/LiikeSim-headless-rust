@@ -105,12 +105,25 @@ const MAX_BSM_PER_RESPONSE: usize = 2000;
 ///   `Invalid BSM cursor; reset afterSequence to 0 for a new simulation`；
 /// - `attributes` 非列表 ⇒ `attributes不是列表类型`；未知属性 ⇒ `未知BSM属性：{a}`；
 /// - `firstAvailableSequence` / `truncated` 按缓存头算（不再恒 1 / 恒 false）。
+/// BSM 的 11 项属性：名字与取值函数同一张表（批次 127 / T-127D）。
+///
+/// 原版属性集是 `ReceivedBsmRecord.java:14` 的 11 个字段；白名单与消息投影
+/// 共用本表 ⇒ 加字段不会出现「校验通过但投影忘写、客户端静默缺键」。
+const BSM_FIELDS: [(&str, fn(&crate::sim::Bsm) -> Value); 11] = [
+    ("sequence", |b| Value::from(b.sequence)),
+    ("vehicleId", |b| Value::from(b.vehicle_id.clone())),
+    ("generationTimeSeconds", |b| Value::from(b.generation_time)),
+    ("receiveTimeSeconds", |b| Value::from(b.receive_time)),
+    ("x", |b| Value::from(b.x)),
+    ("y", |b| Value::from(b.y)),
+    ("vxMs", |b| Value::from(b.vx)),
+    ("vyMs", |b| Value::from(b.vy)),
+    ("speedMs", |b| Value::from(b.speed_ms)),
+    ("headingRad", |b| Value::from(b.heading)),
+    ("accelerationMs2", |b| Value::from(b.accel)),
+];
+
 fn handle_get_bsms(params: &serde_json::Value, state: &ServerState) -> String {
-    // 原版 11 项属性（`ReceivedBsmRecord.java:14`）。
-    const BSM_ATTRS: [&str; 11] = [
-        "sequence", "vehicleId", "generationTimeSeconds", "receiveTimeSeconds", "x", "y",
-        "vxMs", "vyMs", "speedMs", "headingRad", "accelerationMs2",
-    ];
     let rsu_id = params.get("rsuId").and_then(|v| v.as_str()).unwrap_or("RSU_1").to_string();
     state.with_sim(|sim| {
     let rsu_ok = sim
@@ -133,7 +146,10 @@ fn handle_get_bsms(params: &serde_json::Value, state: &ServerState) -> String {
             Some(arr) => arr.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect(),
         },
     };
-    if let Some(bad) = attributes.iter().find(|a| !BSM_ATTRS.contains(&a.as_str())) {
+    if let Some(bad) = attributes
+        .iter()
+        .find(|a| !BSM_FIELDS.iter().any(|(name, _)| name == &a.as_str()))
+    {
         return format!("未知BSM属性：{bad}");
     }
     let wants = |field: &str| attributes.is_empty() || attributes.iter().any(|a| a == field);
@@ -143,17 +159,11 @@ fn handle_get_bsms(params: &serde_json::Value, state: &ServerState) -> String {
     let mut last_seq = after;
     for b in sim.bsms_after(after) {
         let mut m = serde_json::Map::new();
-        if wants("sequence") { m.insert("sequence".into(), b.sequence.into()); }
-        if wants("vehicleId") { m.insert("vehicleId".into(), b.vehicle_id.clone().into()); }
-        if wants("generationTimeSeconds") { m.insert("generationTimeSeconds".into(), b.generation_time.into()); }
-        if wants("receiveTimeSeconds") { m.insert("receiveTimeSeconds".into(), b.receive_time.into()); }
-        if wants("x") { m.insert("x".into(), b.x.into()); }
-        if wants("y") { m.insert("y".into(), b.y.into()); }
-        if wants("vxMs") { m.insert("vxMs".into(), b.vx.into()); }
-        if wants("vyMs") { m.insert("vyMs".into(), b.vy.into()); }
-        if wants("speedMs") { m.insert("speedMs".into(), b.speed_ms.into()); }
-        if wants("headingRad") { m.insert("headingRad".into(), b.heading.into()); }
-        if wants("accelerationMs2") { m.insert("accelerationMs2".into(), b.accel.into()); }
+        for (field, value_of) in BSM_FIELDS {
+            if wants(field) {
+                m.insert(field.into(), value_of(b));
+            }
+        }
         last_seq = b.sequence;
         msgs.push(serde_json::Value::Object(m));
         if msgs.len() >= MAX_BSM_PER_RESPONSE {
