@@ -44,7 +44,7 @@ python tools/e2e_restart_smoke.py                           # 两回合重启确
 .\target\release\traj_diag.exe $NET 3700 runs\smoke.csv     # 无服务轨迹导出（约 53 s）
 ```
 
-全量门禁：`python tools/gate.py --full --estimate-added <a> --estimate-deleted <b>`（12 段）；
+全量门禁：`python tools/gate.py --full [--estimate-added <a> --estimate-deleted <b>]`（12 段；票面预估可选——给了会按 1.5× 阈值打「超预估」提示、不阻断；人写 ≤ 1000 行是硬上限）；
 文档防漂移：`python scripts/doc_sync.py --check`（CI 用 `--check --skip-runs-refs`）。
 
 ## 交付打包

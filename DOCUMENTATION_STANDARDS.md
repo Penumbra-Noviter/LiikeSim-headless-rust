@@ -82,8 +82,9 @@
 
 - 单元/集成：`cargo build --release` 干净 + `cargo test --release` 全绿（测试数看 `wiki/test-list.md` 与
   `CODE_WIKI.md` §9 的机械标记，不写死）。
-- 一键门禁：`python tools/gate.py --full --estimate-added <a> --estimate-deleted <b>`（12 段：build /
-  warnings / tests / doc_sync / g1 / proto_smoke / corpora / bands / self_test / switches / deps / churn）。
+- 一键门禁：`python tools/gate.py --full [--estimate-added <a> --estimate-deleted <b>]`（12 段：build /
+  warnings / tests / doc_sync / g1 / proto_smoke / corpora / bands / self_test / switches / deps / churn；
+  票面预估可选，给了只打「超预估」提示、不阻断）。
 - 协议面：`python tools/proto_smoke.py --exe target/release/liikesim-rs.exe` 与
   `python tools/m2_parity_diff.py`（5 份语料），两者是**独立于被测代码的第三方断言**。
 

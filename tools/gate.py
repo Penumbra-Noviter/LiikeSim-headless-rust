@@ -175,8 +175,10 @@ TEST_MIN_PASSED = TEST_MIN_LIB + TEST_MIN_MAIN
 #: `proto_smoke.py` 断言项数 + 对拍语料份数（§4 第 6 条：不得带着少掉的断言通过；清单加一行 + 份数同步
 #: 改，两者必须是同一份清单）。
 PROTO_SMOKE_ASSERTS, CORPUS_COUNT = 211, 5
-#: §4 第 8 条：人写逻辑行上限；`ESTIMATE_RATIO` = 超票面预估倍数上限（`A > 1.5a` 或 `B > 1.5b` ⇒ FAIL）。
-#: 取 1.5 而非 2：本批实测偏差区间是 1.8–4.0×，2× 会放过 1.8× 那一档。
+#: §4 第 8 条：人写逻辑行上限（**阻断**）。`ESTIMATE_RATIO` = 超票面预估的**提示**倍数阈值：
+#: **2026-12-18 用户指示：`A > 1.5a` 或 `B > 1.5b` 由阻断门禁降为提示** —— 超过时 churn 段仍 PASS，
+#: 只在 detail 打「提示（不阻断）…」。1.5 这个数保留为提示口径（T-126D 实测：零逻辑的整块左移缩进
+#: + 调用点机械改写把人写行推到 2.0–2.5× ⇒ 旧 FAIL 是假红；真正该拦的 API 收窄/封装缺失在四轴评审）。
 HUMAN_LINE_MAX, ESTIMATE_RATIO = 1000, 1.5
 #: §4 第 7 条「`Cargo.toml`/`Cargo.lock` 零 diff」的**批基线**（「零 diff」相对批基线而言，见
 #: `CONSENSUS.md` §1 第 6 条）。换批时改这一行 —— 本脚本唯一的日期敏感常量。
@@ -431,9 +433,15 @@ def count_moved_lines(diff_text: str) -> tuple[int, int]:
 def judge_churn(added: int, deleted: int, mech_added: int, mech_deleted: int,
                 estimate: tuple[int, int] | None, binaries: Sequence[str] = (),
                 moved: tuple[int, int] = (0, 0)) -> Verdict:
-    """§4 第 8 条：人写逻辑行（Σ增+Σ删−机械−**搬移**）≤ [`HUMAN_LINE_MAX`]，且人写侧不超预估 [`ESTIMATE_RATIO`]×。
+    """§4 第 8 条：人写逻辑行（Σ增+Σ删−机械−**搬移**）≤ [`HUMAN_LINE_MAX`]（**阻断**）；
+    超票面预估 [`ESTIMATE_RATIO`]× 与「未给预估」只作**提示**（写进 detail，不改变 PASS）。
 
-    **口径：机械行两侧各自扣除，1.5× 比值也判在扣除后的人写侧**（`td-cleanup` 修复轮，D01-fix）。
+    **2026-12-18 用户指示：1.5× 判据从阻断门禁降为提示**。实测依据（批次 126 T-126D）：解除
+    `impl Simulator` 块须把 154 行整体左移 4 空格 + 27 处调用点机械改写 ⇒ 人写行 2.0–2.5× 预估、
+    churn 判 FAIL，但**逻辑改动为零**（G1 逐字节 + 归一化等价校验）；而真正值得拦的 API 收窄 /
+    封装缺失由四轴评审抓到。⇒ 提示保留可见性，不保留阻断力；`> HUMAN_LINE_MAX` 的硬上限仍是 FAIL。
+
+    **口径：机械行两侧各自扣除，1.5× 提示也判在扣除后的人写侧**（`td-cleanup` 修复轮，D01-fix）。
     旧实现在这里只用 `human` 判 1000 行上限，1.5× 却判在**原始** `added`/`deleted` 上 ⇒
     任何碰 `src/sim.rs` 的票都会结构性假红：`CODE_WIKI.md` 的 `test_list` 行号随 `sim.rs` 整体位移，
     重算行全在 `<!-- doc_sync:begin/end -->` 标记块内（属机械行），却被算进分子。
@@ -445,8 +453,8 @@ def judge_churn(added: int, deleted: int, mech_added: int, mech_deleted: int,
     按侧扣除后才是「人写」。这是 §4 第 8 条〈机械性搬移例外〉的**机械化落点**：整块搬移不计人写，
     但搬移里夹的新增/删除仍计（染色只覆盖真正被搬的块）。**复制不算搬移**（无删除侧即不染色）。
 
-    `estimate` 为空时只判 1000 行上限、跳过超预估判定 ⇒ 状态 `部分`（既不是完整 PASS 也不判 FAIL：票面
-    预估在派单 prompt 或票面文件里，脚本**不读文档里的数字**）。
+    `estimate` 为空时只判 1000 行上限、跳过超预估提示 ⇒ 状态仍 `PASS`（2026-12-18 前是 `部分`/exit 2；
+    1.5× 降为提示后缺预估不再构成阻断）。
     """
     moved_added, moved_deleted = moved
     # 单侧扣除不得把某侧压成负数（机械块/搬移块整段重写时理论上可能出现单侧倒挂）⇒ 夹到 0。
@@ -463,26 +471,29 @@ def judge_churn(added: int, deleted: int, mech_added: int, mech_deleted: int,
                        f"人写 {human} > {HUMAN_LINE_MAX}：拆票，或走 §4 第 8 条的〈粒度例外申报〉")
     expected = f"人写逻辑行 ≤ {HUMAN_LINE_MAX}"
     if estimate is None:
-        return Verdict("churn", PARTIAL, expected + "（超预估判定未执行）", actual,
-                       "未给 --estimate-added/--estimate-deleted ⇒ 1.5× 超预估判定未执行")
+        return Verdict("churn", PASS, expected, actual,
+                       "提示（不阻断）：未给 --estimate-added/--estimate-deleted ⇒ 1.5× 超预估提示未输出")
     est_add, est_del = estimate
     over = [f"人写新增 +{human_added} > {ESTIMATE_RATIO}×{est_add}"] * (
         human_added > ESTIMATE_RATIO * est_add) + [
         f"人写删除 −{human_deleted} > {ESTIMATE_RATIO}×{est_del}"] * (
         human_deleted > ESTIMATE_RATIO * est_del)
-    return Verdict("churn", FAIL if over else PASS,
-                   expected + f"；且人写 ≤ {ESTIMATE_RATIO}× 票面 +{est_add}/−{est_del}", actual,
-                   "；".join(over) + "：确属超预估则收尾汇报写「超预估：+A/−B vs +a/−b，原因：…」并在 "
-                   "DEV_LOG.md 记一条预测偏差（脚本判不了这一步，故先判 FAIL）" if over else "")
+    if over:
+        return Verdict("churn", PASS, expected, actual,
+                       "提示（不阻断）：" + "；".join(over) + "：确属超预估请在收尾汇报写"
+                       "「超预估：+A/−B vs +a/−b，原因：…」并记 DEV_LOG 预测偏差"
+                       "（2026-12-18 起 1.5× 仅提示，不判 FAIL）")
+    return Verdict("churn", PASS, expected, actual, "")
 
 
 def aggregate(verdicts: Sequence[Verdict]) -> int:
     """折成三值退出码：有 FAIL ⇒ 1；否则有「无法判定」**或「部分」**⇒ 2；否则 0。
 
     **`部分` 必须折成 2，不能折成 0**（`td-cleanup` 修复轮 F-01）：`部分` 的定义是
-    「该段没有完整判成」（例如 `churn` 未给预估参数 ⇒ §4 第 8 条的 1.5× 判定根本没执行）。
-    若让它落进 0，`--full` 裸跑就会在「第 8 条从未执行」的情况下报 PASS 且 exit 0 ——
+    「该段没有完整判成」（例如某段只判了子判据、其余判据因缺输入没跑）。若让它落进 0，
+    `--full` 就会在「某条判据从未执行」的情况下报 PASS 且 exit 0 ——
     这正是全局 `AGENTS.md` §4 第 7 条与知识库〈防漏项门禁的假绿比不设门禁更危险〉要防的形态。
+    （注：2026-12-18 起 `churn` 的 1.5× 超预估与「未给预估」已降为提示 ⇒ 不再返回 `部分`。）
     """
     if any(v.status == FAIL for v in verdicts):
         return 1
@@ -771,6 +782,23 @@ def _judge_moved_parse() -> Verdict:
               "magenta/cyan 的两侧计数；绿色新增、红色删除、无染色行都不计")
 
 
+def _judge_churn_prompt() -> Verdict:
+    """2026-12-18：1.5× 超预估降为提示 ⇒ 超预估状态仍 PASS 且 detail 打「提示（不阻断）」；
+    未超 PASS 无 detail；未给预估 PASS + 提示（不得回退成 FAIL/PARTIAL）。"""
+    over = judge_churn(496, 0, 0, 0, (330, 5))
+    under = judge_churn(495, 0, 0, 0, (330, 5))
+    missing = judge_churn(500, 0, 0, 0, None)
+    ok = (over.status == PASS and "提示（不阻断）" in over.detail
+          and under.status == PASS and under.detail == ""
+          and missing.status == PASS and "提示（不阻断）" in missing.detail)
+    return _v("churn_prompt", ok,
+              "超预估 PASS+提示（不阻断） / 未超 PASS 无提示 / 未给预估 PASS+提示",
+              f"over={over.status}（提示={'是' if '提示（不阻断）' in over.detail else '否'}） / "
+              f"under={under.status}（detail={'空' if not under.detail else '非空'}） / "
+              f"missing={missing.status}（提示={'是' if '提示（不阻断）' in missing.detail else '否'}）",
+              "1.5× 应只提示不阻断：超预估/未给预估都必须 PASS，不得回退成 FAIL 或 PARTIAL")
+
+
 #: `tests` 段样本共用的 `assumes`（TD-181，批次 112 T-112C）：总地板 + 两个分目标地板**三个常量逐个声明**
 #: （新增常量化判据必须补 `assumes` —— 漏声明会让该常量下次变更退回误诊）。
 _TESTS_FLOORS = {
@@ -876,12 +904,16 @@ SELF_CASES = [
     ("deps 有 diff", judge_deps("diff --git a/Cargo.toml", DEP_BASE_COMMIT), FAIL),
     ("deps git 不可用", judge_deps(None, DEP_BASE_COMMIT), UNDETERMINED),
     ("churn 1001 行超限", judge_churn(1001, 0, 0, 0, None), FAIL, {"HUMAN_LINE_MAX": 1000}),
-    ("churn 机械行不进分母", judge_churn(1200, 0, 1200, 0, None), PARTIAL,
+    ("churn 机械行不进分母（未给预估 ⇒ PASS + 提示）", judge_churn(1200, 0, 1200, 0, None), PASS,
      {"HUMAN_LINE_MAX": 1000}),
-    ("churn 超预估", judge_churn(496, 0, 0, 0, (330, 5)), FAIL,
+    # 2026-12-18 用户指示：1.5× 超预估由阻断降为提示 ⇒ 超预估样本期望 PASS（不再 FAIL）。
+    ("churn 超预估（仅提示，不判 FAIL）", judge_churn(496, 0, 0, 0, (330, 5)), PASS,
      {"ESTIMATE_RATIO": 1.5}),
+    ("churn 超预估提示确实出现（PASS + detail 带提示）", _judge_churn_prompt(), PASS),
     ("churn 恰 1.5× 边界", judge_churn(495, 0, 0, 0, (330, 5)), PASS,
      {"ESTIMATE_RATIO": 1.5, "HUMAN_LINE_MAX": 1000}),
+    ("churn 超预估但人写 >1000 硬上限仍 FAIL", judge_churn(1001, 400, 0, 0, (100, 100)), FAIL,
+     {"HUMAN_LINE_MAX": 1000}),
     # ---- 批次 85：§4 第 8 条〈机械性搬移例外〉的机械化判据（`--color-moved=blocks`）
     ("moved 解析只认 color-moved 染色", _judge_moved_parse(), PASS),
     ("churn 纯搬移不计人写（1200/1200 全搬移）",
@@ -897,8 +929,9 @@ SELF_CASES = [
     # 标记块内 169 增/168 删全属机械行）：不拆侧就报「新增 +216 > 1.5×38」假红，拆侧后应 PASS。
     ("churn 标记块机械行不触发假超预估", judge_churn(216, 168, 169, 168, (38, 2)), PASS,
      {"ESTIMATE_RATIO": 1.5}),
-    ("churn 同一份改动若不计机械行就该红", judge_churn(216, 168, 0, 0, (38, 2)), FAIL,
-     {"ESTIMATE_RATIO": 1.5}),
+    ("churn 同一份改动若不计机械行 ⇒ 超 1.5× 只提示（2026-12-18 起）",
+     judge_churn(216, 168, 0, 0, (38, 2)), PASS,
+     {"ESTIMATE_RATIO": 1.5, "HUMAN_LINE_MAX": 1000}),
     ("numstat 二进制列按 0 计", parse_numstat("7\t0\tCODE_WIKI.md\n-\t-\tbin.dat\n"),
      [(7, 0, "CODE_WIKI.md"), (0, 0, "bin.dat")]),
     # `部分` 必须折 2：它是「该段没完整判成」（如 churn 未给预估 ⇒ §4 第 8 条从未执行）。
