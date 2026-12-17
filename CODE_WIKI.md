@@ -130,10 +130,11 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/lane_change.rs` | 1318 |
 | `src/sim/observer.rs` | 75 |
 | `src/sim/protocol.rs` | 258 |
+| `src/sim/tests.rs` | 7723 |
 | `src/sim/vsl.rs` | 841 |
-| `src/sim.rs` | 11939 |
+| `src/sim.rs` | 4233 |
 | `src/vehicle_api.rs` | 3542 |
-| **合计** | **44215** |
+| **合计** | **44232** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
