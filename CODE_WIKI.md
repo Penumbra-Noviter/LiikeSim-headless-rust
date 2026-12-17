@@ -26,7 +26,10 @@
 
 ```text
 src/
-  network.rs     路网 XML 解析（base64、车道属性/实线区间/加速车道、连接器长度、车型、需求）
+  network.rs     路网 XML 解析（base64、车道属性/实线区间/加速车道、连接器长度、车型、需求）；
+                 批次 127 / T-127C 起解析期状态收进私有 `NetworkBuilder`
+  attr_query.rs  attributes 查询契约的唯一实现（形态/全量字符串预检、eager/lazy 白名单策略、
+                 未知属性消息；crate 私有，T-127A）
   geom.rs        纯几何（无仿真状态）：车道横向偏移、XY → (edge,lane,pos) 反解、连接器反解、
                  车道边界垂距、前推路径点、车道几何折线长 `lane_polyline_len`、路段段方向角
                  `segment_longitudinal_radian`、Java 浮点文本 `java_float`
@@ -525,7 +528,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 > 历史上这两行曾同时留着 `124`/`125` 两个过期数字，而 `--check` 一直是绿的（技术债 TD-36）。
 > 测试数唯一可信来源 = 下方 `test_list` 机械标记区。
 
-> **测试数两套口径（2026-12-15 澄清；2026-12-16 T-111E 去重后更新）**：`wiki/test-list.md` 机械标记里的「共 **N** 个测试」按源码 `#[test] fn` **去重独立函数数**计（口径不变；数值由 `doc_sync --write` 从源码重算，以该文件为准，不手抄）；`cargo test --release` 的 `passed` 是**各 target 累计**。T-111E（TD-175）后 `src/main.rs` 的 26 条私有 `mod` 改为 `use liikesim_rs::{…};` ⇒ 模块测试**只编一遍**，累计 = **764 = lib 757 + main 7**（TD-182：修复 `src/sim.rs` 重复 `#[test]` 后，被吞掉的 `safe_init_speed_is_monotone_in_gap_and_leader_speed` 接入、同时 `init_gap_consistent_switch_is_wired` 不再被 libtest 重复列两次，lib 仍 757；`wiki/test-list.md` 的独立测试函数数 763→764；T-111E 时 762 = lib 755 + main 7；期末四轴 Falsify 补 2 条 lib 测试；前值 **1517 = 755 + 762** 是 lib/bin 各编一遍的双编口径；门禁地板 `tools/gate.py::TEST_MIN_PASSED = 764`）。两数口径不同但都真实：验收全绿看 `cargo test --release`，清单覆盖看 `wiki/test-list.md` 的独立函数数。
+> **测试数两套口径（2026-12-15 澄清；2026-12-16 T-111E 去重后更新）**：`wiki/test-list.md` 机械标记里的「共 **N** 个测试」按源码 `#[test] fn` **去重独立函数数**计（口径不变；数值由 `doc_sync --write` 从源码重算，以该文件为准，不手抄）；`cargo test --release` 的 `passed` 是**各 target 累计**。T-111E（TD-175）后 `src/main.rs` 的 26 条私有 `mod` 改为 `use liikesim_rs::{…};` ⇒ 模块测试**只编一遍**，累计 = lib + main + traj_diag（批次 127 实测 **776 = lib 768 + main 7 + traj_diag 1**；`wiki/test-list.md` 独立函数数 776，以机械标记为准）（TD-182：修复 `src/sim.rs` 重复 `#[test]` 后，被吞掉的 `safe_init_speed_is_monotone_in_gap_and_leader_speed` 接入、同时 `init_gap_consistent_switch_is_wired` 不再被 libtest 重复列两次，lib 仍 757；`wiki/test-list.md` 的独立测试函数数 763→764；T-111E 时 762 = lib 755 + main 7；期末四轴 Falsify 补 2 条 lib 测试；前值 **1517 = 755 + 762** 是 lib/bin 各编一遍的双编口径；门禁地板 `tools/gate.py::TEST_MIN_PASSED = 764`）。两数口径不同但都真实：验收全绿看 `cargo test --release`，清单覆盖看 `wiki/test-list.md` 的独立函数数。
 
 ### 覆盖率口径：**替代证据，不是机器百分比**（M3 立的口径）
 
