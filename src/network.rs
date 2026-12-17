@@ -337,9 +337,29 @@ pub struct Network {
 }
 
 /// 解析路网 XML（自动识别 base64 包装）。path 指向 .xml 文件。
+///
+/// 只做**读文件**这一件事，之后整段文本交给 [`parse_network_text`]（批次 125 / T-125H）：
+/// 文本侧的 BOM 剥离 / base64 或明文嗅探 / 解析全部收在那个函数里，这样不依赖磁盘的调用方
+/// （测试、未来的内存路网源）可以直接喂字符串。
 pub fn load_network(path: &Path) -> Result<Network, String> {
     let raw = std::fs::read(path).map_err(|e| format!("读取路网失败 {path:?}: {e}"))?;
     let text = String::from_utf8_lossy(&raw).to_string();
+    parse_network_text(&text)
+}
+
+/// 解析**路网文本**（不是文件）：剔除 BOM → 嗅探 base64/明文 → 调 `parse_xml`。
+///
+/// 批次 125 / T-125H（C8）从 `load_network` 里抽出的字符串级 seam。
+///
+/// **为什么单独存在**：此前唯一入口是 `load_network(&Path)`，而 `parse_xml` 私有 ⇒ 外部
+/// 测试要么读 `runs/` 下的本地产物（CI 没有），要么用 `NET_REAL_XML` 环境变量门控跳过。
+/// 抽出本函数后，路网解析有两个适配器——文件与字符串——都落到同一段 `parse_xml` 上；
+/// 测试可以直接喂 `&str`，不必先写一个临时文件。
+///
+/// **不读盘、不读环境变量**；`String::from_utf8_lossy` 的替换字符语义仍留在
+/// `load_network`（那是**字节→文本**这一层的，不是本函数的事）。非致命诊断与
+/// `load_network` 同路（`parse_xml` 写 stderr），故行为与旧实现逐字一致。
+pub(crate) fn parse_network_text(text: &str) -> Result<Network, String> {
     let text = text.trim_start_matches('\u{feff}');
     let xml = if text.trim_start().starts_with('<') {
         text.to_string()
@@ -918,9 +938,71 @@ mod tests {
 
     const SAMPLE: &str = r#"PD94bWwgdmVyc2lvbj0iMS4wIiBlbmNvZGluZz0iVVRGLTgiPz48cm9vdD4gIDxyb3V0ZXM+ICAgIDxyb3V0ZSByb2FkTm89IjEiIGNhcGFjaXR5PSIwIiBsYW5lTnVtPSIyIiBsZW5ndGg9IjIwOS4yNCIgd2lkdGg9IjcuMCIgdHlwZT0iMSIgdXBOb2RlSWQ9IjAiIGRvd25Ob2RlSWQ9IjEiIGdlb209IlsyNjEyLjEzLDE5ODEuODEsMDsyODIxLjM2LDE5ODAuNzgsMF0iLz4gICAgPHJvdXRlIHJvYWRObz0iMiIgY2FwYWNpdHk9IjAiIGxhbmVOdW09IjMiIGxlbmd0aD0iMTEyLjU0IiB3aWR0aD0iMTAuNSIgdHlwZT0iMSIgdXBOb2RlSWQ9IjEiIGRvd25Ob2RlSWQ9IjIiIGdlb209IlsyODQxLjY4LDE5ODIuNTcsMDsyOTU0LjIyLDE5ODIuNTAsMF0iLz4gIDwvcm91dGVzPiAgPGxhbmVzPiAgICA8bGFuZSByb2Fkc2VnSWQ9IjEiIGxhbmVObz0iMSIgc3BlZWQ9IjMwLjAiIHdpZHRoPSIzLjUiLz4gICAgPGxhbmUgcm9hZHNlZ0lkPSIxIiBsYW5lTm89IjIiIHNwZWVkPSIzMC4wIiB3aWR0aD0iMy41Ii8+ICA8L2xhbmVzPjwvcm9vdD4="#;
 
+    /// base64 包装的**字符串**直喂 [`parse_network_text`]（C8 之前只能先写文件再
+    /// `load_network`）。`SAMPLE` 是本模块里唯一保留的真 base64 样本。
+    ///
+    /// **本测试此前是哑的**（函数体只有 `let _ = SAMPLE;`，零断言 —— 批次 125 / T-125H
+    /// 实测发现并修好）：它有 `SAMPLE` 与断言性名字，却什么都没验。C8 的字符串缝
+    /// 让「base64 直喂」第一次可以不碰磁盘地测，故顺手把它写成真的。
     #[test]
     fn decodes_base64_and_parses_roads() {
-        let _ = SAMPLE;
+        let net = parse_network_text(SAMPLE).expect("base64 字符串应能解析");
+        assert_eq!(net.roads.len(), 2, "SAMPLE 有两条 <route>（roadNo 1 / 2）");
+        // `Road.length` 是 `<route geom>` 的几何折线长（TD-38），不是 XML `length` 属性。
+        // 期望值由 SAMPLE 解码出的 geom 顶点**独立手算**（不读实现返回值）。
+        let len_1 = (2821.36_f64 - 2612.13).hypot(1980.78 - 1981.81);
+        let len_2 = (2954.22_f64 - 2841.68).hypot(1982.50 - 1982.57);
+        assert!((net.roads[&1].length - len_1).abs() < 1e-9, "路段 1 长度 = geom 折线长");
+        assert!((net.roads[&2].length - len_2).abs() < 1e-9, "路段 2 长度 = geom 折线长");
+        assert_eq!(net.roads[&1].lane_num, 2, "路段 1 两条车道");
+        assert_eq!(net.roads[&2].lane_num, 3, "路段 2 三条车道");
+        let lane = net.roads[&1].lane(1).expect("路段 1 的车道 1 必须存在");
+        assert_eq!(lane.speed, 30.0, "车道限速来自 <lane speed> 属性");
+        assert_eq!(lane.width, 3.5, "车道宽来自 <lane width> 属性");
+    }
+
+    /// C8（T-125H）：**base64 字符串**直喂 [`parse_network_text`]，且两侧空白被 `trim` 掉。
+    ///
+    /// 与 `decodes_base64_and_parses_roads` 分开的理由：那条测「base64 能解出正确路网」，
+    /// 这条测「嗅探分支**不需要**输入以 `<` 开头、且首尾空白会被剥掉」——
+    /// 旧实现这两个事实都藏在 `load_network` 里，没有人独立断言过。
+    #[test]
+    fn parse_network_text_accepts_a_base64_string_with_surrounding_whitespace() {
+        let padded = format!("  \n {SAMPLE}\n\t ");
+        let net = parse_network_text(&padded).expect("带首尾空白的 base64 字符串应能解析");
+        assert_eq!(net.roads.len(), 2, "trim() 后仍解出两条路段");
+        assert_eq!(net.roads[&2].lane_num, 3, "路段 2 三条车道随字符串一起解出");
+        // 非法 base64 字符必须走 Err（不是 panic、不是空网）
+        let err = parse_network_text("not-base64!!!").expect_err("非法 base64 必须报错");
+        assert!(err.contains("非法 base64 字符"), "错误串应点名字符问题，实际：{err}");
+    }
+
+    /// C8（T-125H）：**明文 XML 字符串**直喂 [`parse_network_text`]，不写临时文件。
+    ///
+    /// 顺带锁住 BOM 与「`<` 之前有空白」两条嗅探分支：两者在旧实现里都只在
+    /// `load_network` 内被测，现在字符串入口与文件入口共用同一段代码。
+    #[test]
+    fn parse_network_text_accepts_a_plain_xml_string_without_a_file() {
+        let xml = r#"<root>
+  <routes>
+    <route roadNo="1" laneNum="1" length="100.0" width="3.5" geom="[0,0,0;100,0,0]"/>
+  </routes>
+  <lanes>
+    <lane roadsegId="1" laneNo="1" speed="30.0" width="3.5"/>
+  </lanes>
+</root>"#;
+        let net = parse_network_text(xml).expect("明文 XML 字符串应能解析");
+        assert_eq!(net.roads.len(), 1, "一条 <route>");
+        assert_eq!(net.roads[&1].length, 100.0);
+        assert_eq!(net.roads[&1].lane_num, 1);
+
+        let with_bom = format!("\u{feff}{xml}");
+        let bom_net = parse_network_text(&with_bom).expect("带 BOM 的明文同样应能解析");
+        assert_eq!(bom_net.roads.len(), 1, "BOM 被剥掉，不是把 '<' 挤到非首字符");
+
+        let with_leading_blanks = format!("  \n\t{xml}");
+        let blank_net = parse_network_text(&with_leading_blanks).expect("开头有空白同样应能解析");
+        assert_eq!(blank_net.roads.len(), 1, "trim_start 后才嗅探 '<'");
     }
 
     /// `<route name="...">` 的 `name` 属性必须被保留到 [`Road::name`]（原版
