@@ -1315,4 +1315,642 @@ impl Simulator {
             }
         }
     }
+    /// 原版 `LC2013ModelImpl.slowDown()` 的速度上限：
+    /// `max(当前 - 舒适减速*dt, 0.3*maxSpeed)`（注意是「上限」，不是硬压到 0.3 倍）。
+    pub(super) fn slow_down_cap(speed: f64, params: &VehicleParams, dt: f64) -> f64 {
+        (speed - params.norm_decel * dt).max(0.3 * params.max_speed)
+    }
+
+    /// 目标车道阻塞判定（`LC2013ModelImpl.blockage`）：
+    /// 看目标车道上 `[position, position+50]` 内的车——只要有一辆速度 > 1 m/s 就不算阻塞；
+    /// 低速车不足 6 辆也不算阻塞。返回最近一辆低速车的 `pos - position`，未阻塞返回 -1。
+    pub(super) fn blockage(&self, edge: i32, lane: i32, position: f64, index: &LaneIndex) -> f64 {
+        let Some(list) = index.list(edge, lane) else { return -1.0 };
+        let mut blocked = true;
+        let mut cnt = 0usize;
+        let mut nearest = f64::INFINITY;
+        for (pos, rank) in list {
+            if *pos < position || *pos > position + 50.0 {
+                continue;
+            }
+            let speed = self.vehicles.get(index.id(*rank)).map(|v| v.speed).unwrap_or(0.0);
+            if speed > 1.0 {
+                blocked = false;
+                break;
+            }
+            cnt += 1;
+            if *pos < nearest {
+                nearest = *pos;
+            }
+        }
+        if cnt <= 5 {
+            blocked = false;
+        }
+        if blocked && nearest.is_finite() {
+            nearest - position
+        } else {
+            -1.0
+        }
+    }
+
+    /// 强制换道时「想去的那条车道」（`getTargetLane` 强制分支的落点）：
+    /// 委托给纯函数 `pick_lane_candidate`（能直达下一路段优先，同优先级保留先出现的候选 =
+    /// 左优先）。本处只把仿真状态翻译成候选集，判定逻辑不在本处复写。
+    pub(super) fn preferred_change_lane(&self, v: &Vehicle, road: &Road) -> Option<i32> {
+        // **T-306 消费点 ②**：换道方向的判定对象是**当前车道**，先过
+        // [`Self::lane_open`]（源码 `LC2013ModelImpl.isAllowLeftLaneChange:1232-1234` 传的是
+        // `currentLane`，`LaneDto.isLeftLaneChangeAllowed:114` 的第一道闸是 `this.lane.isAvailable()`）。
+        // 关闭车辆所在车道 ⇒ 两个方向都不许换（原版语义：只阻止「从那开出去」，不阻止「开进去」）。
+        // 默认路径该谓词恒 `true` ⇒ 短路求值的第二个操作数照旧执行，轨迹逐字节不变。
+        let cur_open = self.lane_open(v.edge, v.lane);
+        let Some(cur) = road.lane(v.lane) else { return None };
+        let lane_num = road.lane_num as i32;
+        // 方向可用性只由 S3 一处判定；位置边界只在 `LS_LC_LINE_BOUND=1` 时传入路段长度
+        let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, self.cfg.lc_line_bound.then_some(road.length));
+        let (left_ok, right_ok) = (allow.left_ok && cur_open, allow.right_ok && cur_open);
+        let next_edge = v.route.first().copied();
+        // **T-306 消费点 ③**：候选定下来后按 [`Self::change_target_admissible`]
+        // （**只查限行、不查开闭**）过滤 —— 源码 `getTargetLane:324-500` 从不查目标车道的
+        // `isAvailable`，故关闭的目标车道**仍可被选中**（复刻原版 O5 实测）。
+        let candidates = first_seen_candidates(v.lane, left_ok, right_ok, |cand| {
+            next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true)
+        }, |_| None)
+        .into_iter()
+        .filter(|c| self.change_target_admissible(v.edge, c.lane, v.params.type_id))
+        .collect::<Vec<_>>();
+        pick_lane_candidate(&candidates, LaneTieBreak::FirstSeen)
+    }
+
+    /// **LC2013 `adjustSpeed`（强制换道让行减速）的限速值 —— 速度约束链的第 ⑤ 站**。
+    ///
+    /// 返回 `Option<Option<f64>>`，两层含义**必须分开读**（TD-45：这层结构原来只存在于行号里）：
+    /// * **外层** `Some` = 「本车本步触发该机制」⇒ 调用点据此累加 `mandatory_slow` 计数器；
+    ///   记账口径是「**只要外层条件成立就计一次**，与内层是否真的压低了速度无关」——这是原实现的
+    ///   口径，改动它会静默改变 `[stats]`（T-002 批已见「记账纠正 ≠ 改善」的教训）。
+    /// * **内层** `Some(v)` = 还需要 `speed = min(speed, v)`；`None` = 触发了但不压速度
+    ///   （例如目标车道无前车、或阻塞分支的随机数没中）。
+    ///
+    /// 为什么**刻意不做**原版 `stop()` 的硬停车：目标车道本身已拥堵时硬停车会形成永久死锁
+    /// （车停在离路口 40 m 处永不再启动），而原版只是因为它那条车道没堵才没暴露。
+    /// 减速到 `0.3·maxSpeed` 仍保留「礼让 + 继续前进到路口」的语义。
+    ///
+    /// 随机数用**局部** `rng`（由 `self.rng ^ 车位置 ^ id 长度` 派生）⇒ 本函数不推进
+    /// `self.rng`，因此可以取 `&self`，也不改变其它车的随机流（G1 逐字节的隐含前提）。
+    pub(super) fn mandatory_slow_constraint(
+        &self,
+        id: &str,
+        v: &Vehicle,
+        road: &Road,
+        params: &VehicleParams,
+        index: &LaneIndex,
+    ) -> Option<Option<f64>> {
+        let urgent = (road.length - v.pos) < self.cfg.mandatory_slow_distance;
+        if !(self.cfg.enable_mandatory_slow && urgent && v.mandatory
+            && !self.has_safe_change_target(v, index))
+        {
+            return None;
+        }
+        if self.cfg.enable_mandatory_stop {
+            // 源码字面版：加速车道内距末端 < 80 m 直接 stop()
+            return Some(Some(if (road.length - v.pos - 0.5 * params.length) < 80.0 {
+                (v.speed - params.max_decel * self.dt).max(0.0)
+            } else {
+                Self::slow_down_cap(v.speed, params, self.dt)
+            }));
+        }
+        let Some(target) = self.preferred_change_lane(v, road) else {
+            return Some(None);
+        };
+        // 阻塞分支：只有目标车道「真的堵」（50 m 内 ≥5 辆低速车）才以 50% 概率硬停车；
+        // 未阻塞则按目标车道前车间距决定加/减速。这样停车只发生在本来也过不去的时刻。
+        let front = v.pos + 0.5 * params.length;
+        if self.blockage(v.edge, target, front, index) >= 0.0 {
+            let mut rng = self.rng ^ (v.pos.to_bits() ^ (id.len() as u64).wrapping_mul(0x9E37_79B9));
+            return Some(if lcg(&mut rng) < 0.5 {
+                Some((v.speed - params.max_decel * self.dt).max(0.0))
+            } else {
+                None
+            });
+        }
+        let gap = self.leader_in_lane(index, v.edge, target, v.pos, id).map(|(g, _, _)| g);
+        Some(Some(match gap {
+            None => (v.speed + params.norm_accel * self.dt).min(params.max_speed),
+            Some(g) if g > 50.0 => (v.speed + params.norm_accel * self.dt).min(params.max_speed),
+            Some(_) => Self::slow_down_cap(v.speed, params, self.dt),
+        }))
+    }
+
+}
+
+
+// ---------------------------------------------------------------- 测试
+
+/// S1–S4：换道决策的纯函数层（方向可用性 / 增益分支 / 强制候选 / 加速车道逃逸）。
+///
+/// 从 `src/sim/tests.rs` 整块搬入（批次 125 / T-125B）：这些测试只读纯函数的入参与
+/// 返回值，不构造 `Simulator`，所以归属本模块而非内核测试套件。
+#[cfg(test)]
+mod tests {
+    use super::super::*;
+    use super::*;
+    // ---------------- 增益分支目标选择（S1：选哪一侧 / 无目标原因分类） ----------------
+    //
+    // 期望值全部手算自 LC2013 的两条意愿阈值（左 0.5 / 右 0.75）与「两侧都安全时比
+    // 阈值余量」规则；断言用枚举成员名与车道侧向（−1 左 / +1 右），不依赖实现表达式。
+
+    /// 两侧方向都可用、两侧也都安全 → 比「增益 − 阈值」的余量决定侧向。
+    #[test]
+    fn gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe() {
+        // 左余量 1.0 − 0.5 = 0.50 > 右余量 1.0 − 0.75 = 0.25 → 左。
+        let left_wins = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: true,
+            left_safe: true,
+            right_safe: true,
+            left_benefit: 1.0,
+            right_benefit: 1.0,
+        });
+        assert_eq!(left_wins, GainChoice::Side(-1));
+
+        // 左余量 0.6 − 0.5 = 0.10 < 右余量 1.0 − 0.75 = 0.25 → 右。
+        let right_wins = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: true,
+            left_safe: true,
+            right_safe: true,
+            left_benefit: 0.6,
+            right_benefit: 1.0,
+        });
+        assert_eq!(right_wins, GainChoice::Side(1));
+    }
+
+    /// 两侧方向都可用、但两侧都不安全 → 退到「意愿」选边（不安全照选，交执行闸门否决）。
+    #[test]
+    fn gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe() {
+        // 两侧都安全为假、两侧都有意愿 → 先看左，得左（−1）。
+        let both_willing = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: true,
+            left_safe: false,
+            right_safe: false,
+            left_benefit: 1.0,
+            right_benefit: 1.0,
+        });
+        assert_eq!(both_willing, GainChoice::Side(-1));
+
+        // 只有右侧有意愿 → 得右（+1），尽管右侧不安全。
+        let only_right_willing = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: true,
+            left_safe: false,
+            right_safe: false,
+            left_benefit: 0.0,
+            right_benefit: 1.0,
+        });
+        assert_eq!(only_right_willing, GainChoice::Side(1));
+
+        // 两侧都有意愿、但只有右侧安全 → 优先「安全且有意愿」的右侧（+1），
+        // 而不是按「两侧都有意愿就先取左」。这条锁住安全优先级高于判定顺序。
+        let both_willing_right_safe = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: true,
+            left_safe: false,
+            right_safe: true,
+            left_benefit: 1.0,
+            right_benefit: 1.0,
+        });
+        assert_eq!(both_willing_right_safe, GainChoice::Side(1));
+    }
+
+    /// 单侧方向可用、意愿却落在不可用那侧 → 无目标，原因「意愿侧方向不可用」。
+    #[test]
+    fn gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one() {
+        // 左侧可用、右侧被封；只有右侧有意愿 → 无目标。
+        let left_open_right_blocked = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: false,
+            left_safe: true,
+            right_safe: false,
+            left_benefit: 0.0,
+            right_benefit: 2.0,
+        });
+        assert_eq!(
+            left_open_right_blocked,
+            GainChoice::NoTarget(GainNoTargetReason::DirNotAllowed)
+        );
+
+        // 右侧可用、左侧被封；只有左侧有意愿 → 无目标。
+        let right_open_left_blocked = classify_gain_target(GainInputs {
+            left_ok: false,
+            right_ok: true,
+            left_safe: false,
+            right_safe: true,
+            left_benefit: 2.0,
+            right_benefit: 0.0,
+        });
+        assert_eq!(
+            right_open_left_blocked,
+            GainChoice::NoTarget(GainNoTargetReason::DirNotAllowed)
+        );
+    }
+
+    /// 两侧方向都不可用 → 无目标，原因「两侧皆封」。
+    #[test]
+    fn gain_choice_reports_both_directions_blocked_when_neither_side_is_legal() {
+        let blocked = classify_gain_target(GainInputs {
+            left_ok: false,
+            right_ok: false,
+            left_safe: false,
+            right_safe: false,
+            left_benefit: 3.0,
+            right_benefit: 3.0,
+        });
+        assert_eq!(
+            blocked,
+            GainChoice::NoTarget(GainNoTargetReason::BothBlocked)
+        );
+    }
+
+    /// 可用的一侧正好就是有意愿的一侧 → 有目标，侧向按该侧给出。
+    #[test]
+    fn gain_choice_picks_the_sole_legal_side_when_it_is_also_willing() {
+        let only_left = classify_gain_target(GainInputs {
+            left_ok: true,
+            right_ok: false,
+            left_safe: true,
+            right_safe: false,
+            left_benefit: 1.0,
+            right_benefit: 0.0,
+        });
+        assert_eq!(only_left, GainChoice::Side(-1));
+
+        let only_right = classify_gain_target(GainInputs {
+            left_ok: false,
+            right_ok: true,
+            left_safe: false,
+            right_safe: true,
+            left_benefit: 0.0,
+            right_benefit: 1.0,
+        });
+        assert_eq!(only_right, GainChoice::Side(1));
+    }
+
+    // ---------------- 强制分支候选选择（S2：能直达优先 / 同优先级比车辆数） ----------------
+    //
+    // 期望值手算自「能直达 = 优先级 0，不能直达 = 优先级 1」的字典序：
+    // 先比优先级，优先级相同才看次级键（车辆数或出现顺序），不是只比车辆数。
+
+    /// 能直达但车多的候选**必须**胜过不能直达但车少的候选。
+    ///
+    /// 这条锁住「打分真的参与比较」：旧实现算了优先级却只用车辆数比较，
+    /// 会选车少的 lane 2，故断言 lane 3。
+    #[test]
+    fn pick_lane_candidate_prefers_reaching_lane_over_crowded_one() {
+        // lane 3 能直达但 9 辆；lane 2 不能直达但 1 辆。
+        let picked = pick_lane_candidate(
+            &[
+                LaneCandidate { lane: 2, reaches_next: false, vehicle_count: Some(1) },
+                LaneCandidate { lane: 3, reaches_next: true, vehicle_count: Some(9) },
+            ],
+            LaneTieBreak::FewerVehicles,
+        );
+        assert_eq!(picked, Some(3), "能直达的 lane 3 应胜过车少的 lane 2");
+    }
+
+    /// 优先级相同（都不能直达）时取车辆数少者。
+    #[test]
+    fn pick_lane_candidate_picks_fewer_vehicles_when_priority_ties() {
+        let picked = pick_lane_candidate(
+            &[
+                LaneCandidate { lane: 1, reaches_next: false, vehicle_count: Some(7) },
+                LaneCandidate { lane: 2, reaches_next: false, vehicle_count: Some(2) },
+            ],
+            LaneTieBreak::FewerVehicles,
+        );
+        assert_eq!(picked, Some(2), "同优先级应取车少的 lane 2");
+    }
+
+    /// 优先级与车辆数都相同时，`FirstSeen` 保留先出现的候选（左优先），
+    /// `FewerVehicles` 也退化到「先出现的候选」——两者此时结果相同。
+    #[test]
+    fn pick_lane_candidate_keeps_first_seen_on_full_tie() {
+        let candidates = [
+            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: Some(4) },
+            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: Some(4) },
+        ];
+        assert_eq!(pick_lane_candidate(&candidates, LaneTieBreak::FirstSeen), Some(2));
+        assert_eq!(pick_lane_candidate(&candidates, LaneTieBreak::FewerVehicles), Some(2));
+    }
+
+    /// `FirstSeen` 与 `FewerVehicles` 在「同优先级、车辆数不同」时给出**不同**结果：
+    /// 这正是两处调用点不得统一成一种语义的证明。
+    #[test]
+    fn pick_lane_candidate_tie_break_semantics_stay_distinct() {
+        let candidates = [
+            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: Some(5) },
+            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: Some(1) },
+        ];
+        assert_eq!(pick_lane_candidate(&candidates, LaneTieBreak::FirstSeen), Some(2));
+        assert_eq!(pick_lane_candidate(&candidates, LaneTieBreak::FewerVehicles), Some(3));
+    }
+
+    /// 空候选集 → 无目标（不 panic）。
+    #[test]
+    fn pick_lane_candidate_returns_none_for_empty_candidates() {
+        assert_eq!(pick_lane_candidate(&[], LaneTieBreak::FewerVehicles), None);
+        assert_eq!(pick_lane_candidate(&[], LaneTieBreak::FirstSeen), None);
+    }
+
+    /// TD-12：`FirstSeen` 候选集的 `vehicle_count` 必须是 `None`（不是假值 0）。
+    ///
+    /// `FirstSeen` 语义根本不比较车辆数，故该分支的候选集在类型上标注「占用未知」。
+    /// 若这里退回 `Some(0)`，读代码的人又会看到「0 是真值还是占位」的歧义。
+    #[test]
+    fn first_seen_candidates_carry_no_vehicle_count() {
+        let cands = first_seen_candidates(2, true, true, |_| true, |_| None);
+        assert_eq!(
+            cands.iter().map(|c| c.lane).collect::<Vec<_>>(),
+            vec![1, 3],
+            "左右两侧都可用时应按 [左邻, 右邻] 顺序给出候选"
+        );
+        assert!(
+            cands.iter().all(|c| c.vehicle_count.is_none()),
+            "FirstSeen 候选的占用数必须是 None（未知），实际 {:?}",
+            cands
+        );
+
+        // 失败路径：两侧都不可用 ⇒ 空候选集（不 panic，交由 `pick_lane_candidate` 返回 None）。
+        let blocked = first_seen_candidates(1, false, false, |_| true, |_| None);
+        assert!(blocked.is_empty(), "两侧都不可用时不得构造候选，实际 {:?}", blocked);
+        assert_eq!(pick_lane_candidate(&blocked, LaneTieBreak::FirstSeen), None);
+    }
+
+    /// TD-12：`FewerVehicles` 分支遇到 `None` 时按「占用最多」处理，不因未知而胜出。
+    ///
+    /// 期望值出自 `FewerVehicles` 的语义定义（同优先级取车少者）：「未知」不能冒充「0 辆」
+    /// 骗走比较，只能排在所有已知占用之后；全都未知时退化到「先出现的候选」。
+    #[test]
+    fn fewer_vehicles_treats_unknown_count_as_most_crowded() {
+        // ① 混合：lane 2 已知 1 辆、lane 3 未知 ⇒ 已知 1 辆胜出。
+        let mixed = [
+            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: Some(1) },
+            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: None },
+        ];
+        assert_eq!(
+            pick_lane_candidate(&mixed, LaneTieBreak::FewerVehicles),
+            Some(2),
+            "未知占用不得优于已知 1 辆"
+        );
+
+        // ② 顺序反过来（未知在前）⇒ 结果不变：不是「先出现者胜」，而是已知占用者胜。
+        let unknown_first = [
+            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: None },
+            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: Some(1) },
+        ];
+        assert_eq!(
+            pick_lane_candidate(&unknown_first, LaneTieBreak::FewerVehicles),
+            Some(2),
+            "未知占用在前也不得胜出（说明比较真的用到了「最多」而非出现顺序）"
+        );
+
+        // ③ 全部未知 ⇒ 次级键全部相等，退化为「先出现的候选」，不 panic、不随机。
+        let all_unknown = [
+            LaneCandidate { lane: 2, reaches_next: true, vehicle_count: None },
+            LaneCandidate { lane: 3, reaches_next: true, vehicle_count: None },
+        ];
+        assert_eq!(
+            pick_lane_candidate(&all_unknown, LaneTieBreak::FewerVehicles),
+            Some(2),
+            "全部未知时应退化为先出现的候选（lane 2）"
+        );
+        assert_eq!(
+            pick_lane_candidate(&all_unknown, LaneTieBreak::FirstSeen),
+            Some(2),
+            "全部未知时两种语义都应给出同一个先出现的候选"
+        );
+    }
+
+    // ---------------- 左右方向允许判定（S3：left_ok / right_ok 的唯一实现点） ----------------
+    //
+    // 期望值手算自源码的两道条件：① 邻车道存在（左 lane−1≥1、右 lane+1≤lane_num）；
+    // ② 当前位置与前方 40 m 都不落在实线禁换区间 [start, end) 内。
+    // 断言只看「哪一侧可用」这个外部可观察结果，不重算实现表达式。
+
+    /// 车道实线配置的可测形态：`left` / `right` 是该车道左/右方向的实线禁换区间
+    /// `[start, end)`。判定只读这两个字段，其它字段填占位值。
+    fn lane_with(left: &[(f64, f64)], right: &[(f64, f64)]) -> LaneInfo {
+        LaneInfo {
+            no: 1,
+            width: 3.5,
+            speed: 30.0,
+            acceleration: false,
+            solid_left: left.to_vec(),
+            solid_right: right.to_vec(),
+            // 节点号不参与换道判定（本 helper 的用例只读实线区间与车道号）。
+            node_id: 0,
+        }
+    }
+
+    /// 最左车道（lane 1）左侧没有邻车道 → 左方向不可用；右方向不受车道号边界限制。
+    #[test]
+    fn leftmost_lane_has_no_left_direction() {
+        let lane = lane_with(&[], &[]);
+        let allow = lane_change_allowance(1, 3, &lane, 50.0, None);
+        assert!(!allow.left_ok, "lane 1 左边没有车道（lane−1=0），左方向必须不可用");
+        assert!(allow.right_ok, "lane 1 右侧有车道且无实线，右方向应可用");
+    }
+
+    /// 最右车道（lane 3 / lane_num 3）右侧没有邻车道 → 右方向不可用。
+    #[test]
+    fn rightmost_lane_has_no_right_direction() {
+        let lane = lane_with(&[], &[]);
+        let allow = lane_change_allowance(3, 3, &lane, 50.0, None);
+        assert!(allow.left_ok, "lane 3 左侧有车道且无实线，左方向应可用");
+        assert!(!allow.right_ok, "lane 3 = lane_num（lane+1=4），右方向必须不可用");
+    }
+
+    /// 中间车道两侧都有邻车道且无实线 → 两侧都可用。
+    #[test]
+    fn middle_lane_has_both_directions() {
+        let lane = lane_with(&[], &[]);
+        let allow = lane_change_allowance(2, 3, &lane, 50.0, None);
+        assert_eq!((allow.left_ok, allow.right_ok), (true, true));
+    }
+
+    /// 当前位置踩在实线内 → 封的只是那一侧（本路网 (edge2, lane3) 的形态：
+    /// `inputLeftLine="100.0,S,WHITE;"` → 左侧实线 `[0,100)`）。
+    #[test]
+    fn solid_line_at_position_blocks_only_that_side() {
+        let lane = lane_with(&[(0.0, 100.0)], &[]);
+        // pos = 50：50 ∈ [0,100)，50+40 = 90 ∈ [0,100) → 左封；右侧无实线 → 右开。
+        let allow = lane_change_allowance(2, 3, &lane, 50.0, None);
+        assert!(!allow.left_ok, "pos=50 踩在左实线 [0,100) 内，左方向必须不可用");
+        assert!(allow.right_ok, "右侧无实线，右方向应可用");
+    }
+
+    /// 当前位置本身没踩实线，但前方 40 m 内踩到 → 同样封该侧（前视窗口生效）。
+    #[test]
+    fn solid_line_within_lookahead_blocks_even_when_position_is_clear() {
+        let lane = lane_with(&[(50.0, 200.0)], &[]);
+        // pos = 20：20 ∉ [50,200)，但 20+40 = 60 ∈ [50,200) → 左封。
+        let allow = lane_change_allowance(2, 3, &lane, 20.0, None);
+        assert!(!allow.left_ok, "前方 40 m 内有左实线，左方向必须不可用");
+        assert!(allow.right_ok, "右侧无实线，右方向应可用");
+    }
+
+    /// 实线区间已在车身后方（驶过）→ 不封该侧。
+    #[test]
+    fn solid_line_behind_position_does_not_block() {
+        let lane = lane_with(&[(0.0, 40.0)], &[]);
+        // pos = 100：100 ∉ [0,40)，100+40 = 140 ∉ [0,40) → 左开。
+        let allow = lane_change_allowance(2, 3, &lane, 100.0, None);
+        assert!(allow.left_ok, "已驶过实线区间，左方向应可用");
+    }
+
+    /// 上界传 `None`（本票三处调用点都如此）时，判定完全等价于
+    /// 「邻车道存在 + 实线区间」，且不得判「被长度上界否决」。
+    #[test]
+    fn road_length_bound_none_falls_back_to_solid_line_semantics() {
+        // 左侧实线 [0,100)、右侧无实线；车道 2 / 3。
+        let lane = lane_with(&[(0.0, 100.0)], &[]);
+        // 手算 left_ok = (pos ∉ [0,100)) && (pos+40 ∉ [0,100))
+        for (pos, expect_left) in [
+            (0.0, false),   // 0 ∈ [0,100)
+            (59.9, false),  // 59.9 ∈ [0,100)
+            (60.0, false),  // 60 ∈ [0,100)（前视点 100 已在区间外，但当前位置就封）
+            (100.0, true),  // 100 ∉ [0,100)（右端开区间）、140 ∉ → 放行
+            (140.0, true),  // 位置与前视都已在实线后方
+            (-5.0, false),  // 位置在路段外，但 −5+40 = 35 ∈ [0,100) 仍封：传 None 不做位置边界
+        ] {
+            let allow = lane_change_allowance(2, 3, &lane, pos, None);
+            assert_eq!(allow.left_ok, expect_left, "pos={pos} 的左方向判定不符");
+            assert!(allow.right_ok, "pos={pos}: 右侧无实线，右方向应可用");
+            assert!(
+                !allow.blocked_by_road_bound,
+                "pos={pos}: 上界为 None 时不得判「被长度上界否决」"
+            );
+        }
+    }
+
+    /// 上界给定时 `pos` 必须落在 `[0, length]` 内。
+    ///
+    /// 本票没有调用点传 `Some`（开关属 T-001e），此测试锁住预留语义，避免参数空转。
+    #[test]
+    fn road_length_bound_blocks_both_directions_outside_road() {
+        let lane = lane_with(&[], &[]);
+        for (pos, expect_blocked) in [
+            (-0.1, true),   // 车还在连接器里（pos<0）
+            (0.0, false),   // 路段起点，闭区间
+            (300.0, false), // 路段终点，闭区间
+            (300.1, true),  // 已越过路段终点
+        ] {
+            let allow = lane_change_allowance(2, 3, &lane, pos, Some(300.0));
+            assert_eq!(allow.blocked_by_road_bound, expect_blocked, "pos={pos}");
+            assert_eq!(allow.left_ok, !expect_blocked, "pos={pos}: 左方向");
+            assert_eq!(allow.right_ok, !expect_blocked, "pos={pos}: 右方向");
+        }
+    }
+
+    /// 单车道（`lane_num = 1`）两侧都没有邻车道 → 两侧都不可用（不 panic）。
+    #[test]
+    fn single_lane_road_disables_both_directions() {
+        let lane = lane_with(&[], &[]);
+        let allow = lane_change_allowance(1, 1, &lane, 10.0, None);
+        assert_eq!((allow.left_ok, allow.right_ok), (false, false));
+    }
+
+    /// 一次求值给出两套判定：`solid_*` 只看「邻车道存在 + 实线区间」，
+    /// 完全不理会路段长度上界；`*_ok` 才是接上位置边界后的最终结论。
+    ///
+    /// 手算（`pos = -5`、`length = 300`、车道 2 / 3、无实线）：
+    /// - 邻车道都在（2 有左右邻），实线都不封 ⇒ `solid_left_ok = solid_right_ok = true`；
+    /// - 位置边界：`-5 ∉ [0, 300]` ⇒ 被否决，两个最终方向都不可用。
+    #[test]
+    fn solid_directions_ignore_road_bound_while_final_directions_apply_it() {
+        let lane = lane_with(&[], &[]);
+        let allow = lane_change_allowance(2, 3, &lane, -5.0, Some(300.0));
+        assert!(
+            allow.solid_left_ok && allow.solid_right_ok,
+            "只看实线时两侧都应放行（无实线、邻车道存在），位置边界不得污染 solid_* 字段"
+        );
+        assert!(
+            !allow.left_ok && !allow.right_ok,
+            "pos=-5 在路段外，最终两个方向都必须被判禁换"
+        );
+    }
+
+    /// `blocked_by_road_bound` 的口径：**位置边界否决了至少一个原本被实线放行的方向**才为真。
+    ///
+    /// 单车道（`lane_num = 1`）上两侧本来就没有邻车道，位置越界没有否决任何东西——
+    /// 因此该字段必须为假。这条锁住的正是 `lc_line_bound_hit` 的记账条件：
+    /// 「越界」本身不计数，只有「越界且实线原本放行过某方向」才计一次。
+    #[test]
+    fn road_bound_field_requires_an_actually_vetoed_direction() {
+        let lane = lane_with(&[], &[]);
+        let allow = lane_change_allowance(1, 1, &lane, -5.0, Some(300.0));
+        assert!(
+            !allow.blocked_by_road_bound,
+            "单车道两侧本无邻车道，位置越界没有否决任何被实线放行的方向，不得计入 line_bound 命中"
+        );
+        assert!(!allow.solid_left_ok && !allow.solid_right_ok, "单车道两侧都无邻车道");
+        assert!(!allow.left_ok && !allow.right_ok, "位置越界时最终结论同样是两侧禁换");
+    }
+
+    /// `LS_LC_LINE_BOUND` 关闭（`road_length = None`）时，位置边界整条判定不参与：
+    /// 最终结论必须与「只看实线」的结论逐位相等。
+    ///
+    /// 这是 Falsify（工单硬要求）：「开关关时 `left_ok == solid_left_ok && right_ok == solid_right_ok`」。
+    #[test]
+    fn line_bound_off_leaves_final_directions_equal_to_solid() {
+        // 覆盖会触发位置边界的越界位置与正常位置；实线配置让两侧一开一封，避免两侧同为 true
+        // 时断言无区分力。
+        let lane = lane_with(&[(0.0, 100.0)], &[]);
+        for (pos, length) in [(-5.0, 300.0), (0.0, 300.0), (150.0, 300.0), (300.5, 300.0)] {
+            let allow = lane_change_allowance(2, 3, &lane, pos, None);
+            assert_eq!(
+                (allow.left_ok, allow.right_ok),
+                (allow.solid_left_ok, allow.solid_right_ok),
+                "pos={pos} length={length}: 上界为 None 时最终结论必须等于只看实线的结论"
+            );
+            assert!(
+                !allow.blocked_by_road_bound,
+                "pos={pos}: 上界为 None 时不得判「被长度上界否决」"
+            );
+        }
+    }
+
+    // ---------------- 逃离被占用加速车道（S4：逃往哪一侧的唯一实现点） ----------------
+    //
+    // 期望值手算自源码两条同条件判定：`isWillingToChangeLane:187-191`（意愿）与
+    // `getTargetLane:564-574`（目标车道）都先看左邻加速车道、再看右邻，且都是一命中就
+    // `return` —— 所以两侧都是「有车的加速车道」时左邻优先，逃往右侧。
+    // 断言只看「逃往哪一侧」这个外部可观察结果，不重算实现表达式。
+
+    /// 右邻是「有车的加速车道」→ 逃往**左**（本路网 `(edge3, lane2)` 的形态：
+    /// 右邻 lane3 是加速车道且有车 → 目标 lane1）。
+    #[test]
+    fn accel_escape_moves_away_from_occupied_right_acceleration_lane() {
+        assert_eq!(accel_escape_side(false, true), Some(-1));
+    }
+
+    /// 左邻是「有车的加速车道」→ 逃往**右**。
+    #[test]
+    fn accel_escape_moves_away_from_occupied_left_acceleration_lane() {
+        assert_eq!(accel_escape_side(true, false), Some(1));
+    }
+
+    /// 两侧都是「有车的加速车道」→ **左邻优先**（源码先判左邻并 `return`），逃往右侧。
+    ///
+    /// 这条锁住判定顺序：若实现改成「右邻优先」或「按车辆数挑」，此处即红。
+    #[test]
+    fn accel_escape_checks_left_neighbour_first_when_both_sides_occupied() {
+        assert_eq!(accel_escape_side(true, true), Some(1));
+    }
+
+    /// 相邻车道都不是「有车的加速车道」→ 不逃逸（规则不触发）。
+    #[test]
+    fn accel_escape_does_not_trigger_without_occupied_acceleration_lane() {
+        assert_eq!(accel_escape_side(false, false), None);
+    }
+
 }

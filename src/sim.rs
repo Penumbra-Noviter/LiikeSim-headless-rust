@@ -36,9 +36,10 @@ mod protocol;
 /// 步观察者快照 seam（`src/sim/observer.rs`，TD-189 统一 x_y/方向角/排序；详见该文件头）。
 mod observer;
 
-use self::lane_change::{
-    first_seen_candidates, lane_change_allowance, pick_lane_candidate, LaneTieBreak, LcVehicle,
-};
+// 批次 125 / T-125B（C2）之后，`first_seen_candidates` / `lane_change_allowance` /
+// `pick_lane_candidate` / `LaneTieBreak` 的唯一消费点已随 `preferred_change_lane` 落回
+// `lane_change.rs` 内部 ⇒ 父模块不再需要它们。`LcVehicle` 仍被通用前车查询的泛型约束使用。
+use self::lane_change::LcVehicle;
 
 /// [`Simulator::rsu_status`] 的返回类型（TD-169）：子模块是私有的，但公共方法的返回类型必须能命名。
 pub use self::vsl::RsuStatus;
@@ -2618,72 +2619,6 @@ impl Simulator {
 
     // ------------------------------------------------------------ 车道与合流
 
-    /// 原版 `LC2013ModelImpl.slowDown()` 的速度上限：
-    /// `max(当前 - 舒适减速*dt, 0.3*maxSpeed)`（注意是「上限」，不是硬压到 0.3 倍）。
-    fn slow_down_cap(speed: f64, params: &VehicleParams, dt: f64) -> f64 {
-        (speed - params.norm_decel * dt).max(0.3 * params.max_speed)
-    }
-
-    /// 目标车道阻塞判定（`LC2013ModelImpl.blockage`）：
-    /// 看目标车道上 `[position, position+50]` 内的车——只要有一辆速度 > 1 m/s 就不算阻塞；
-    /// 低速车不足 6 辆也不算阻塞。返回最近一辆低速车的 `pos - position`，未阻塞返回 -1。
-    fn blockage(&self, edge: i32, lane: i32, position: f64, index: &LaneIndex) -> f64 {
-        let Some(list) = index.list(edge, lane) else { return -1.0 };
-        let mut blocked = true;
-        let mut cnt = 0usize;
-        let mut nearest = f64::INFINITY;
-        for (pos, rank) in list {
-            if *pos < position || *pos > position + 50.0 {
-                continue;
-            }
-            let speed = self.vehicles.get(index.id(*rank)).map(|v| v.speed).unwrap_or(0.0);
-            if speed > 1.0 {
-                blocked = false;
-                break;
-            }
-            cnt += 1;
-            if *pos < nearest {
-                nearest = *pos;
-            }
-        }
-        if cnt <= 5 {
-            blocked = false;
-        }
-        if blocked && nearest.is_finite() {
-            nearest - position
-        } else {
-            -1.0
-        }
-    }
-
-    /// 强制换道时「想去的那条车道」（`getTargetLane` 强制分支的落点）：
-    /// 委托给纯函数 `pick_lane_candidate`（能直达下一路段优先，同优先级保留先出现的候选 =
-    /// 左优先）。本处只把仿真状态翻译成候选集，判定逻辑不在本处复写。
-    fn preferred_change_lane(&self, v: &Vehicle, road: &Road) -> Option<i32> {
-        // **T-306 消费点 ②**：换道方向的判定对象是**当前车道**，先过
-        // [`Self::lane_open`]（源码 `LC2013ModelImpl.isAllowLeftLaneChange:1232-1234` 传的是
-        // `currentLane`，`LaneDto.isLeftLaneChangeAllowed:114` 的第一道闸是 `this.lane.isAvailable()`）。
-        // 关闭车辆所在车道 ⇒ 两个方向都不许换（原版语义：只阻止「从那开出去」，不阻止「开进去」）。
-        // 默认路径该谓词恒 `true` ⇒ 短路求值的第二个操作数照旧执行，轨迹逐字节不变。
-        let cur_open = self.lane_open(v.edge, v.lane);
-        let Some(cur) = road.lane(v.lane) else { return None };
-        let lane_num = road.lane_num as i32;
-        // 方向可用性只由 S3 一处判定；位置边界只在 `LS_LC_LINE_BOUND=1` 时传入路段长度
-        let allow = lane_change_allowance(v.lane, lane_num, cur, v.pos, self.cfg.lc_line_bound.then_some(road.length));
-        let (left_ok, right_ok) = (allow.left_ok && cur_open, allow.right_ok && cur_open);
-        let next_edge = v.route.first().copied();
-        // **T-306 消费点 ③**：候选定下来后按 [`Self::change_target_admissible`]
-        // （**只查限行、不查开闭**）过滤 —— 源码 `getTargetLane:324-500` 从不查目标车道的
-        // `isAvailable`，故关闭的目标车道**仍可被选中**（复刻原版 O5 实测）。
-        let candidates = first_seen_candidates(v.lane, left_ok, right_ok, |cand| {
-            next_edge.map(|ne| self.lane_reaches(v.edge, cand, ne)).unwrap_or(true)
-        }, |_| None)
-        .into_iter()
-        .filter(|c| self.change_target_admissible(v.edge, c.lane, v.params.type_id))
-        .collect::<Vec<_>>();
-        pick_lane_candidate(&candidates, LaneTieBreak::FirstSeen)
-    }
-
     /// 下一跳：(to_edge, to_lane, conn_len)。车道无法直达时按目标路段兜底选最接近的车道。
     ///
     /// 选择逻辑全部收在 [`Self::next_conn`]（T-209：门控需要连接器本体来查灯色），
@@ -3100,65 +3035,6 @@ impl Simulator {
             .unwrap_or(f64::INFINITY);
         (self.current_time() - ctx.v.conn_t0) < self.cfg.conn_hold
             && head_gap < self.cfg.conn_hold_gap
-    }
-
-    /// **LC2013 `adjustSpeed`（强制换道让行减速）的限速值 —— 速度约束链的第 ⑤ 站**。
-    ///
-    /// 返回 `Option<Option<f64>>`，两层含义**必须分开读**（TD-45：这层结构原来只存在于行号里）：
-    /// * **外层** `Some` = 「本车本步触发该机制」⇒ 调用点据此累加 `mandatory_slow` 计数器；
-    ///   记账口径是「**只要外层条件成立就计一次**，与内层是否真的压低了速度无关」——这是原实现的
-    ///   口径，改动它会静默改变 `[stats]`（T-002 批已见「记账纠正 ≠ 改善」的教训）。
-    /// * **内层** `Some(v)` = 还需要 `speed = min(speed, v)`；`None` = 触发了但不压速度
-    ///   （例如目标车道无前车、或阻塞分支的随机数没中）。
-    ///
-    /// 为什么**刻意不做**原版 `stop()` 的硬停车：目标车道本身已拥堵时硬停车会形成永久死锁
-    /// （车停在离路口 40 m 处永不再启动），而原版只是因为它那条车道没堵才没暴露。
-    /// 减速到 `0.3·maxSpeed` 仍保留「礼让 + 继续前进到路口」的语义。
-    ///
-    /// 随机数用**局部** `rng`（由 `self.rng ^ 车位置 ^ id 长度` 派生）⇒ 本函数不推进
-    /// `self.rng`，因此可以取 `&self`，也不改变其它车的随机流（G1 逐字节的隐含前提）。
-    fn mandatory_slow_constraint(
-        &self,
-        id: &str,
-        v: &Vehicle,
-        road: &Road,
-        params: &VehicleParams,
-        index: &LaneIndex,
-    ) -> Option<Option<f64>> {
-        let urgent = (road.length - v.pos) < self.cfg.mandatory_slow_distance;
-        if !(self.cfg.enable_mandatory_slow && urgent && v.mandatory
-            && !self.has_safe_change_target(v, index))
-        {
-            return None;
-        }
-        if self.cfg.enable_mandatory_stop {
-            // 源码字面版：加速车道内距末端 < 80 m 直接 stop()
-            return Some(Some(if (road.length - v.pos - 0.5 * params.length) < 80.0 {
-                (v.speed - params.max_decel * self.dt).max(0.0)
-            } else {
-                Self::slow_down_cap(v.speed, params, self.dt)
-            }));
-        }
-        let Some(target) = self.preferred_change_lane(v, road) else {
-            return Some(None);
-        };
-        // 阻塞分支：只有目标车道「真的堵」（50 m 内 ≥5 辆低速车）才以 50% 概率硬停车；
-        // 未阻塞则按目标车道前车间距决定加/减速。这样停车只发生在本来也过不去的时刻。
-        let front = v.pos + 0.5 * params.length;
-        if self.blockage(v.edge, target, front, index) >= 0.0 {
-            let mut rng = self.rng ^ (v.pos.to_bits() ^ (id.len() as u64).wrapping_mul(0x9E37_79B9));
-            return Some(if lcg(&mut rng) < 0.5 {
-                Some((v.speed - params.max_decel * self.dt).max(0.0))
-            } else {
-                None
-            });
-        }
-        let gap = self.leader_in_lane(index, v.edge, target, v.pos, id).map(|(g, _, _)| g);
-        Some(Some(match gap {
-            None => (v.speed + params.norm_accel * self.dt).min(params.max_speed),
-            Some(g) if g > 50.0 => (v.speed + params.norm_accel * self.dt).min(params.max_speed),
-            Some(_) => Self::slow_down_cap(v.speed, params, self.dt),
-        }))
     }
 
     fn update_vehicles(&mut self) {
