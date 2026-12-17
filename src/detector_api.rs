@@ -36,8 +36,9 @@ use std::collections::BTreeMap;
 
 use serde_json::{json, Value};
 
+use crate::attr_query::{attr_names, unknown_attr, UnknownPolicy};
 use crate::detector::CapturePoint;
-use crate::proto_util::{fail_with, int_list, int_param, java_list, round_float, string_list};
+use crate::proto_util::{fail_with, int_list, int_param, java_list, round_float};
 use crate::sim::Simulator;
 
 /// 检测器族失败串前缀的**唯一声明点**（`spec.md` §6.2 修订日志 R-a：全族只有 1 个前缀）。
@@ -225,7 +226,7 @@ fn single_info(id: i32, params: &Value, sim: &Simulator) -> Result<Value, InfoEr
         return Err(InfoError::Domain(format!("数据采集点{id}不存在")));
     };
     // 段 2 + 段 3：是不是数组、且**全部**元素是字符串（全量预检）
-    let attributes = string_list(params, "attributes").map_err(InfoError::Domain)?;
+    let attributes = attr_names(params, UnknownPolicy::Lazy).map_err(InfoError::Domain)?;
 
     let time = sim.protocol_time().round() as i32;
     let mut result = serde_json::Map::new();
@@ -256,7 +257,7 @@ fn single_info(id: i32, params: &Value, sim: &Simulator) -> Result<Value, InfoEr
                     );
                 }
             }
-            other => return Err(InfoError::Domain(format!("未知数据采集点参数请求: {other}"))),
+            other => return Err(InfoError::Domain(unknown_attr("数据采集点", other))),
         }
     }
     // `serde_json::Map` 是 BTreeMap（字典序）；原版是 HashMap 的桶序 —— **两者都不是契约**

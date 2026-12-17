@@ -48,7 +48,8 @@
 
 use serde_json::Value;
 
-use crate::proto_util::{fail_with, int_param, string_list};
+use crate::attr_query::{attr_names, unknown_attr, UnknownPolicy};
+use crate::proto_util::{fail_with, int_param};
 use crate::proto_util::java_string_list as java_list;
 use crate::sim::Simulator;
 
@@ -239,7 +240,7 @@ fn lane_attr_value(
             let v = sim.protocol_lane_speed_limit(edge, lane, default);
             Ok(Value::from(crate::java_number::round_float(v, 4)))
         }
-        _ => Err(format!("未知车道参数请求: {key}")),
+        _ => Err(unknown_attr("车道", key)),
     }
 }
 
@@ -313,7 +314,7 @@ fn lane_info_map(
     lane: i32,
     params: &Value,
 ) -> Result<serde_json::Map<String, Value>, String> {
-    let names = string_list(params, "attributes")?;
+    let names = attr_names(params, UnknownPolicy::Lazy)?;
     let mut out = serde_json::Map::new();
     for key in &names {
         out.insert(key.clone(), lane_attr_value(sim, road, lane, key)?);

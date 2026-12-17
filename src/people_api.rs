@@ -29,9 +29,10 @@
 
 use serde_json::Value;
 
+use crate::attr_query::{attr_names, unknown_attr, UnknownPolicy};
 use crate::people::Person;
 use crate::proto_util::{
-    fail_with, finite_f32_param, int_param, java_list, round_double, string_list,
+    fail_with, finite_f32_param, int_param, java_list, round_double,
 };
 use crate::sim::Simulator;
 
@@ -397,9 +398,9 @@ fn single_people_info_for(params: &Value, sim: &Simulator) -> Result<Value, Peop
     let Some(person) = person else {
         return Err(PeopleError::Info(format!("行人{raw_id}不在路网中")));
     };
-    // 段 3：`attributes` 两段（形态 → 全量预检）都由 `string_list` 一处承担，
+    // 段 3：`attributes` 两段（形态 → 全量预检）都由 attr_query 一处承担，
     // 且预检先于下面的属性装配（源码 `:43-45` 的 `allMatch` 在 `:51` 的迭代之前）。
-    let attributes = string_list(params, "attributes").map_err(PeopleError::Info)?;
+    let attributes = attr_names(params, UnknownPolicy::Lazy).map_err(PeopleError::Info)?;
     // 段 4 + 段 5：逐属性装配。**不去重、不排序**（源码按给定顺序遍历；
     // 键序由 `serde_json::Map`（BTreeMap）决定 ⇒ 升序，属拒绝复刻 Gson 桶序的实现细节）。
     let mut result = serde_json::Map::new();
@@ -413,7 +414,7 @@ fn single_people_info_for(params: &Value, sim: &Simulator) -> Result<Value, Peop
             // 源码 `:69`：`"未知行人参数请求: " + attribute` —— 冒号后**恰好一个空格**。
             // 本族与原版其它族相反：未知属性**报错**，不得静默忽略。
             other => {
-                return Err(PeopleError::Info(format!("未知行人参数请求: {other}")));
+                return Err(PeopleError::Info(unknown_attr("行人", other)));
             }
         };
         result.insert(key.to_string(), Value::from(value));

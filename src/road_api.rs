@@ -17,6 +17,7 @@
 
 use serde_json::{Map, Value};
 
+use crate::attr_query::{attr_names, UnknownPolicy};
 use crate::network::Road;
 use crate::java_number::{float_text, round_float};
 use crate::proto_util::{int_param, java_int_value, java_list};
@@ -183,24 +184,10 @@ fn get_all_edges_info(params: &Value, sim: &Simulator) -> String {
 /// ②③ 的先后是语义：`["bogus", 1]` 必须报「包含非字符串」（原版 `allMatch` 在 `switch` 之前），
 /// 合并成一遍就会错报成 `未知路段参数请求: bogus`。
 fn road_attr_names(params: &Value) -> Result<Vec<String>, String> {
-    let Some(arr) = params.get("attributes").and_then(|v| v.as_array()) else {
-        return Err("attributes不是列表类型".to_string());
-    };
-    if arr.iter().any(|item| !item.is_string()) {
-        return Err("attributes中包含非字符串类型".to_string());
-    }
-    let mut names = Vec::with_capacity(arr.len());
-    for item in arr {
-        // 上一段已确认全是字符串，`as_str` 的 `None` 分支不可达（保留是为了不 unwrap）。
-        let Some(name) = item.as_str() else {
-            return Err("attributes中包含非字符串类型".to_string());
-        };
-        if !ROAD_ATTRS.contains(&name) {
-            return Err(format!("未知路段参数请求: {name}"));
-        }
-        names.push(name.to_string());
-    }
-    Ok(names)
+    attr_names(
+        params,
+        UnknownPolicy::Eager { allowed: &ROAD_ATTRS, entity: "路段" },
+    )
 }
 
 /// 一个路段的属性装配（3 条读取命令共用**唯一实现点**）。

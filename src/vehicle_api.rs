@@ -25,6 +25,7 @@ use crate::geom::{
 };
 use crate::java_number::round_double;
 use crate::proto_util::java_double_text;
+use crate::attr_query::{attr_names, check_known, UnknownPolicy};
 use crate::proto_util::{fail_with, int_param, string_list};
 use crate::proto_util::java_string_list as java_list;
 use crate::sim::{Landing, RouteEdge, Simulator, Vehicle, VehicleParams};
@@ -215,10 +216,8 @@ pub fn vehicle_attrs(
     mode: AttrMode,
 ) -> Result<Map<String, Value>, String> {
     // 未知键先判（新命令报错；既有命令静默忽略 = B 半现状）
-    if mode == AttrMode::Strict
-        && let Some(bad) = names.iter().find(|n| !VEHICLE_ATTRS.contains(&n.as_str()))
-    {
-        return Err(format!("未知车辆参数请求: {bad}"));
+    if mode == AttrMode::Strict {
+        check_known(names, &VEHICLE_ATTRS, "车辆")?;
     }
     let p = placement(v);
     let mut out = Map::new();
@@ -248,7 +247,7 @@ fn get_multiple_vehicles_info(params: &Value, sim: &Simulator) -> String {
         Ok(v) => v,
         Err(e) => return fail_with(prefix::GET_INFO, e),
     };
-    let names = match string_list(params, "attributes") {
+    let names = match attr_names(params, UnknownPolicy::Lazy) {
         Ok(v) => v,
         Err(e) => return fail_with(prefix::GET_INFO, e),
     };
@@ -1046,13 +1045,16 @@ fn get_arrived_vehicle_id_list(sim: &Simulator) -> String {
 ///    `edgeAverageSpeed: {"4": …}`，`spike §Q1(b)`）；「边条目存在但值是 `None`」与
 ///    「压根没有这条边的条目」在输出上等价（都是缺键），因此序列化按 `Option` 过滤。
 fn get_all_vehicles_statistics(params: &Value, sim: &Simulator) -> String {
-    let names = match string_list(params, "attributes") {
+    let names = match attr_names(
+        params,
+        UnknownPolicy::Eager {
+            allowed: &VEHICLE_STAT_ATTRS,
+            entity: "车辆统计",
+        },
+    ) {
         Ok(v) => v,
         Err(e) => return fail_with(prefix::GET_STATS, e),
     };
-    if let Some(bad) = names.iter().find(|n| !VEHICLE_STAT_ATTRS.contains(&n.as_str())) {
-        return fail_with(prefix::GET_STATS, format_args!("未知车辆统计参数请求: {bad}"));
-    }
     let mut out = Map::new();
     for (id, stats) in sim.protocol_veh_stats_iter() {
         let mut per_car = Map::new();

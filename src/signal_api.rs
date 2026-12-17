@@ -14,6 +14,7 @@
 
 use serde_json::{json, Map, Value};
 
+use crate::attr_query::{attr_names, UnknownPolicy};
 use crate::proto_util::{int_param, java_int_value};
 use crate::signal::{DurationError, Intersection, RejectReason};
 use crate::sim::Simulator;
@@ -133,20 +134,13 @@ const LIGHT_ATTRS: [&str; 3] = ["currentPhaseId", "isCyclePoint", "phases"];
 ///
 /// 返回的 `Vec` 保持请求顺序（装配时按它输出键，键序因此可复现）。
 fn light_attr_names(params: &Value) -> Result<Vec<String>, String> {
-    let Some(arr) = params.get("attributes").and_then(|v| v.as_array()) else {
-        return Err("attributes不是列表类型".to_string());
-    };
-    let mut names = Vec::with_capacity(arr.len());
-    for item in arr {
-        let Some(name) = item.as_str() else {
-            return Err("attributes中包含非字符串类型".to_string());
-        };
-        if !LIGHT_ATTRS.contains(&name) {
-            return Err(format!("未知交叉口交通信号灯参数请求: {name}"));
-        }
-        names.push(name.to_string());
-    }
-    Ok(names)
+    attr_names(
+        params,
+        UnknownPolicy::Eager {
+            allowed: &LIGHT_ATTRS,
+            entity: "交叉口交通信号灯",
+        },
+    )
 }
 
 /// 一个交叉口的属性装配（4 条读取命令共用**唯一实现点**）。
@@ -687,6 +681,20 @@ mod tests {
                 "元素 {bad} 必须归类为非字符串（probe: err.attrs_num）"
             );
         }
+    }
+
+    /// 混合类型数组：原版 `TrafficLightsValueRetrieval.java:95-103` 先对**全部**元素做
+    /// `allMatch(String.class::isInstance)`，再进 switch 查白名单。因此 `["bogus", 1]`
+    /// 必须报「包含非字符串类型」，不能先报 `未知交叉口交通信号灯参数请求: bogus`。
+    #[test]
+    fn single_info_rejects_non_string_before_unknown_in_mixed_attribute_list() {
+        let mut s = sim_with(signal_net());
+        assert_eq!(
+            dispatch("getSingleTrafficLightInfo",
+                     &json!({"trafficLightId": 1, "attributes": ["bogus", 1]}), &mut s),
+            Some("获取信号灯信息失败：attributes中包含非字符串类型".to_string()),
+            "全量预检先于白名单（原版 allMatch 在 switch 之前）"
+        );
     }
 
     /// 验收 5：未知属性 ⇒ `未知交叉口交通信号灯参数请求: foo`（**末尾冒号 + 空格**，

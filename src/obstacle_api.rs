@@ -41,7 +41,8 @@
 
 use serde_json::{json, Value};
 
-use crate::proto_util::{fail_with, finite_f32_param, round_double, string_list};
+use crate::attr_query::{attr_names, unknown_attr, UnknownPolicy};
+use crate::proto_util::{fail_with, finite_f32_param, round_double};
 use crate::sim::Simulator;
 
 /// 障碍物族失败串前缀的**唯一声明点**。
@@ -156,8 +157,8 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
 /// 三处数值一律 [`round_double`]（`Utils.roundDouble`，**不是** `round_float`），
 /// 见该函数的文档与 `CONSENSUS.md` §3-h。
 fn get_all_obstacles_info(params: &Value, sim: &Simulator) -> String {
-    // 段 1 + 段 2：形态两段校验（复用共享助手的 `string_list`，不造第二份实现）
-    let attributes = match string_list(params, "attributes") {
+    // 段 1 + 段 2：形态两段校验（复用 attr_query 的统一属性契约）
+    let attributes = match attr_names(params, UnknownPolicy::Lazy) {
         Ok(v) => v,
         Err(inner) => return ObstacleError::Info(inner).render(),
     };
@@ -189,7 +190,7 @@ fn get_all_obstacles_info(params: &Value, sim: &Simulator) -> String {
                 }
                 // 源码 `:65`：`"未知障碍物参数请求: " + attr` —— 冒号后**恰好一个空格**
                 other => {
-                    return ObstacleError::Info(format!("未知障碍物参数请求: {other}")).render()
+                    return ObstacleError::Info(unknown_attr("障碍物", other)).render()
                 }
             }
         }
