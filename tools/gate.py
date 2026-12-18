@@ -182,7 +182,17 @@ LS_SWITCH_COUNT = 39
 #: 现在 `lib` 与 `main` 各有自己的地板，总地板 = 两者之和（不手抄第二个数字，保持同口径）。
 #: 判别面在 `judge_tests`：按 `cargo test` 的 `Running unittests <路径>` 标题行归属（`src/lib.rs`
 #: ⇒ lib、`src/main.rs` ⇒ main，`\` 与 `/` 都认；其他目标与 `Doc-tests` 只计入总 passed/failed）。
-TEST_MIN_LIB, TEST_MIN_MAIN = 757, 7
+#:
+#: **批次 132 T-132B（TD-205）：757 → 799，总地板 764 → 806。**
+#: 批次 112 之后 lib 从 757 长到 800，地板一直没跟 ⇒ **43 条 lib 测试可以被删而 `tests` 段仍绿**
+#: （门禁从「防回归」退化成「防雪崩」）。本次抬到**跨平台最小实测值**：
+#: `src/result_api.rs` 有一条 `#[cfg(windows)]` 用例（Windows 强制字节范围锁注入 write 失败，
+#: Linux 的 flock 是劝告式锁、构造不出该分支），故 lib = **800（Windows）/ 799（Linux）**、
+#: 取 **799** 作地板，两条腿都不假红；main 恒 7 ⇒ 总地板 = 799 + 7 = **806**。
+#: 这条 Windows 差值是**结构性**的，不是漏抬：地板取跨平台最小值，Windows 多出来的 1 条
+#: 由平台矩阵覆盖（`.github/workflows/ci.yml` 的 ubuntu + windows 双腿），不再写进地板。
+#: 维护口径不变：**新增测试同票抬高**（抬到新的跨平台最小值），删除/合并测试时同票下调。
+TEST_MIN_LIB, TEST_MIN_MAIN = 799, 7
 #: `cargo test --release`（**全部 target 累加**）的 passed 下限 = 分目标地板之和。
 TEST_MIN_PASSED = TEST_MIN_LIB + TEST_MIN_MAIN
 #: `proto_smoke.py` 断言项数 + 对拍语料份数（§4 第 6 条：不得带着少掉的断言通过；清单加一行 + 份数同步
@@ -260,9 +270,10 @@ def judge_tests(returncode: int, output: str) -> Verdict:
     """exit 0、全部目标 `failed == 0`、累加 `passed ≥ TEST_MIN_PASSED`，**且按 target 分列**
     `lib ≥ TEST_MIN_LIB` / `main ≥ TEST_MIN_MAIN`；找不到汇总行或无法归属 ⇒ 无法判定。
 
-    **按 target 分列地板**（TD-181，批次 112 T-112C）：`cargo test` 会为每个 target 各打标题行
-    `Running unittests <路径> (...)` 与一行 `test result:`。旧实现只把各汇总行求和后与总地板比 ——
-    `lib 764 passed` 而 `src/main.rs` 的 7 条全消失（或 lib 多 7 条、main 少 7 条）仍 PASS（实测假绿）。
+    **按 target 分列地板**（TD-181，批次 112 T-112C；批次 132 T-132B 抬到跨平台最小实测）：
+    `cargo test` 会为每个 target 各打标题行 `Running unittests <路径> (...)` 与一行 `test result:`。
+    旧实现只把各汇总行求和后与总地板比 —— `lib 806 passed` 而 `src/main.rs` 的 7 条全消失
+    （或 lib 多 7 条、main 少 7 条）仍 PASS（实测假绿）。
     现在按标题行归属：路径以 `src/lib.rs` 结尾 ⇒ `lib`、以 `src/main.rs` 结尾 ⇒ `main`
     （Windows `\\` 与 POSIX `/` 都认）；其他目标（`src/bin/*` 等）与 `Doc-tests` 行只计入总
     passed/failed、不计入分目标地板；遇 `Doc-tests` 行清空当前目标。
@@ -893,8 +904,8 @@ def _judge_churn_prompt() -> Verdict:
 #: `tests` 段样本共用的 `assumes`（TD-181，批次 112 T-112C）：总地板 + 两个分目标地板**三个常量逐个声明**
 #: （新增常量化判据必须补 `assumes` —— 漏声明会让该常量下次变更退回误诊）。
 _TESTS_FLOORS = {
-    "TEST_MIN_PASSED": 764,
-    "TEST_MIN_LIB": 757,
+    "TEST_MIN_PASSED": 806,
+    "TEST_MIN_LIB": 799,
     "TEST_MIN_MAIN": 7,
 }
 
@@ -902,7 +913,8 @@ _TESTS_FLOORS = {
 SELF_CASES = [
     ("warning 16 ≤ 18", judge_warnings(16), PASS, {"WARNING_MAX": 18}),
     ("warning 19 超限", judge_warnings(19), FAIL, {"WARNING_MAX": 18}),
-    # ---- `tests` 段地板（TD-181，批次 112 T-112C）：总地板 = lib 757 + main 7 = 764，**按 target 分列**。
+    # ---- `tests` 段地板（TD-181，批次 112 T-112C；批次 132 T-132B 抬到跨平台最小实测）：
+    # 总地板 = lib 799 + main 7 = 806，**按 target 分列**。
     # 标题行用 POSIX 斜杠（Windows `\` 形态另有一条真实全目标输出样本）；无标题行的样本见最末两条。
     ("tests 667（lib 标题行、单 target 低地板）", judge_tests(
         0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
@@ -912,22 +924,22 @@ SELF_CASES = [
         0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
            "test result: ok. 666 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
      FAIL, _TESTS_FLOORS),
-    # 地板与累加同口径的判别力样本（T-111E 去重后地板 = lib 757 + main 7 = 764）：
+    # 地板与累加同口径的判别力样本（批次 132 T-132B 后地板 = lib 799 + main 7 = 806）：
     # 「lib + main 达分目标地板」必须 PASS；「只剩 lib」必须 FAIL。
-    ("tests 累加达地板（lib 757 + main 7 = 764）", judge_tests(
+    ("tests 累加达地板（lib 799 + main 7 = 806）", judge_tests(
         0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
-           "test result: ok. 757 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+           "test result: ok. 799 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
            "     Running unittests src/main.rs (target/release/deps/liikesim_rs-def)\n"
            "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
      PASS, _TESTS_FLOORS),
-    ("tests 只剩 lib 757（bin 目标全消失）必须红", judge_tests(
+    ("tests 只剩 lib 799（bin 目标全消失）必须红", judge_tests(
         0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
-           "test result: ok. 757 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
+           "test result: ok. 799 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
      FAIL, _TESTS_FLOORS),
-    # TD-181 假绿形态：旧实现按累加值判 ⇒ `lib 764` 独占（main 的 7 条全消失）仍 PASS；现在必须红。
-    ("tests lib 764 独占、无 main 标题行必须红（TD-181 假绿形态）", judge_tests(
+    # TD-181 假绿形态：旧实现按累加值判 ⇒ `lib 806` 独占（main 的 7 条全消失）仍 PASS；现在必须红。
+    ("tests lib 806 独占、无 main 标题行必须红（TD-181 假绿形态）", judge_tests(
         0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
-           "test result: ok. 764 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
+           "test result: ok. 806 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
      FAIL, _TESTS_FLOORS),
     ("tests lib 800 + main 6（总数达地板、main 低于分目标地板）必须红", judge_tests(
         0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
@@ -935,29 +947,29 @@ SELF_CASES = [
            "     Running unittests src/main.rs (target/release/deps/liikesim_rs-def)\n"
            "test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
      FAIL, _TESTS_FLOORS),
-    ("tests lib 756 + main 8（总数达地板、lib 低于分目标地板）必须红", judge_tests(
+    ("tests lib 798 + main 8（总数达地板、lib 低于分目标地板）必须红", judge_tests(
         0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
-           "test result: ok. 756 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+           "test result: ok. 798 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
            "     Running unittests src/main.rs (target/release/deps/liikesim_rs-def)\n"
            "test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
      FAIL, _TESTS_FLOORS),
     # rc=0 但第二行有 failed：证明 failed 也是全行累加，不只读第一行
     ("tests 第二行有 failed（rc=0）必须红", judge_tests(
         0, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
-           "test result: ok. 757 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+           "test result: ok. 799 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
            "     Running unittests src/main.rs (target/release/deps/liikesim_rs-def)\n"
            "test result: ok. 673 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
      FAIL, _TESTS_FLOORS),
     ("tests 任一 target 红", judge_tests(
         101, "     Running unittests src/lib.rs (target/release/deps/liikesim_rs-abc)\n"
-             "test result: ok. 757 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
+             "test result: ok. 799 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"
              "     Running unittests src/main.rs (target/release/deps/liikesim_rs-def)\n"
              "test result: FAILED. 6 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
      FAIL, _TESTS_FLOORS),
     # 真实输出形态（Windows `\` 斜杠 + bin 目标各 0 条 + Doc-tests 0 passed / 1 ignored）⇒ PASS。
     ("tests 全 target 输出形态（Windows 斜杠 + bin 0 + doc 0）", judge_tests(
         0, "     Running unittests src\\lib.rs (target\\release\\deps\\liikesim_rs-abc.exe)\n"
-           "test result: ok. 757 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.34s\n"
+           "test result: ok. 800 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.34s\n"
            "     Running unittests src\\main.rs (target\\release\\deps\\liikesim_rs-def.exe)\n"
            "test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n"
            "     Running unittests src\\bin\\parse_diag.rs (target\\release\\deps\\parse_diag-ghi.exe)\n"
@@ -967,7 +979,7 @@ SELF_CASES = [
      PASS, _TESTS_FLOORS),
     ("tests 无汇总行", judge_tests(101, "error[E0308]: mismatched types"), UNDETERMINED),
     ("tests 有汇总行但无目标标题行 ⇒ 无法判定", judge_tests(
-        0, "test result: ok. 764 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
+        0, "test result: ok. 806 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out;\n"),
      UNDETERMINED, _TESTS_FLOORS),
     ("exit 0", judge_exit("build", "x", 0, ""), PASS),
     ("exit 101", judge_exit("build", "x", 101, "error: could not compile"), FAIL),
