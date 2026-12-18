@@ -737,6 +737,8 @@
 | `stat_edge_time_series_uses_explicit_ids_slice_not_step_ids_field` | `src/sim/tests.rs:8021` |
 | `step_publishes_sorted_snapshot_for_post_step_reads_and_skips_removed_ids` | `src/sim/tests.rs:8073` |
 | `update_vehicles_returns_sorted_snapshot_and_leaves_step_ids_to_step` | `src/sim/tests.rs:8103` |
+| `history_record_birth_entrance_count_only_with_timestamp` | `src/sim/tests.rs:8118` |
+| `history_record_vehicle_samples_use_explicit_ids_slice` | `src/sim/tests.rs:8135` |
 | `trim_bsms_drops_oldest_when_over_capacity` | `src/sim/vsl.rs:548` |
 | `build_vsl_zone_tail_is_capped_at_100m` | `src/sim/vsl.rs:572` |
 | `build_vsl_zone_tail_is_clamped_to_a_short_upstream_road` | `src/sim/vsl.rs:602` |
@@ -807,5 +809,5 @@
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3504` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3524` |
 
-共 **796** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/command_table.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/tests.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`。
+共 **798** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/command_table.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/tests.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->

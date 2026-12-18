@@ -5,16 +5,17 @@
 //! - [`Simulator::apply_motion`] —— 位移循环整段（遍历 `ids` + `next_speed[idx]`）；
 //! - [`Simulator::sample_capture_points`] —— 四个调用点共用的唯一调用形状（4 支，文档逐字保留）；
 //! - [`Simulator::stat_enter_edge`] / [`Simulator::stat_leave_edge`] —— 仅被位移路径调用的
-//!   进出边记账（`edgeEntranceTime` / `edgeTravelTime`）。
+//!   进出边记账（`edgeEntranceTime` / `edgeTravelTime`）；实现已归位 `sim/history.rs`
+//!   （批次 130 / T-130C），本模块只在原调用时点调用它们。
 //!
 //! **纯搬移**：分支条件（含 `!(new_progress < conn.len)` 的 NaN 同形写法）、`prof` guard
 //! （`UV_DISPLACE_LOOP`）、`sample_capture_points` 的 4 个区间口径与末实参 `d`、
 //! `route_map_nonempty` 闸门、`conn_kind == ConnKind::Connection` 的 `reset_hop`、
 //! `exited` 的移除顺序、`arrived_tick` / `stat_*` 写入次序逐字未动；判据是默认路径 G1 逐字节相同。
 //!
-//! **不搬的**：编排（VSL switch、建索引、LC 决策、合流/让行表、速度链、`veh_stats` 第 4b 段、
-//! `advance_lane_changes`、`step_ids` 移交）留在 `sim.rs::update_vehicles`；速度链在
-//! `sim/chain.rs`。
+//! **不搬的**：编排（VSL switch、建索引、LC 决策、合流/让行表、速度链、`veh_stats` 第 4b 段
+//! 调用、`advance_lane_changes`、`step_ids` 移交）留在 `sim.rs::update_vehicles`；速度链在
+//! `sim/chain.rs`；历史统计的写读实现归 `sim/history.rs`（批次 130 / T-130C）。
 
 use std::collections::BTreeMap;
 
@@ -266,36 +267,7 @@ impl Simulator {
         self.detector.sample(edge, lane, pos_before, pos_after, speed, sec);
     }
 
-    /// 记一次「进入某条边」：写该车该边的 `edgeEntranceTime`（原版 `setEdgeEntranceTime`）。
-    pub(super) fn stat_enter_edge(&mut self, id: &str, edge: i32, t: f64) {
-        self.veh_stats
-            .entry(id.to_string())
-            .or_default()
-            .edges
-            .entry(edge)
-            .or_default()
-            .entrance_t = Some(t);
-    }
-
-    /// 记一次「驶离某边」：`edgeTravelTime = 离开时刻 − 进入时刻`。
-    /// 没有进入时刻（外部添加车辆的首条边）时不写，与原版一致。
-    ///
-    /// **T-303 追加**：同一时点、同一个 `travelTime` 也追加进
-    /// `timeExitVehicleTravelTimeList` 的当前时间桶（源码 `UpdateVehicleLocation:191-201`
-    /// 两件事写在同一段代码里：先写该车 `edgeTravelTime`，再往边的
-    /// `timeExitVehicleTravelTimeList` 按其 `ArrayList.add` 追加）。
-    pub(super) fn stat_leave_edge(&mut self, id: &str, edge: i32, t: f64) {
-        let Some(stat) = self.veh_stats.get_mut(id).and_then(|s| s.edges.get_mut(&edge)) else { return };
-        let Some(t0) = stat.entrance_t else { return };
-        let travel = t - t0;
-        stat.travel_t = Some(travel);
-        let b = Self::time_bucket(t);
-        self.edge_time_stats
-            .entry(edge)
-            .or_default()
-            .exit_travel
-            .entry(b)
-            .or_default()
-            .push(travel);
-    }
+    // 进出边记账（`stat_enter_edge` / `stat_leave_edge`）已归位 `sim/history.rs`
+    // （批次 130 / T-130C）：本模块仍按原调用时点调用同名 Simulator 方法；历史表
+    // 的写入语义只由 history 拥有。
 }

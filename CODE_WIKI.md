@@ -38,7 +38,7 @@ src/
   sim.rs         仿真内核（Krauss、逐秒泊松需求、LC2013、zipper 合流、VSL 共享开关、BSM）
                  + M2 起持 `signals: IntersectionTable`（`new()` 建 / `reset()` 重建 /
                  整秒分支推进相位 / 速度循环信号停线 / zipper 绿灯过滤）
-                 + 11 个生产子模块（见 `wiki/modules.md`；批次 110 / 120 / 125 / 128 与 TD-186/187/189 抽出）：
+                 + 12 个生产子模块（见 `wiki/modules.md`；批次 110 / 120 / 125 / 128 / 130 与 TD-186/187/189 抽出）：
                    sim/demand.rs 需求/投放子系统（λ 口径、需求源、整秒投放、受阻顺延、投放流水线
                                  `pick_spawn_lane`/`spawn_on_lane`、入口占位 `entry_clear`、初速 `safe_init_speed`）
                    sim/vsl.rs    RSU / VSL / BSM（`VslControl` 12 字段 + `Default` + 14 方法 + 2 个 `pub(crate)` 访问器；协议层只走访问器；公开类型 `RsuStatus`）
@@ -50,7 +50,8 @@ src/
                    sim/zipper.rs      合流表与合流准入（T-125E）
                    sim/follow.rs      Krauss 跟驰原语（T-125G）
                    sim/chain.rs       单车速度链 ⓪–⑧ 九站次序与逐车求值 `evaluate_speed_chain`（批次 128 / T-128A）
-                   sim/motion.rs      运动转移 `apply_motion` + `sample_capture_points` + 进出边记账（批次 128 / T-128B）
+                   sim/motion.rs      运动转移 `apply_motion` + `sample_capture_points`（批次 128 / T-128B；进出边记账实现归 history）
+                   sim/history.rs     车辆/边历史统计唯一 owner（出生/每步采样/进出边/10 Hz 时间序列与读访问器；批次 130 / T-130C）
                    sim/tests.rs       内核测试套件（T-125A；由 `include!` 嵌入 `mod tests`）
   halt.rs        停驶判定的**唯一谓词** `is_halted(f64)`（f32 收窄口径；crate 内私有，只在 `lib.rs` 声明）
   vehicle_api.rs M1 车辆实体族 23 条命令装配（参数解析 → Simulator 调用 → 响应串，
@@ -149,18 +150,19 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/chain.rs` | 353 |
 | `src/sim/demand.rs` | 683 |
 | `src/sim/follow.rs` | 186 |
+| `src/sim/history.rs` | 236 |
 | `src/sim/lane_change.rs` | 1984 |
 | `src/sim/lane_index.rs` | 361 |
-| `src/sim/motion.rs` | 301 |
+| `src/sim/motion.rs` | 273 |
 | `src/sim/observer.rs` | 91 |
 | `src/sim/protocol.rs` | 578 |
 | `src/sim/routing.rs` | 220 |
-| `src/sim/tests.rs` | 8114 |
+| `src/sim/tests.rs` | 8154 |
 | `src/sim/vsl.rs` | 844 |
 | `src/sim/zipper.rs` | 321 |
-| `src/sim.rs` | 2641 |
+| `src/sim.rs` | 2489 |
 | `src/vehicle_api.rs` | 3556 |
-| **合计** | **45875** |
+| **合计** | **45971** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

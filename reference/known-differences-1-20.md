@@ -322,9 +322,9 @@
 
 9. **`getSingleEdgeInfo.timeExitVehicleTravelTimeList` 已实现（M3 收尾订正）**。
    旧表述为「恒空（训练未用 `--throughput_edge` 时无影响）」，**该表述已于 M3 失效**：
-   T-303 在 `stat_leave_edge`（`src/sim/motion.rs::stat_leave_edge`）实现了 `exit_travel` 写入
+   T-303 在 `stat_leave_edge`（`src/sim/history.rs::stat_leave_edge`）实现了 `exit_travel` 写入
    （`travel = 离开时刻 − 进入时刻`，按 10 Hz 分桶 `push`），`reset()` 一并清空
-   （`src/sim/motion.rs::stat_leave_edge` 的 `exit_travel` 写入处），并由 `exit_travel_time_equals_leave_minus_enter`（`src/sim/tests.rs` 的 `exit_travel_time_equals_leave_minus_enter`）
+   （`src/sim/history.rs::stat_leave_edge` 的 `exit_travel` 写入处），并由 `exit_travel_time_equals_leave_minus_enter`（`src/sim/tests.rs` 的 `exit_travel_time_equals_leave_minus_enter`）
    与「reset 后清空」两层测试锁定。
    **剩余的实际差异**不是「空 vs 非空」，而是**值与键集合依赖车流**：本实现与原版的
    `vehicleNumber` 类动态量同理，跨实现不可比 ⇒ `tools/m3_parity_diff.py` 把它的**键集合**归
