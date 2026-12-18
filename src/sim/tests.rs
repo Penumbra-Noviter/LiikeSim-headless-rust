@@ -7095,7 +7095,8 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
 
             let road: Road = sim.net.roads.get(&1).expect("路 1").clone();
             let params = sim.vehicles.get("v").expect("车在网").params;
-            let index = LaneIndex::default();
+            // T-128F：`conn_tail_progress` 走 `LaneIndex` 的连接器占位 ⇒ 必须先按当前车表建索引
+            let index = sim.build_lane_index();
             let expected_capped = {
                 let v = sim.vehicles.get("v").expect("车在网");
                 let remaining = road.length - v.pos;
@@ -7272,10 +7273,12 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
 
         let road: Road = sim.net.roads.get(&1).expect("路 1").clone();
         let params = sim.vehicles.get("v").expect("车在网").params;
-        let index = sim.build_lane_index();
         let mut stats = SimStats::default();
         let call = |sim: &Simulator, stats: &mut SimStats, cur: f64| -> Option<f64> {
             let v = sim.vehicles.get("v").expect("车在网");
+            // T-128F：`conn_tail_progress` 走 `LaneIndex` 的连接器占位 ⇒ 每次按当前车表重建索引
+            // （判据 4 会改尾部车位置；旧实现每次全表扫描，天然看到最新位置）。
+            let index = sim.build_lane_index();
             let ctx = SpeedChainCtx {
                 id: "v",
                 v,
@@ -7797,4 +7800,170 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         }
         assert!(sim.departed_tick.contains(&"1_0_1".to_string()), "自然车进 departed_tick");
         assert!(sim.departed_tick.contains(&"ext".to_string()), "外部车进 departed_tick");
+    }
+
+    /// 连接器查询测试用三路段网（边 1/2/3，各 2 车道，300 m）。
+    fn conn_query_net() -> Network {
+        let mut net = Network::default();
+        for e in [1, 2, 3] {
+            net.roads.insert(e, straight_road_t102(e, 300.0, 2));
+        }
+        net.edge_order = vec![1, 2, 3];
+        net
+    }
+
+    /// 摆一辆在连接器上的车：从 `(from_edge, from_lane)` 到 `(to_edge, to_lane)`，连接器长
+    /// `len`、已推进 `progress`（`pos = progress − len`，与生产口径一致）。
+    fn put_conn_car(
+        sim: &mut Simulator,
+        id: &str,
+        from_edge: i32,
+        from_lane: i32,
+        to_edge: i32,
+        to_lane: i32,
+        len: f64,
+        progress: f64,
+    ) {
+        put_car(sim, id, to_edge, to_lane, progress - len);
+        let v = sim.vehicles.get_mut(id).expect("车在网");
+        v.conn = Some(Conn { from_edge, from_lane, to_edge, to_lane, len });
+    }
+
+    /// **T-128F**：`conn_leader` 走 `LaneIndex` 连接器占位后的三条口径。
+    ///
+    /// 构型（连接器长 10，车长默认 5 ⇒ 半车长之和 5）：
+    /// - `me` 在 `(1,1)→(3,1)` 进度 6（`pos = −4`）；
+    /// - `front` 同连接器进度 8（`pos = −2`，speed 9.0）⇒ `gap = (8−6) − 5 = −3`；
+    /// - `behind` 同连接器进度 2（`pos = −8`）；
+    /// - `other` **另一条**连接器 `(2,1)→(3,1)` 进度 9（`pos = −1`，speed 13.0）⇒ 必须被过滤；
+    /// - `down` 下游车道 `(3,1)` 的路段车（`conn = None`，pos 20，speed 11.0）⇒ 不在连接器占位里。
+    ///
+    /// 判据：① 只取同连接器、`p > progress` 的最近者（`other` 更靠前但被滤掉，且「换到 `other`
+    /// 自己的连接器查它」能命中作对照）；② 排除 `me`（进度 4 查询时 `me` 是最近的 `p > 4` 者，
+    /// 必须跳过后取 `front`）；③ 无同连接器前车（进度 10）⇒ `None`，回落输入 `leader_in_lane`
+    /// 仍读下游车（`gap = 20 − 0 − 5 = 15`，`rest = 10 − 10 = 0`）。
+    #[test]
+    fn conn_leader_index_filters_same_connector_excludes_me_and_leaves_downstream_to_fallback() {
+        let mut sim = Simulator::new(conn_query_net(), 0.1);
+        put_conn_car(&mut sim, "me", 1, 1, 3, 1, 10.0, 6.0);
+        put_conn_car(&mut sim, "front", 1, 1, 3, 1, 10.0, 8.0);
+        put_conn_car(&mut sim, "behind", 1, 1, 3, 1, 10.0, 2.0);
+        put_conn_car(&mut sim, "other", 2, 1, 3, 1, 10.0, 9.0);
+        put_car(&mut sim, "down", 3, 1, 20.0);
+        sim.vehicles.get_mut("front").expect("车在网").speed = 9.0;
+        sim.vehicles.get_mut("other").expect("车在网").speed = 13.0;
+        sim.vehicles.get_mut("down").expect("车在网").speed = 11.0;
+        let index = sim.build_lane_index();
+        let my_len = 5.0;
+
+        // ① 同连接器、`p > progress` 的最小 p 者 = `front`（`other` 在另一条连接器上被滤掉）
+        let (gap, speed, pred_decel) =
+            sim.conn_leader(&index, 1, 1, 6.0, my_len, "me").expect("同连接器前车 front 应命中");
+        assert!((gap - (-3.0)).abs() < 1e-9, "gap = (8−6) − 0.5×(5+5) = −3，实际 {gap}");
+        assert_eq!(speed, 9.0, "前车速度取 front 的 9.0（不是 other 的 13.0）");
+        assert_eq!(pred_decel, VehicleParams::default().max_decel, "前车 maxDecel 取默认车型值");
+
+        // 对照：换到 `other` 自己的连接器 `(2,1)` 查 ⇒ 命中 `other`（证明 ① 不是索引里没有它）
+        let (gap_o, speed_o, _) =
+            sim.conn_leader(&index, 2, 1, 0.0, my_len, "me").expect("(2,1) 上应有 other");
+        assert!((gap_o - 4.0).abs() < 1e-9, "gap = (9−0) − 0.5×(5+5) = 4，实际 {gap_o}");
+        assert_eq!(speed_o, 13.0, "前车速度取 other 的 13.0");
+
+        // ② 排除 me：进度 4 查询时 `me`(6) 是最近的 p>4 者，必须跳过 ⇒ 取 `front`(8)
+        let (gap2, speed2, _) =
+            sim.conn_leader(&index, 1, 1, 4.0, my_len, "me").expect("排除 me 后应取 front");
+        assert!((gap2 - (-1.0)).abs() < 1e-9, "gap = (8−4) − 5 = −1，实际 {gap2}");
+        assert_eq!(speed2, 9.0, "跳过 me（默认 speed 20.0）后取 front 的 9.0");
+
+        // ③ 无同连接器前车（同连接器最前 `front` 在 8 ≤ 10）⇒ None，调用方回落下游车道
+        assert!(
+            sim.conn_leader(&index, 1, 1, 10.0, my_len, "me").is_none(),
+            "进度 10 之后同连接器无车 ⇒ None（不得把下游路段车当同连接器前车）"
+        );
+        let (g, s, _) = sim.leader_in_lane(&index, 3, 1, 0.0, "me").expect("回落：下游车道应有车");
+        let rest = 10.0 - 10.0;
+        assert!((g + rest - 15.0).abs() < 1e-9, "回落 gap = 20 − 0 − 5 + 0 = 15，实际 {}", g + rest);
+        assert_eq!(s, 11.0, "回落前车速度取 down 的 11.0");
+    }
+
+    /// **T-128F**：`conn_tail_progress` 走 `LaneIndex` 连接器占位后的口径：
+    /// 同连接器最小进度、排除 `me`、异连接器不计、无车 `INFINITY`、非法 `len` 兜底 0。
+    ///
+    /// 构型：`(1,1)` 上 `a`=2.0 / `b`=5.0 / `me`=0.0；`(2,1)` 上 `other`=0.1；
+    /// `(4,1)` 上 `bad` 的 `len = −5`、`pos = 3.0`（`conn_progress` 非法 len 兜底为 0）。
+    #[test]
+    fn conn_tail_progress_index_takes_min_same_connector_skips_me_and_handles_illegal_len() {
+        let mut sim = Simulator::new(conn_query_net(), 0.1);
+        put_conn_car(&mut sim, "a", 1, 1, 3, 1, 10.0, 2.0);
+        put_conn_car(&mut sim, "b", 1, 1, 3, 1, 10.0, 5.0);
+        put_conn_car(&mut sim, "me", 1, 1, 3, 1, 10.0, 0.0);
+        put_conn_car(&mut sim, "other", 2, 1, 3, 1, 10.0, 0.1);
+        put_conn_car(&mut sim, "bad", 4, 1, 3, 1, -5.0, 3.0);
+        let index = sim.build_lane_index();
+
+        assert_eq!(
+            sim.conn_tail_progress(&index, 1, 1, "me"),
+            2.0,
+            "同连接器最小进度 = a(2.0)；other 在另一连接器、bad 在 (4,1) 都不计"
+        );
+        assert_eq!(
+            sim.conn_tail_progress(&index, 1, 1, "nobody"),
+            0.0,
+            "me 不再被排除时，最小进度是 me 自己的 0.0"
+        );
+        let other_tail = sim.conn_tail_progress(&index, 2, 1, "nobody");
+        assert!(
+            (other_tail - 0.1).abs() < 1e-9,
+            "异连接器独立统计（other = 0.1，经 pos=−9.9 往返有 3.6e-16 舍入），实际 {other_tail}"
+        );
+        let empty = sim.conn_tail_progress(&index, 9, 9, "me");
+        assert_eq!(empty, f64::INFINITY, "无车连接器 ⇒ INFINITY");
+        assert_eq!(
+            sim.conn_tail_progress(&index, 4, 1, "me"),
+            0.0,
+            "非法 len（−5）兜底为进度 0（不 panic、不出 NaN）"
+        );
+        assert_eq!(Simulator::conn_progress(3.0, -5.0), 0.0, "口径自检：conn_progress 非法 len ⇒ 0");
+    }
+
+    /// **T-128F**：相等进度平局按**索引序（rank = id 字典序）**确定性打破。
+    ///
+    /// 夹具：同连接器 `(1,1)→(3,1)`、进度同为 2 的两辆车，只有 speed / 车长不同（让「选中谁」
+    /// 可观察）：
+    /// - `aa`：speed 3.0、length 4.0 ⇒ 若选中，`gap = (2−0) − 0.5×(5+4) = −2.5`；
+    /// - `bb`：speed 7.0、length 5.0 ⇒ 若选中，`gap = (2−0) − 0.5×(5+5) = −3.0。
+    ///
+    /// 判据：两车都在时选 `aa`（rank 最小）；只摆 `bb` 时选 `bb`（证明选择随车表变化，
+    /// 不是恒取 `aa` 或恒取先插入者）。
+    ///
+    /// 可失败性：把 `conn_lists` 排序的 `a.1.cmp(&b.1)` 改成 `b.1.cmp(&a.1)` ⇒ 两车都在时
+    /// 选 `bb`（speed 7.0、gap −3.0）⇒ 第一条断言红。
+    #[test]
+    fn conn_leader_tie_at_equal_progress_resolves_by_rank() {
+        let build = |with_aa: bool| -> (Simulator, LaneIndex) {
+            let mut sim = Simulator::new(conn_query_net(), 0.1);
+            put_conn_car(&mut sim, "me", 1, 1, 3, 1, 10.0, 0.0);
+            if with_aa {
+                put_conn_car(&mut sim, "aa", 1, 1, 3, 1, 10.0, 2.0);
+                let v = sim.vehicles.get_mut("aa").expect("车在网");
+                v.speed = 3.0;
+                v.params.length = 4.0;
+            }
+            put_conn_car(&mut sim, "bb", 1, 1, 3, 1, 10.0, 2.0);
+            sim.vehicles.get_mut("bb").expect("车在网").speed = 7.0;
+            let index = sim.build_lane_index();
+            (sim, index)
+        };
+
+        let (sim, index) = build(true);
+        let (gap, speed, _) =
+            sim.conn_leader(&index, 1, 1, 0.0, 5.0, "me").expect("两车同进度 ⇒ 应选中 aa");
+        assert!((gap - (-2.5)).abs() < 1e-9, "选 aa：gap = 2 − 0.5×(5+4) = −2.5，实际 {gap}");
+        assert_eq!(speed, 3.0, "相等进度取 rank 最小者 aa（speed 3.0），不是 bb（7.0）");
+
+        let (sim_bb, index_bb) = build(false);
+        let (gap_b, speed_b, _) =
+            sim_bb.conn_leader(&index_bb, 1, 1, 0.0, 5.0, "me").expect("只有 bb ⇒ 应选中 bb");
+        assert!((gap_b - (-3.0)).abs() < 1e-9, "选 bb：gap = 2 − 0.5×(5+5) = −3.0，实际 {gap_b}");
+        assert_eq!(speed_b, 7.0, "只摆 bb 时选 bb");
     }

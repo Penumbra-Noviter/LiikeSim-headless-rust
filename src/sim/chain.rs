@@ -125,7 +125,7 @@ impl Simulator {
             let _g = crate::prof::guard(crate::prof::SL_LEADER);
             if let Some(c) = v.conn {
                 let progress = Self::conn_progress(v.pos, c.len);
-                match self.conn_leader(c.from_edge, c.from_lane, progress, params.length, id) {
+                match self.conn_leader(index, c.from_edge, c.from_lane, progress, params.length, id) {
                     Some(l) => Some(l),
                     None => {
                         // 落到下游车道：缺口 = 连接器剩余 + 下游车道里程
@@ -335,7 +335,7 @@ impl Simulator {
         if remaining > cur * self.dt + 1e-9 {
             return None;
         }
-        let tail = self.conn_tail_progress(ctx.v.edge, ctx.v.lane, ctx.id);
+        let tail = self.conn_tail_progress(ctx.index, ctx.v.edge, ctx.v.lane, ctx.id);
         if tail >= self.cfg.conn_entry_clear {
             return None;
         }

@@ -29,6 +29,10 @@ use crate::network::Road;
 #[derive(Default)]
 pub(super) struct LaneIndex {
     lists: HashMap<(i32, i32), Vec<(f64, u32)>>,
+    /// 连接器相位占位（批次 128 / T-128F）：按 `(from_edge, from_lane)` 分组、按
+    /// `(progress, rank)` 升序；值是 `(progress, rank)`，`progress = conn_progress(pos, len)`。
+    /// **只收录 `v.conn == Some(c)` 的车**（换道幽灵占位不属于连接器相位）。
+    conn_lists: HashMap<(i32, i32), Vec<(f64, u32)>>,
     /// 按字典序升序的全部车辆 id（`rank` = 下标）。
     pub(super) ids: Vec<String>,
     /// 与 `ids` 同下标：车长（`leader_in_lane` / `follower_in_lane` 的自身车长回退用）。
@@ -40,6 +44,11 @@ pub(super) struct LaneIndex {
 impl LaneIndex {
     pub(super) fn list(&self, edge: i32, lane: i32) -> Option<&[(f64, u32)]> {
         self.lists.get(&(edge, lane)).map(|v| v.as_slice())
+    }
+
+    /// 连接器相位占位：`(from_edge, from_lane)` 那条连接器上的车，按 `(progress, rank)` 升序。
+    fn conn_list(&self, from_edge: i32, from_lane: i32) -> Option<&[(f64, u32)]> {
+        self.conn_lists.get(&(from_edge, from_lane)).map(|v| v.as_slice())
     }
 
     pub(super) fn id(&self, rank: u32) -> &str {
@@ -61,6 +70,10 @@ impl Simulator {
     /// 同时产出按字典序排序的 `index.ids`（批次 117 起取代独立的 `ids_collect_sort`：
     /// 直接作为 `update_vehicles` 的确定性遍历序；批次 124 起从上一拍 `step_ids`
     /// 回收仍存活车辆的 `String` 分配，只有新投放车辆克隆 id）。
+    ///
+    /// 批次 128 / T-128F：同时产出**连接器相位占位** `conn_lists`（按 `(from_edge, from_lane)`
+    /// 分组、按 `(progress, rank)` 升序），供 [`Self::conn_tail_progress`] / [`Self::conn_leader`]
+    /// 查询 —— 两者不再全表扫描 `self.vehicles`。
     #[cfg(test)]
     pub(super) fn build_lane_index(&self) -> LaneIndex {
         self.build_lane_index_with_ids(Vec::new())
@@ -79,6 +92,7 @@ impl Simulator {
         let mut lens = Vec::with_capacity(entries.len());
         let mut conns = Vec::with_capacity(entries.len());
         let mut lists: HashMap<(i32, i32), Vec<(f64, u32)>> = HashMap::new();
+        let mut conn_lists: HashMap<(i32, i32), Vec<(f64, u32)>> = HashMap::new();
         let mut rp = 0usize;
         for (rank, (id, v)) in entries.iter().enumerate() {
             let r = rank as u32;
@@ -98,15 +112,31 @@ impl Simulator {
             if let Some(lc) = v.change {
                 lists.entry((v.edge, lc.target)).or_default().push((v.pos, r));
             }
+            // 连接器相位占位：只收录真在连接器上的车（`v.conn == Some(c)`；换道幽灵占位
+            // 只是路段占位、不属于连接器相位）。进度口径与查询侧共用 `conn_progress`。
+            if let Some(c) = v.conn {
+                let progress = Self::conn_progress(v.pos, c.len);
+                conn_lists.entry((c.from_edge, c.from_lane)).or_default().push((progress, r));
+            }
         }
+        let by_pos_rank = |a: &(f64, u32), b: &(f64, u32)| {
+            a.0.partial_cmp(&b.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| a.1.cmp(&b.1))
+        };
         for list in lists.values_mut() {
+            list.sort_by(by_pos_rank);
+        }
+        for list in conn_lists.values_mut() {
+            // 连接器占位按 `(progress, rank)` 升序：**相等进度按 rank 升序**是 T-128F 选定的
+            // 平局语义（`conn_leader` 取第一个满足条件的条目 ⇒ 相等 p 取最低 rank = id 字典序最小）。
             list.sort_by(|a, b| {
                 a.0.partial_cmp(&b.0)
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| a.1.cmp(&b.1))
             });
         }
-        LaneIndex { lists, ids, lens, conns }
+        LaneIndex { lists, conn_lists, ids, lens, conns }
     }
 
     /// 同车道前车：(gap, 前车速度, 前车 maxDecel)
@@ -271,17 +301,25 @@ impl Simulator {
     /// 对应原版节点车表 `intersectionVehicleNum` 的用途：一条连接器是一段单车宽物理空间，
     /// 出口处的准入要看到它当前的尾部。仅统计**同一 (from_edge, from_lane) 连接器**上的车
     /// （原版 transfer 分支只比同一个 `nextConnection`，两股匝道车在连接器内互不可见）。
-    pub(super) fn conn_tail_progress(&self, from_edge: i32, from_lane: i32, me: &str) -> f64 {
+    ///
+    /// 批次 128 / T-128F：改走 `LaneIndex` 的连接器占位（`conn_list`：按 `(from_edge, from_lane)`
+    /// 分组、按 `(progress, rank)` 升序）—— 不再遍历 `self.vehicles` 全表。比较口径保持旧式
+    /// `progress < best`：NaN 进度被跳过（旧实现同样跳过），相等进度取到同一个值（最小进度）。
+    pub(super) fn conn_tail_progress(
+        &self,
+        index: &LaneIndex,
+        from_edge: i32,
+        from_lane: i32,
+        me: &str,
+    ) -> f64 {
+        let Some(list) = index.conn_list(from_edge, from_lane) else {
+            return f64::INFINITY;
+        };
         let mut best = f64::INFINITY;
-        for (id, v) in &self.vehicles {
-            if id == me {
+        for &(progress, rank) in list {
+            if index.id(rank) == me {
                 continue;
             }
-            let Some(c) = v.conn else { continue };
-            if c.from_edge != from_edge || c.from_lane != from_lane {
-                continue;
-            }
-            let progress = Self::conn_progress(v.pos, c.len);
             if progress < best {
                 best = progress;
             }
@@ -293,30 +331,31 @@ impl Simulator {
     ///
     /// 原版 `findPredVehicle`（transfer 分支）：在 `intersectionVehicleNum[nodeId]` 里找
     /// `nextConnection` 相同、`transferPos` 更大且最近的车；没有则退到下游车道的第一辆。
+    ///
+    /// 批次 128 / T-128F：改走 `LaneIndex` 的连接器占位（按 `(progress, rank)` 升序）——
+    /// 不再遍历 `self.vehicles` 全表。索引升序 ⇒ 第一个 `p > progress` 且不是 `me` 的条目
+    /// 就是「`p > progress` 的最小 p 者」；**相等进度**时按索引序取最低 rank（= id 字典序
+    /// 最小者）确定性地打破平局（旧实现按 HashMap 迭代序、相等 p 保留先遇到者）。
     pub(super) fn conn_leader(
         &self,
+        index: &LaneIndex,
         from_edge: i32,
         from_lane: i32,
         progress: f64,
         my_len: f64,
         me: &str,
     ) -> Option<(f64, f64, f64)> {
-        let mut best: Option<(&Vehicle, f64)> = None;
-        for (id, v) in &self.vehicles {
-            if id == me {
+        for &(p, rank) in index.conn_list(from_edge, from_lane)? {
+            // `!(p > progress)` 同时跳过 `p <= progress` 与 NaN 进度（与旧比较方向一致）
+            if !(p > progress) || index.id(rank) == me {
                 continue;
             }
-            let Some(c) = v.conn else { continue };
-            if c.from_edge != from_edge || c.from_lane != from_lane {
+            let Some(pred) = self.vehicles.get(index.id(rank)) else {
                 continue;
-            }
-            let p = Self::conn_progress(v.pos, c.len);
-            if p > progress && best.map(|(_, bp)| p < bp).unwrap_or(true) {
-                best = Some((v, p));
-            }
+            };
+            let gap = (p - progress) - 0.5 * (my_len + pred.params.length);
+            return Some((gap, pred.speed, pred.params.max_decel));
         }
-        let (pred, p) = best?;
-        let gap = (p - progress) - 0.5 * (my_len + pred.params.length);
-        Some((gap, pred.speed, pred.params.max_decel))
+        None
     }
 }
