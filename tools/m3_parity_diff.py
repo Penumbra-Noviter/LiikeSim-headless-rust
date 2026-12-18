@@ -67,15 +67,23 @@ import json
 import math
 import os
 import re
-import socket
 import subprocess
 import sys
-import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, TextIO
 
-from _spawn import no_window
+from _proof_harness import (
+    ProtoSocket,
+    connect,
+    kill_tree as _kill_tree,
+    port_arg as _port_arg,
+    port_in_use,
+    repo_root as _repo_root,
+    start_server as _start_server,
+    tail as _tail,
+    wait_port_free,
+)
 
 __all__ = [
     "CAT_CONSISTENT",
@@ -670,11 +678,6 @@ def compare_case(case: Case, actual: str) -> list[Row]:
 
 
 # --------------------------------------------------------------------------- 黄金语料
-def _repo_root() -> Path:
-    """仓库根（`tools/` 的上一级）：默认 exe / 语料 / 日志都相对它解析。"""
-    return Path(__file__).resolve().parents[1]
-
-
 def default_golden_path() -> Path:
     """默认黄金语料路径：`<repo>/tools/golden/m3_roads.json`（版本控制内，不读 `runs/`）。"""
     return _repo_root() / "tools" / "golden" / "m3_roads.json"
@@ -1049,100 +1052,6 @@ def run_self_test(golden: Golden | None = None, log: Any = print) -> int:
     return EXIT_OK if not failed else EXIT_FAILED
 
 
-# --------------------------------------------------------------------------- 服务端
-class ProtoSocket:
-    """一请求一响应文本客户端（单行 JSON + `\\n` 分帧，按需累积到换行）。"""
-
-    def __init__(self, host: str = "127.0.0.1", port: int = DEFAULT_PORT,
-                 timeout: float = 120.0) -> None:
-        self._sock = socket.create_connection((host, port), timeout=timeout)
-        self._sock.settimeout(timeout)
-        self._buf = b""
-
-    def call(self, function: str, params: dict[str, Any] | None = None) -> str:
-        """发一条命令并返回响应文本（已去掉行尾换行）。"""
-        msg = json.dumps({
-            "clientRequestFunction": function,
-            "clientRequestParameter": params or {},
-        }, ensure_ascii=False) + "\n"
-        self._sock.sendall(msg.encode("utf-8"))
-        while b"\n" not in self._buf:
-            chunk = self._sock.recv(1 << 20)
-            if not chunk:
-                raise ConnectionError(f"服务端关闭连接（等待 {function} 的响应时）")
-            self._buf += chunk
-        line, self._buf = self._buf.split(b"\n", 1)
-        return line.decode("utf-8", "replace").strip()
-
-    def close(self) -> None:
-        """关闭连接。"""
-        self._sock.close()
-
-
-def _clean_env() -> dict[str, str]:
-    """剔除全部 `LS_*` 的环境变量副本（验的是默认构建行为）。"""
-    return {k: v for k, v in os.environ.items() if not k.startswith("LS_")}
-
-
-def _port_report(port: int) -> list[str]:
-    """`netstat -ano` 里「本端口仍在本地地址列被占用」的行（`TIME_WAIT` 不计占用）。"""
-    try:
-        out = subprocess.run(["netstat", "-ano"], capture_output=True, text=True,
-                             timeout=60, **no_window()).stdout
-    except (OSError, subprocess.SubprocessError) as exc:
-        return [f"netstat 执行失败: {exc}"]
-    hits: list[str] = []
-    any_re = re.compile(rf":{port}(?:\s|$)")
-    for raw in out.splitlines():
-        line = raw.strip()
-        if not any_re.search(line):
-            continue
-        fields = line.split()
-        if len(fields) >= 2 and fields[1].endswith(f":{port}") and "TIME_WAIT" not in line:
-            hits.append(line)
-    return hits
-
-
-def _wait_port_free(port: int, timeout: float = 10.0) -> tuple[bool, list[str]]:
-    """轮询直到本端口不再被占用（返回 `(是否释放, 占用行)`）。"""
-    deadline = time.time() + timeout
-    hits: list[str] = []
-    while True:
-        hits = _port_report(port)
-        if not hits:
-            return True, []
-        if time.time() >= deadline:
-            return False, hits
-        time.sleep(0.25)
-
-
-def _kill_tree(pid: int) -> None:
-    """按 PID 树强制结束服务进程（`taskkill /F /T /PID`）。"""
-    subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True, text=True,
-                   **no_window())
-
-
-def _start_server(exe: Path, net: Path, port: int, dt: float,
-                  sink: TextIO) -> subprocess.Popen[str]:
-    """起 `liikesim-rs serve`，输出写到 `sink`（文件句柄），并剔除继承的 `LS_*`。"""
-    cmd = [str(exe), "serve", "--net", str(net), "--dt", str(dt), "--port", str(port)]
-    return subprocess.Popen(cmd, stdout=sink, stderr=subprocess.STDOUT, env=_clean_env(),
-                            **no_window())
-
-
-def _connect(port: int, timeout: float = 25.0) -> ProtoSocket:
-    """等服务起来并连上。"""
-    deadline = time.time() + timeout
-    last: Exception | None = None
-    while time.time() < deadline:
-        try:
-            return ProtoSocket(port=port)
-        except OSError as exc:
-            last = exc
-            time.sleep(0.2)
-    raise RuntimeError(f"连不上 127.0.0.1:{port}（{last}）")
-
-
 # --------------------------------------------------------------------------- 执行器
 class ParityRun:
     """逐 case 重放并记账（观测 → 摊平 → 比对）。"""
@@ -1347,26 +1256,7 @@ def _fmt(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, sort_keys=True)
 
 
-def _tail(path: Path, count: int = 8) -> list[str]:
-    """读文件尾部若干行（服务端输出留证用；文件不存在时返回一行说明）。"""
-    try:
-        return path.read_text(encoding="utf-8", errors="replace").strip().splitlines()[-count:]
-    except OSError as exc:
-        return [f"读取 {path} 失败: {exc}"]
-
-
 # --------------------------------------------------------------------------- CLI
-def _port_arg(text: str) -> int:
-    """`--port` 校验：必须是 1..65535 的整数（超范围由 argparse 以退出码 2 拒绝）。"""
-    try:
-        value = int(text)
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"端口必须是整数：{text!r}")
-    if not 1 <= value <= 65535:
-        raise argparse.ArgumentTypeError(f"端口必须在 1..65535：{value}")
-    return value
-
-
 def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     """命令行参数（默认值指向真实语料与 release exe，但都不是唯一选项）。"""
     ap = argparse.ArgumentParser(
@@ -1443,7 +1333,7 @@ def main(argv: list[str] | None = None) -> int:
         if not str(net) or not net.exists():
             print(f"[env] 找不到路网文件：{net}（可用 --net 指定）", file=sys.stderr)
             return EXIT_ENV
-        busy = _port_report(args.port)
+        busy = port_in_use(args.port)
         if busy:
             print(f"[env] 端口 {args.port} 已被占用（换 --port，或先停掉占用进程）：",
                   file=sys.stderr)
@@ -1463,11 +1353,11 @@ def main(argv: list[str] | None = None) -> int:
     try:
         server_log.parent.mkdir(parents=True, exist_ok=True)
         if args.attach:
-            client = _connect(args.port)
+            client = connect(args.port, socket_timeout=120.0, recv_size=1 << 20)
         else:
             sink = open(server_log, "w", encoding="utf-8")  # noqa: SIM115 - 跨整个 run 生命周期
             proc = _start_server(exe, net, args.port, args.dt, sink)
-            client = _connect(args.port)
+            client = connect(args.port, socket_timeout=120.0, recv_size=1 << 20)
         run = ParityRun(client, golden, log_path)
         run.prepare(golden.warmup_steps)
         run.run_all()
@@ -1494,7 +1384,7 @@ def main(argv: list[str] | None = None) -> int:
                     proc.kill()
             if client is not None:
                 client.close()
-            released, busy_lines = _wait_port_free(args.port)
+            released, busy_lines, _any_lines = wait_port_free(args.port)
             print(f"[cleanup] taskkill /F /T /PID {proc.pid if proc else '?'} 已执行；"
                   f"netstat 复核本地端口 {args.port}：{'已释放' if released else '仍被占用'}")
             if not released:
