@@ -15,42 +15,23 @@
 use serde_json::{json, Map, Value};
 
 use crate::attr_query::{attr_names, UnknownPolicy};
+use crate::command_table::{dispatch as command_dispatch, CommandHandler};
 use crate::proto_util::{int_param, java_int_value};
 use crate::signal::{DurationError, Intersection, RejectReason};
 use crate::sim::Simulator;
 
-/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
-pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
-
-/// `getTrafficLightIdList` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_traffic_light_id_list_handler(_params: &Value, sim: &mut Simulator) -> String {
-    get_traffic_light_id_list(sim)
-}
-
-/// `getSingleTrafficLightInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_single_traffic_light_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_single_traffic_light_info(params, sim)
-}
-
-/// `getMultipleTrafficLightsInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_multiple_traffic_lights_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_multiple_traffic_lights_info(params, sim)
-}
-
-/// `getAllTrafficLightsInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_all_traffic_lights_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_all_traffic_lights_info(params, sim)
-}
-
-/// 本族**命令表**：`命令名 → 处理函数`，[`dispatch`] 的唯一分派来源（T-128G）。
-pub(crate) const COMMANDS: &[(&str, Handler)] = &[
-    ("getTrafficLightIdList", get_traffic_light_id_list_handler),
-    ("getSingleTrafficLightInfo", get_single_traffic_light_info_handler),
-    ("getMultipleTrafficLightsInfo", get_multiple_traffic_lights_info_handler),
-    ("getAllTrafficLightsInfo", get_all_traffic_lights_info_handler),
-    ("setCurrentPhaseId", set_current_phase_id),
-    ("setPhaseState", set_phase_state),
-    ("setPhaseDuration", set_phase_duration),
+/// 本族**命令表**：`命令名 → (效果, 处理函数)`，[`dispatch`] 的唯一分派来源（T-128G / T-130A）。
+///
+/// 前四条读命令登记为 [`CommandHandler::Read`]（只拿 `&Simulator`），后三条写命令为
+/// [`CommandHandler::Write`]。
+pub(crate) const COMMANDS: &[(&str, CommandHandler)] = &[
+    ("getTrafficLightIdList", CommandHandler::Read(get_traffic_light_id_list)),
+    ("getSingleTrafficLightInfo", CommandHandler::Read(get_single_traffic_light_info)),
+    ("getMultipleTrafficLightsInfo", CommandHandler::Read(get_multiple_traffic_lights_info)),
+    ("getAllTrafficLightsInfo", CommandHandler::Read(get_all_traffic_lights_info)),
+    ("setCurrentPhaseId", CommandHandler::Write(set_current_phase_id)),
+    ("setPhaseState", CommandHandler::Write(set_phase_state)),
+    ("setPhaseDuration", CommandHandler::Write(set_phase_duration)),
 ];
 
 /// 信号族命令的**唯一入口**：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`。
@@ -58,8 +39,7 @@ pub(crate) const COMMANDS: &[(&str, Handler)] = &[
 /// 返回 `None` = 本模块不认这条命令，交回 `server::dispatch` 的既有分支
 /// （最终落到 `请求失败：未实现 <func>`）。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
-    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
-    Some(handler(params, sim))
+    command_dispatch(COMMANDS, func, params, sim)
 }
 
 /// `getMultipleTrafficLightsInfo`：一次查多个交叉口，`{id: {attrs}}`。
@@ -426,7 +406,7 @@ fn set_phase_duration(params: &Value, sim: &mut Simulator) -> String {
 ///
 /// 失败串前缀 `获取信号灯列表失败：` 存在（源码字面），但本命令无参数可校验，
 /// 正常路径不产生它 —— **仅源码字面，未实测**。
-fn get_traffic_light_id_list(sim: &Simulator) -> String {
+fn get_traffic_light_id_list(_params: &Value, sim: &Simulator) -> String {
     let ids: Vec<String> = sim.protocol_signal_intersections().keys().map(|id| id.to_string()).collect();
     format!("[{}]", ids.join(", "))
 }
@@ -499,12 +479,12 @@ mod tests {
     #[test]
     fn id_list_is_all_nodes_not_only_tl() {
         let mut sim = sim_with(signal_net());
-        assert_eq!(get_traffic_light_id_list(&sim), "[1, 2]", "tl=0 也要返回");
+        assert_eq!(get_traffic_light_id_list(&serde_json::Value::Null, &sim), "[1, 2]", "tl=0 也要返回");
 
         for node in sim.net.nodes.values_mut() {
             node.tl = 1;
         }
-        assert_eq!(get_traffic_light_id_list(&sim), "[1, 2]", "tl=1 结果不得变化");
+        assert_eq!(get_traffic_light_id_list(&serde_json::Value::Null, &sim), "[1, 2]", "tl=1 结果不得变化");
     }
 
     /// 验收 2：响应是 **Java `List.toString()` 文本**，不是 JSON 数组 ——
@@ -514,7 +494,7 @@ mod tests {
     #[test]
     fn id_list_is_java_list_text_not_json() {
         let sim = sim_with(signal_net());
-        let resp = get_traffic_light_id_list(&sim);
+        let resp = get_traffic_light_id_list(&serde_json::Value::Null, &sim);
         assert!(resp.starts_with('[') && resp.ends_with(']'), "方括号包裹：{resp:?}");
         assert!(!resp.contains('"'), "不得含引号（Java List 文本无引号）：{resp:?}");
         assert_eq!(resp, "[1, 2]", "逗号 + 空格分隔：{resp:?}");
@@ -527,7 +507,7 @@ mod tests {
     #[test]
     fn id_list_empty_network_returns_empty_brackets() {
         let sim = sim_with(Network::default());
-        assert_eq!(get_traffic_light_id_list(&sim), "[]");
+        assert_eq!(get_traffic_light_id_list(&serde_json::Value::Null, &sim), "[]");
     }
 
     /// 验收 4：`dispatch` 只认领信号族命令，绝不越权认领既有命令。

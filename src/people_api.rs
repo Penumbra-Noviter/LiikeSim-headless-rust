@@ -30,6 +30,7 @@
 use serde_json::Value;
 
 use crate::attr_query::{attr_names, unknown_attr, UnknownPolicy};
+use crate::command_table::{dispatch as command_dispatch, CommandHandler};
 use crate::java_number::round_double;
 use crate::people::Person;
 use crate::proto_util::{fail_with, finite_f32_param, int_param, java_list};
@@ -110,36 +111,23 @@ impl PeopleError {
     }
 }
 
-/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
-pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
-
-/// `getPeopleIdList` 的表内 handler：实现只读 `&Simulator`（签名即「不写状态」的类型级证据）。
-fn get_people_id_list_handler(_params: &Value, sim: &mut Simulator) -> String {
-    get_people_id_list(sim)
-}
-
-/// `getSinglePeopleInfo` 的表内 handler：实现只读 `&Simulator`（签名即「不写状态」的类型级证据）。
-fn get_single_people_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_single_people_info(params, sim)
-}
-
-/// 本族**命令表**：`命令名 → 处理函数`，[`dispatch`] 的唯一分派来源（T-128G）。
+/// 本族**命令表**：`命令名 → (效果, 处理函数)`，[`dispatch`] 的唯一分派来源（T-128G / T-130A）。
 ///
-/// `T-601c` 起表内**五条**（3 写 + 2 读）；写侧三条写待落地队列，读侧两条只读表。
-pub(crate) const COMMANDS: &[(&str, Handler)] = &[
-    ("addPeopleXY", add_people_xy),
-    ("moveSinglePeople", move_single_people),
-    ("removePeople", remove_people),
-    ("getPeopleIdList", get_people_id_list_handler),
-    ("getSinglePeopleInfo", get_single_people_info_handler),
+/// `T-601c` 起表内**五条**（3 写 + 2 读）；写侧三条写待落地队列（[`CommandHandler::Write`]），
+/// 读侧两条只读表并登记为 [`CommandHandler::Read`]。
+pub(crate) const COMMANDS: &[(&str, CommandHandler)] = &[
+    ("addPeopleXY", CommandHandler::Write(add_people_xy)),
+    ("moveSinglePeople", CommandHandler::Write(move_single_people)),
+    ("removePeople", CommandHandler::Write(remove_people)),
+    ("getPeopleIdList", CommandHandler::Read(get_people_id_list)),
+    ("getSinglePeopleInfo", CommandHandler::Read(get_single_people_info)),
 ];
 
 /// 行人族协议入口：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`。
 ///
 /// 其余命令一律 `None`，交回 `server::dispatch` 的兜底串。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
-    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
-    Some(handler(params, sim))
+    command_dispatch(COMMANDS, func, params, sim)
 }
 
 /// `addPeopleXY`（`socket/ClientRequest.java:1683-1699` + `ChangePedestrianState.java:31-39`）。
@@ -341,8 +329,9 @@ fn remove_person(params: &Value, sim: &mut Simulator) -> Result<(), PeopleError>
 ///
 /// 源码形参表为空（`:1764`），实现只遍历 `ArrayList` + `String.valueOf(Integer)`、
 /// **抛不出异常** ⇒ `获取行人列表失败：`（`:1770`）不可达（`CONSENSUS.md` §1.3 第 1 行）。
-/// 本函数因此**不接收 `params`** —— 签名即「不读任何参数」的类型级证据。
-fn get_people_id_list(sim: &Simulator) -> String {
+/// 本函数因此**不读任何参数**（`_params` 仅占位以纳入统一 Read 表）—— 不拿 `&mut Simulator`
+/// 即「只读」的类型级证据。
+fn get_people_id_list(_params: &Value, sim: &Simulator) -> String {
     java_list(&sim.protocol_people_ids())
 }
 

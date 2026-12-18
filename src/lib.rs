@@ -1,6 +1,7 @@
 //! liikesim-rs 库入口：路网解析 + 仿真内核 + socket 兼容层
 
 mod attr_query;
+mod command_table;
 pub mod detector;
 pub mod detector_api;
 pub mod geom;

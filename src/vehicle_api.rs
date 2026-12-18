@@ -20,6 +20,7 @@ use std::collections::BTreeMap;
 
 use serde_json::{Map, Value};
 
+use crate::command_table::{dispatch as command_dispatch, CommandHandler};
 use crate::geom::{
     forward_path_points, java_float, lane_boundary_distance, lane_exists, LaneBoundary,
 };
@@ -1022,7 +1023,7 @@ const VEHICLE_STAT_ATTRS: [&str; 4] = [
 ///
 /// 源码依据 `VehicleValueRetrieval.getDepartedVehicleIdList` 读 `departed` 表；外部
 /// `addVehicle` 后**未 step** 即可见（实测 `spike §Q1(c)`：`departed=[1_10_1, EXT_A]`）。
-fn get_departed_vehicle_id_list(sim: &Simulator) -> String {
+fn get_departed_vehicle_id_list(_params: &Value, sim: &Simulator) -> String {
     java_list(sim.protocol_departed_ids())
 }
 
@@ -1030,7 +1031,7 @@ fn get_departed_vehicle_id_list(sim: &Simulator) -> String {
 ///
 /// 只有「终点边走到头且无下一连接」才入表（`update_vehicles` 的 `next_hop == None` 分支）；
 /// `removeVehicle` 移除的车**不在**此表（共识 §4.6 / research §2.12）。
-fn get_arrived_vehicle_id_list(sim: &Simulator) -> String {
+fn get_arrived_vehicle_id_list(_params: &Value, sim: &Simulator) -> String {
     java_list(sim.protocol_arrived_ids())
 }
 
@@ -1159,77 +1160,50 @@ fn get_single_vehicle_forward_path_points(params: &Value, sim: &Simulator) -> St
     java_list(&inner)
 }
 
-/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
-pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
-
-/// `getMultipleVehiclesInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_multiple_vehicles_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_multiple_vehicles_info(params, sim)
-}
-
-/// `getDepartedVehicleIdList` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_departed_vehicle_id_list_handler(_params: &Value, sim: &mut Simulator) -> String {
-    get_departed_vehicle_id_list(sim)
-}
-
-/// `getArrivedVehicleIdList` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_arrived_vehicle_id_list_handler(_params: &Value, sim: &mut Simulator) -> String {
-    get_arrived_vehicle_id_list(sim)
-}
-
-/// `getAllVehiclesStatistics` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_all_vehicles_statistics_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_all_vehicles_statistics(params, sim)
-}
-
-/// `getSingleVehicleDistanceToLaneLeft` 的表内 handler：固定 `LaneBoundary::Left` 调 [`vehicle_lane_distance`]。
-fn vehicle_lane_distance_left_handler(params: &Value, sim: &mut Simulator) -> String {
+/// `getSingleVehicleDistanceToLaneLeft` 的 Read 适配器：固定 `LaneBoundary::Left` 调 [`vehicle_lane_distance`]。
+fn vehicle_lane_distance_left_handler(params: &Value, sim: &Simulator) -> String {
     vehicle_lane_distance(params, sim, LaneBoundary::Left)
 }
 
-/// `getSingleVehicleDistanceToLaneRight` 的表内 handler：固定 `LaneBoundary::Right` 调 [`vehicle_lane_distance`]。
-fn vehicle_lane_distance_right_handler(params: &Value, sim: &mut Simulator) -> String {
+/// `getSingleVehicleDistanceToLaneRight` 的 Read 适配器：固定 `LaneBoundary::Right` 调 [`vehicle_lane_distance`]。
+fn vehicle_lane_distance_right_handler(params: &Value, sim: &Simulator) -> String {
     vehicle_lane_distance(params, sim, LaneBoundary::Right)
 }
 
-/// `getSingleVehicleDistanceToLaneCenter` 的表内 handler：固定 `LaneBoundary::Center` 调 [`vehicle_lane_distance`]。
-fn vehicle_lane_distance_center_handler(params: &Value, sim: &mut Simulator) -> String {
+/// `getSingleVehicleDistanceToLaneCenter` 的 Read 适配器：固定 `LaneBoundary::Center` 调 [`vehicle_lane_distance`]。
+fn vehicle_lane_distance_center_handler(params: &Value, sim: &Simulator) -> String {
     vehicle_lane_distance(params, sim, LaneBoundary::Center)
 }
 
-/// `getSingleVehicleForwardPathPoints` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_single_vehicle_forward_path_points_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_single_vehicle_forward_path_points(params, sim)
-}
-
-/// 本族**命令表**：`命令名 → 处理函数`，[`dispatch`] 的唯一分派来源（T-128G）。
+/// 本族**命令表**：`命令名 → (效果, 处理函数)`，[`dispatch`] 的唯一分派来源（T-128G / T-130A）。
 ///
 /// **M1 的 23 条已全部在表**：T-103 的多车属性、T-104 的 6 条写入、T-105 的 2 条目标车道、
-/// T-106 的 2 条路径、T-107 的 5 条增删摆位、T-108 的 7 条读取补充。
-pub(crate) const COMMANDS: &[(&str, Handler)] = &[
-    ("getMultipleVehiclesInfo", get_multiple_vehicles_info_handler),
-    ("setSingleVehicleSpeed", set_single_vehicle_speed),
-    ("setMultipleVehiclesSpeed", set_multiple_vehicles_speed),
-    ("setSingleVehicleAcceleration", set_single_vehicle_acceleration),
-    ("setMultipleVehiclesAcceleration", set_multiple_vehicles_acceleration),
-    ("setSingleVehicleMaxSpeed", set_single_vehicle_max_speed),
-    ("setMultipleVehiclesMaxSpeed", set_multiple_vehicles_max_speed),
-    ("setSingleVehicleRoute", set_single_vehicle_route),
-    ("setMultipleVehiclesRoute", set_multiple_vehicles_route),
-    ("addVehicle", add_vehicle),
-    ("addVehicleXY", add_vehicle_xy),
-    ("moveSingleVehicle", move_single_vehicle),
-    ("moveMultipleVehicles", move_multiple_vehicles),
-    ("removeVehicle", remove_vehicle),
-    ("getDepartedVehicleIdList", get_departed_vehicle_id_list_handler),
-    ("getArrivedVehicleIdList", get_arrived_vehicle_id_list_handler),
-    ("getAllVehiclesStatistics", get_all_vehicles_statistics_handler),
-    ("getSingleVehicleDistanceToLaneLeft", vehicle_lane_distance_left_handler),
-    ("getSingleVehicleDistanceToLaneRight", vehicle_lane_distance_right_handler),
-    ("getSingleVehicleDistanceToLaneCenter", vehicle_lane_distance_center_handler),
-    ("getSingleVehicleForwardPathPoints", get_single_vehicle_forward_path_points_handler),
-    ("setSingleVehicleTargetLane", set_single_vehicle_target_lane),
-    ("setMultipleVehiclesTargetLane", set_multiple_vehicles_target_lane),
+/// T-106 的 2 条路径、T-107 的 5 条增删摆位、T-108 的 7 条读取补充。只读命令统一登记为
+/// [`CommandHandler::Read`]（只拿 `&Simulator`），写命令登记为 [`CommandHandler::Write`]。
+pub(crate) const COMMANDS: &[(&str, CommandHandler)] = &[
+    ("getMultipleVehiclesInfo", CommandHandler::Read(get_multiple_vehicles_info)),
+    ("setSingleVehicleSpeed", CommandHandler::Write(set_single_vehicle_speed)),
+    ("setMultipleVehiclesSpeed", CommandHandler::Write(set_multiple_vehicles_speed)),
+    ("setSingleVehicleAcceleration", CommandHandler::Write(set_single_vehicle_acceleration)),
+    ("setMultipleVehiclesAcceleration", CommandHandler::Write(set_multiple_vehicles_acceleration)),
+    ("setSingleVehicleMaxSpeed", CommandHandler::Write(set_single_vehicle_max_speed)),
+    ("setMultipleVehiclesMaxSpeed", CommandHandler::Write(set_multiple_vehicles_max_speed)),
+    ("setSingleVehicleRoute", CommandHandler::Write(set_single_vehicle_route)),
+    ("setMultipleVehiclesRoute", CommandHandler::Write(set_multiple_vehicles_route)),
+    ("addVehicle", CommandHandler::Write(add_vehicle)),
+    ("addVehicleXY", CommandHandler::Write(add_vehicle_xy)),
+    ("moveSingleVehicle", CommandHandler::Write(move_single_vehicle)),
+    ("moveMultipleVehicles", CommandHandler::Write(move_multiple_vehicles)),
+    ("removeVehicle", CommandHandler::Write(remove_vehicle)),
+    ("getDepartedVehicleIdList", CommandHandler::Read(get_departed_vehicle_id_list)),
+    ("getArrivedVehicleIdList", CommandHandler::Read(get_arrived_vehicle_id_list)),
+    ("getAllVehiclesStatistics", CommandHandler::Read(get_all_vehicles_statistics)),
+    ("getSingleVehicleDistanceToLaneLeft", CommandHandler::Read(vehicle_lane_distance_left_handler)),
+    ("getSingleVehicleDistanceToLaneRight", CommandHandler::Read(vehicle_lane_distance_right_handler)),
+    ("getSingleVehicleDistanceToLaneCenter", CommandHandler::Read(vehicle_lane_distance_center_handler)),
+    ("getSingleVehicleForwardPathPoints", CommandHandler::Read(get_single_vehicle_forward_path_points)),
+    ("setSingleVehicleTargetLane", CommandHandler::Write(set_single_vehicle_target_lane)),
+    ("setMultipleVehiclesTargetLane", CommandHandler::Write(set_multiple_vehicles_target_lane)),
 ];
 
 /// 车辆实体族命令的**唯一入口**：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`。
@@ -1237,8 +1211,7 @@ pub(crate) const COMMANDS: &[(&str, Handler)] = &[
 /// 返回 `None` = 本模块不认这条命令，交回 `server::dispatch` 的既有分支
 /// （最终落到 `请求失败：未实现 <func>`）。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
-    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
-    Some(handler(params, sim))
+    command_dispatch(COMMANDS, func, params, sim)
 }
 
 #[cfg(test)]

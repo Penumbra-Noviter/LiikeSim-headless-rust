@@ -37,6 +37,7 @@ use std::collections::BTreeMap;
 use serde_json::{json, Value};
 
 use crate::attr_query::{attr_names, unknown_attr, UnknownPolicy};
+use crate::command_table::{dispatch as command_dispatch, CommandHandler};
 use crate::detector::CapturePoint;
 use crate::java_number::round_float;
 use crate::proto_util::{fail_with, int_list, int_param, java_list};
@@ -112,45 +113,22 @@ impl InfoError {
     }
 }
 
-/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
-pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
-
-/// `getDataCaptureIdList` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_data_capture_id_list_handler(_params: &Value, sim: &mut Simulator) -> String {
-    get_data_capture_id_list(sim)
-}
-
-/// `getSingleDataCaptureInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_single_data_capture_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_single_data_capture_info(params, sim)
-}
-
-/// `getMultipleDataCapturesInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_multiple_data_captures_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_multiple_data_captures_info(params, sim)
-}
-
-/// `getAllDataCapturesInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_all_data_captures_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_all_data_captures_info(params, sim)
-}
-
-/// 本族**命令表**：`命令名 → 处理函数`，[`dispatch`] 的唯一分派来源（T-128G）。
+/// 本族**命令表**：`命令名 → (效果, 处理函数)`，[`dispatch`] 的唯一分派来源（T-128G / T-130A）。
 ///
-/// 表内 4 条即本族认领集合（T-413/T-414/T-415 全部落地）。
-pub(crate) const COMMANDS: &[(&str, Handler)] = &[
-    ("getDataCaptureIdList", get_data_capture_id_list_handler),
-    ("getSingleDataCaptureInfo", get_single_data_capture_info_handler),
-    ("getMultipleDataCapturesInfo", get_multiple_data_captures_info_handler),
-    ("getAllDataCapturesInfo", get_all_data_captures_info_handler),
+/// 表内 4 条即本族认领集合（T-413/T-414/T-415 全部落地）；4 条均为只读，
+/// 全部登记为 [`CommandHandler::Read`]（实现只拿 `&Simulator`）。
+pub(crate) const COMMANDS: &[(&str, CommandHandler)] = &[
+    ("getDataCaptureIdList", CommandHandler::Read(get_data_capture_id_list)),
+    ("getSingleDataCaptureInfo", CommandHandler::Read(get_single_data_capture_info)),
+    ("getMultipleDataCapturesInfo", CommandHandler::Read(get_multiple_data_captures_info)),
+    ("getAllDataCapturesInfo", CommandHandler::Read(get_all_data_captures_info)),
 ];
 
 /// 检测器族协议入口：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`。
 ///
 /// 不认领返回 `None`，交回 `server::dispatch` 的既有兜底（`请求失败：未实现 <func>`）。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
-    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
-    Some(handler(params, sim))
+    command_dispatch(COMMANDS, func, params, sim)
 }
 
 /// `getDataCaptureIdList`：全部采集点编号，Java List 文本，**升序**。
@@ -166,7 +144,7 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
 /// `road_api` 的 `getEdgeIdList` 同一处分。数据源 `DetectorTable::id_list()` 已是升序。
 ///
 /// **无失败路径**：无参数可校验、表空也返回 `[]`（原版同上，无异常分支）。
-fn get_data_capture_id_list(sim: &Simulator) -> String {
+fn get_data_capture_id_list(_params: &Value, sim: &Simulator) -> String {
     java_list(&sim.protocol_detector_ids())
 }
 

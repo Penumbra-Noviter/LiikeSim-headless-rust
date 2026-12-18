@@ -42,6 +42,7 @@
 
 use serde_json::Value;
 
+use crate::command_table::{dispatch as command_dispatch, CommandHandler};
 use crate::proto_util::{fail_with, java_int_value};
 use crate::sim::Simulator;
 
@@ -63,42 +64,21 @@ fn unbound() -> String {
     fail_with(prefix::REQUEST, UNBOUND)
 }
 
-/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
-pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
-
-/// `getNonMotorIdList` 的表内 handler：零参数校验，忽略参数与仿真器，恒回 [`unbound`]。
-fn get_non_motor_id_list_handler(_params: &Value, _sim: &mut Simulator) -> String {
+/// `getNonMotorIdList`：零参数校验，忽略参数与仿真器，恒回 [`unbound`]。
+fn get_non_motor_id_list(_params: &Value, _sim: &Simulator) -> String {
     unbound()
 }
 
-/// `getSingleNonMotorInfo` 的表内 handler：忽略仿真器（本模块零状态），调原实现。
-fn get_single_non_motor_info_handler(params: &Value, _sim: &mut Simulator) -> String {
-    get_single_non_motor_info(params)
-}
-
-/// `addNonMotorXY` 的表内 handler：忽略仿真器（本模块零状态），调原实现。
-fn add_non_motor_xy_handler(params: &Value, _sim: &mut Simulator) -> String {
-    add_non_motor_xy(params)
-}
-
-/// `moveSingleNonMotor` 的表内 handler：忽略仿真器（本模块零状态），调原实现。
-fn move_single_non_motor_handler(params: &Value, _sim: &mut Simulator) -> String {
-    move_single_non_motor(params)
-}
-
-/// `removeNonMotor` 的表内 handler：忽略仿真器（本模块零状态），调原实现。
-fn remove_non_motor_handler(params: &Value, _sim: &mut Simulator) -> String {
-    remove_non_motor(params)
-}
-
-/// 本族**命令表**：`命令名 → 处理函数`，[`dispatch`] 的唯一分派来源（T-128G）。
-pub(crate) const COMMANDS: &[(&str, Handler)] = &[
+/// 本族**命令表**：`命令名 → (效果, 处理函数)`，[`dispatch`] 的唯一分派来源（T-128G / T-130A）。
+///
+/// 5 条命令零状态、全部只读（[`CommandHandler::Read`]：实现只拿 `&Simulator`），恒回未绑定串。
+pub(crate) const COMMANDS: &[(&str, CommandHandler)] = &[
     // 零校验：即使传 `{"x":"bad"}` 也必须回未绑定串，不得回参数错（票面 AC6）。
-    ("getNonMotorIdList", get_non_motor_id_list_handler),
-    ("getSingleNonMotorInfo", get_single_non_motor_info_handler),
-    ("addNonMotorXY", add_non_motor_xy_handler),
-    ("moveSingleNonMotor", move_single_non_motor_handler),
-    ("removeNonMotor", remove_non_motor_handler),
+    ("getNonMotorIdList", CommandHandler::Read(get_non_motor_id_list)),
+    ("getSingleNonMotorInfo", CommandHandler::Read(get_single_non_motor_info)),
+    ("addNonMotorXY", CommandHandler::Read(add_non_motor_xy)),
+    ("moveSingleNonMotor", CommandHandler::Read(move_single_non_motor)),
+    ("removeNonMotor", CommandHandler::Read(remove_non_motor)),
 ];
 
 /// 非机动车族协议入口：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`（恒为未绑定串）。
@@ -106,15 +86,14 @@ pub(crate) const COMMANDS: &[(&str, Handler)] = &[
 /// 不认领返回 `None`。`_sim` **不被读取**：本模块零状态（票面契约 D）。保留该形参是为了与
 /// `vehicle_api::dispatch` / `people_api::dispatch` 等六个族入口**同签名**。
 pub fn dispatch(func: &str, params: &Value, _sim: &mut Simulator) -> Option<String> {
-    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
-    Some(handler(params, _sim))
+    command_dispatch(COMMANDS, func, params, _sim)
 }
 
 /// `getSingleNonMotorInfo`（`ClientRequest.java:1814-1822` + `NonMotorValueRetrieval.java:29-45`）。
 ///
 /// 四段逐级阻断：id 存在 → attributes 存在且是列表 → 元素全为字符串。末段（元素类型）在
 /// **取 runtime 之前**（`:33-35` 的 `allMatch`）⇒ 它在未绑定串之前（AC3 的④）。
-fn get_single_non_motor_info(params: &Value) -> String {
+fn get_single_non_motor_info(params: &Value, _sim: &Simulator) -> String {
     if let Err(resp) = request_prefix(params, "nonMotorId", "non_motor_id") {
         return resp;
     }
@@ -131,7 +110,7 @@ fn get_single_non_motor_info(params: &Value) -> String {
 /// `addNonMotorXY`（`ClientRequest.java:1824-1840`）：六参顺序
 /// `nonMotorId → nonMotorTypeId → x → y → z → angle`。`nonMotorTypeId` 用 [`int_value`]
 /// （`Number.intValue()`：向零截断）而**不是** `proto_util::int_param`（后者拒 `7.5`）。
-fn add_non_motor_xy(params: &Value) -> String {
+fn add_non_motor_xy(params: &Value, _sim: &Simulator) -> String {
     if let Err(resp) = request_prefix(params, "nonMotorId", "non_motor_id") {
         return resp;
     }
@@ -149,7 +128,7 @@ fn add_non_motor_xy(params: &Value) -> String {
 
 /// `moveSingleNonMotor`（`ClientRequest.java:1842-1851`）：五参顺序
 /// `nonMotorId → x → y → z → angle`（**没有** `nonMotorTypeId`）。
-fn move_single_non_motor(params: &Value) -> String {
+fn move_single_non_motor(params: &Value, _sim: &Simulator) -> String {
     if let Err(resp) = request_prefix(params, "nonMotorId", "non_motor_id") {
         return resp;
     }
@@ -162,7 +141,7 @@ fn move_single_non_motor(params: &Value) -> String {
 }
 
 /// `removeNonMotor`（`ClientRequest.java:1853-1862` 之后同款助手）：只有 `nonMotorId`。
-fn remove_non_motor(params: &Value) -> String {
+fn remove_non_motor(params: &Value, _sim: &Simulator) -> String {
     if let Err(resp) = request_prefix(params, "nonMotorId", "non_motor_id") {
         return resp;
     }

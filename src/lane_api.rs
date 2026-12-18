@@ -49,38 +49,22 @@
 use serde_json::Value;
 
 use crate::attr_query::{attr_names, unknown_attr, UnknownPolicy};
+use crate::command_table::{dispatch as command_dispatch, CommandHandler};
 use crate::proto_util::{fail_with, int_param};
 use crate::proto_util::java_string_list as java_list;
 use crate::sim::Simulator;
 
-/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
-pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
-
-/// `getLaneIdList` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_lane_id_list_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_lane_id_list(params, sim)
-}
-
-/// `getSingleLaneInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_single_lane_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_single_lane_info(params, sim)
-}
-
-/// `getAllLanesInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_all_lanes_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_all_lanes_info(params, sim)
-}
-
-/// 本族**命令表**：`命令名 → 处理函数`（`spec.md` §5.1），[`dispatch`] 的唯一分派来源（T-128G）。
+/// 本族**命令表**：`命令名 → (效果, 处理函数)`（`spec.md` §5.1），[`dispatch`] 的唯一分派来源（T-128G / T-130A）。
 ///
-/// 表内 6 条即本族认领集合；族内测试断言表条数与分派行为。
-pub(crate) const COMMANDS: &[(&str, Handler)] = &[
-    ("getLaneIdList", get_lane_id_list_handler),
-    ("getSingleLaneInfo", get_single_lane_info_handler),
-    ("getAllLanesInfo", get_all_lanes_info_handler),
-    ("setLaneSpeedLimit", set_lane_speed_limit),
-    ("setLaneOpen", set_lane_open),
-    ("setLaneVehicleTypeRestriction", set_lane_vehicle_type_restriction),
+/// 表内 6 条即本族认领集合；前三读命令登记为 [`CommandHandler::Read`]（只拿 `&Simulator`），
+/// 后三写命令登记为 [`CommandHandler::Write`]。
+pub(crate) const COMMANDS: &[(&str, CommandHandler)] = &[
+    ("getLaneIdList", CommandHandler::Read(get_lane_id_list)),
+    ("getSingleLaneInfo", CommandHandler::Read(get_single_lane_info)),
+    ("getAllLanesInfo", CommandHandler::Read(get_all_lanes_info)),
+    ("setLaneSpeedLimit", CommandHandler::Write(set_lane_speed_limit)),
+    ("setLaneOpen", CommandHandler::Write(set_lane_open)),
+    ("setLaneVehicleTypeRestriction", CommandHandler::Write(set_lane_vehicle_type_restriction)),
 ];
 
 /// 车道族命令的**唯一入口**：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`。
@@ -91,8 +75,7 @@ pub(crate) const COMMANDS: &[(&str, Handler)] = &[
 /// 六条命令**一律**返回 `Some`：失败也走 `Some(错误串)` —— 缺键 / 坏类型 / 越界 id
 /// 都只产错误串，不 panic、不断连接（用户裁决 D3/D4；`signal_api` 的四条不变量同源）。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
-    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
-    Some(handler(params, sim))
+    command_dispatch(COMMANDS, func, params, sim)
 }
 
 // ---------------------------------------------------------------- 失败串

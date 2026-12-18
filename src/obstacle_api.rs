@@ -42,6 +42,7 @@
 use serde_json::{json, Value};
 
 use crate::attr_query::{attr_names, unknown_attr, UnknownPolicy};
+use crate::command_table::{dispatch as command_dispatch, CommandHandler};
 use crate::java_number::round_double;
 use crate::proto_util::{fail_with, finite_f32_param};
 use crate::sim::Simulator;
@@ -111,28 +112,20 @@ impl ObstacleError {
     }
 }
 
-/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
-pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
-
-/// `getAllObstaclesInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_all_obstacles_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_all_obstacles_info(params, sim)
-}
-
-/// 本族**命令表**：`命令名 → 处理函数`，[`dispatch`] 的唯一分派来源（T-128G）。
+/// 本族**命令表**：`命令名 → (效果, 处理函数)`，[`dispatch`] 的唯一分派来源（T-128G / T-130A）。
 ///
-/// 终态认领 **2 条**：`addObstacle`（写侧，T-501a）与 `getAllObstaclesInfo`（读侧，T-501b）。
-pub(crate) const COMMANDS: &[(&str, Handler)] = &[
-    ("addObstacle", add_obstacle),
-    ("getAllObstaclesInfo", get_all_obstacles_info_handler),
+/// 终态认领 **2 条**：`addObstacle`（写侧，[`CommandHandler::Write`]，T-501a）与
+/// `getAllObstaclesInfo`（读侧，[`CommandHandler::Read`]，T-501b）。
+pub(crate) const COMMANDS: &[(&str, CommandHandler)] = &[
+    ("addObstacle", CommandHandler::Write(add_obstacle)),
+    ("getAllObstaclesInfo", CommandHandler::Read(get_all_obstacles_info)),
 ];
 
 /// 障碍物族协议入口：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`。
 ///
 /// 其余命令一律返回 `None`，交回 `server::dispatch` 的兜底串 `请求失败：未实现 <func>`。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
-    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
-    Some(handler(params, sim))
+    command_dispatch(COMMANDS, func, params, sim)
 }
 
 // 三属性的白名单由 `get_all_obstacles_info` 的 `match` 臂**唯一**表达（源码

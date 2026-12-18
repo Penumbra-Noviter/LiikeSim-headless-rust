@@ -18,42 +18,21 @@
 use serde_json::{Map, Value};
 
 use crate::attr_query::{attr_names, UnknownPolicy};
+use crate::command_table::{dispatch as command_dispatch, CommandHandler};
 use crate::network::Road;
 use crate::java_number::{float_text, round_float};
 use crate::proto_util::{int_param, java_int_value, java_list};
 use crate::sim::Simulator;
 
-/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
-pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
-
-/// `getEdgeIdList` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_edge_id_list_handler(_params: &Value, sim: &mut Simulator) -> String {
-    get_edge_id_list(sim)
-}
-
-/// `getSingleEdgeInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_single_edge_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_single_edge_info(params, sim)
-}
-
-/// `getMultipleEdgesInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_multiple_edges_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_multiple_edges_info(params, sim)
-}
-
-/// `getAllEdgesInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
-fn get_all_edges_info_handler(params: &Value, sim: &mut Simulator) -> String {
-    get_all_edges_info(params, sim)
-}
-
-/// 本族**命令表**：`命令名 → 处理函数`（`spec.md` §5.1 前两类），[`dispatch`] 的唯一分派来源。
+/// 本族**命令表**：`命令名 → (效果, 处理函数)`（`spec.md` §5.1 前两类），[`dispatch`] 的唯一分派来源（T-128G / T-130A）。
 ///
-/// 表内 4 条即本族认领集合：`dispatch` 只认表内命令名，族内测试断言表条数与分派行为。
-pub(crate) const COMMANDS: &[(&str, Handler)] = &[
-    ("getEdgeIdList", get_edge_id_list_handler),
-    ("getSingleEdgeInfo", get_single_edge_info_handler),
-    ("getMultipleEdgesInfo", get_multiple_edges_info_handler),
-    ("getAllEdgesInfo", get_all_edges_info_handler),
+/// 表内 4 条即本族认领集合；4 条全是读命令，均登记为 [`CommandHandler::Read`]
+/// （实现只拿 `&Simulator`，类型上不可能写内核）。
+pub(crate) const COMMANDS: &[(&str, CommandHandler)] = &[
+    ("getEdgeIdList", CommandHandler::Read(get_edge_id_list)),
+    ("getSingleEdgeInfo", CommandHandler::Read(get_single_edge_info)),
+    ("getMultipleEdgesInfo", CommandHandler::Read(get_multiple_edges_info)),
+    ("getAllEdgesInfo", CommandHandler::Read(get_all_edges_info)),
 ];
 
 /// 三条读取命令共用的失败前缀（`spec.md` §6：`获取路段信息失败：` + 内层串）。
@@ -80,8 +59,7 @@ const ROAD_ATTRS: [&str; 9] = [
 /// 返回 `None` = 本模块不认这条命令，交回 `server::dispatch` 的既有分支
 /// （最终落到 `请求失败：未实现 <func>`）。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
-    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
-    Some(handler(params, sim))
+    command_dispatch(COMMANDS, func, params, sim)
 }
 
 // ---------------------------------------------------------------- 4 条读取命令
@@ -94,7 +72,7 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
 /// - 键序：原版 `HashMap.keySet()` 无序，本实现给**升序**（确定可复现，对拍按集合比）。
 ///
 /// 源码依据 `EdgeValueRetrieval.java:157-159` + `ClientRequest.java:1168-1187`。
-fn get_edge_id_list(sim: &Simulator) -> String {
+fn get_edge_id_list(_params: &Value, sim: &Simulator) -> String {
     let ids = sim.protocol_road_ids();
     java_list(&ids)
 }
