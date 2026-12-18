@@ -555,6 +555,10 @@
 | `production_part_ignores_test_marker_inside_string_and_comment` | `src/sim/protocol.rs:881` |
 | `protocol_rsu_active_matches_enabled_name_only` | `src/sim/protocol.rs:891` |
 | `field_matcher_respects_identifier_boundaries` | `src/sim/protocol.rs:916` |
+| `types_resolve_through_the_sim_reexport` | `src/sim/stats.rs:288` |
+| `debug_field_order_starts_with_the_first_listed_field` | `src/sim/stats.rs:302` |
+| `edge_stat_averages_are_none_without_samples` | `src/sim/stats.rs:319` |
+| `add_assign_touches_every_field` | `src/sim/stats.rs:336` |
 | `connector_position_extrapolates_upstream` | `src/sim/tests.rs:34` |
 | `landing_on_connector_endpoint_overlaps_conn_length` | `src/sim/tests.rs:56` |
 | `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim/tests.rs:88` |
@@ -820,5 +824,5 @@
 | `placement_keeps_upstream_edge_on_connector_phase` | `src/vehicle_attrs.rs:282` |
 | `next_edge_id_falls_back_to_minus_one` | `src/vehicle_attrs.rs:307` |
 
-共 **809** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/command_table.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/tests.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`, `src/vehicle_attrs.rs`。
+共 **813** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/command_table.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/stats.rs`, `src/sim/tests.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`, `src/vehicle_attrs.rs`。
 <!-- doc_sync:end -->

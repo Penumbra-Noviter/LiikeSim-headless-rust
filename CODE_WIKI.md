@@ -157,13 +157,14 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/observer.rs` | 91 |
 | `src/sim/protocol.rs` | 929 |
 | `src/sim/routing.rs` | 256 |
+| `src/sim/stats.rs` | 352 |
 | `src/sim/tests.rs` | 8199 |
 | `src/sim/vsl.rs` | 844 |
 | `src/sim/zipper.rs` | 321 |
-| `src/sim.rs` | 2489 |
+| `src/sim.rs` | 2231 |
 | `src/vehicle_api.rs` | 3362 |
 | `src/vehicle_attrs.rs` | 314 |
-| **合计** | **46815** |
+| **合计** | **46909** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
