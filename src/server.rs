@@ -149,6 +149,109 @@ fn handle_client_with(
     handle_client_with_limits(stream, state, read_timeout, LINE_COMPLETION_DEADLINE)
 }
 
+/// 一条请求行帧的读取结果（`read_request_line` 的输出；只描述字节/期限层，不解析协议）。
+#[derive(Debug, PartialEq, Eq)]
+enum LineOutcome {
+    /// 一条完整帧（保留原始换行；UTF-8 已校验）；空行/纯空白行仍由调用方 `trim` 跳过。
+    Line(String),
+    /// 首字节前对端 EOF（本次没有数据）。
+    Eof,
+    /// 未换行累计或含换行内容超过 `LINE_LIMIT`。
+    TooLong,
+    /// 首字节前空闲超时（`read_timeout`）。
+    IdleTimeout,
+    /// 首字节后请求行总期限到点（`line_deadline`）。
+    LineDeadlineExceeded,
+    /// 请求行不是合法 UTF-8。
+    InvalidUtf8,
+}
+
+/// **请求行帧的唯一实现**（批次 131 / T-131B）：字节源 + 两个期限 + 可注入时钟 → `LineOutcome`。
+///
+/// 把原先缠在 `handle_client_with_limits` 里的 64 KiB 上限、首字节前空闲超时、
+/// 首字节后行完成期限、半行 EOF、非法 UTF-8 判定收进一个纯逻辑 seam：
+/// - `reader` 只需实现 `BufRead`（生产 = `BufReader<TcpStream>`，测试 = 脚本化分块/超时源）；
+/// - `set_timeout` 把「本次读应使用的有效超时」写回底层（测试可记录或忽略）；
+/// - `now` 驱动单调时钟（测试给脚本时间，不需要真实 `sleep`）。
+///
+/// 行为逐字保持：行内每段读取前设置 `min(行剩余期限, read_timeout)`；计时器早于
+/// `Instant` 期限返回且行剩余期限 ≤ `read_timeout` 时继续等；行期限到点与空闲超时分开返回；
+/// 半行 EOF 仍作为一条 `Line` 交给上层处理，下一次调用才返回 `Eof`。
+fn read_request_line<R, F, N>(
+    reader: &mut R,
+    read_timeout: Duration,
+    line_deadline: Duration,
+    mut set_timeout: F,
+    mut now: N,
+) -> std::io::Result<LineOutcome>
+where
+    R: BufRead,
+    F: FnMut(&mut R, Duration) -> std::io::Result<()>,
+    N: FnMut() -> Instant,
+{
+    let mut line: Vec<u8> = Vec::new();
+    let mut deadline: Option<Instant> = None;
+    loop {
+        let effective_timeout = match deadline {
+            Some(d) => {
+                let now = now();
+                if now >= d {
+                    return Ok(LineOutcome::LineDeadlineExceeded);
+                }
+                d.saturating_duration_since(now).min(read_timeout)
+            }
+            None => read_timeout,
+        };
+        set_timeout(reader, effective_timeout)?;
+        let buf = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(e) if is_timeout(&e) => {
+                if let Some(d) = deadline {
+                    let now = now();
+                    if now >= d {
+                        return Ok(LineOutcome::LineDeadlineExceeded);
+                    }
+                    // 定时器早于 `Instant` 期限返回（计时粒度）⇒ 继续等到期限。
+                    if d.saturating_duration_since(now) <= read_timeout {
+                        continue;
+                    }
+                }
+                return Ok(LineOutcome::IdleTimeout);
+            }
+            Err(e) => return Err(e),
+        };
+        if buf.is_empty() {
+            break;
+        }
+        let newline_pos = buf.iter().position(|&b| b == b'\n');
+        let take = newline_pos.map(|i| i + 1).unwrap_or(buf.len());
+        if deadline.is_none() && take > 0 {
+            deadline = Some(now() + line_deadline);
+        }
+        line.extend_from_slice(&buf[..take]);
+        reader.consume(take);
+        if newline_pos.is_some() {
+            break;
+        }
+        if line.len() > LINE_LIMIT {
+            return Ok(LineOutcome::TooLong);
+        }
+    }
+    if line.is_empty() {
+        return Ok(LineOutcome::Eof);
+    }
+    // 长度判定用「内容字节数」（不含帧尾换行）：恰好 64 KiB 的请求仍算合法。
+    let has_newline = line.ends_with(b"\n");
+    let content_len = if has_newline { line.len() - 1 } else { line.len() };
+    if content_len > LINE_LIMIT {
+        return Ok(LineOutcome::TooLong);
+    }
+    match String::from_utf8(line) {
+        Ok(s) => Ok(LineOutcome::Line(s)),
+        Err(_) => Ok(LineOutcome::InvalidUtf8),
+    }
+}
+
 /// 处理单个客户端连接：首字节前空闲受 `read_timeout` 约束，一条请求行从首字节到换行
 /// 受 `line_deadline` 总期限约束（T-105B；超期/超限/超时只断该连接并返回 `Ok(())`）。
 fn handle_client_with_limits(
@@ -168,87 +271,42 @@ fn handle_client_with_limits(
     // 读写共用同一个 TcpStream（不 `try_clone`）：Windows 上克隆句柄的读超时更新不会
     // 稳定传播给已克隆的读者；`BufReader` 持有的就是原句柄，超时改一处即全链路生效。
     let mut reader = BufReader::new(stream);
-    let mut line: Vec<u8> = Vec::new();
     loop {
-        line.clear();
-        let mut deadline: Option<Instant> = None;
-        let mut eof = false;
-        loop {
-            let effective_timeout = match deadline {
-                Some(d) => {
-                    let now = Instant::now();
-                    if now >= d {
-                        log_line_completion_timeout(line_deadline);
-                        return Ok(());
-                    }
-                    let remaining = d.saturating_duration_since(now);
-                    remaining.min(read_timeout)
-                }
-                None => read_timeout,
-            };
-            reader.get_ref().set_read_timeout(Some(effective_timeout))?;
-            let buf = match reader.fill_buf() {
-                Ok(buf) => buf,
-                Err(e) if is_timeout(&e) => {
-                    let now = Instant::now();
-                    if let Some(d) = deadline {
-                        if now >= d {
-                            log_line_completion_timeout(line_deadline);
-                            return Ok(());
-                        }
-                        // 定时器早于 `Instant` 期限返回（计时粒度）⇒ 继续等到期限。
-                        if d.saturating_duration_since(now) <= read_timeout {
-                            continue;
-                        }
-                    }
-                    eprintln!(
-                        "[liikesim-rs] 读超时：{} 秒内未收到完整一行，断开该连接",
-                        read_timeout.as_secs()
-                    );
-                    return Ok(());
-                }
-                Err(e) => {
-                    eprintln!("[liikesim-rs] read error: {e}");
-                    return Err(e);
-                }
-            };
-            if buf.is_empty() {
-                eof = true;
-                break;
+        let outcome = match read_request_line(
+            &mut reader,
+            read_timeout,
+            line_deadline,
+            |reader, timeout| reader.get_ref().set_read_timeout(Some(timeout)),
+            Instant::now,
+        ) {
+            Ok(outcome) => outcome,
+            Err(e) => {
+                eprintln!("[liikesim-rs] read error: {e}");
+                return Err(e);
             }
-            let newline_pos = buf.iter().position(|&b| b == b'\n');
-            let take = newline_pos.map(|i| i + 1).unwrap_or(buf.len());
-            if deadline.is_none() && take > 0 {
-                deadline = Some(Instant::now() + line_deadline);
-            }
-            line.extend_from_slice(&buf[..take]);
-            reader.consume(take);
-            if newline_pos.is_some() {
-                break;
-            }
-            if line.len() > LINE_LIMIT {
+        };
+        let line = match outcome {
+            LineOutcome::Eof => break,
+            LineOutcome::TooLong => {
                 log_line_too_long();
                 return Ok(());
             }
-        }
-        if eof && line.is_empty() {
-            break;
-        }
-        // 长度判定用「内容字节数」（不含帧尾换行）：恰好 64 KiB 的请求仍算合法。
-        let has_newline = line.ends_with(b"\n");
-        let content_len = if has_newline { line.len() - 1 } else { line.len() };
-        if content_len > LINE_LIMIT {
-            log_line_too_long();
-            return Ok(());
-        }
-        // 走到这里说明「未超限」。未见换行 = 对端在半个请求上断开（或刚好用尽上限而未超），
-        // 保持旧行为照旧处理这半行，下一轮读取会拿到 EOF。
-        let line = match String::from_utf8(std::mem::take(&mut line)) {
-            Ok(s) => s,
-            Err(_) => {
+            LineOutcome::IdleTimeout => {
+                eprintln!(
+                    "[liikesim-rs] 读超时：{} 秒内未收到完整一行，断开该连接",
+                    read_timeout.as_secs()
+                );
+                return Ok(());
+            }
+            LineOutcome::LineDeadlineExceeded => {
+                log_line_completion_timeout(line_deadline);
+                return Ok(());
+            }
+            LineOutcome::InvalidUtf8 => {
                 eprintln!("[liikesim-rs] read error: 请求行不是合法 UTF-8，断开连接");
                 return Ok(());
             }
+            LineOutcome::Line(line) => line,
         };
         let trimmed = line.trim();
         if trimmed.is_empty() {
@@ -681,6 +739,260 @@ mod tests {
         // 多 1 字节 ⇒ 超限，断连且无任何响应字节
         let one_over = { let mut s = at_limit(0); s.push(' '); s };
         assert_eq!(run(&one_over), b"", "超过 64 KiB 1 字节即应断连且不应答");
+    }
+
+    /// 请求行帧 seam 的脚本化字节源：依次弹出 `Ok(chunk)` / `Err(kind)`；`Ok(Vec::new())` = EOF。
+    struct ScriptReader {
+        steps: std::collections::VecDeque<Result<Vec<u8>, std::io::ErrorKind>>,
+        current: Vec<u8>,
+    }
+
+    impl ScriptReader {
+        fn new(steps: Vec<Result<Vec<u8>, std::io::ErrorKind>>) -> Self {
+            Self {
+                steps: steps.into(),
+                current: Vec::new(),
+            }
+        }
+    }
+
+    impl Read for ScriptReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let data = self.fill_buf()?;
+            let n = data.len().min(buf.len());
+            buf[..n].copy_from_slice(&data[..n]);
+            self.consume(n);
+            Ok(n)
+        }
+    }
+
+    impl BufRead for ScriptReader {
+        fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+            if self.current.is_empty() {
+                if let Some(step) = self.steps.pop_front() {
+                    match step {
+                        Ok(data) => self.current = data,
+                        Err(kind) => return Err(std::io::Error::new(kind, "scripted read")),
+                    }
+                }
+            }
+            Ok(&self.current)
+        }
+
+        fn consume(&mut self, amt: usize) {
+            self.current.drain(..amt);
+        }
+    }
+
+    fn run_line(
+        steps: Vec<Result<Vec<u8>, std::io::ErrorKind>>,
+        read_timeout: Duration,
+        line_deadline: Duration,
+        clock_offsets: Vec<Duration>,
+    ) -> std::io::Result<LineOutcome> {
+        let mut reader = ScriptReader::new(steps);
+        let origin = Instant::now();
+        let mut offsets = clock_offsets.into_iter();
+        let mut now = move || origin + offsets.next().unwrap_or(Duration::ZERO);
+        read_request_line(
+            &mut reader,
+            read_timeout,
+            line_deadline,
+            |_, _| Ok(()),
+            &mut now,
+        )
+    }
+
+    /// T-131B：一条帧可跨多次 `fill_buf`，同一缓冲区里的第二条帧留待下一次调用；EOF 单独返回。
+    #[test]
+    fn line_framing_reads_chunked_lines_and_refills_buffer() {
+        let mut reader = ScriptReader::new(vec![
+            Ok(b"abc".to_vec()),
+            Ok(b"def\nnext\n".to_vec()),
+        ]);
+        let mut first_timeouts = Vec::new();
+        let first = read_request_line(
+            &mut reader,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+            |_, timeout| {
+                first_timeouts.push(timeout);
+                Ok(())
+            },
+            Instant::now,
+        )
+        .unwrap();
+        assert_eq!(first, LineOutcome::Line("abcdef\n".to_string()));
+        assert_eq!(first_timeouts.first(), Some(&Duration::from_secs(5)), "首字节前用 read_timeout");
+        let second = read_request_line(
+            &mut reader,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+            |_, _| Ok(()),
+            Instant::now,
+        )
+        .unwrap();
+        assert_eq!(second, LineOutcome::Line("next\n".to_string()), "缓冲区内第二行不需新字节");
+        let third = read_request_line(
+            &mut reader,
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+            |_, _| Ok(()),
+            Instant::now,
+        )
+        .unwrap();
+        assert_eq!(third, LineOutcome::Eof);
+    }
+
+    /// T-131B：64 KiB 上限按内容字节算（不含帧尾换行），恰好 64 KiB 合法 / 多 1 字节 TooLong。
+    #[test]
+    fn line_framing_enforces_limit_at_exact_boundary() {
+        let exact = vec![b'a'; LINE_LIMIT];
+        let at_limit_eof = run_line(
+            vec![Ok(exact.clone()), Ok(Vec::new())],
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+            vec![],
+        )
+        .unwrap();
+        assert!(
+            matches!(at_limit_eof, LineOutcome::Line(ref s) if s.len() == LINE_LIMIT),
+            "EOF 半行恰好 64 KiB 仍合法"
+        );
+        let at_limit_newline = run_line(
+            vec![Ok({
+                let mut v = exact.clone();
+                v.push(b'\n');
+                v
+            })],
+            Duration::from_secs(5),
+            Duration::from_millis(500),
+            vec![],
+        )
+        .unwrap();
+        assert!(
+            matches!(at_limit_newline, LineOutcome::Line(ref s) if s.len() == LINE_LIMIT + 1),
+            "内容 64 KiB + 帧尾换行仍合法"
+        );
+        let mut over = exact.clone();
+        over.push(b'a');
+        assert_eq!(
+            run_line(
+                vec![Ok(over)],
+                Duration::from_secs(5),
+                Duration::from_millis(500),
+                vec![],
+            )
+            .unwrap(),
+            LineOutcome::TooLong,
+            "无换行 64 KiB+1 ⇒ TooLong"
+        );
+        let mut over_newline = exact.clone();
+        over_newline.extend_from_slice(b"a\n");
+        assert_eq!(
+            run_line(
+                vec![Ok(over_newline)],
+                Duration::from_secs(5),
+                Duration::from_millis(500),
+                vec![],
+            )
+            .unwrap(),
+            LineOutcome::TooLong,
+            "内容 64 KiB+1 + 帧尾换行 ⇒ TooLong"
+        );
+    }
+
+    /// T-131B：半行 EOF 仍产出一条 `Line`，下一次调用才 `Eof`；非法 UTF-8 单独返回 `InvalidUtf8`。
+    #[test]
+    fn line_framing_handles_partial_eof_and_invalid_utf8() {
+        let mut reader = ScriptReader::new(vec![Ok(b"abc".to_vec()), Ok(Vec::new())]);
+        assert_eq!(
+            read_request_line(
+                &mut reader,
+                Duration::from_secs(5),
+                Duration::from_millis(500),
+                |_, _| Ok(()),
+                Instant::now,
+            )
+            .unwrap(),
+            LineOutcome::Line("abc".to_string()),
+            "半行 EOF 照旧处理"
+        );
+        assert_eq!(
+            read_request_line(
+                &mut reader,
+                Duration::from_secs(5),
+                Duration::from_millis(500),
+                |_, _| Ok(()),
+                Instant::now,
+            )
+            .unwrap(),
+            LineOutcome::Eof
+        );
+        assert_eq!(
+            run_line(
+                vec![Ok(vec![0xff, b'\n'])],
+                Duration::from_secs(5),
+                Duration::from_millis(500),
+                vec![],
+            )
+            .unwrap(),
+            LineOutcome::InvalidUtf8
+        );
+    }
+
+    /// T-131B：时钟注入把三种期限结果分开 —— 首字节前空闲、行总期限、计时器早醒继续等待。
+    #[test]
+    fn line_framing_distinguishes_idle_timeout_line_deadline_and_early_timer() {
+        assert_eq!(
+            run_line(
+                vec![Err(std::io::ErrorKind::WouldBlock)],
+                Duration::from_secs(5),
+                Duration::from_millis(500),
+                vec![],
+            )
+            .unwrap(),
+            LineOutcome::IdleTimeout,
+            "首字节前超时是 IdleTimeout"
+        );
+        assert_eq!(
+            run_line(
+                vec![
+                    Ok(b"abc".to_vec()),
+                    Err(std::io::ErrorKind::WouldBlock),
+                ],
+                Duration::from_secs(5),
+                Duration::from_millis(500),
+                vec![
+                    Duration::ZERO,
+                    Duration::from_millis(100),
+                    Duration::from_millis(600),
+                ],
+            )
+            .unwrap(),
+            LineOutcome::LineDeadlineExceeded,
+            "首字节后跨过行期限 ⇒ LineDeadlineExceeded"
+        );
+        assert_eq!(
+            run_line(
+                vec![
+                    Ok(b"a".to_vec()),
+                    Err(std::io::ErrorKind::WouldBlock),
+                    Ok(b"b\n".to_vec()),
+                ],
+                Duration::from_secs(5),
+                Duration::from_millis(500),
+                vec![
+                    Duration::ZERO,
+                    Duration::from_millis(10),
+                    Duration::from_millis(100),
+                    Duration::from_millis(100),
+                ],
+            )
+            .unwrap(),
+            LineOutcome::Line("ab\n".to_string()),
+            "计时器早醒但剩余期限 ≤ read_timeout ⇒ 继续等到期限/完成"
+        );
     }
 
     fn read_line_bytes(stream: &mut TcpStream, timeout: Duration) -> Vec<u8> {

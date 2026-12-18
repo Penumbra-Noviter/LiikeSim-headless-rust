@@ -30,7 +30,7 @@
 | `signal.rs` | 相位构型建表（`phases` / `phase_time` / `phase_light` / `now_light`）、相位环重走与时钟平移、整秒 `phase_change`、`light_of` 连接器灯色查询 | 不做 socket I/O、不推进车辆、不改 `Network` |
 | `signal_api.rs` | M2 信号族 7 条命令的参数解析与响应串、`COMMANDS` 命令表驱动的 `dispatch` 唯一入口（批次 128 / T-128G） | 不改仿真语义（只调 `IntersectionTable` 公有方法与 `Simulator` 公有方法） |
 | `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、22 属性装配、`COMMANDS` 命令表驱动的 `dispatch` 唯一入口（批次 128 / T-128G）；协议文本格式化经 `proto_util` / `java_number`（不再本模块自持） | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数/段方向） |
-| `server.rs` | socket 传输层：accept loop、读时限/行上限、非法 UTF-8/空行处理、响应写帧、`serve` 与 `resolve_result_dir` | 不含命令语义与命令族表（协议层在 `protocol.rs` / `legacy_api.rs`） |
+| `server.rs` | socket 传输层：accept loop、请求行帧 seam `read_request_line`（BufRead + 可注入时钟 → `LineOutcome`：64 KiB 上限、首字节前空闲超时、行完成期限、半行 EOF、非法 UTF-8）、非法 UTF-8/空行处理、响应写帧、`serve` 与 `resolve_result_dir` | 不含命令语义与命令族表（协议层在 `protocol.rs` / `legacy_api.rs`） |
 | `server_state.rs` | 服务端共享状态唯一持有者：`ServerState`（仿真内核锁 + 结果记账观察者 + 构造期落盘目录）与 `SharedState` 别名 | 不做协议 I/O、不解析请求、不拼响应串 |
 | `protocol.rs` | 协议分派层：`Family`（10 族，`Family::ALL` + `claims`）、`dispatch`（JSON 解析 → 逐族查 `COMMANDS` 命令表 → 族入口 → 兜底串）；路由由 10 张族表派生，无手写 68 行路由表（批次 128 / T-128G / T-128H） | 不含传输 I/O、不含各命令语义实现、不持有仿真状态 |
 | `legacy_api.rs` | legacy 族 11 条命令（回合/时钟/RSU/车辆快照）的参数解析、状态操作与响应串、`COMMANDS` 命令表驱动的 `dispatch`（批次 128 / T-128H）；`setRsuSpeedLimit` 校验、`getRsuReceivedBsms` 属性/游标/truncated、legacy 车辆属性装配 | 不做传输 I/O；只调 `Simulator` 公有方法与 `vehicle_api::vehicle_attrs` |

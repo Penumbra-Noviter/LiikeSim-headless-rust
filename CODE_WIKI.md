@@ -92,7 +92,7 @@ src/
                  **只读观察**——不进 `sim.rs`，由服务端构造期持有
   result_api.rs  T-801 结果族 1 条命令装配（表头/CRLF/文件名/落盘/容错）；`COMMANDS` 命令表
                  驱动 `dispatch`（批次 128 / T-128H）一个入口，落盘根 `C:\simfiles\` 由构造期注入、协议参数不参与
-  server.rs      socket 传输层（accept loop、读时限/行上限、响应写帧、`serve`、`resolve_result_dir`）
+  server.rs      socket 传输层（accept loop、请求行帧 seam `read_request_line`：读时限/64 KiB 行上限/UTF-8、响应写帧、`serve`、`resolve_result_dir`）
   server_state.rs 服务端共享状态（`ServerState`：仿真内核锁 + 结果记账观察者 + 构造期落盘目录）
   protocol.rs    协议分派层：`Family`（10 族，`Family::ALL` + `claims`）、`dispatch`（JSON 解析 →
                  逐族查 `COMMANDS` 命令表 → 族入口 → 兜底串）；路由由 10 张族表派生，无手写 68 行
@@ -143,7 +143,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/result.rs` | 601 |
 | `src/result_api.rs` | 1316 |
 | `src/road_api.rs` | 1938 |
-| `src/server.rs` | 1908 |
+| `src/server.rs` | 2220 |
 | `src/server_state.rs` | 140 |
 | `src/signal.rs` | 2336 |
 | `src/signal_api.rs` | 1686 |
@@ -162,7 +162,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/zipper.rs` | 321 |
 | `src/sim.rs` | 2489 |
 | `src/vehicle_api.rs` | 3556 |
-| **合计** | **46030** |
+| **合计** | **46342** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
