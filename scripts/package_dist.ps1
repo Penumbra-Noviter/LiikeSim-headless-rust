@@ -12,7 +12,7 @@
 # 退出码：0 成功 / 1 打包或校验失败（输入缺失、编译失败、zip 内容或哈希不符）。
 param(
   [switch]$SkipBuild,
-  [string]$Version = '0.1.0'
+  [string]$Version = '0.2.0'
 )
 
 $ErrorActionPreference = 'Stop'

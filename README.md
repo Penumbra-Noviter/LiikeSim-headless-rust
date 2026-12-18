@@ -50,7 +50,7 @@ python tools/e2e_restart_smoke.py                           # 两回合重启确
 ## 交付打包
 
 ```powershell
-pwsh -File scripts\package_dist.ps1              # 编译 release → 二进制 + 必要文档 → dist\liikesim-rs-0.1.0-win64.zip
+pwsh -File scripts\package_dist.ps1              # 编译 release → 二进制 + 必要文档 → dist\liikesim-rs-0.2.0-win64.zip
 pwsh -File scripts\package_dist.ps1 -SkipBuild   # 跳过编译，用现有 target\release
 ```
 
