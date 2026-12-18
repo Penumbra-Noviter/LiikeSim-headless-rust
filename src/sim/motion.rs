@@ -17,9 +17,7 @@
 //! 调用、`advance_lane_changes`、`step_ids` 移交）留在 `sim.rs::update_vehicles`；速度链在
 //! `sim/chain.rs`；历史统计的写读实现归 `sim/history.rs`（批次 130 / T-130C）。
 
-use std::collections::BTreeMap;
-
-use super::{has_moved, Conn, ConnKind, RouteEdge, Simulator};
+use super::{has_moved, Conn, ConnKind, Simulator};
 
 impl Simulator {
     /// **应用位移**（`update_vehicles` 第 4 阶段的整段位移循环）。
@@ -122,36 +120,16 @@ impl Simulator {
                 continue;
             };
             // 进入跨段写回前，把路径状态从 `v` 借出（默认 `route_map` 空 ⇒ 零分配）。
-            let mut route = v.route.clone();
-            if !route.is_empty() {
-                route.remove(0);
-            }
-            let mut route_edge = v.route_edge;
-            let route_map_nonempty = !v.route_map.is_empty();
-            let route_map = if route_map_nonempty {
-                v.route_map.clone()
-            } else {
-                BTreeMap::new()
-            };
             let (to_edge, to_lane, conn_len, conn_kind) =
                 (conn.to_edge, conn.to_lane, conn.length, conn.kind);
+            // 跨进新边 ⇒ 路径计划应用（原版 `planVehicleNextRouteWhenRunning` 的唯一触发点）：
+            // override/命中/耗尽/自然续行规则全部收在 `sim/routing.rs::route_on_edge_entry`
+            // （批次 131 / T-131A）；本模块只把跨边前的路径状态交给 seam，再写回新边。
+            let (route, route_edge) =
+                self.route_on_edge_entry(&v.route, v.route_edge, to_edge, &v.route_map);
             // 离开当前边：写 `edgeTravelTime`（进连接器那一刻，原版同点）
             let now = self.current_time();
             self.stat_leave_edge(id, v_edge, now);
-            // 跨进新边 ⇒ 路径计划此时生效（原版 `planVehicleNextRouteWhenRunning` 的唯一触发点）：
-            // 命中 `routeMap[新边]` ⇒ `route_edge` = 该目标边且 `route` 换成计划展开；未命中 ⇒
-            // `route_edge = −1`（spike §Q7(a) 的 edge3/edge4），`route` 保持现状（自然续行照旧，
-            // 车不得因计划用尽而提前消失）。
-            // **闸门**：`route_map` 为空 ⇒ 整段不进入（默认构建零行为，G1 逐字节护栏）。
-            if route_map_nonempty {
-                route_edge = match route_map.get(&to_edge) {
-                    Some(t) => RouteEdge::Planned(*t),
-                    None => RouteEdge::Exhausted,
-                };
-                if let Some(planned) = self.plan_route(to_edge, &route_map) {
-                    route = planned;
-                }
-            }
             let progress = d - remaining;
             let mut landed = false;
             {

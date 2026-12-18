@@ -156,6 +156,42 @@ impl Simulator {
             }
         }
     }
+
+    /// **跨入新边时的路径计划应用**（原版 `planVehicleNextRouteWhenRunning` 的唯一触发点，
+    /// 批次 131 / T-131A 从 `sim/motion.rs` 收回 routing）：先裁掉路径队首（刚进入的新边），
+    /// 再按 `route_map` 决定 `route_edge` 并展开计划。
+    ///
+    /// 语义逐字保持：
+    /// - `route_map` 为空 ⇒ 只裁队首，`route_edge` 原样返回（默认构建零行为，G1 护栏）；
+    /// - 命中 `route_map[next_edge]` ⇒ `route_edge = Planned(target)`，且 `plan_route` 成功时
+    ///   用展开结果替换 `route`；不可达/缺 key 时保留裁剪后的自然续行；
+    /// - 未命中 ⇒ `route_edge = Exhausted`，`route` 仍保留裁剪后的自然续行（原版 `−1` 后照常行驶）。
+    ///
+    /// 纯读 `self`，不写任何字段：调用方 `sim/motion.rs` 在跨节点支取出结果后再统一写回车辆。
+    pub(super) fn route_on_edge_entry(
+        &self,
+        route: &[i32],
+        route_edge: RouteEdge,
+        next_edge: i32,
+        route_map: &BTreeMap<i32, i32>,
+    ) -> (Vec<i32>, RouteEdge) {
+        let mut route = if route.is_empty() {
+            Vec::new()
+        } else {
+            route[1..].to_vec()
+        };
+        let mut route_edge = route_edge;
+        if !route_map.is_empty() {
+            route_edge = match route_map.get(&next_edge) {
+                Some(t) => RouteEdge::Planned(*t),
+                None => RouteEdge::Exhausted,
+            };
+            if let Some(planned) = self.plan_route(next_edge, route_map) {
+                route = planned;
+            }
+        }
+        (route, route_edge)
+    }
     /// 下一跳：(to_edge, to_lane, conn_len)。车道无法直达时按目标路段兜底选最接近的车道。
     ///
     /// 选择逻辑全部收在 [`Self::next_conn`]（T-209：门控需要连接器本体来查灯色），

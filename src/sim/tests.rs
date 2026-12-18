@@ -1954,6 +1954,51 @@
         assert_eq!(sim.arrived_tick, vec!["v".to_string()], "边号不存在不影响自然行驶");
     }
 
+    /// T-131A：跨边路径计划 seam 直接锁定三件事 —— 空计划只裁队首且 `route_edge` 原样、
+    /// 命中计划时 `route` 换成展开结果且 `route_edge = Planned`、未命中时 `route_edge = Exhausted`。
+    #[test]
+    fn route_on_edge_entry_seam_keeps_trim_plan_and_exhaustion_semantics() {
+        let mut net = Network::default();
+        for e in [1, 2, 3, 4] {
+            net.roads.insert(e, straight_road_t102(e, 50.0, 1));
+        }
+        for e in 1..=3 {
+            link(&mut net, e, e + 1, 1.0);
+        }
+        net.edge_order = vec![1, 2, 3, 4];
+        let sim = Simulator::new(net, 0.1);
+
+        // 空 route_map：只裁队首，不碰 route_edge（默认构建路径，G1 护栏）
+        let (route, edge) = sim.route_on_edge_entry(
+            &[2, 4, 5],
+            RouteEdge::Planned(9),
+            2,
+            &BTreeMap::new(),
+        );
+        assert_eq!(route, vec![4, 5], "空计划只裁掉刚进入的新边");
+        assert_eq!(edge, RouteEdge::Planned(9), "空计划不重写 route_edge");
+
+        // 命中 {2:4}：plan_route(2) 展开为 [3,4]，覆盖原队尾的 [4,5]
+        let (route, edge) = sim.route_on_edge_entry(
+            &[2, 4, 5],
+            RouteEdge::Unset,
+            2,
+            &BTreeMap::from([(2, 4)]),
+        );
+        assert_eq!(route, vec![3, 4], "命中计划 ⇒ 用 plan_route 展开覆盖自然续行");
+        assert_eq!(edge, RouteEdge::Planned(4), "命中 ⇒ route_edge = 目标边");
+
+        // 非空但未命中新边：route 保留裁剪后的自然续行，route_edge = Exhausted
+        let (route, edge) = sim.route_on_edge_entry(
+            &[2, 4, 5],
+            RouteEdge::Unset,
+            4,
+            &BTreeMap::from([(2, 4)]),
+        );
+        assert_eq!(route, vec![4, 5], "未命中 ⇒ route 保持自然续行");
+        assert_eq!(edge, RouteEdge::Exhausted, "非空计划未命中 ⇒ Exhausted（不是 Unset）");
+    }
+
     /// 期末四轴回归：内部生成器 id 与**外部已占用 id** 相撞时必须跳过，不得静默覆盖在网车。
     ///
     /// 生成格式是 `{road}_{next_id}_1`，外部 `addVehicle` 允许任意 id ⇒ 第二辆自然车可能
