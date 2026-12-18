@@ -451,7 +451,7 @@ mod tests {
             "添加障碍物失败：塌方事件尚未实现",
             "塌方串必须逐字（在线 P6）"
         );
-        assert_eq!(sim.obstacles.len(), 0, "塌方不得生成任何对象（源码 :30-32 throw）");
+        assert_eq!(sim.test_obstacles().len(), 0, "塌方不得生成任何对象（源码 :30-32 throw）");
     }
 
     /// 验收 6（AC6）：未知 `type` ⇒ 逐字 `添加障碍物失败：未知的障碍物类型: 陨石`（**冒号后一个空格**）。
@@ -467,7 +467,7 @@ mod tests {
             "添加障碍物失败：未知的障碍物类型: 陨石",
             "冒号后必须恰好一个空格（在线 P7 逐字）"
         );
-        assert_eq!(sim.obstacles.len(), 0, "未知类型不得生成任何对象");
+        assert_eq!(sim.test_obstacles().len(), 0, "未知类型不得生成任何对象");
     }
 
     /// 验收 6（AC6）：8 组**敌意参数**逐条回错误串且**不 panic**，末尾合法请求仍成功。
@@ -496,11 +496,11 @@ mod tests {
                 "第 {i} 组坏输入必须回错误串（不得 ok、不得 panic），实得 {resp:?}"
             );
         }
-        assert_eq!(sim.obstacles.len(), 0, "8 组坏输入都不得写入状态表");
+        assert_eq!(sim.test_obstacles().len(), 0, "8 组坏输入都不得写入状态表");
 
         // 会话存活：末尾一条合法请求仍成功，且表里恰好 1 块
         assert_eq!(ask(&mut sim, "addObstacle", legal_params()), "添加障碍物成功");
-        assert_eq!(sim.obstacles.len(), 1, "坏输入之后合法请求必须照常生效（D3 续活）");
+        assert_eq!(sim.test_obstacles().len(), 1, "坏输入之后合法请求必须照常生效（D3 续活）");
     }
 
     // ================================================================ AC7
@@ -577,7 +577,7 @@ mod tests {
             ),
             "添加障碍物成功"
         );
-        let center = sim.obstacles.view(ROCK_ID).expect("Rock_0 存在").center();
+        let center = sim.test_obstacles().view(ROCK_ID).expect("Rock_0 存在").center();
 
         let narrowed = f64::from(10.00005_f64 as f32);
         assert_eq!(center[0], narrowed, "x 必须先窄化成 f32 再宽化回 f64（源码 :1663）");
@@ -606,7 +606,7 @@ mod tests {
                 "添加障碍物成功",
                 "坐标 ({x}, {y}) 不得被投影/校验（屏幕坐标原样，CONSENSUS §3-f）"
             );
-            let center = sim.obstacles.view(ROCK_ID).expect("Rock_0 存在").center();
+            let center = sim.test_obstacles().view(ROCK_ID).expect("Rock_0 存在").center();
             assert_eq!(center, [x, y], "中心点必须原样存储（负坐标与远点同样）");
         }
     }
@@ -660,12 +660,12 @@ mod tests {
     fn reset_clears_obstacles() {
         let mut sim = new_sim();
         assert_eq!(ask(&mut sim, "addObstacle", legal_params()), "添加障碍物成功");
-        assert_eq!(sim.obstacles.len(), 1, "加 1 块后表里必须 1 项");
+        assert_eq!(sim.test_obstacles().len(), 1, "加 1 块后表里必须 1 项");
 
         sim.reset();
-        assert_eq!(sim.obstacles.len(), 0, "reset() 之后列表必须清空");
+        assert_eq!(sim.test_obstacles().len(), 0, "reset() 之后列表必须清空");
         assert!(
-            sim.obstacles.view(ROCK_ID).is_none(),
+            sim.test_obstacles().view(ROCK_ID).is_none(),
             "reset() 之后按 id 取值也必须为空"
         );
     }
@@ -680,22 +680,22 @@ mod tests {
         let mut sim = new_sim();
         assert_eq!(ask(&mut sim, "addObstacle", legal_params()), "添加障碍物成功");
         let first = sim
-            .obstacles
+            .test_obstacles()
             .view(ROCK_ID)
             .expect("第 1 块存在")
             .points()
             .to_vec();
-        let first_center = sim.obstacles.view(ROCK_ID).expect("第 1 块存在").center();
+        let first_center = sim.test_obstacles().view(ROCK_ID).expect("第 1 块存在").center();
 
         sim.reset();
         assert_eq!(ask(&mut sim, "addObstacle", legal_params()), "添加障碍物成功");
         let second = sim
-            .obstacles
+            .test_obstacles()
             .view(ROCK_ID)
             .expect("第 2 块存在")
             .points()
             .to_vec();
-        let second_center = sim.obstacles.view(ROCK_ID).expect("第 2 块存在").center();
+        let second_center = sim.test_obstacles().view(ROCK_ID).expect("第 2 块存在").center();
 
         assert_eq!(first_center, second_center, "同参数 ⇒ 中心点逐位相同（入口 f32 窄化）");
         assert_eq!(
@@ -721,8 +721,8 @@ mod tests {
                 assert_eq!(ask(&mut sim, "addObstacle", p), "添加障碍物成功");
             }
         }
-        assert_eq!(sim.obstacles.len(), 2, "追加式列表必须 2 项");
-        let rock = sim.obstacles.view(ROCK_ID).expect("Rock_0 存在");
+        assert_eq!(sim.test_obstacles().len(), 2, "追加式列表必须 2 项");
+        let rock = sim.test_obstacles().view(ROCK_ID).expect("Rock_0 存在");
         assert_eq!(rock.id(), "Rock_0", "编号恒 Rock_0");
         assert_eq!(rock.obstacle_type(), "落石", "类型恒 落石，不回显入参");
         // 视图取最后一块：第 2 块中心点是负坐标，原样存储（零坐标变换）
@@ -812,7 +812,7 @@ mod tests {
         assert_eq!(add(&mut sim, 5.0, 100.0, 200.0), "添加障碍物成功");
         assert_eq!(add(&mut sim, 3.0, 500.0, 600.0), "添加障碍物成功");
 
-        assert_eq!(sim.obstacles.len(), 2, "内部列表必须是**追加**的 2 项（不去重、不覆盖）");
+        assert_eq!(sim.test_obstacles().len(), 2, "内部列表必须是**追加**的 2 项（不去重、不覆盖）");
 
         let v = parse(&read_all(&mut sim, json!({"attributes": ["obstacleType"]})));
         let keys: Vec<&String> = v.as_object().expect("顶层对象").keys().collect();
@@ -973,7 +973,7 @@ mod tests {
         let v = parse(&read_all(&mut sim, json!({"attributes": ["obstaclePoints"]})));
 
         // 顶点数必须与状态层里固化的那个一致（读侧不得重新生成形状）
-        let expected_len = sim.obstacles.view(ROCK_ID).expect("Rock_0").points().len();
+        let expected_len = sim.test_obstacles().view(ROCK_ID).expect("Rock_0").points().len();
         let pts = v["Rock_0"]["obstaclePoints"].as_array().expect("必须是数组");
         assert_eq!(pts.len(), expected_len, "回读顶点数必须等于状态层固化的顶点数");
         assert!(

@@ -550,7 +550,7 @@ mod tests {
     /// `Vehicle` 字面量：后者要跟 `Vehicle` 的每次加字段同步，测试会碎在与行为无关的改动上。
     fn put_vehicle(sim: &mut Simulator, id: &str, edge: i32, lane: i32, pos: f64, speed: f64) {
         sim.insert_external_vehicle(id, &VehicleParams::default(), Landing::on_road(edge, lane, pos));
-        let v = sim.vehicles.get_mut(id).expect("刚插入的车必须在网");
+        let v = sim.test_vehicles_mut().get_mut(id).expect("刚插入的车必须在网");
         v.speed = speed;
         v.pos = pos;
     }
@@ -818,7 +818,7 @@ mod tests {
             // **不代表生产口径** —— TD-38 起生产解析出的 `Road.length` 是几何长；
             // 本 fixture 直接构造 `Road`、绕过了 `network.rs` 的解析路径。
             assert_eq!(
-                sim.net.roads[&edge].length, attr_len,
+                sim.net().roads[&edge].length, attr_len,
                 "fixture 自检：`length` 列是 XML length 属性值（非生产解析结果）"
             );
             assert!(
@@ -1482,7 +1482,7 @@ mod tests {
         let after: Value = serde_json::from_str(&after).unwrap();
         assert_eq!(after["vehicleNumber"], json!(1), "O5：关闭车道不驱逐已有车");
         assert_eq!(after["isOpen"], json!(0), "但标志位确实变了");
-        assert!(sim.vehicles.contains_key("stay"), "车必须在网");
+        assert!(sim.vehicles().contains_key("stay"), "车必须在网");
     }
 
     /// AC8-⑥（补充）：**写入与路网无关的车道号必须先被拒**，且三类坏参数（缺键 / 坏类型 /

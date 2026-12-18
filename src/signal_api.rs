@@ -481,7 +481,7 @@ mod tests {
         let mut sim = sim_with(signal_net());
         assert_eq!(get_traffic_light_id_list(&serde_json::Value::Null, &sim), "[1, 2]", "tl=0 也要返回");
 
-        for node in sim.net.nodes.values_mut() {
+        for node in sim.test_net_mut().nodes.values_mut() {
             node.tl = 1;
         }
         assert_eq!(get_traffic_light_id_list(&serde_json::Value::Null, &sim), "[1, 2]", "tl=1 结果不得变化");
@@ -629,7 +629,7 @@ mod tests {
         for _ in 0..400 {
             s.step();
         }
-        let inter = s.signals.intersection(1).expect("交叉口 1");
+        let inter = s.test_signals().intersection(1).expect("交叉口 1");
         assert_eq!(inter.now_cycle_time(), 40, "前提：此刻 nowCycleTime 恰等于 cycleTime");
         assert_eq!(inter.cycle_time(), 40);
         assert_eq!(
@@ -1158,8 +1158,8 @@ mod tests {
             from_edge: 1, from_lane: 1, to_edge: 2, to_lane: 1,
             node_id: 1, speed: 30.0, length: 20.0, link_index: 1, kind: ConnKind::Connection,
         };
-        assert_eq!(s.signals.light_of(&link1), Some(green), "前置：相位 1 全绿");
-        assert_eq!(s.signals.intersection(1).expect("交叉口").now_phase(), 1, "前置：相位 1 生效");
+        assert_eq!(s.test_signals().light_of(&link1), Some(green), "前置：相位 1 全绿");
+        assert_eq!(s.test_signals().intersection(1).expect("交叉口").now_phase(), 1, "前置：相位 1 生效");
 
         // 改写**当前生效相位**的灯串
         assert_eq!(
@@ -1170,7 +1170,7 @@ mod tests {
 
         // ① 命令返回后，车辆看到的灯**仍是绿的**
         assert_eq!(
-            s.signals.light_of(&link1),
+            s.test_signals().light_of(&link1),
             Some(green),
             "命令返回后 now_light 必须不变（原版不调 connectionSignalChange）"
         );
@@ -1179,9 +1179,9 @@ mod tests {
         for _ in 0..10 {
             s.step();
         }
-        assert_eq!(s.time, 1.0, "10 步 × dt=0.1 = 1 次整秒 tick");
+        assert_eq!(s.time(), 1.0, "10 步 × dt=0.1 = 1 次整秒 tick");
         assert_eq!(
-            s.signals.light_of(&link1),
+            s.test_signals().light_of(&link1),
             Some(red),
             "下一次 phaseChange 后必须变红（≤1 s 后生效）"
         );
@@ -1228,12 +1228,12 @@ mod tests {
                 ped_stopped_frame_count: 0,
                 frozen: false,
             };
-            s.vehicles.insert(id.to_string(), v);
+            s.test_vehicles_mut().insert(id.to_string(), v);
         }
 
         let snapshot = |sim: &Simulator| -> Vec<(String, i32, i32, f64, f64)> {
             let mut out: Vec<(String, i32, i32, f64, f64)> = sim
-                .vehicles
+                .vehicles()
                 .values()
                 .map(|v| (v.id.clone(), v.edge, v.lane, v.pos, v.speed))
                 .collect();
@@ -1259,8 +1259,8 @@ mod tests {
         assert_eq!(snapshot(&s), before, "setPhaseState 后车辆逐车不变");
 
         // 反向断言：相位表确实被改了（否则上两条是「什么都没做」的恒真断言）
-        assert_eq!(s.signals.intersection(1).expect("交叉口").now_phase(), 2);
-        assert_eq!(s.signals.intersection(1).expect("交叉口").phases()[&2].state, "RRR");
+        assert_eq!(s.test_signals().intersection(1).expect("交叉口").now_phase(), 2);
+        assert_eq!(s.test_signals().intersection(1).expect("交叉口").phases()[&2].state, "RRR");
     }
 
     /// 验收 6（**安全红线**，共识 §13.3 / 用户裁决 D3+D4）：坏参数 ⇒ 一律错误串，
@@ -1276,7 +1276,7 @@ mod tests {
     fn write_commands_survive_hostile_params() {
         let mut s = sim_with(signal_net());
         // 快照：任何被拒的命令都不得改变相位表/时钟/灯映射
-        let before = s.signals.intersection(1).expect("交叉口").clone();
+        let before = s.test_signals().intersection(1).expect("交叉口").clone();
 
         // ---- trafficLightId 坏形态 ----
         for bad in [json!("x"), json!("1"), json!(1.5), json!(4294967299i64),
@@ -1375,7 +1375,7 @@ mod tests {
         );
 
         // ---- 全部被拒 ⇒ 状态一位不变 ----
-        let after = s.signals.intersection(1).expect("交叉口");
+        let after = s.test_signals().intersection(1).expect("交叉口");
         assert_eq!(after.phases(), before.phases(), "被拒的命令不得改相位表");
         assert_eq!(after.phase_light(), before.phase_light(), "不得改灯映射");
         assert_eq!(after.now_light(), before.now_light(), "不得改当前灯");
@@ -1395,7 +1395,7 @@ mod tests {
             Some("设置信号灯相位成功".to_string()),
             "1.0 / 2.0 等价于 1 / 2"
         );
-        assert_eq!(s.signals.intersection(1).expect("交叉口").now_phase(), 2);
+        assert_eq!(s.test_signals().intersection(1).expect("交叉口").now_phase(), 2);
         assert_eq!(
             dispatch("setPhaseState",
                      &json!({"trafficLightId": 1.0, "phaseId": 2.0, "state": "GGG"}), &mut s),
@@ -1407,7 +1407,7 @@ mod tests {
                      &json!({"trafficLightId": 1.0, "phaseId": 1.0, "duration": 30.0}), &mut s),
             Some("设置信号灯相位持续时间成功".to_string())
         );
-        assert_eq!(s.signals.intersection(1).expect("交叉口").phases()[&1].duration, 30);
+        assert_eq!(s.test_signals().intersection(1).expect("交叉口").phases()[&1].duration, 30);
     }
 
     // ============ T-208：写入 setPhaseDuration ============
@@ -1432,7 +1432,7 @@ mod tests {
             );
         }
         // 被拒后时长不得被改
-        assert_eq!(s.signals.intersection(1).expect("交叉口").phases()[&1].duration, 20,
+        assert_eq!(s.test_signals().intersection(1).expect("交叉口").phases()[&1].duration, 20,
                    "被拒不改变时长");
     }
 
@@ -1485,7 +1485,7 @@ mod tests {
             Some("设置信号灯相位持续时间成功".to_string()),
             "probe: set.dur.30"
         );
-        let inter = s.signals.intersection(1).expect("交叉口");
+        let inter = s.test_signals().intersection(1).expect("交叉口");
         assert_eq!(inter.phases()[&1].duration, 30);
         assert_eq!(inter.phases()[&2].duration, 20, "另一相位时长不变");
         assert_eq!(inter.phase_time().iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
@@ -1507,7 +1507,7 @@ mod tests {
             Some("设置信号灯相位持续时间成功".to_string()),
             "probe: set.dur.back20"
         );
-        let inter = s.signals.intersection(1).expect("交叉口");
+        let inter = s.test_signals().intersection(1).expect("交叉口");
         assert_eq!(inter.cycle_time(), 40, "改回后环总时长复原");
         assert_eq!(inter.phase_time().iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
                    vec![(1, 20), (2, 40)]);
@@ -1524,9 +1524,9 @@ mod tests {
         for _ in 0..50 {
             s.step(); // 50 步 × dt=0.1 = 5 次整秒 tick
         }
-        assert_eq!(s.time, 5.0);
+        assert_eq!(s.time(), 5.0);
         {
-            let inter = s.signals.intersection(1).expect("交叉口");
+            let inter = s.test_signals().intersection(1).expect("交叉口");
             assert_eq!((inter.now_phase(), inter.now_cycle_time()), (1, 5), "前置：时钟在 5");
         }
 
@@ -1535,7 +1535,7 @@ mod tests {
                      &json!({"trafficLightId": 1, "phaseId": 1, "duration": 30}), &mut s),
             Some("设置信号灯相位持续时间成功".to_string())
         );
-        let inter = s.signals.intersection(1).expect("交叉口");
+        let inter = s.test_signals().intersection(1).expect("交叉口");
         assert_eq!(
             inter.now_cycle_time(), 5,
             "时钟必须保持在 5：写 0 的实现得 0、按比例缩放的实现得 7.5 或 6.25，都会被抓住"
@@ -1552,7 +1552,7 @@ mod tests {
     #[test]
     fn set_phase_duration_does_not_hang_on_broken_chain() {
         let mut s = sim_with(signal_net());
-        s.signals.break_phase_chain_for_test(1, 2, 99);
+        s.test_signals_mut().break_phase_chain_for_test(1, 2, 99);
         assert_eq!(
             dispatch("setPhaseDuration",
                      &json!({"trafficLightId": 1, "phaseId": 1, "duration": 30}), &mut s),
@@ -1562,7 +1562,7 @@ mod tests {
 
         // 自环构型：原版 `while` 在此永远转
         let mut s2 = sim_with(signal_net());
-        s2.signals.break_phase_chain_for_test(1, 1, 1);
+        s2.test_signals_mut().break_phase_chain_for_test(1, 1, 1);
         assert_eq!(
             dispatch("setPhaseDuration",
                      &json!({"trafficLightId": 1, "phaseId": 1, "duration": 30}), &mut s2),
@@ -1591,20 +1591,20 @@ mod tests {
                      &json!({"trafficLightId": 1, "phaseId": 1, "state": "RRR"}), &mut s),
             Some("设置信号灯相位状态成功".to_string())
         );
-        assert_eq!(s.signals.light_of(&link1), Some(green),
+        assert_eq!(s.test_signals().light_of(&link1), Some(green),
                    "前置：now_light 仍是旧的全绿（setPhaseState 不刷）");
-        let before = s.signals.intersection(1).expect("交叉口").now_light().clone();
+        let before = s.test_signals().intersection(1).expect("交叉口").now_light().clone();
 
         assert_eq!(
             dispatch("setPhaseDuration",
                      &json!({"trafficLightId": 1, "phaseId": 1, "duration": 30}), &mut s),
             Some("设置信号灯相位持续时间成功".to_string())
         );
-        assert_eq!(s.signals.intersection(1).expect("交叉口").now_light(), &before,
+        assert_eq!(s.test_signals().intersection(1).expect("交叉口").now_light(), &before,
                    "now_light 必须逐元素不变（顺手刷的实现会换成全红）");
-        assert_eq!(s.signals.light_of(&link1), Some(green), "车辆看到的灯没变");
+        assert_eq!(s.test_signals().light_of(&link1), Some(green), "车辆看到的灯没变");
         // 反向断言：时长确实改了
-        assert_eq!(s.signals.intersection(1).expect("交叉口").phases()[&1].duration, 30);
+        assert_eq!(s.test_signals().intersection(1).expect("交叉口").phases()[&1].duration, 30);
     }
 
     /// 验收 7（协议层，安全红线）：`duration` / `trafficLightId` / `phaseId` 的坏形态
@@ -1614,7 +1614,7 @@ mod tests {
     #[test]
     fn set_phase_duration_survives_hostile_params() {
         let mut s = sim_with(signal_net());
-        let before = s.signals.intersection(1).expect("交叉口").clone();
+        let before = s.test_signals().intersection(1).expect("交叉口").clone();
 
         // duration 坏类型
         for bad in [json!("x"), json!("30"), json!(1.5), json!(4294967299i64),
@@ -1651,7 +1651,7 @@ mod tests {
                    Some("请求失败：duration不是数字类型".to_string()), "缺 duration");
 
         // 全部被拒 ⇒ 状态一位不变
-        let after = s.signals.intersection(1).expect("交叉口");
+        let after = s.test_signals().intersection(1).expect("交叉口");
         assert_eq!(after.phases(), before.phases(), "被拒不得改相位表");
         assert_eq!(after.phase_time(), before.phase_time(), "被拒不得改 phase_time");
         assert_eq!(after.cycle_time(), before.cycle_time(), "被拒不得改 cycle_time");
@@ -1674,7 +1674,7 @@ mod tests {
             Some("设置信号灯相位持续时间成功".to_string()),
             "9_999_999 是接受面内的极大值，应被接受"
         );
-        let inter = s.signals.intersection(1).expect("交叉口");
+        let inter = s.test_signals().intersection(1).expect("交叉口");
         assert!(inter.cycle_time() > 0, "cycle_time 不得溢出成负，实得 {}", inter.cycle_time());
         assert!(inter.now_cycle_time() >= 1 && inter.now_cycle_time() <= inter.cycle_time(),
                 "时钟仍在合法区间");

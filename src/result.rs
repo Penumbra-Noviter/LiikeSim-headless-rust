@@ -314,7 +314,7 @@ mod tests {
         for (i, (edge, lane, pos)) in vehicles.iter().enumerate() {
             let id = format!("v{i}");
             sim.insert_external_vehicle(&id, &VehicleParams::default(), Landing::on_road(*edge, *lane, *pos));
-            let v = sim.vehicles.get_mut(&id).expect("刚插入的车必须在网");
+            let v = sim.test_vehicles_mut().get_mut(&id).expect("刚插入的车必须在网");
             v.speed = 0.0;
             v.pos = *pos;
         }
@@ -579,10 +579,10 @@ mod tests {
         sim.insert_external_vehicle("ghost", &VehicleParams::default(), Landing::on_road(99, 1, 10.0));
         // (b) 里程为 NaN：几何路径不得 panic、不得产出 NaN 文本
         sim.insert_external_vehicle("nan", &VehicleParams::default(), Landing::on_road(1, 1, 10.0));
-        sim.vehicles.get_mut("nan").expect("在网").pos = f64::NAN;
+        sim.test_vehicles_mut().get_mut("nan").expect("在网").pos = f64::NAN;
         // (c) 连接器相位的极负里程（负里程 = 连接器）：取首段方向，不 panic
         sim.insert_external_vehicle("conn", &VehicleParams::default(), Landing::on_road(1, 1, 10.0));
-        sim.vehicles.get_mut("conn").expect("在网").pos = -1.0e9;
+        sim.test_vehicles_mut().get_mut("conn").expect("在网").pos = -1.0e9;
 
         let mut rec = ResultRecorder::default();
         rec.record_step(&sim);

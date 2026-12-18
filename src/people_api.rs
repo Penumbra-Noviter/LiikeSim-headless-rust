@@ -529,7 +529,7 @@ mod tests {
         let p = json!({"peopleId": id, "peopleTypeId": 1, "x": x, "y": y, "z": 0, "angle": 0});
         assert_eq!(add(sim, p), "添加行人成功", "前置：{id} 必须加人成功");
         sim.step();
-        assert!(sim.people.has_id(id.parse::<i32>().expect("前置 id 必须可解析")), "前置：{id} 必须已落地");
+        assert!(sim.test_people().has_id(id.parse::<i32>().expect("前置 id 必须可解析")), "前置：{id} 必须已落地");
     }
 
     // ================================================================ AC1
@@ -544,12 +544,12 @@ mod tests {
     fn add_people_xy_returns_success_and_pends() {
         let mut sim = new_sim();
         assert_eq!(add(&mut sim, legal_params()), "添加行人成功", "成功串必须逐字如此");
-        assert_eq!(sim.people.len(), 0, "命令时刻不得落地（原版只 push 进 pendingAdds）");
-        assert!(sim.people.ids().is_empty(), "命令时刻 id 列表必须为空");
+        assert_eq!(sim.test_people().len(), 0, "命令时刻不得落地（原版只 push 进 pendingAdds）");
+        assert!(sim.test_people().ids().is_empty(), "命令时刻 id 列表必须为空");
 
         sim.step();
-        assert_eq!(sim.people.len(), 1, "一次 step 后必须落地 1 人");
-        assert_eq!(sim.people.ids(), vec![1], "落地的 id 必须是解析后的 1");
+        assert_eq!(sim.test_people().len(), 1, "一次 step 后必须落地 1 人");
+        assert_eq!(sim.test_people().ids(), vec![1], "落地的 id 必须是解析后的 1");
     }
 
     // ================================================================ AC2
@@ -580,7 +580,7 @@ mod tests {
             "添加行人失败：行人 01 已存在，无法重复生成",
             "回显必须是**原始字符串** `01`（比较键仍是解析后的 1）"
         );
-        assert_eq!(sim.people.ids(), vec![1], "两次失败都不得写入表");
+        assert_eq!(sim.test_people().ids(), vec![1], "两次失败都不得写入表");
     }
 
     // ================================================================ AC3
@@ -596,8 +596,8 @@ mod tests {
         assert_eq!(add(&mut sim, legal_params()), "添加行人成功", "第一次");
         assert_eq!(add(&mut sim, legal_params()), "添加行人成功", "第二次也必须成功（pending 不可见）");
         sim.step();
-        assert_eq!(sim.people.len(), 2, "两条都必须落地（不得去重）");
-        assert_eq!(sim.people.ids(), vec![1, 1], "id 列表必须是 [1, 1]");
+        assert_eq!(sim.test_people().len(), 2, "两条都必须落地（不得去重）");
+        assert_eq!(sim.test_people().ids(), vec![1, 1], "id 列表必须是 [1, 1]");
     }
 
     // ================================================================ AC4
@@ -648,7 +648,7 @@ mod tests {
         // D3 的**可失败性判据**：坏输入不毒化会话 ⇒ 末尾合法请求仍成功且落地
         assert_eq!(add(&mut sim, legal_params()), "添加行人成功", "坏输入之后合法请求必须照常生效");
         sim.step();
-        assert_eq!(sim.people.ids(), vec![1], "只有合法那一条落地");
+        assert_eq!(sim.test_people().ids(), vec![1], "只有合法那一条落地");
     }
 
     /// AC4 的**接受面窄修**（M6 期末评审修复轮 1 / F1）：`peopleTypeId` 的 `|v| >= 1e7` 分叉。
@@ -695,11 +695,11 @@ mod tests {
                 "请求失败：peopleTypeId不是数字类型",
                 "peopleTypeId={bad}：原版 Double.toString 是科学计数法 ⇒ parseInt 抛 ⇒ 关连接（D3: 请求失败）"
             );
-            assert_eq!(sim.people.pending_counts(), (0, 0, 0), "peopleTypeId={bad} 不得入待落地队列");
-            assert_eq!(sim.people.len(), 0, "peopleTypeId={bad} 不得进表");
+            assert_eq!(sim.test_people().pending_counts(), (0, 0, 0), "peopleTypeId={bad} 不得入待落地队列");
+            assert_eq!(sim.test_people().len(), 0, "peopleTypeId={bad} 不得进表");
             assert_eq!(id_list(&mut sim), "[]", "peopleTypeId={bad} 之后 getPeopleIdList 必须仍为空");
             sim.step();
-            assert_eq!(sim.people.len(), 0, "peopleTypeId={bad}：step 落地之后也必须仍为空");
+            assert_eq!(sim.test_people().len(), 0, "peopleTypeId={bad}：step 落地之后也必须仍为空");
             assert_eq!(id_list(&mut sim), "[]", "peopleTypeId={bad}：落地之后列表仍必须为空");
         }
 
@@ -713,7 +713,7 @@ mod tests {
                 "peopleTypeId={ok}：原版 toString 是 \"9999999.0\" ⇒ parseInt 通过 ⇒ 必须仍成功"
             );
             sim.step();
-            assert_eq!(sim.people.len(), 1, "peopleTypeId={ok} 必须真的落地一人");
+            assert_eq!(sim.test_people().len(), 1, "peopleTypeId={ok} 必须真的落地一人");
         }
     }
 
@@ -787,23 +787,23 @@ mod tests {
                 "peopleId={bad:?} 必须在命令时刻早失败（原版是入队后毒化每一步 step）"
             );
         }
-        assert_eq!(sim.people.len(), 0, "四个坏 id 都不得入队");
+        assert_eq!(sim.test_people().len(), 0, "四个坏 id 都不得入队");
         sim.step();
-        assert_eq!(sim.people.len(), 0, "毒化的 pending 不得存在（step 后仍空）");
+        assert_eq!(sim.test_people().len(), 0, "毒化的 pending 不得存在（step 后仍空）");
 
         // `"01"` ⇒ 1（前导零不是另一种 id）
         let mut p = legal_params();
         p["peopleId"] = json!("01");
         assert_eq!(add(&mut sim, p), "添加行人成功", "\"01\" 必须放行");
         sim.step();
-        assert_eq!(sim.people.ids(), vec![1], "\"01\" 落地后是 1");
+        assert_eq!(sim.test_people().ids(), vec![1], "\"01\" 落地后是 1");
 
         // `"-3"` ⇒ -3（负 id 也合法：原版 `Integer.parseInt` 面）
         let mut p = legal_params();
         p["peopleId"] = json!("-3");
         assert_eq!(add(&mut sim, p), "添加行人成功", "\"-3\" 必须放行");
         sim.step();
-        assert_eq!(sim.people.ids(), vec![1, -3], "负 id 原样落地");
+        assert_eq!(sim.test_people().ids(), vec![1, -3], "负 id 原样落地");
     }
 
     // ================================================================ AC1（b2：move 成功 + 落地时机）
@@ -819,17 +819,17 @@ mod tests {
 
         assert_eq!(mv(&mut sim, legal_move("1")), "移动行人成功", "成功串必须逐字如此");
         {
-            let p = sim.people.get(1).expect("id=1 在表内");
+            let p = sim.test_people().get(1).expect("id=1 在表内");
             assert_eq!(
                 (p.x, p.y),
                 (10.5, 20.25),
                 "命令时刻不得改表（原版只 push 进 pendingMoves）"
             );
-            assert_eq!(sim.people.pending_counts(), (0, 0, 1), "moves 队列必须多一条");
+            assert_eq!(sim.test_people().pending_counts(), (0, 0, 1), "moves 队列必须多一条");
         }
 
         sim.step();
-        let p = sim.people.get(1).expect("id=1 仍在表内");
+        let p = sim.test_people().get(1).expect("id=1 仍在表内");
         assert_eq!((p.x, p.y), (30.5, 40.5), "一次 step 后坐标必须变成命令值");
     }
 
@@ -858,7 +858,7 @@ mod tests {
         assert_eq!(mv(&mut sim, legal_move("01")), "移动行人成功", "\"01\" 必须命中 id=1");
         sim.step();
         assert_eq!(
-            sim.people.get(1).expect("id=1").x,
+            sim.test_people().get(1).expect("id=1").x,
             30.5,
             "\"01\" 的移动必须真的落到 id=1 上"
         );
@@ -885,28 +885,28 @@ mod tests {
         assert_eq!(rm(&mut sim, "1"), "移除行人成功", "首次移除");
         assert_eq!(rm(&mut sim, "1"), "移除行人成功", "重复移除也必须回成功串（源码不报错）");
         assert_eq!(
-            sim.people.pending_counts(),
+            sim.test_people().pending_counts(),
             (0, 1, 0),
             "两次 remove(\"1\") 只能入队 1 条（按原始串去重）"
         );
         sim.step();
-        assert_eq!(sim.people.len(), 0, "落地后该人被删");
+        assert_eq!(sim.test_people().len(), 0, "落地后该人被删");
 
         // 场景 2：表内两个 id=1（同窗口两次 add 才能都成功 —— 落地一次后第二次会被挡下）
         assert_eq!(add(&mut sim, legal_params()), "添加行人成功", "同窗口第一次 add(1)");
         assert_eq!(add(&mut sim, legal_params()), "添加行人成功", "同窗口第二次 add(1) 也成功");
         sim.step();
-        assert_eq!(sim.people.ids(), vec![1, 1], "前置：两个 id=1 已落地");
+        assert_eq!(sim.test_people().ids(), vec![1, 1], "前置：两个 id=1 已落地");
 
         assert_eq!(rm(&mut sim, "1"), "移除行人成功");
         assert_eq!(rm(&mut sim, "01"), "移除行人成功", "\"01\" 也命中 id=1");
         assert_eq!(
-            sim.people.pending_counts(),
+            sim.test_people().pending_counts(),
             (0, 2, 0),
             "\"1\" 与 \"01\" 是两条（按原始字符串判等，不是按解析后的 id）"
         );
         sim.step();
-        assert!(sim.people.ids().is_empty(), "两条移除各删掉一个 ⇒ 表空");
+        assert!(sim.test_people().ids().is_empty(), "两条移除各删掉一个 ⇒ 表空");
     }
 
     // ================================================================ AC4（b2：remove 错串）
@@ -920,7 +920,7 @@ mod tests {
         let mut sim = new_sim();
         assert_eq!(rm(&mut sim, "9"), "移除行人失败：行人 9 不在路网中，无法移除");
         assert_eq!(rm(&mut sim, "p1"), "移除行人失败：行人 p1 不在路网中，无法移除");
-        assert_eq!(sim.people.pending_counts(), (0, 0, 0), "两条失败都不得入队");
+        assert_eq!(sim.test_people().pending_counts(), (0, 0, 0), "两条失败都不得入队");
 
         let mut p = json!({"peopleId": 1});
         p["peopleId"] = json!(1);
@@ -947,15 +947,15 @@ mod tests {
         // 同一窗口：先 move 再 remove（两条命令之间**不** step）
         assert_eq!(mv(&mut sim, legal_move("1")), "移动行人成功", "move 时刻人还在表内");
         assert_eq!(rm(&mut sim, "1"), "移除行人成功", "remove 时刻人还在表内");
-        assert_eq!(sim.people.pending_counts(), (0, 1, 1), "前置：两队列各 1 条");
+        assert_eq!(sim.test_people().pending_counts(), (0, 1, 1), "前置：两队列各 1 条");
 
         sim.step();
         assert_eq!(
-            sim.people.len(),
+            sim.test_people().len(),
             0,
             "removals 先落地删人 ⇒ moves 找不到人、静默跳过；表必须空"
         );
-        assert_eq!(sim.people.pending_counts(), (0, 0, 0), "两队列都被消化");
+        assert_eq!(sim.test_people().pending_counts(), (0, 0, 0), "两队列都被消化");
     }
 
     /// 验收 AC5②（T-601b2）：同窗口 `remove(1)` + `add(1)` ⇒ `add` 报 `已存在`
@@ -975,7 +975,7 @@ mod tests {
         );
 
         sim.step();
-        assert_eq!(sim.people.len(), 0, "remove 落地、add 未入队 ⇒ 表空");
+        assert_eq!(sim.test_people().len(), 0, "remove 落地、add 未入队 ⇒ 表空");
     }
 
     /// 验收 AC5③（T-601b2）：同窗口 `add(1)` + `move(1)` ⇒ `move` 报 `不在路网中`
@@ -993,7 +993,7 @@ mod tests {
         );
 
         sim.step();
-        let p = sim.people.get(1).expect("add 已落地");
+        let p = sim.test_people().get(1).expect("add 已落地");
         assert_eq!((p.x, p.y), (10.5, 20.25), "move 未入队 ⇒ 坐标仍是 add 的落地值");
     }
 
@@ -1018,7 +1018,7 @@ mod tests {
         assert_eq!(mv(&mut sim, p), "移动行人成功");
         sim.step();
         {
-            let person = sim.people.get(1).expect("id=1");
+            let person = sim.test_people().get(1).expect("id=1");
             assert_eq!(person.vx, 1.14, "angle=0 ⇒ vx 必须**逐位**等于 speed（漏乘 speed 会给 1.0）");
             assert_eq!(person.vy, 0.0, "angle=0 ⇒ vy 必须逐位为 0（sin/cos 写反会给 -1.14）");
             assert_eq!(person.speed, 1.14, "speed 必须恒 1.14（Pedestrian.java:142）");
@@ -1028,7 +1028,7 @@ mod tests {
         assert_eq!(mv(&mut sim, legal_move("1")), "移动行人成功");
         sim.step();
         {
-            let person = sim.people.get(1).expect("id=1");
+            let person = sim.test_people().get(1).expect("id=1");
             assert!(
                 (person.vx - (-2.0941460265419738e-16)).abs() < 1e-12,
                 "angle=270 ⇒ vx ≈ -2.0941460265419738e-16（cos 的 1e-16 量级小量），实得 {}",
@@ -1069,16 +1069,16 @@ mod tests {
         assert_eq!(add(&mut sim, p2), "添加行人成功", "前置：pending_adds 有 1 条");
         assert_eq!(mv(&mut sim, legal_move("1")), "移动行人成功", "前置：pending_moves 有 1 条");
         assert_eq!(rm(&mut sim, "1"), "移除行人成功", "前置：pending_removals 有 1 条");
-        assert_eq!(sim.people.pending_counts(), (1, 1, 1), "前置：三队列各 1 条");
+        assert_eq!(sim.test_people().pending_counts(), (1, 1, 1), "前置：三队列各 1 条");
 
         sim.reset();
-        assert_eq!(sim.people.len(), 0, "reset 后表必须空");
-        assert!(!sim.people.has_id(1), "reset 后按 id 也查不到");
-        assert_eq!(sim.people.pending_counts(), (0, 0, 0), "reset 后三个 pending 队列必须全空");
+        assert_eq!(sim.test_people().len(), 0, "reset 后表必须空");
+        assert!(!sim.test_people().has_id(1), "reset 后按 id 也查不到");
+        assert_eq!(sim.test_people().pending_counts(), (0, 0, 0), "reset 后三个 pending 队列必须全空");
 
         // 关键一步：再走一步 —— 任何漏清的队列都会在这里露出（add 复活 / remove 误删）
         sim.step();
-        assert_eq!(sim.people.len(), 0, "reset 之后 pending 不得复活");
+        assert_eq!(sim.test_people().len(), 0, "reset 之后 pending 不得复活");
     }
 
     // ================================================================ AC2/AC4 补（解析顺序）
@@ -1267,7 +1267,7 @@ mod tests {
 
         assert_eq!(rm(&mut sim, "1"), "移除行人成功", "前置：移除入队");
         assert_eq!(id_list(&mut sim), "[1]", "remove 命令时刻未落地 ⇒ 列表必须仍可见");
-        assert_eq!(sim.people.pending_counts(), (0, 1, 0), "前置：removals 队列 1 条");
+        assert_eq!(sim.test_people().pending_counts(), (0, 1, 0), "前置：removals 队列 1 条");
 
         sim.step();
         assert_eq!(id_list(&mut sim), "[]", "step 后移除落地 ⇒ 列表空");

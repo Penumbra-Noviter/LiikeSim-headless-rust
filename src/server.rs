@@ -1343,7 +1343,7 @@ mod tests {
         // 前置非空断言：否则「清零后为空」恒真，本测试没有区分力
         {
             let guard = state.test_sim();
-            assert_eq!(guard.obstacles.len(), 1, "前置：加 1 块后表里必须 1 项");
+            assert_eq!(guard.test_obstacles().len(), 1, "前置：加 1 块后表里必须 1 项");
         }
         assert_ne!(
             ask(&state, "getAllObstaclesInfo", r#"{"attributes":["obstacleType"]}"#),
@@ -1360,7 +1360,7 @@ mod tests {
         {
             let guard = state.test_sim();
             assert_eq!(
-                guard.obstacles.len(),
+                guard.test_obstacles().len(),
                 0,
                 "start 分支必须清空障碍物表（server.rs 的 \"start\" 臂漏接 reset 时此处红）"
             );
@@ -1446,13 +1446,13 @@ mod tests {
         // 前置非空断言：否则「清零后为空」恒真，本测试没有区分力
         {
             let guard = state.test_sim();
-            assert_eq!(guard.people.ids(), vec![1], "前置：id=1 已落地");
+            assert_eq!(guard.test_people().ids(), vec![1], "前置：id=1 已落地");
         }
 
         assert_eq!(ask(&state, "start", "{}"), "开启仿真成功", "必须走 dispatch 的 \"start\" 臂");
         {
             let guard = state.test_sim();
-            assert_eq!(guard.people.len(), 0, "start 分支必须清空行人表（漏接 reset 时此处红）");
+            assert_eq!(guard.test_people().len(), 0, "start 分支必须清空行人表（漏接 reset 时此处红）");
         }
 
         // 关键一步：再走一步 —— pending 若没被清，id=2 会在新一局里复活
@@ -1460,9 +1460,9 @@ mod tests {
         {
             let guard = state.test_sim();
             assert!(
-                guard.people.ids().is_empty(),
+                guard.test_people().ids().is_empty(),
                 "start 之后 pending 不得复活（只清表、不清 pending 的写法会在这里红），实得 {:?}",
-                guard.people.ids()
+                guard.test_people().ids()
             );
         }
     }
@@ -1506,8 +1506,8 @@ mod tests {
         );
         {
             let guard = state.test_sim();
-            assert_eq!(guard.people.ids(), vec![1], "前置：id=1 已落地");
-            assert_eq!(guard.people.pending_counts(), (1, 1, 1), "前置：三队列各 1 条");
+            assert_eq!(guard.test_people().ids(), vec![1], "前置：id=1 已落地");
+            assert_eq!(guard.test_people().pending_counts(), (1, 1, 1), "前置：三队列各 1 条");
         }
 
         assert_eq!(
@@ -1517,9 +1517,9 @@ mod tests {
         );
         {
             let guard = state.test_sim();
-            assert_eq!(guard.people.len(), 0, "simulationRestart 必须清空行人表");
+            assert_eq!(guard.test_people().len(), 0, "simulationRestart 必须清空行人表");
             assert_eq!(
-                guard.people.pending_counts(),
+                guard.test_people().pending_counts(),
                 (0, 0, 0),
                 "simulationRestart 必须清空三个 pending 队列"
             );
@@ -1529,9 +1529,9 @@ mod tests {
         {
             let guard = state.test_sim();
             assert!(
-                guard.people.ids().is_empty(),
+                guard.test_people().ids().is_empty(),
                 "simulationRestart 之后 pending 不得复活，实得 {:?}",
-                guard.people.ids()
+                guard.test_people().ids()
             );
         }
     }
@@ -1949,7 +1949,7 @@ mod tests {
             &crate::sim::VehicleParams::default(),
             crate::sim::Landing::on_road(1, lane, pos),
         );
-        let v = sim.vehicles.get_mut(id).expect("刚插入的车必须在网");
+        let v = sim.test_vehicles_mut().get_mut(id).expect("刚插入的车必须在网");
         v.speed = 0.0;
         v.pos = pos;
     }
@@ -2077,8 +2077,8 @@ mod tests {
 
         // 期望值：本步之后仍在网的那辆车的当前状态（同一实现路径，全精度）
         let sim = state.test_sim();
-        let v = sim.vehicles.get("a").expect("车仍在网");
-        let (x, y) = v.x_y(&sim.net);
+        let v = sim.vehicles().get("a").expect("车仍在网");
+        let (x, y) = v.x_y(sim.net());
         assert_eq!(row[0], "0.1", "simTime 是 float 文本（0.1 而不是 0 或 0.1000）");
         assert_eq!(row[1], "a", "vehicleId 原样");
         assert_eq!(row[2], crate::proto_util::java_double_text(x), "x 必须是全精度 double 文本");

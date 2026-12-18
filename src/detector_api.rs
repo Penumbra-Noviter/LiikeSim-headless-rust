@@ -656,7 +656,7 @@ mod tests {
         //    先于 Impl 内的一切形态校验 ⇒「缺键 / 非数字」时三条命令都报同一句，
         //    与本请求本会触发的形态错误无关。
         let mut sim40 = sim_one_point();
-        sim40.time = 40.0;
+        sim40.set_test_time(40.0);
         // 单点：属性全是位置属性（**用不到** interval）也照报 ⇒ 证明是入口解析而非惰性求值
         assert_eq!(
             single(&mut sim40, json!({"dataCaptureId": 7, "attributes": ["edgeId"]})),
@@ -730,7 +730,7 @@ mod tests {
         }
 
         // ④ 段4：interval <= 0（time >= 1，确保不是段5 拦的）
-        sim.time = 1.0;
+        sim.set_test_time(1.0);
         assert_eq!(
             single(&mut sim, json!({"dataCaptureId": 7, "interval": 0, "attributes": ["vehicleNumber"]})),
             format!("{pf}时间间隔0非正整数"),
@@ -755,7 +755,7 @@ mod tests {
         //    （段 0 已把「interval 缺键/非数字」提前，故这里用**可解析但取值非法**的 -5
         //     才能观察到段 4 与未知属性谁先出。）
         let mut sim1 = sim_one_point();
-        sim1.time = 1.0;
+        sim1.set_test_time(1.0);
         assert_eq!(
             single(&mut sim1, json!({"dataCaptureId": 7, "interval": -5,
                                      "attributes": ["nope", "vehicleNumber"]})),
@@ -905,7 +905,7 @@ mod tests {
     #[test]
     fn ac3_average_speed_sentinel_is_minus_one_float() {
         let mut sim = sim_one_point();
-        sim.time = 1.0;
+        sim.set_test_time(1.0);
         let resp = single(
             &mut sim,
             json!({"dataCaptureId": 7, "interval": 1,
@@ -931,7 +931,7 @@ mod tests {
     #[test]
     fn ac4_full_attribute_set_has_exact_keys_values_and_types() {
         let mut sim = sim_one_point();
-        sim.time = 40.0;
+        sim.set_test_time(40.0);
         let params = json!({"dataCaptureId": 7, "interval": 1,
                             "attributes": ["edgeId", "laneId", "vehicleNumber", "vehicleAverageSpeed"]});
         let text = single(&mut sim, params);
@@ -961,7 +961,7 @@ mod tests {
     #[test]
     fn ac5_unknown_attribute_reports_with_one_space_after_colon() {
         let mut sim = sim_one_point();
-        sim.time = 1.0;
+        sim.set_test_time(1.0);
         assert_eq!(
             single(&mut sim, json!({"dataCaptureId": 7, "interval": 1, "attributes": ["edgeId", "nope"]})),
             format!("{}未知数据采集点参数请求: nope", prefix::DC_INFO),
@@ -983,10 +983,10 @@ mod tests {
         for (sec, speed, times) in [(1, 20.0, 1), (2, 30.0, 3), (3, 10.0, 1)] {
             for _ in 0..times {
                 // `DetectorTable::sample` 是采样侧的唯一写入入口（与仿真钩子共用）
-                sim.detector.sample(1, 1, 0.0, 100.0, speed, sec);
+                sim.test_detector_mut().sample(1, 1, 0.0, 100.0, speed, sec);
             }
         }
-        sim.time = 3.0;
+        sim.set_test_time(3.0);
 
         let at = |sim: &mut Simulator, interval: i32| -> (i64, f64) {
             let v = parse(&single(
@@ -1023,7 +1023,7 @@ mod tests {
     #[test]
     fn ac7_failure_message_echoes_user_content_verbatim() {
         let mut sim = sim_one_point();
-        sim.time = 1.0;
+        sim.set_test_time(1.0);
         let resp = single(
             &mut sim,
             json!({"dataCaptureId": 7, "interval": 1, "attributes": ["a\nb"]}),
@@ -1062,9 +1062,9 @@ mod tests {
     /// 「修好成返回数据」的实现也可能返回空——两头都要堵。
     fn sim_sampled_points() -> Simulator {
         let mut sim = sim_with_points(&three_points()); // 7@(1,1,50) 8@(1,1,150) 9@(1,2,100)
-        sim.detector.sample(1, 1, 0.0, 100.0, 20.0, 1); // 命中点 7
-        sim.detector.sample(1, 1, 100.0, 200.0, 25.0, 1); // 命中点 8
-        sim.time = 1.0;
+        sim.test_detector_mut().sample(1, 1, 0.0, 100.0, 20.0, 1); // 命中点 7
+        sim.test_detector_mut().sample(1, 1, 100.0, 200.0, 25.0, 1); // 命中点 8
+        sim.set_test_time(1.0);
         sim
     }
 
@@ -1080,7 +1080,7 @@ mod tests {
 
         // 前提（区分力）：7/8 真实存在**且**已采样 ⇒ 「查对表」本会返回数据
         for id in [7, 8] {
-            let p = sim.detector.point(id).expect("采集点必须真实存在");
+            let p = sim.test_detector().point(id).expect("采集点必须真实存在");
             assert_eq!(p.num_at(1), 1, "id={id} 必须已有样本（否则本测试没有区分力）");
         }
 
@@ -1162,7 +1162,7 @@ mod tests {
     #[test]
     fn ac6_get_all_returns_empty_object() {
         let mut sim = sim_sampled_points();
-        sim.time = 40.0;
+        sim.set_test_time(40.0);
         assert_eq!(
             get_all(
                 &mut sim,
@@ -1189,7 +1189,7 @@ mod tests {
     #[test]
     fn ac7_get_all_has_zero_validation_before_the_loop() {
         let mut sim = sim_sampled_points();
-        sim.time = 40.0;
+        sim.set_test_time(40.0);
 
         // ① `attributes` 形态：0 段校验（含点不存在，遍历恒空表根本到不了段 1）
         assert_eq!(

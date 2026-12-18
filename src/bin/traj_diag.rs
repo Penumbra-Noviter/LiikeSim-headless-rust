@@ -89,7 +89,7 @@ fn main() {
     let mut w = BufWriter::with_capacity(1 << 20, f);
     writeln!(w, "sim_time,vehicle_id,x,y,speed,lane,edge,pos").unwrap();
 
-    let steps = (end_time / sim.dt).round() as i64;
+    let steps = (end_time / sim.dt()).round() as i64;
     let mut io_ns: u64 = 0;
     // 复用单行缓冲：旧实现对每行 `writeln!(BufWriter, ...)`，格式化宏对每个占位符
     // 各走一次 `io::Write::write_fmt` 的分段写入；这里先在 `String` 里拼好整行再一次
@@ -132,7 +132,7 @@ fn main() {
                 "  t={t:.1} veh={} deferred={} spawn={:?}",
                 sim.vehicle_count(),
                 sim.deferred_total(),
-                sim.spawn.per_road
+                sim.spawn_stats().per_road
             );
         }
     }
@@ -141,10 +141,10 @@ fn main() {
         eprintln!("[profile] csv_write,{:.2},{}", io_ns as f64 / 1e6, steps);
         eprint!("{}", liikesim_rs::prof::report());
     }
-    eprintln!("[stats] {:?}", sim.stats);
+    eprintln!("[stats] {:?}", sim.stats());
     eprintln!(
         "[spawn] peak_deferred={} per_road={:?}",
-        sim.spawn.deferred_peak, sim.spawn.per_road
+        sim.spawn_stats().deferred_peak, sim.spawn_stats().per_road
     );
     eprintln!("[done] -> {out_path}");
 }

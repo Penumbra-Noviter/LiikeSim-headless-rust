@@ -518,7 +518,7 @@ mod tests {
             ped_stopped_frame_count: 0,
             frozen: false,
         };
-        sim.vehicles.insert(id.to_string(), v);
+        sim.test_vehicles_mut().insert(id.to_string(), v);
     }
 
     /// 9 属性名（保持白名单原序）。
@@ -1028,7 +1028,7 @@ mod tests {
     fn time_series_attrs_shape_matches_golden() {
         let mut sim = sim_with(net_with(vec![road(1, 2)]));
         {
-            let stats = sim.edge_time_stats.entry(1).or_default();
+            let stats = sim.test_edge_time_stats_mut().entry(1).or_default();
             stats.entrance_count.insert(90, 1);
             stats.entrance_count.insert(112, 2);
             stats.exit_travel.insert(90, vec![8.4]);
@@ -1084,7 +1084,7 @@ mod tests {
     fn time_average_speed_without_cars_is_zero_not_minus_one() {
         let mut sim = sim_with(net_with(vec![road(1, 2)]));
         {
-            let stats = sim.edge_time_stats.entry(1).or_default();
+            let stats = sim.test_edge_time_stats_mut().entry(1).or_default();
             stats.speed_accel.insert(90, (0.0, 0.0));
         }
         let v: Value = serde_json::from_str(&ask(
@@ -1153,7 +1153,7 @@ mod tests {
     fn time_series_values_use_int_saturating_rounding() {
         let mut sim = sim_with(net_with(vec![road(1, 2)]));
         {
-            let stats = sim.edge_time_stats.entry(1).or_default();
+            let stats = sim.test_edge_time_stats_mut().entry(1).or_default();
             stats.speed_accel.insert(90, (1e9, -1e9));
         }
         let resp = ask(
@@ -1185,7 +1185,7 @@ mod tests {
     fn falsify_extreme_bucket_keys_do_not_panic() {
         let mut sim = sim_with(net_with(vec![road(1, 2)]));
         {
-            let stats = sim.edge_time_stats.entry(1).or_default();
+            let stats = sim.test_edge_time_stats_mut().entry(1).or_default();
             for (i, bucket) in [0_i64, -10, i64::MAX, i64::MIN, 1].iter().enumerate() {
                 stats.entrance_count.insert(*bucket, i as u32);
             }
@@ -1740,11 +1740,11 @@ mod tests {
         let mut sim = sim_with(net_with(vec![road(1, 2)]));
         put_car(&mut sim, "a", 1, 1, 10.0, 20.0);
         {
-            let stats = sim.edge_time_stats.entry(1).or_default();
+            let stats = sim.test_edge_time_stats_mut().entry(1).or_default();
             stats.entrance_count.insert(0, 3);
         }
-        let before_vehicles = sim.vehicles.len();
-        let before_time = sim.time;
+        let before_vehicles = sim.vehicles().len();
+        let before_time = sim.time();
         let before_entrance = sim.time_entrance_vehicle_count(1).clone();
         for (func, params) in [
             ("getEdgeIdList", json!({})),
@@ -1763,8 +1763,8 @@ mod tests {
         ] {
             let _ = ask(func, &params, &mut sim);
         }
-        assert_eq!(sim.vehicles.len(), before_vehicles, "车表不得变化");
-        assert_eq!(sim.time, before_time, "时钟不得推进");
+        assert_eq!(sim.vehicles().len(), before_vehicles, "车表不得变化");
+        assert_eq!(sim.time(), before_time, "时钟不得推进");
         assert_eq!(
             sim.time_entrance_vehicle_count(1).clone(),
             before_entrance,

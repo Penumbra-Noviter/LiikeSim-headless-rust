@@ -206,16 +206,17 @@ mod stats;
 pub use self::stats::{EdgeStat, EdgeTimeStats, SimStats, SpawnStats, VehStats};
 
 pub struct Simulator {
-    // 字段可见性（T-112B / TD-180）：`pub` 只留给 bin（`src/bin/*`）直接读的 6 个字段
-    // （`net` / `time` / `dt` / `vehicles` / `spawn` / `stats`）；其余一律 `pub(crate)`
-    // （crate 内协议模块照旧可读；外部只剩方法面）。
-    pub net: Network,
+    // 字段可见性（T-134D / TD-208）：**全部字段私有**（仅 `sim.rs` 与本模块后代可访问）。
+    // 外部读面只走显式方法：bin 的 6 个只读访问器（`net()` / `time()` / `dt()` /
+    // `vehicles()` / `stats()` / `spawn_stats()`）、协议侧 `protocol_*` 访问器、
+    // 以及 `#[cfg(test)]` 的测试访问器（`sim/test_support.rs`）。
+    net: Network,
     /// 交叉口信号表（相位构型 + 相位时钟）。`new()` 建、`reset()` 整表重建；
     /// 每满 1 仿真秒由 `step()` 推进一拍（原版 `IntesectionControl.phaseChange`）。
     ///
     /// 默认路网（`highM`）四相位全 `GGG` ⇒ 六个连接器恒绿 ⇒ 本表只在自己的
     /// `BTreeMap`/`i32` 里变化，不进任何排序键、不改车辆字段 ⇒ 轨迹逐字节不变。
-    pub(crate) signals: IntersectionTable,
+    signals: IntersectionTable,
     /// 采集点表（断面检测器的**统计状态**；定义在 `net.capture_points`）。
     ///
     /// `new()` 由 `&net` 重建、`reset()` **整表重建**（与 `signals` 同一纪律：重建天然
@@ -226,8 +227,9 @@ pub struct Simulator {
     /// 位移段钩子 [`Self::sample_capture_points`] 第一步就 `is_empty()` 返回，
     /// 不建表、不碰任何车辆字段。
     ///
-    /// `pub(crate)`：协议层（T-413 起的 `detector_api`）要读它取「按秒原语」（crate 内可见即可）。
-    pub(crate) detector: DetectorTable,
+    /// 私有字段（T-134D / TD-208）：协议层经 `protocol_*` 访问器读取（T-413 起的
+    /// `detector_api` 取「按秒原语」）；同 crate 测试经 `test_detector*`。
+    detector: DetectorTable,
     /// 障碍物状态表（落石的**追加式列表** + 按 id 取值的视图）。
     ///
     /// 与 `detector` / `signals` 同一纪律：`new()` 建空表、`reset()` 清空 —— 源码依据
@@ -239,8 +241,9 @@ pub struct Simulator {
     /// 不碰任何车辆字段 ⇒ 轨迹逐字节不变。表本身也**不进任何排序键**：落石没有动力学，
     /// 不参与跟驰/换道/合流。
     ///
-    /// `pub(crate)`：协议层（T-501a 起的 `obstacle_api`）要读列表长度与按 id 取三属性。
-    pub(crate) obstacles: ObstacleTable,
+    /// 私有字段（T-134D / TD-208）：协议层经 `protocol_*` 访问器读取（T-501a 起的
+    /// `obstacle_api` 读列表长度与按 id 取三属性）。
+    obstacles: ObstacleTable,
     /// 行人状态表（socket 加进来的外部行人 + 待落地的加人队列）。
     ///
     /// 与 `obstacles` / `detector` 同一纪律：`new()` 建空表、`reset()` 清空；唯一的写入方是
@@ -255,7 +258,7 @@ pub struct Simulator {
     ///
     /// **全限定路径**：本字段只在这里与 `new_with_config` 各出现一次，为它加一行 `use`
     /// 会多出一个「语句位」（票面 DoD：本票 `src/sim.rs` 只允许 4 处改动）。
-    pub(crate) people: crate::people::PeopleTable,
+    people: crate::people::PeopleTable,
     /// 障碍物形状的**独立**随机种子（私有：种子不出现在协议面）。
     ///
     /// 协议层经 [`Self::place_rock`] 放入一块落石 —— 内核把种子借给
@@ -263,12 +266,12 @@ pub struct Simulator {
     /// 抽样次数与顺序见 `crate::obstacle::rock_polygon`（先 1 次定顶点数、再每顶点 1 次定半径）。
     obstacle_rng: u64,
     /// 当前整秒
-    pub time: f64,
+    time: f64,
 
     /// 步内偏移 timeStep，累积到 >= 1.0 时归零并推进整秒
-    pub(crate) time_step: f64,
-    pub dt: f64,
-    pub vehicles: HashMap<String, Vehicle>,
+    time_step: f64,
+    dt: f64,
+    vehicles: HashMap<String, Vehicle>,
     /// 上一步完成后的有序车辆 id 快照（`update_vehicles` 产出的 `LaneIndex::ids`，按字典序）。
     ///
     /// **只作步后外读契约与下一拍回收源**（TD-199 / 批次 129）：
@@ -291,10 +294,10 @@ pub struct Simulator {
     /// 收进 [`VslControl`]（定义在 `src/sim/vsl.rs`），14 个方法（13 个原搬移方法 + 2 条 BSM 读面
     /// − T-112A 删 1 个死方法）也在那个文件的 `impl Simulator` 块里。
     ///
-    /// `pub(crate)` 而非 `pub`：协议层只经 [`Self::rsu_status`] / [`Self::bsms_after`] /
+    /// 私有字段（T-134D / TD-208）：协议层只经 [`Self::rsu_status`] / [`Self::bsms_after`] /
     /// [`Self::has_vsl_zone`] / [`Self::type_max_speed`] 等方法读写，**不伸手改字段**
-    /// （`VslControl` 的字段是 `pub(super)`，协议层读不到）。子结构本身不新开 `pub` 面。
-    pub(crate) vsl: VslControl,
+    /// （`VslControl` 的字段是 `pub(super)`，同 crate 其它模块读不到）。子结构本身不新开 `pub` 面。
+    vsl: VslControl,
     demands: Vec<DemandSource>,
     rng: u64,
     /// 合流控制状态（批次 126 / T-126C，TD-195）：`merges`（合流点表）与 `conn_index`
@@ -302,33 +305,33 @@ pub struct Simulator {
     ///
     /// 两表**只由 `net` 推导**：`new_with_config` 建一次，`reset()` 不重建（全程不改 `net`）。
     merge_control: MergeControl,
-    pub stats: SimStats,
+    stats: SimStats,
     /// 需求层诊断（注入成败计数）
-    pub spawn: SpawnStats,
+    spawn: SpawnStats,
     /// **全部 `LS_*` 开关 / 标定参数的唯一持有者**（TD-55）。
     ///
     /// 此前这里把这些字段逐字段镜像成 24 个同名 `pub` 字段（另有 1 个私有镜像），构造时
     /// 写 25 行 `cfg.` 拷贝；构造之后除测试外零写入点 ⇒ 那 25 个字段只是访问路径的中间层。
     /// 现在读配置一律经 `self.cfg.<name>`：配置只有一个来源，加一个配置项只改
     /// [`SimConfig`] 一处。字段级 doc（含源码依据与实测结论）也随之下沉到 `SimConfig` 侧。
-    pub(crate) cfg: SimConfig,
+    cfg: SimConfig,
     // ---- M1 车辆实体族的三张新表（全部默认空 ⇒ 默认轨迹零影响，共识 §4.1）----
     /// 本步**出发**的车辆 id 增量（`getDepartedVehicleIdList`）。
     ///
     /// 对齐原版 `VehicleContainer.departedVehicleId`：`step()` 开头清空 ⇒ 只有本步内容；
     /// 追加点 = 正常投放（`try_spawn`）与外部 `addVehicle`/`addVehicleXY`（由命令层追加）。
-    pub(crate) departed_tick: Vec<String>,
+    departed_tick: Vec<String>,
     /// 本步**驶出路网**的车辆 id 增量（`getArrivedVehicleIdList`）。
     ///
     /// 对齐原版 `UpdateVehicleLocation` 的 `nextConnection == null → arrived` 分支：
     /// 只有「走到终点边且无下一连接」才追加；`remove_vehicle` 移除的车**不**进本表。
-    pub(crate) arrived_tick: Vec<String>,
+    arrived_tick: Vec<String>,
     /// 「曾出现过」全部车辆的逐边统计（`getAllVehiclesStatistics` 的数据源）。
     ///
     /// 出生即建（`try_spawn`）、移除与驶出都**不删**（原版读 `allVehicleMap`）。
-    pub(crate) veh_stats: BTreeMap<String, VehStats>,
+    veh_stats: BTreeMap<String, VehStats>,
     /// 车型 id → 车型中文名（`vehicleType` 属性）。静态路网数据，构造时建一次。
-    pub(crate) type_class_name: HashMap<i32, String>,
+    type_class_name: HashMap<i32, String>,
     /// 路段族 4 个 `time*` 属性的数据源：边号 → 三张时间桶表。
     ///
     /// **只读协议副产物**：本表整条链路只被写统计、不被任何动力学判定读取 ⇒
@@ -337,7 +340,7 @@ pub struct Simulator {
     /// 键是边号而非 `EdgeDto` 对象：本实现无 `edgeDtoHashMap`，边号即唯一身份
     /// （`net.roads` 的键）。只用**已存在**的边做键——投放/驶离/每步统计三处写入点
     /// 都已持有合法边号，非法边号会落到「访问器查不到 ⇒ 返回空」而不是 panic。
-    pub(crate) edge_time_stats: BTreeMap<i32, EdgeTimeStats>,
+    edge_time_stats: BTreeMap<i32, EdgeTimeStats>,
     /// 车道动态覆盖层（`setLaneSpeedLimit` / `setLaneOpen` /
     /// `setLaneVehicleTypeRestriction` 三条命令的写入落点，T-302 交付的数据结构）。
     ///
@@ -347,7 +350,7 @@ pub struct Simulator {
     /// 的三个读访问器走 `is_empty()` 快路径，一次 map 查找都不做 ⇒ 不进动力学、
     /// 不改轨迹（G1 护栏）。运行时接线（`lane_open` / `lane_admissible` 消费本表）
     /// 是 T-306 的活，本票只负责「持有 + 复位」。
-    pub(crate) lanes: crate::lane_state::LaneOverlay,
+    lanes: crate::lane_state::LaneOverlay,
 }
 
 /// 跟驰安全间距的标定余量（米）。
@@ -610,6 +613,37 @@ impl Simulator {
         let steps = (self.time_step / self.dt).round() as i64;
         let total_steps = (self.time * (1.0 / self.dt)).round() as i64 + steps;
         (total_steps as f64 * self.dt * 1e4).round() / 1e4
+    }
+
+    /// 路网只读视图（bin 诊断用；替代原 `sim.net` 直读；批次 134 / T-134D）。
+    pub fn net(&self) -> &Network {
+        &self.net
+    }
+
+    /// 当前整秒时刻只读视图（原 `sim.time`；注意与 [`Self::current_time`] 的「time + timeStep」
+    /// 语义不同：本访问器给的是已推进整秒 `self.time`）。
+    pub fn time(&self) -> f64 {
+        self.time
+    }
+
+    /// 步长只读视图（原 `sim.dt`；bin 计算步数用）。
+    pub fn dt(&self) -> f64 {
+        self.dt
+    }
+
+    /// 在网车辆表只读视图（原 `sim.vehicles` 的对外读面；写面只走内核/协议命令）。
+    pub fn vehicles(&self) -> &HashMap<String, Vehicle> {
+        &self.vehicles
+    }
+
+    /// 诊断计数只读视图（原 `sim.stats`；`traj_diag` 的 `[stats]` 输出用）。
+    pub fn stats(&self) -> &SimStats {
+        &self.stats
+    }
+
+    /// 需求投放统计只读视图（原 `sim.spawn`；`traj_diag` 的 `[spawn]` 输出用）。
+    pub fn spawn_stats(&self) -> &SpawnStats {
+        &self.spawn
     }
 
     /// **停驶/数量统计的候选集（按路段）—— 唯一候选集定义（TD-178）**：该边上的路段相位车。

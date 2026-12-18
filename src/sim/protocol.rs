@@ -7,9 +7,10 @@
 //! 与命令」收回 `sim` 的后代模块：属性装配只表达要什么（坐标、加速度、车型名、
 //! 最大速度），命令只表达做什么（注入速度、写目标车道、写路线并重算）。
 //!
-//! **可见性**：全部方法 `pub(crate)`，不新增对外 `pub` API。内核字段的既有可见性
-//! 暂不为本票改动（bin / 测试仍直接读字段），但协议族生产段经本文件末尾的
-//! source-scan 不变量测试锁定为「零直接字段访问」。
+//! **可见性**：全部方法 `pub(crate)`，不新增对外 `pub` API。批次 134 / T-134D（TD-208）起
+//! `Simulator` 的全部字段已私有 ⇒ 同 crate 的协议族/`queue_stat`/`result`/bin 无法直读字段，
+//! **编译器就是 seam**；本文件末尾的 source-scan 不变量测试降级为**文档性检查**（保留作
+//! 显式清单与回归说明，不再承担正确性）。
 //!
 //! **默认路径零影响**：只有调用相应协议命令才会进入这些方法；`traj_diag` 不经过
 //! 协议层 ⇒ G1 逐字节不变。
@@ -80,6 +81,12 @@ impl Simulator {
     /// 路段视图（替代 `sim.net.roads.get(&edge)`）。
     pub(crate) fn protocol_road(&self, edge: i32) -> Option<&Road> {
         self.net.roads.get(&edge)
+    }
+
+    /// 全部路段只读迭代（`queue_stat::record_queue` 的读面；替代 `sim.net.roads` 直读；
+    /// 批次 134 / T-134D，TD-208）。
+    pub(crate) fn protocol_roads(&self) -> impl Iterator<Item = (&i32, &Road)> {
+        self.net.roads.iter()
     }
 
     /// RSU 是否存在且处于启用状态（协议层只读判定；替代 `sim.net.rsu` 直读）。
@@ -770,7 +777,8 @@ mod tests {
 
     #[test]
     fn protocol_families_do_not_touch_simulator_fields_in_production() {
-        // 全部 10 个命令族模块：8 个实体族 + 结果族 + legacy 族。
+        // **文档性检查**（批次 134 / T-134D）：`Simulator` 字段已私有，编译器 E0616 是唯一强制门；
+        // 本清单保留 11 个消费模块的显式零直读契约。全部 10 个命令族模块 + `vehicle_attrs`：
         // result_api 当前不接收 Simulator（只收 ResultRecorder/落盘目录），仍纳入清单
         // 以防未来签名扩张时静默绕过；nmv_api 曾因「零状态」被漏列，现补回。
         let files = [

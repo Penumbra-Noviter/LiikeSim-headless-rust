@@ -1089,7 +1089,7 @@ mod tests {
             ped_stopped_frame_count: 0,
             frozen: false,
         };
-        sim.vehicles.insert(id.to_string(), v.clone());
+        sim.test_vehicles_mut().insert(id.to_string(), v.clone());
         v
     }
 
@@ -1306,8 +1306,8 @@ mod tests {
     fn acceleration_overflow_is_clamped_not_null() {
         let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
         put_vehicle(&mut sim, "v", 1, 1, 5.0);
-        sim.vehicles.get_mut("v").expect("车在网").speed = 1e308;
-        sim.vehicles.get_mut("v").expect("车在网").last_speed = 30.0;
+        sim.test_vehicles_mut().get_mut("v").expect("车在网").speed = 1e308;
+        sim.test_vehicles_mut().get_mut("v").expect("车在网").last_speed = 30.0;
         // `(1e308 − 30.0)/0.1` 数学溢出成 +∞ —— 前提断言，防止将来 dt/speed 改动让本测试空转
         let raw = (1e308_f64 - 30.0) / 0.1;
         assert!(!raw.is_finite(), "前提：现算加速度本身溢出，实际 {raw}");
@@ -1316,13 +1316,13 @@ mod tests {
         assert_eq!(a.as_f64().expect("数值"), 9.223_372_036_854_776e14);
 
         // 负向溢出（`(-1e308 − 30.0)/0.1 ⇒ -∞`）⇒ 负钳制值
-        sim.vehicles.get_mut("v").expect("车在网").speed = -1e308;
+        sim.test_vehicles_mut().get_mut("v").expect("车在网").speed = -1e308;
         let a = car_attrs(&sim, "v", &["acceleration"])["acceleration"].clone();
         assert_eq!(a.as_f64().expect("数值"), -9.223_372_036_854_776e14, "负向钳制");
 
         // ---- 阈值边界（Falsify ④）：与探针实测同点 ----
         // 用 speed 直接观测 round_double 的边界（acceleration 现算会被 dt 除法放大，改走 speed 更清晰）
-        let mut v = sim.vehicles["v"].clone();
+        let mut v = sim.vehicles()["v"].clone();
         for (raw, want, note) in [
             (1e14_f64, 1e14_f64, "1e14 不钳（探针同点：speed 未钳）"),
             (9e14_f64, 9e14_f64, "9e14 不钳（探针同点）"),
@@ -1332,7 +1332,7 @@ mod tests {
             (-9.3e14_f64, -9.223_372_036_854_776e14_f64, "负侧 9.3e14 已钳"),
         ] {
             v.speed = raw;
-            sim.vehicles.insert("v".to_string(), v.clone());
+            sim.test_vehicles_mut().insert("v".to_string(), v.clone());
             let got = attrs(&sim, &v, &["speed"])["speed"].as_f64().expect("数值");
             assert_eq!(got, want, "{note}: round_double({raw}, 4)");
         }
@@ -1355,7 +1355,7 @@ mod tests {
             assert!((raw * 1e4).is_finite(), "前提：{raw}*1e4 应有限");
             assert!((raw * 1e4).abs() < 9.223_372_036_854_776e18, "前提：{raw} 应在阈值内");
             v.speed = raw;
-            sim.vehicles.insert("v1".to_string(), v.clone());
+            sim.test_vehicles_mut().insert("v1".to_string(), v.clone());
             let got = attrs(&sim, &v, &["speed"])["speed"].as_f64().expect("数值");
             assert_eq!(got, raw, "round_double({raw}, 4) 应原值返回（4 位小数在此量级无意义）");
             assert!(got.is_finite(), "不得变成无穷/NaN");
@@ -1387,13 +1387,13 @@ mod tests {
         ];
         for (raw, want) in cases {
             v.speed = raw;
-            sim.vehicles.insert("v1".to_string(), v.clone());
+            sim.test_vehicles_mut().insert("v1".to_string(), v.clone());
             let got = attrs(&sim, &v, &["speed"])["speed"].as_f64().expect("数值");
             assert_eq!(got, want, "round_double({raw}, 4)");
         }
         // `-0.0` 归一成 `0.0`（Java 的 `0L / 1e4`），且 JSON 上不出现 `-0.0`
         v.speed = -0.0;
-        sim.vehicles.insert("v1".to_string(), v.clone());
+        sim.test_vehicles_mut().insert("v1".to_string(), v.clone());
         let neg_zero = attrs(&sim, &v, &["speed"])["speed"].clone();
         assert_eq!(neg_zero.as_f64().expect("数值"), 0.0);
         assert_eq!(serde_json::to_string(&neg_zero).expect("序列化"), "0.0", "-0.0 应归一");
@@ -1418,7 +1418,7 @@ mod tests {
             (f64::NAN, 0.0_f64),
         ] {
             v.speed = raw;
-            sim.vehicles.insert("v1".to_string(), v.clone());
+            sim.test_vehicles_mut().insert("v1".to_string(), v.clone());
             let got = attrs(&sim, &v, &["speed"])["speed"].clone();
             assert!(got.is_number(), "speed={raw} 不得落 null，实际 {got:?}");
             assert_eq!(got.as_f64().expect("数值"), want, "speed={raw} 的 4 位钳制值");
@@ -1432,13 +1432,13 @@ mod tests {
         let mut sim = Simulator::new(straight_net(1, 300.0, 2), 0.1);
         let mut v = put_vehicle(&mut sim, "v1", 1, 1, 12.3456789);
         v.speed = 1.23456789;
-        sim.vehicles.insert("v1".to_string(), v.clone());
+        sim.test_vehicles_mut().insert("v1".to_string(), v.clone());
         let m = attrs(&sim, &v, &["speed", "position"]);
         assert_eq!(m["speed"], Value::from(1.2346), "4 位四舍五入");
         assert_eq!(m["position"], Value::from(12.3457));
         // 源字段未被改写
-        assert_eq!(sim.vehicles["v1"].speed, 1.23456789);
-        assert_eq!(sim.vehicles["v1"].pos, 12.3456789);
+        assert_eq!(sim.vehicles()["v1"].speed, 1.23456789);
+        assert_eq!(sim.vehicles()["v1"].pos, 12.3456789);
     }
 
     /// Falsify：`zCoordinate` 恒 0.0、`targetLaneIdList` 恒 JSON 空数组（假设 A2 已被 spike 验证）、
@@ -1562,7 +1562,7 @@ mod tests {
         }
         let mut subject = put_vehicle(&mut sim, "subj", 1, 2, 93.0);
         subject.route = vec![2];
-        sim.vehicles.insert(subject.id.clone(), subject.clone());
+        sim.test_vehicles_mut().insert(subject.id.clone(), subject.clone());
         ids.push(subject.id);
         (sim, ids)
     }
@@ -1592,7 +1592,7 @@ mod tests {
         put_vehicle(&mut sim, "pred", 1, 2, 96.0);
         let mut subj = put_vehicle(&mut sim, "subj", 1, 1, 95.0);
         subj.route = vec![2];
-        sim.vehicles.insert(subj.id.clone(), subj);
+        sim.test_vehicles_mut().insert(subj.id.clone(), subj);
         sim
     }
 
@@ -1604,13 +1604,13 @@ mod tests {
         let resp = dispatch("setSingleVehicleSpeed", &serde_json::json!({"vehicleId": "v1", "speed": 12.0}), &mut sim)
             .expect("本模块认领");
         assert_eq!(resp, "设置车辆速度成功");
-        assert_eq!(sim.vehicles["v1"].inject_next_speed, Some(12.0), "只写中间态");
-        assert_eq!(sim.vehicles["v1"].speed, v.speed, "命令本身不改当前速度");
+        assert_eq!(sim.vehicles()["v1"].inject_next_speed, Some(12.0), "只写中间态");
+        assert_eq!(sim.vehicles()["v1"].speed, v.speed, "命令本身不改当前速度");
         sim.step();
-        assert_eq!(sim.vehicles["v1"].speed, 12.0, "下一步 = 注入值");
-        assert_eq!(sim.vehicles["v1"].inject_next_speed, None, "应用后清空");
+        assert_eq!(sim.vehicles()["v1"].speed, 12.0, "下一步 = 注入值");
+        assert_eq!(sim.vehicles()["v1"].inject_next_speed, None, "应用后清空");
         sim.step();
-        assert!(sim.vehicles["v1"].speed > 12.0, "第二步恢复跟驰/自由流（加速）");
+        assert!(sim.vehicles()["v1"].speed > 12.0, "第二步恢复跟驰/自由流（加速）");
     }
 
     /// 验收 2：不存在的 id → 失败串；负速度**接受**，`max(0, ·)` 由内核施加。
@@ -1625,9 +1625,9 @@ mod tests {
         let resp = dispatch("setSingleVehicleSpeed", &serde_json::json!({"vehicleId": "v1", "speed": -3.0}), &mut sim)
             .expect("认领");
         assert_eq!(resp, "设置车辆速度成功");
-        assert_eq!(sim.vehicles["v1"].inject_next_speed, Some(-3.0), "写的是原值（不夹 maxSpeed）");
+        assert_eq!(sim.vehicles()["v1"].inject_next_speed, Some(-3.0), "写的是原值（不夹 maxSpeed）");
         sim.step();
-        assert_eq!(sim.vehicles["v1"].speed, 0.0, "应用时 max(0, ·)");
+        assert_eq!(sim.vehicles()["v1"].speed, 0.0, "应用时 max(0, ·)");
     }
 
     /// 验收 3 + Falsify ①③：多车 speed 的校验顺序、空列表失败、坏 id **只列失败者**、
@@ -1657,13 +1657,13 @@ mod tests {
         // 坏 id：错误串只列失败者；同批存在的车**已生效且不回滚**
         let resp = call(&mut sim, serde_json::json!({"vehicleIdList": ["a", "NOPE"], "speedList": [3.0, 4.0]}));
         assert_eq!(resp, "设置车辆速度失败：车辆[NOPE]不在路网中");
-        assert_eq!(sim.vehicles["a"].inject_next_speed, Some(3.0), "不回滚：a 已生效");
-        assert_eq!(sim.vehicles["b"].inject_next_speed, None, "未参与的车不受影响");
+        assert_eq!(sim.vehicles()["a"].inject_next_speed, Some(3.0), "不回滚：a 已生效");
+        assert_eq!(sim.vehicles()["b"].inject_next_speed, None, "未参与的车不受影响");
         // 全成功
         let resp = call(&mut sim, serde_json::json!({"vehicleIdList": ["a", "b"], "speedList": [5.0, 6.0]}));
         assert_eq!(resp, "设置车辆速度成功");
-        assert_eq!(sim.vehicles["a"].inject_next_speed, Some(5.0));
-        assert_eq!(sim.vehicles["b"].inject_next_speed, Some(6.0));
+        assert_eq!(sim.vehicles()["a"].inject_next_speed, Some(5.0));
+        assert_eq!(sim.vehicles()["b"].inject_next_speed, Some(6.0));
     }
 
     /// 验收 4：单车加速度 `max(0, speed + a·dt)`，同样只影响一步。
@@ -1672,7 +1672,7 @@ mod tests {
         let mut sim = Simulator::new(straight_net(1, 300.0, 2), 0.1);
         let mut v = put_vehicle(&mut sim, "v1", 1, 1, 10.0);
         v.speed = 10.0;
-        sim.vehicles.insert("v1".to_string(), v);
+        sim.test_vehicles_mut().insert("v1".to_string(), v);
         let resp = dispatch(
             "setSingleVehicleAcceleration",
             &serde_json::json!({"vehicleId": "v1", "acceleration": 1.0}),
@@ -1680,10 +1680,10 @@ mod tests {
         )
         .expect("认领");
         assert_eq!(resp, "设置车辆加速度成功");
-        assert!((sim.vehicles["v1"].inject_next_speed.expect("已注入") - 10.1).abs() < 1e-9);
+        assert!((sim.vehicles()["v1"].inject_next_speed.expect("已注入") - 10.1).abs() < 1e-9);
         sim.step();
-        assert!((sim.vehicles["v1"].speed - 10.1).abs() < 1e-9, "speed={}", sim.vehicles["v1"].speed);
-        assert_eq!(sim.vehicles["v1"].inject_next_speed, None, "只影响一步");
+        assert!((sim.vehicles()["v1"].speed - 10.1).abs() < 1e-9, "speed={}", sim.vehicles()["v1"].speed);
+        assert_eq!(sim.vehicles()["v1"].inject_next_speed, None, "只影响一步");
         // 不存在的车
         assert_eq!(
             dispatch("setSingleVehicleAcceleration", &serde_json::json!({"vehicleId": "NOPE", "acceleration": 1.0}), &mut sim).expect("认领"),
@@ -1747,10 +1747,10 @@ mod tests {
         let run = |controlled: bool| {
             let (mut sim, _) = hot_sim(false);
             if controlled {
-                sim.vehicles.get_mut("subj").expect("车在网").set_inject_speed(30.0);
+                sim.test_vehicles_mut().get_mut("subj").expect("车在网").set_inject_speed(30.0);
             }
             sim.step();
-            (sim.stats.lc_try_mand, sim.vehicles["subj"].mandatory)
+            (sim.stats().lc_try_mand, sim.vehicles()["subj"].mandatory)
         };
         let (mand_uncontrolled, flag_uncontrolled) = run(false);
         assert!(mand_uncontrolled > 0, "热 fixture 应让非受控车进入强制换道分支");
@@ -1766,10 +1766,10 @@ mod tests {
         let run = |controlled: bool| {
             let mut sim = merge_sim();
             if controlled {
-                sim.vehicles.get_mut("subj").expect("车在网").set_inject_speed(30.0);
+                sim.test_vehicles_mut().get_mut("subj").expect("车在网").set_inject_speed(30.0);
             }
             sim.step();
-            (sim.vehicles["subj"].speed, sim.stats.zip_slow)
+            (sim.vehicles()["subj"].speed, sim.stats().zip_slow)
         };
         let (speed_uncontrolled, zip_uncontrolled) = run(false);
         // 本 fixture 实测：非受控车被压到 ~6.2 m/s（远低于注入的 30），且计一次 zip_slow
@@ -1791,12 +1791,12 @@ mod tests {
                 .expect("认领");
             assert_eq!(resp, "设置车辆速度失败：speed不是数字类型", "bad={bad}");
         }
-        assert_eq!(sim.vehicles["v1"].inject_next_speed, None, "拒绝时不写中间态");
+        assert_eq!(sim.vehicles()["v1"].inject_next_speed, None, "拒绝时不写中间态");
         // 极大有限值：接受（会算出 1e307 m/s，车一步飞出网，属调用方责任）
         let resp = dispatch("setSingleVehicleAcceleration",
                             &serde_json::json!({"vehicleId": "v1", "acceleration": 1e308}), &mut sim).expect("认领");
         assert_eq!(resp, "设置车辆加速度成功");
-        let injected = sim.vehicles["v1"].inject_next_speed.expect("已注入");
+        let injected = sim.vehicles()["v1"].inject_next_speed.expect("已注入");
         assert!(injected.is_finite() && injected > 1e306, "injected={injected}");
         // 负的 maxSpeed：接受（原版不校验），写进共享表
         let resp = dispatch("setSingleVehicleMaxSpeed",
@@ -1816,14 +1816,14 @@ mod tests {
         let resp = dispatch("setSingleVehicleTargetLane",
                             &serde_json::json!({"vehicleId": "v1", "laneId": 2}), &mut sim).expect("认领");
         assert_eq!(resp, "设置车辆目标车道成功");
-        assert_eq!(sim.vehicles["v1"].final_target_lane, Some(2));
-        assert_eq!(sim.vehicles["v1"].lane, 1, "命令不得瞬移");
-        assert!(sim.vehicles["v1"].change.is_none(), "也不得在同一条命令里直接起换道");
+        assert_eq!(sim.vehicles()["v1"].final_target_lane, Some(2));
+        assert_eq!(sim.vehicles()["v1"].lane, 1, "命令不得瞬移");
+        assert!(sim.vehicles()["v1"].change.is_none(), "也不得在同一条命令里直接起换道");
         // `laneId` 允许 Gson 的 `.0` 尾巴（原版 `replaceAll("\\.0*$","")`）
         assert_eq!(dispatch("setSingleVehicleTargetLane",
                             &serde_json::json!({"vehicleId": "v1", "laneId": 3.0}), &mut sim).expect("认领"),
                    "设置车辆目标车道成功");
-        assert_eq!(sim.vehicles["v1"].final_target_lane, Some(3), "后写覆盖先写");
+        assert_eq!(sim.vehicles()["v1"].final_target_lane, Some(3), "后写覆盖先写");
     }
 
     /// 验收 2 + Falsify ①/④：车道不在当前路段、车不存在、非数字车道号；
@@ -1846,16 +1846,16 @@ mod tests {
             dispatch("setSingleVehicleTargetLane", &serde_json::json!({"vehicleId": "v1", "laneId": "2"}), &mut sim).expect("认领"),
             "设置车辆目标车道失败：laneId不是数字类型");
         // 失败不得留下脏写入
-        assert_eq!(sim.vehicles["v1"].final_target_lane, None);
+        assert_eq!(sim.vehicles()["v1"].final_target_lane, None);
         // 先左后右：后写覆盖（Falsify ④）
         assert_eq!(dispatch("setSingleVehicleTargetLane",
                             &serde_json::json!({"vehicleId": "v1", "laneId": 1}), &mut sim).expect("认领"),
                    "设置车辆目标车道成功");
-        assert_eq!(sim.vehicles["v1"].final_target_lane, Some(1));
+        assert_eq!(sim.vehicles()["v1"].final_target_lane, Some(1));
         assert_eq!(dispatch("setSingleVehicleTargetLane",
                             &serde_json::json!({"vehicleId": "v1", "laneId": 2}), &mut sim).expect("认领"),
                    "设置车辆目标车道成功");
-        assert_eq!(sim.vehicles["v1"].final_target_lane, Some(2), "后写覆盖先写");
+        assert_eq!(sim.vehicles()["v1"].final_target_lane, Some(2), "后写覆盖先写");
     }
 
     /// 验收 4：批量按**意图**实现并成功返回（有意偏差）——原版对任何 ≥1 个数字元素恒抛
@@ -1874,8 +1874,8 @@ mod tests {
         assert_eq!(dispatch("setMultipleVehiclesTargetLane",
                             &serde_json::json!({"vehicleIdList": ["a", "b"], "laneIdList": [3, 1]}), &mut sim).expect("认领"),
                    "设置车辆目标车道成功");
-        assert_eq!(sim.vehicles["a"].final_target_lane, Some(3));
-        assert_eq!(sim.vehicles["b"].final_target_lane, Some(1));
+        assert_eq!(sim.vehicles()["a"].final_target_lane, Some(3));
+        assert_eq!(sim.vehicles()["b"].final_target_lane, Some(1));
         // 元素类型：错误串用原版的变量名 `targetLaneList`
         assert_eq!(dispatch("setMultipleVehiclesTargetLane",
                             &serde_json::json!({"vehicleIdList": ["a"], "laneIdList": ["2"]}), &mut sim).expect("认领"),
@@ -1923,7 +1923,7 @@ mod tests {
 
     /// 读一个整数属性（走 `vehicle_attrs` 的 `Strict` 口径，即协议面口径）。
     fn attr_i(sim: &Simulator, id: &str, key: &str) -> i64 {
-        let v = sim.vehicles.get(id).expect("车在网");
+        let v = sim.vehicles().get(id).expect("车在网");
         attrs(sim, v, &[key])[key].as_i64().expect("整数属性")
     }
 
@@ -1961,10 +1961,10 @@ mod tests {
                      &serde_json::json!({"vehicleId": "v", "route": "1 2 3 4"}), &mut sim).expect("认领"),
             "设置车辆路径成功");
         assert_eq!(
-            sim.vehicles["v"].route_map,
+            sim.vehicles()["v"].route_map,
             BTreeMap::from([(1, 2), (2, 3), (3, 4)]),
             "route_map = 相邻边对表");
-        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "重算后 route 锚住 route_map");
+        assert_eq!(sim.vehicles()["v"].route, vec![2, 3, 4], "重算后 route 锚住 route_map");
         assert_eq!(attr_i(&sim, "v", "routeEdgeId"), 2, "命中当前边 ⇒ 新目标边");
         assert_eq!(attr_i(&sim, "v", "nextEdgeId"), 2, "重算后 nextEdgeId == route[0]");
     }
@@ -1984,8 +1984,8 @@ mod tests {
             dispatch("setSingleVehicleRoute",
                      &serde_json::json!({"vehicleId": "v", "route": "1 3"}), &mut sim).expect("认领"),
             "设置车辆路径成功");
-        assert_eq!(sim.vehicles["v"].route_map, BTreeMap::from([(1, 3)]));
-        assert_eq!(sim.vehicles["v"].route, vec![3, 4], "走捷径 1→3（1 跳），其后接自然续行 4");
+        assert_eq!(sim.vehicles()["v"].route_map, BTreeMap::from([(1, 3)]));
+        assert_eq!(sim.vehicles()["v"].route, vec![3, 4], "走捷径 1→3（1 跳），其后接自然续行 4");
         assert_eq!(attr_i(&sim, "v", "routeEdgeId"), 3, "命中当前边 ⇒ 计划目标边");
         assert_eq!(attr_i(&sim, "v", "nextEdgeId"), 3, "nextEdgeId == route[0]");
     }
@@ -2000,16 +2000,16 @@ mod tests {
             dispatch("setSingleVehicleRoute",
                      &serde_json::json!({"vehicleId": "v", "route": "1 2"}), &mut sim).expect("认领"),
             "设置车辆路径成功");
-        let plan_before = sim.vehicles["v"].route_map.clone();
-        let route_before = sim.vehicles["v"].route.clone();
+        let plan_before = sim.vehicles()["v"].route_map.clone();
+        let route_before = sim.vehicles()["v"].route.clone();
         for text in ["abc", "", " ", "4", "2"] {
             assert_eq!(
                 dispatch("setSingleVehicleRoute",
                          &serde_json::json!({"vehicleId": "v", "route": text}), &mut sim).expect("认领"),
                 "设置车辆路径成功",
                 "输入 {text:?} 必须成功（n<2 token 不解析、不报错）");
-            assert_eq!(sim.vehicles["v"].route_map, plan_before, "输入 {text:?} 不得改计划");
-            assert_eq!(sim.vehicles["v"].route, route_before, "输入 {text:?} 不得改路径");
+            assert_eq!(sim.vehicles()["v"].route_map, plan_before, "输入 {text:?} 不得改计划");
+            assert_eq!(sim.vehicles()["v"].route, route_before, "输入 {text:?} 不得改路径");
         }
         // `route` 键缺失同属「0 token」支（不复刻原版缺键 NPE，与 T-104 的 `id_param` 同口径）
         assert_eq!(
@@ -2055,7 +2055,7 @@ mod tests {
                 "设置车辆路径失败：车辆不在路网中",
                 "空 id + 0 token ⇒ 先查车（{params}）");
         }
-        assert!(sim.vehicles["v"].route_map.is_empty(), "被拒的调用不得留下脏计划");
+        assert!(sim.vehicles()["v"].route_map.is_empty(), "被拒的调用不得留下脏计划");
 
         // —— 真实 id 对照组：顺序改动不得影响「车存在」后的语义 ——
         for text in ["", "abc"] {
@@ -2064,14 +2064,14 @@ mod tests {
                          &serde_json::json!({"vehicleId": "v", "route": text}), &mut sim).expect("认领"),
                 "设置车辆路径成功",
                 "真实 id + {text:?} ⇒ 仍是成功 no-op");
-            assert!(sim.vehicles["v"].route_map.is_empty(), "n<2 token 不得写计划（{text:?}）");
+            assert!(sim.vehicles()["v"].route_map.is_empty(), "n<2 token 不得写计划（{text:?}）");
         }
         assert_eq!(
             dispatch("setSingleVehicleRoute",
                      &serde_json::json!({"vehicleId": "v", "route": "2.0 3"}), &mut sim).expect("认领"),
             "设置车辆路径失败：For input string: \"2.0\"",
             "真实 id + 非法 2 token ⇒ 仍报解析错（顺序改动不影响该支）");
-        assert!(sim.vehicles["v"].route_map.is_empty(), "解析失败不得留下脏计划");
+        assert!(sim.vehicles()["v"].route_map.is_empty(), "解析失败不得留下脏计划");
     }
 
     /// Falsify ②：`≥2 token` 且含非整数 ⇒ `设置车辆路径失败：For input string: "2.0"`
@@ -2084,7 +2084,7 @@ mod tests {
             dispatch("setSingleVehicleRoute",
                      &serde_json::json!({"vehicleId": "v", "route": "2.0 3"}), &mut sim).expect("认领"),
             "设置车辆路径失败：For input string: \"2.0\"");
-        assert!(sim.vehicles["v"].route_map.is_empty(), "解析失败不得留下脏计划");
+        assert!(sim.vehicles()["v"].route_map.is_empty(), "解析失败不得留下脏计划");
         // 尾部空 token 被 Java `split(" ")` 吃掉 ⇒ 仍只有 1 个 token ⇒ 成功
         assert_eq!(
             dispatch("setSingleVehicleRoute",
@@ -2095,7 +2095,7 @@ mod tests {
             dispatch("setSingleVehicleRoute",
                      &serde_json::json!({"vehicleId": "v", "route": "4"}), &mut sim).expect("认领"),
             "设置车辆路径成功");
-        assert!(sim.vehicles["v"].route_map.is_empty(), "单元素路线 ⇒ route_map 为空");
+        assert!(sim.vehicles()["v"].route_map.is_empty(), "单元素路线 ⇒ route_map 为空");
         // 不存在的车（计划合法）⇒ 失败串
         assert_eq!(
             dispatch("setSingleVehicleRoute",
@@ -2113,8 +2113,8 @@ mod tests {
             dispatch("setSingleVehicleRoute",
                      &serde_json::json!({"vehicleId": "v", "route": "9 4"}), &mut sim).expect("认领"),
             "设置车辆路径成功");
-        assert_eq!(sim.vehicles["v"].route_map, BTreeMap::from([(9, 4)]), "边号照抄进表");
-        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "未命中当前边 ⇒ 路径不变");
+        assert_eq!(sim.vehicles()["v"].route_map, BTreeMap::from([(9, 4)]), "边号照抄进表");
+        assert_eq!(sim.vehicles()["v"].route, vec![2, 3, 4], "未命中当前边 ⇒ 路径不变");
         assert_eq!(attr_i(&sim, "v", "routeEdgeId"), 4, "未命中 ⇒ 仍是行程终点边");
     }
 
@@ -2133,21 +2133,21 @@ mod tests {
             dispatch("setSingleVehicleRoute",
                      &serde_json::json!({"vehicleId": "v", "route": "1 9"}), &mut sim).expect("认领"),
             "设置车辆路径成功");
-        assert_eq!(sim.vehicles["v"].route_edge, RouteEdge::Planned(9), "字段 = 表里的目标边 9");
-        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "目标不可达 ⇒ 路径保持自然链");
+        assert_eq!(sim.vehicles()["v"].route_edge, RouteEdge::Planned(9), "字段 = 表里的目标边 9");
+        assert_eq!(sim.vehicles()["v"].route, vec![2, 3, 4], "目标不可达 ⇒ 路径保持自然链");
         assert_eq!(attr_i(&sim, "v", "routeEdgeId"), 9, "协议原样输出该边号（不校验存在性）");
         assert_eq!(attr_i(&sim, "v", "nextEdgeId"), 2, "nextEdgeId 不受不可达计划影响");
 
         // 跨到 edge2：`route_map` 里没有 edge2 这条 ⇒ 计划耗尽（旧口径 Some(−1)）
         for _ in 0..400 {
             sim.step();
-            let Some(cur) = sim.vehicles.get("v") else { break };
+            let Some(cur) = sim.vehicles().get("v") else { break };
             if cur.edge == 2 {
                 break;
             }
         }
         assert_eq!(
-            sim.vehicles["v"].route_edge,
+            sim.vehicles()["v"].route_edge,
             RouteEdge::Exhausted,
             "边 2 无 key ⇒ 计划耗尽，不是 Planned(9) 延续"
         );
@@ -2161,19 +2161,19 @@ mod tests {
         let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
         let mut v = put_vehicle(&mut sim, "v", 1, 1, 0.0);
         v.route = vec![2, 3, 4];
-        sim.vehicles.insert("v".to_string(), v);
+        sim.test_vehicles_mut().insert("v".to_string(), v);
         assert_eq!(
             dispatch("setSingleVehicleRoute",
                      &serde_json::json!({"vehicleId": "v", "route": "3 4"}), &mut sim).expect("认领"),
             "设置车辆路径成功");
-        assert_eq!(sim.vehicles["v"].route, vec![2, 3, 4], "尚未走到计划里的边 ⇒ 路径不变");
+        assert_eq!(sim.vehicles()["v"].route, vec![2, 3, 4], "尚未走到计划里的边 ⇒ 路径不变");
         assert_eq!(attr_i(&sim, "v", "routeEdgeId"), 4);
 
         let mut on_edge3: Option<(Vec<i32>, i64, i64)> = None;
         let mut on_edge2: Option<i64> = None;
         for _ in 0..400 {
             sim.step();
-            let Some(cur) = sim.vehicles.get("v") else { break };
+            let Some(cur) = sim.vehicles().get("v") else { break };
             match cur.edge {
                 2 if on_edge2.is_none() => on_edge2 = Some(attr_i(&sim, "v", "routeEdgeId")),
                 3 if on_edge3.is_none() => {
@@ -2207,9 +2207,9 @@ mod tests {
                      &serde_json::json!({"vehicleIdList": ["a", "b"], "routeList": ["1 2", "1 2"]}),
                      &mut sim).expect("认领"),
             "设置车辆路径成功");
-        assert_eq!(sim.vehicles["a"].route_map, BTreeMap::from([(1, 2)]));
-        assert_eq!(sim.vehicles["b"].route_map, BTreeMap::from([(1, 2)]));
-        assert_eq!(sim.vehicles["a"].route, vec![2, 3, 4], "命中 edge1 ⇒ 2 之后接自然续行");
+        assert_eq!(sim.vehicles()["a"].route_map, BTreeMap::from([(1, 2)]));
+        assert_eq!(sim.vehicles()["b"].route_map, BTreeMap::from([(1, 2)]));
+        assert_eq!(sim.vehicles()["a"].route, vec![2, 3, 4], "命中 edge1 ⇒ 2 之后接自然续行");
         assert_eq!(attr_i(&sim, "a", "routeEdgeId"), 2);
         // 长度不等：串里**没有**「或为空」（与 speed/accel 不同）
         assert_eq!(
@@ -2237,7 +2237,7 @@ mod tests {
                      &serde_json::json!({"vehicleIdList": ["a", "NOPE"], "routeList": ["1 3", "1 2"]}),
                      &mut sim).expect("认领"),
             "设置车辆路径失败：车辆[NOPE]不在路网中");
-        assert_eq!(sim.vehicles["a"].route_map, BTreeMap::from([(1, 3)]), "部分失败不回滚");
+        assert_eq!(sim.vehicles()["a"].route_map, BTreeMap::from([(1, 3)]), "部分失败不回滚");
     }
 
     // ============ T-107 增删摆位 5 条（add / addXY / move×2 / remove）============
@@ -2262,7 +2262,7 @@ mod tests {
 
     /// 读取一辆在网车辆的若干属性（`Strict` 口径）。
     fn car_attrs(sim: &Simulator, id: &str, keys: &[&str]) -> Map<String, Value> {
-        let v = sim.vehicles.get(id).expect("车在网");
+        let v = sim.vehicles().get(id).expect("车在网");
         attrs(sim, v, keys)
     }
 
@@ -2277,7 +2277,7 @@ mod tests {
                                          "edgeId": 1, "laneId": 1, "position": 42.5}),
                      &mut sim).expect("认领"),
             "添加车辆成功");
-        assert!(sim.departed_tick.contains(&"EXT".to_string()), "入「本步出发」增量表");
+        assert!(sim.test_departed_tick().contains(&"EXT".to_string()), "入「本步出发」增量表");
         let m = car_attrs(&sim, "EXT",
                           &["edgeId", "laneId", "position", "speed", "lastSpeed", "distance",
                             "routeEdgeId", "nextEdgeId"]);
@@ -2344,7 +2344,7 @@ mod tests {
                      &mut sim).expect("认领"),
             "添加车辆失败：路段1的车道9不存在");
         // 失败不得留下半成品
-        assert!(!sim.vehicles.contains_key("NEW1"));
+        assert!(!sim.vehicles().contains_key("NEW1"));
         // ⑤ 全合法 ⇒ 成功；`position` **不校验范围**（负数 / 超长都接受）
         for pos in [-5.0, 0.0, 10_000.0] {
             let id = format!("OK{pos}");
@@ -2372,16 +2372,16 @@ mod tests {
             let mut id = None;
             for _ in 0..40 {
                 sim.step();
-                if let Some(first) = sim.vehicles.keys().min().cloned() {
+                if let Some(first) = sim.vehicles().keys().min().cloned() {
                     id = Some(first);
                     break;
                 }
             }
             id.expect("volume=40 时 4 s 内必然投放出自然车")
         };
-        let natural_edge = sim.vehicles[&natural].edge;
+        let natural_edge = sim.vehicles()[&natural].edge;
         assert!(
-            sim.veh_stats[&natural].edges[&natural_edge].entrance_t.is_some(),
+            sim.test_veh_stats()[&natural].edges[&natural_edge].entrance_t.is_some(),
             "自然车写 `edgeEntranceTime`（对照基线）");
 
         assert_eq!(
@@ -2390,18 +2390,18 @@ mod tests {
                                          "edgeId": 1, "laneId": 1, "position": 5.0}),
                      &mut sim).expect("认领"),
             "添加车辆成功");
-        assert!(sim.veh_stats.contains_key("EXT"), "「曾出现」统计出生即建");
+        assert!(sim.test_veh_stats().contains_key("EXT"), "「曾出现」统计出生即建");
         assert!(
-            sim.veh_stats["EXT"].edges.values().all(|e| e.entrance_t.is_none()),
+            sim.test_veh_stats()["EXT"].edges.values().all(|e| e.entrance_t.is_none()),
             "外部车不写 `edgeEntranceTime`（实测该车 `edgeEntranceTime: {{}}`）");
         // 走几步后仍然没有（速度采样会建边条目，但进入时刻一直是 None）
         for _ in 0..10 {
             sim.step();
         }
         assert!(
-            sim.veh_stats["EXT"].edges.values().all(|e| e.entrance_t.is_none()),
+            sim.test_veh_stats()["EXT"].edges.values().all(|e| e.entrance_t.is_none()),
             "走过之后 `edgeEntranceTime` 仍缺键");
-        let e = &sim.veh_stats["EXT"].edges[&1];
+        let e = &sim.test_veh_stats()["EXT"].edges[&1];
         assert!(e.speed_n > 0, "但 `edgeAverageSpeed` 有采样（实测只有这一个属性）");
     }
 
@@ -2490,7 +2490,7 @@ mod tests {
         let progress = d["position"].as_f64().expect("数字");
         assert!(progress > 0.0 && progress < 10.0, "position ∈ (0, len)，实际 {progress}");
         assert!((progress - 5.0).abs() < 1e-6, "走廊中点 ⇒ 进度 5，实际 {progress}");
-        assert_eq!(sim.vehicles["D"].pos, -5.0, "内部 pos = progress - len（既有 transfer 口径）");
+        assert_eq!(sim.vehicles()["D"].pos, -5.0, "内部 pos = progress - len（既有 transfer 口径）");
 
         // 路网外 ⇒ 坐标错误串（`z` 只进文案）。注：本 fixture 的路从原点起，故「路网外」
         // 取远点而不是 (0,0)——(0,0) 恰好落在 lane1 带内（原版路网整体在 (2600,1980) 附近，
@@ -2538,7 +2538,7 @@ mod tests {
     fn move_single_vehicle_freezes_at_target() {
         let mut sim = Simulator::new(gap_net(), 0.1);
         put_vehicle(&mut sim, "M", 1, 1, 20.0); // speed 7.0
-        let before_speed = sim.vehicles["M"].speed;
+        let before_speed = sim.vehicles()["M"].speed;
         // 挪到 lane2 的 x=70（同一路段内换车道 + 换里程）
         assert_eq!(
             dispatch("moveSingleVehicle",
@@ -2548,19 +2548,19 @@ mod tests {
         let m = car_attrs(&sim, "M", &["position", "laneId", "speed", "distance"]);
         assert!((m["position"].as_f64().expect("数字") - 70.0).abs() < 1e-6);
         assert_eq!(m["laneId"], Value::from(2));
-        assert!(sim.vehicles["M"].frozen, "`moved` 永不复位");
+        assert!(sim.vehicles()["M"].frozen, "`moved` 永不复位");
         assert_eq!(m["speed"], Value::from(before_speed), "speed 保持原值、不归零");
-        let pos_before = sim.vehicles["M"].pos;
-        let xy_before = sim.vehicles["M"].x_y(&sim.net);
-        let dist_before = sim.vehicles["M"].distance;
+        let pos_before = sim.vehicles()["M"].pos;
+        let xy_before = sim.vehicles()["M"].x_y(sim.net());
+        let dist_before = sim.vehicles()["M"].distance;
         for _ in 0..10 {
             sim.step();
         }
-        assert!(sim.vehicles.contains_key("M"), "冻结车仍在活动表");
-        assert_eq!(sim.vehicles["M"].pos, pos_before, "位移不再发生");
-        assert_eq!(sim.vehicles["M"].x_y(&sim.net), xy_before, "坐标不再变化");
-        assert_eq!(sim.vehicles["M"].speed, before_speed, "速度保持不变");
-        assert_eq!(sim.vehicles["M"].distance, dist_before, "里程不再累积");
+        assert!(sim.vehicles().contains_key("M"), "冻结车仍在活动表");
+        assert_eq!(sim.vehicles()["M"].pos, pos_before, "位移不再发生");
+        assert_eq!(sim.vehicles()["M"].x_y(sim.net()), xy_before, "坐标不再变化");
+        assert_eq!(sim.vehicles()["M"].speed, before_speed, "速度保持不变");
+        assert_eq!(sim.vehicles()["M"].distance, dist_before, "里程不再累积");
         // 移到连接器走廊 ⇒ transfer 落位（同一套 XY 反解 + `Landing::on_connector`）
         put_vehicle(&mut sim, "N", 1, 1, 10.0);
         assert_eq!(
@@ -2573,7 +2573,7 @@ mod tests {
         assert_eq!(n["edgeId"], Value::from(1), "协议口径记上游边");
         let progress = n["position"].as_f64().expect("数字");
         assert!(progress > 0.0 && progress < 10.0, "position ∈ (0, len)，实际 {progress}");
-        assert!(sim.vehicles["N"].frozen, "连接器上的落位同样冻结");
+        assert!(sim.vehicles()["N"].frozen, "连接器上的落位同样冻结");
         // 反例：不存在的 id / 路网外坐标
         assert_eq!(
             dispatch("moveSingleVehicle",
@@ -2585,7 +2585,7 @@ mod tests {
                      &serde_json::json!({"vehicleId": "M", "x": -500.0, "y": -500.0, "z": 0.0}),
                      &mut sim).expect("认领"),
             "移动车辆失败：坐标[-500.0,-500.0,0.0]不在路网上");
-        assert!(sim.vehicles["M"].frozen, "失败不得解冻");
+        assert!(sim.vehicles()["M"].frozen, "失败不得解冻");
     }
 
     /// T-719（TD-22 重开）：**moved 车接受速度写入，但位置不动**。
@@ -2608,8 +2608,8 @@ mod tests {
                      &serde_json::json!({"vehicleId": "M", "x": 70.0, "y": 1.75, "z": 0.0, "angle": 0.0}),
                      &mut sim).expect("认领"),
             "移动车辆成功");
-        let pos0 = sim.vehicles["M"].pos;
-        let xy0 = sim.vehicles["M"].x_y(&sim.net);
+        let pos0 = sim.vehicles()["M"].pos;
+        let xy0 = sim.vehicles()["M"].x_y(sim.net());
         assert!((pos0 - 70.0).abs() < 1e-6, "前提：落位 = 指定坐标，实际 {pos0}");
 
         assert_eq!(
@@ -2625,8 +2625,8 @@ mod tests {
         assert_eq!(m["lastSpeed"], Value::from(7.0), "`lastSpeed` = 写入前速度");
         assert_eq!(m["acceleration"], Value::from(-20.0), "acceleration = (5.0 − 7.0)/0.1");
         assert_eq!(m["position"], Value::from(70.0), "冻结车不得位移");
-        assert_eq!(sim.vehicles["M"].pos, pos0, "`pos` 不变");
-        assert_eq!(sim.vehicles["M"].x_y(&sim.net), xy0, "坐标不变");
+        assert_eq!(sim.vehicles()["M"].pos, pos0, "`pos` 不变");
+        assert_eq!(sim.vehicles()["M"].x_y(sim.net()), xy0, "坐标不变");
 
         for k in 2..=5 {
             sim.step();
@@ -2648,7 +2648,7 @@ mod tests {
         assert_eq!(m["lastSpeed"], Value::from(5.0));
         assert_eq!(m["acceleration"], Value::from(30.0), "acceleration = (8.0 − 5.0)/0.1");
         assert_eq!(m["position"], Value::from(70.0), "仍不位移");
-        assert_eq!(sim.vehicles["M"].inject_next_speed, None, "注入消费后清空");
+        assert_eq!(sim.vehicles()["M"].inject_next_speed, None, "注入消费后清空");
     }
 
     /// T-719 Falsify：moved 车的**极端写入**。
@@ -2667,7 +2667,7 @@ mod tests {
                      &serde_json::json!({"vehicleId": "M", "x": 70.0, "y": 1.75, "z": 0.0, "angle": 0.0}),
                      &mut sim).expect("认领"),
             "移动车辆成功");
-        let pos0 = sim.vehicles["M"].pos;
+        let pos0 = sim.vehicles()["M"].pos;
 
         // (a) 负值 ⇒ 夹成 0.0（探针 §3）
         assert_eq!(
@@ -2687,26 +2687,26 @@ mod tests {
                      &serde_json::json!({"vehicleId": "M", "speed": 1e308}), &mut sim).expect("认领"),
             "设置车辆速度成功");
         sim.step();
-        assert_eq!(sim.vehicles["M"].speed, 1e308, "内核字段保留原值");
+        assert_eq!(sim.vehicles()["M"].speed, 1e308, "内核字段保留原值");
         let m = car_attrs(&sim, "M", &["speed", "acceleration", "position"]);
         assert_eq!(m["speed"].as_f64().expect("数值"), 9.223_372_036_854_776e14,
                    "读取侧钳制（T-716 口径）");
         assert_eq!(m["acceleration"].as_f64().expect("数值"), 9.223_372_036_854_776e14,
                    "(1e308 − 0.0)/0.1 = +∞ ⇒ 正向钳制");
         assert_eq!(m["position"], Value::from(70.0), "1e308 也不位移（这是冻结的核心）");
-        assert_eq!(sim.vehicles["M"].pos, pos0);
+        assert_eq!(sim.vehicles()["M"].pos, pos0);
 
         // (c) 非有限值 ⇒ 拒绝，不写中间态、不解冻、不改速度
-        let speed_before = sim.vehicles["M"].speed;
+        let speed_before = sim.vehicles()["M"].speed;
         assert_eq!(
             dispatch("setSingleVehicleSpeed",
                      &serde_json::json!({"vehicleId": "M", "speed": f64::NAN}), &mut sim).expect("认领"),
             "设置车辆速度失败：speed不是数字类型");
-        assert_eq!(sim.vehicles["M"].inject_next_speed, None, "拒绝时不写中间态");
+        assert_eq!(sim.vehicles()["M"].inject_next_speed, None, "拒绝时不写中间态");
         sim.step();
-        assert_eq!(sim.vehicles["M"].speed, speed_before, "拒绝后状态不变");
-        assert!(sim.vehicles["M"].frozen, "拒绝不得解冻");
-        assert_eq!(sim.vehicles["M"].pos, pos0, "位置不动");
+        assert_eq!(sim.vehicles()["M"].speed, speed_before, "拒绝后状态不变");
+        assert!(sim.vehicles()["M"].frozen, "拒绝不得解冻");
+        assert_eq!(sim.vehicles()["M"].pos, pos0, "位置不动");
     }
 
     /// 验收 6：`moveMultipleVehicles` 校验**全部 5 个列表**（原版漏检 `zList` 是缺陷，不复刻）。
@@ -2746,7 +2746,7 @@ mod tests {
         assert_eq!(
             dispatch("moveMultipleVehicles", &ok, &mut sim).expect("认领"),
             "移动车辆成功");
-        assert!(sim.vehicles["a"].frozen && sim.vehicles["b"].frozen);
+        assert!(sim.vehicles()["a"].frozen && sim.vehicles()["b"].frozen);
         // 部分失败：不存在的 id 与路网外坐标都进失败列表（原版同串）
         let partial = serde_json::json!({
             "vehicleIdList": ["a", "NOPE", "b"],
@@ -2765,13 +2765,13 @@ mod tests {
         let mut sim = Simulator::new(gap_net(), 0.1);
         put_vehicle(&mut sim, "R", 1, 1, 20.0);
         // `put_vehicle` 是直插（不走投放），统计条目手工补上以模拟「曾出现」
-        sim.veh_stats.entry("R".to_string()).or_default();
+        sim.test_veh_stats_mut().entry("R".to_string()).or_default();
         assert_eq!(
             dispatch("removeVehicle", &serde_json::json!({"vehicleId": "R"}), &mut sim).expect("认领"),
             "移除车辆成功");
-        assert!(!sim.vehicles.contains_key("R"), "出活动表");
-        assert!(!sim.arrived_tick.contains(&"R".to_string()), "移除**不计入**驶离");
-        assert!(sim.veh_stats.contains_key("R"), "「曾出现」统计保留");
+        assert!(!sim.vehicles().contains_key("R"), "出活动表");
+        assert!(!sim.test_arrived_tick().contains(&"R".to_string()), "移除**不计入**驶离");
+        assert!(sim.test_veh_stats().contains_key("R"), "「曾出现」统计保留");
         assert_eq!(
             dispatch("removeVehicle", &serde_json::json!({"vehicleId": "R"}), &mut sim).expect("认领"),
             "移除车辆失败：车辆R不在路网中");
@@ -2811,9 +2811,9 @@ mod tests {
 
         // 驶出路网的车进 arrived：终点边走到头且无下一连接
         put_vehicle(&mut sim, "TAIL", 4, 1, 11.0);
-        sim.vehicles.get_mut("TAIL").expect("车在网").speed = 30.0;
+        sim.test_vehicles_mut().get_mut("TAIL").expect("车在网").speed = 30.0;
         sim.step();
-        assert!(!sim.vehicles.contains_key("TAIL"), "已驶出活动表");
+        assert!(!sim.vehicles().contains_key("TAIL"), "已驶出活动表");
         assert_eq!(
             dispatch("getArrivedVehicleIdList", &serde_json::json!({}), &mut sim).expect("认领"),
             "[TAIL]");
@@ -2842,13 +2842,13 @@ mod tests {
         let mut natural = None;
         for _ in 0..40 {
             sim.step();
-            if let Some(id) = sim.vehicles.keys().min().cloned() {
+            if let Some(id) = sim.vehicles().keys().min().cloned() {
                 natural = Some(id);
                 break;
             }
         }
         let natural = natural.expect("volume=40 时必然投放出自然车");
-        let natural_edge = sim.vehicles[&natural].edge;
+        let natural_edge = sim.vehicles()[&natural].edge;
         assert_eq!(
             dispatch("addVehicle",
                      &serde_json::json!({"vehicleId": "EXT", "vehicleTypeId": 3,
@@ -2936,17 +2936,17 @@ mod tests {
         // 4 位小数文本（无引号、整数值带 `.0`）
         assert!(!read(&mut sim, "getSingleVehicleDistanceToLaneCenter", 2).contains('"'));
         // 连接器相位（isTransfer）⇒ 三条都是 -1.0
-        sim.vehicles.get_mut("v").expect("车在网").conn =
+        sim.test_vehicles_mut().get_mut("v").expect("车在网").conn =
             Some(Conn { from_edge: 1, from_lane: 2, to_edge: 2, to_lane: 2, len: 10.0 });
-        sim.vehicles.get_mut("v").expect("车在网").pos = -4.0;
+        sim.test_vehicles_mut().get_mut("v").expect("车在网").pos = -4.0;
         for cmd in ["getSingleVehicleDistanceToLaneLeft", "getSingleVehicleDistanceToLaneRight",
                     "getSingleVehicleDistanceToLaneCenter"] {
             assert_eq!(read(&mut sim, cmd, 2), "-1.0", "{cmd} 在连接器上必须 -1.0");
         }
         // 车道不在车辆当前路段 ⇒ **带边号**的串（与 setSingleVehicleTargetLane 的写法不同）
         // 先回到路段相位（连接器相位一律 -1.0，与车道号无关）
-        sim.vehicles.get_mut("v").expect("车在网").conn = None;
-        sim.vehicles.get_mut("v").expect("车在网").pos = 50.0;
+        sim.test_vehicles_mut().get_mut("v").expect("车在网").conn = None;
+        sim.test_vehicles_mut().get_mut("v").expect("车在网").pos = 50.0;
         assert_eq!(read(&mut sim, "getSingleVehicleDistanceToLaneCenter", 9),
                    "获取失败：车辆所在路段1中不存在车道9");
         // 无车
@@ -2991,7 +2991,7 @@ mod tests {
                      &serde_json::json!({"vehicleId": "v", "distance": 50.0}), &mut sim).expect("认领"),
             "[]");
         // pos = 0 且窗口覆盖整段 ⇒ 恰 1 个顶点 = 车道中心线起点（lane2 偏移 +1.75）
-        sim.vehicles.get_mut("v").expect("车在网").pos = 0.0;
+        sim.test_vehicles_mut().get_mut("v").expect("车在网").pos = 0.0;
         let resp = dispatch("getSingleVehicleForwardPathPoints",
                             &serde_json::json!({"vehicleId": "v", "distance": 200.0}), &mut sim).expect("认领");
         assert_eq!(resp, "[[0.0, 1.75, 0.0]]", "嵌套 Java List 文本、每值 4 位小数");
@@ -3002,16 +3002,16 @@ mod tests {
                      &serde_json::json!({"vehicleId": "v", "distance": 10.0}), &mut sim).expect("认领"),
             "[[10.0, 1.75, 0.0]]");
         // 连接器相位 ⇒ 空（不跨路段、不拼 route）
-        sim.vehicles.get_mut("v").expect("车在网").conn =
+        sim.test_vehicles_mut().get_mut("v").expect("车在网").conn =
             Some(Conn { from_edge: 1, from_lane: 1, to_edge: 2, to_lane: 1, len: 10.0 });
-        sim.vehicles.get_mut("v").expect("车在网").pos = -4.0;
+        sim.test_vehicles_mut().get_mut("v").expect("车在网").pos = -4.0;
         assert_eq!(
             dispatch("getSingleVehicleForwardPathPoints",
                      &serde_json::json!({"vehicleId": "v", "distance": 50.0}), &mut sim).expect("认领"),
             "[]");
         // 车的车道不在本路段 ⇒ 车辆不在车道上
-        sim.vehicles.get_mut("v").expect("车在网").conn = None;
-        sim.vehicles.get_mut("v").expect("车在网").lane = 9;
+        sim.test_vehicles_mut().get_mut("v").expect("车在网").conn = None;
+        sim.test_vehicles_mut().get_mut("v").expect("车在网").lane = 9;
         assert_eq!(
             dispatch("getSingleVehicleForwardPathPoints",
                      &serde_json::json!({"vehicleId": "v", "distance": 50.0}), &mut sim).expect("认领"),
@@ -3037,7 +3037,7 @@ mod tests {
             serde_json::from_str::<Value>(&departed).is_err(),
             "裸 token 不是合法 JSON ⇒ Python 的 json.loads 必须失败：{departed}");
 
-        sim.vehicles.get_mut("EXT").expect("车在网").pos = 0.0;
+        sim.test_vehicles_mut().get_mut("EXT").expect("车在网").pos = 0.0;
         let points = dispatch("getSingleVehicleForwardPathPoints",
                               &serde_json::json!({"vehicleId": "EXT", "distance": 200.0}),
                               &mut sim).expect("认领");
@@ -3078,8 +3078,8 @@ mod tests {
                      &serde_json::json!({"vehicleTypeId": 3, "x": 10.0, "y": 0.0, "z": 0.0}),
                      &mut sim).expect("认领"),
             "添加车辆失败：车辆不在路网中");
-        assert!(!sim.vehicles.contains_key(""), "空 id 不得进活动表");
-        assert!(sim.vehicles.is_empty(), "两条命令都不得落车");
+        assert!(!sim.vehicles().contains_key(""), "空 id 不得进活动表");
+        assert!(sim.vehicles().is_empty(), "两条命令都不得落车");
         // 空字符串显式传入同样拒绝
         assert_eq!(
             dispatch("addVehicle",
@@ -3119,7 +3119,7 @@ mod tests {
         let mut sim = Simulator::new(chain4_net(12.0, 1.0), 0.1);
         put_vehicle(&mut sim, "N", 1, 1, 30.0);
         sim.step();
-        let cached = sim.vehicles["N"].accel;
+        let cached = sim.vehicles()["N"].accel;
         let got = car_attrs(&sim, "N", &["acceleration"])["acceleration"]
             .as_f64()
             .expect("数值");
@@ -3140,7 +3140,7 @@ mod tests {
                                          "edgeId": 1, "laneId": 1, "position": 5.0}),
                      &mut sim).expect("认领"),
             "添加车辆失败：vehicleTypeId不是数字类型");
-        assert!(!sim.vehicles.contains_key("BIG"), "越界输入不得落车");
+        assert!(!sim.vehicles().contains_key("BIG"), "越界输入不得落车");
         // ② edgeId = 2^32 + 1（截断会变成 1 ⇒ 修复前落在 edge 1）
         assert_eq!(
             dispatch("addVehicle",
@@ -3162,7 +3162,7 @@ mod tests {
                      &serde_json::json!({"vehicleId": "v", "laneId": 4_294_967_298i64}),
                      &mut sim).expect("认领"),
             "设置车辆目标车道失败：laneId不是数字类型");
-        assert_eq!(sim.vehicles["v"].final_target_lane, None, "越界不得写字段");
+        assert_eq!(sim.vehicles()["v"].final_target_lane, None, "越界不得写字段");
         // 同族入口（审核者的第四条实测）：距离命令的 laneId
         assert_eq!(
             dispatch("getSingleVehicleDistanceToLaneLeft",
@@ -3178,7 +3178,7 @@ mod tests {
                                          "edgeId": i32::MAX as i64, "laneId": 1, "position": 5.0}),
                      &mut sim).expect("认领"),
             "添加车辆失败：edgeId不是数字类型");
-        assert!(!sim.vehicles.contains_key("MAXI"), "i32::MAX 已超 parseInt 面，不得落车");
+        assert!(!sim.vehicles().contains_key("MAXI"), "i32::MAX 已超 parseInt 面，不得落车");
         // 接受面内的极大值仍然合法（走「路段不存在」而不是类型错误）——这是「收窄不等于
         // 一律拒绝大数」的反向判据
         assert_eq!(
@@ -3204,20 +3204,20 @@ mod tests {
                      &serde_json::json!({"vehicleIdList": ["v"], "laneIdList": [4_294_967_299i64]}),
                      &mut sim).expect("认领"),
             "设置车辆目标车道失败：targetLaneList中包含非数字类型");
-        assert_eq!(sim.vehicles["v"].final_target_lane, None);
+        assert_eq!(sim.vehicles()["v"].final_target_lane, None);
         // edge_no：超范围边号 ⇒ `NumberFormatException` 文本（不截断成合法边号）
         assert_eq!(
             dispatch("setSingleVehicleRoute",
                      &serde_json::json!({"vehicleId": "v", "route": "4294967299 1"}),
                      &mut sim).expect("认领"),
             "设置车辆路径失败：For input string: \"4294967299\"");
-        assert!(sim.vehicles["v"].route_map.is_empty(), "解析失败不得写计划");
+        assert!(sim.vehicles()["v"].route_map.is_empty(), "解析失败不得写计划");
         // num_param：非有限值 ⇒ 类型错误（不写进 inject_next_speed / 共享上限）
         assert_eq!(
             dispatch("setSingleVehicleSpeed",
                      &serde_json::json!({"vehicleId": "v", "speed": f64::INFINITY}), &mut sim).expect("认领"),
             "设置车辆速度失败：speed不是数字类型");
-        assert_eq!(sim.vehicles["v"].inject_next_speed, None);
+        assert_eq!(sim.vehicles()["v"].inject_next_speed, None);
     }
 
     /// Recommended（强）回归：溢出值序列化后**必须仍是数值**（不得落 `null`），且数值等于
@@ -3248,7 +3248,7 @@ mod tests {
         assert_eq!(m["speed"].as_f64().expect("数值"), CLAMP, "溢出 ⇒ 钳制到 Long.MAX_VALUE/1e4");
         // `acceleration` 的值是**真无穷**（(1e308−16.67)/0.1 溢出），经 `round_double`（4 位）钳制后同样是
         // 有限大数——原版同一场景给的就是这个数（探针 M1），不再是 `null`。
-        assert!(!sim.vehicles["v"].accel.is_finite(), "前提：加速度值本身溢出成无穷");
+        assert!(!sim.vehicles()["v"].accel.is_finite(), "前提：加速度值本身溢出成无穷");
         assert!(m["acceleration"].is_number(), "无穷值 ⇒ 钳制，**不是** null：{:?}", m["acceleration"]);
         assert_eq!(m["acceleration"].as_f64().expect("数值"), CLAMP, "无穷 ⇒ 钳制值");
 

@@ -72,7 +72,7 @@ use crate::sim::Simulator;
 /// 都无关（原版来自哈希遍历序、无契约；确定化才能 diff）。行序的最终严格保证仍在
 /// `crate::result::ResultRecorder::queue_csv_text`（按 `(时刻, 路段, 车道)` 排序）。
 pub fn record_queue(rows: &mut Vec<QueueRow>, sim: &Simulator, sim_time: f32) {
-    for (edge, road) in &sim.net.roads {
+    for (edge, road) in sim.protocol_roads() {
         // 几何折线长与车道无关 ⇒ 提到车道循环外（每步每路只算一次）。
         let lane_len = crate::geom::lane_polyline_len(&road.points);
         let mut lanes = road.lane_numbers.clone();
@@ -166,7 +166,7 @@ mod tests {
     /// 在指定 `(edge, lane, pos)` 放一辆给定速度的车（`pos < 0` = 连接器相位）。
     fn put(sim: &mut Simulator, id: &str, edge: i32, lane: i32, pos: f64, speed: f64) {
         sim.insert_external_vehicle(id, &VehicleParams::default(), Landing::on_road(edge, lane, pos));
-        let v = sim.vehicles.get_mut(id).expect("刚插入的车必须在网");
+        let v = sim.test_vehicles_mut().get_mut(id).expect("刚插入的车必须在网");
         v.pos = pos;
         v.speed = speed;
     }
@@ -367,7 +367,7 @@ mod tests {
         let net = queue_net(&[(1, 100.0, 100.0, 1, 1)]);
         let mut sim = Simulator::new(net, 0.1);
         put(&mut sim, "nan", 1, 1, 10.0, 0.0);
-        sim.vehicles.get_mut("nan").expect("在网").pos = f64::NAN;
+        sim.test_vehicles_mut().get_mut("nan").expect("在网").pos = f64::NAN;
         put(&mut sim, "edge_speed", 1, 1, 50.0, 0.1);
         let mut rec = ResultRecorder::default();
         rec.record_step(&sim);

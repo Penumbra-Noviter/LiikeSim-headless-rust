@@ -10,10 +10,13 @@
 //! 新站点测试直接 `use crate::sim::test_support::*;`，不必把夹具复制进每个文件。
 //! `sim::tests` 经 `sim.rs` 的 `mod tests { use super::test_support::*; … }` 维持原调用点。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
-use super::{RouteEdge, Simulator, SpawnHold, Vehicle, VehicleParams};
+use super::{EdgeTimeStats, RouteEdge, Simulator, SpawnHold, VehStats, Vehicle, VehicleParams};
+use crate::detector::DetectorTable;
 use crate::network::{CarInput, Network, Road, VehicleType};
+use crate::obstacle::ObstacleTable;
+use crate::signal::IntersectionTable;
 
 /// 合成路：沿 +x 的直线，`lanes` 条 3.5 m 车道；`lanes_info` 为空 ⇒ `lane_speed_cap`
 /// 走「车道限速缺省 30」的分支（与真实路网 30 m/s 同口径）。
@@ -83,4 +86,81 @@ pub(super) fn put_car(sim: &mut Simulator, id: &str, edge: i32, lane: i32, pos: 
         frozen: false,
     };
     sim.vehicles.insert(id.to_string(), v);
+}
+
+/// 测试专用的只读/可变访问器（批次 134 / T-134D，TD-208）。
+///
+/// 内核字段私有化后，`sim.rs` 之外的同 crate 测试模块（`*_api.rs` / `result.rs` /
+/// `queue_stat.rs` / `server.rs`）经这些 `#[cfg(test)] pub(crate)` 方法读写**测试夹具**，
+/// 生产路径只能走 `Simulator` 的公开读取器与 `protocol_*` seam。
+impl Simulator {
+    /// 测试夹具：可写路网（例：`signal_api` 测试重置节点配时）。
+    pub(crate) fn test_net_mut(&mut self) -> &mut Network {
+        &mut self.net
+    }
+
+    /// 测试夹具：在网车辆表可写视图（摆车/改字段）。
+    pub(crate) fn test_vehicles_mut(&mut self) -> &mut HashMap<String, Vehicle> {
+        &mut self.vehicles
+    }
+
+    /// 测试夹具：直接设置整秒时刻（原 `sim.time = t`）。
+    pub(crate) fn set_test_time(&mut self, t: f64) {
+        self.time = t;
+    }
+
+    /// 测试夹具：信号表白读（`signal_api` 测试断言）。
+    pub(crate) fn test_signals(&self) -> &IntersectionTable {
+        &self.signals
+    }
+
+    /// 测试夹具：信号表可写（`signal_api` 测试的 `break_phase_chain_for_test`）。
+    pub(crate) fn test_signals_mut(&mut self) -> &mut IntersectionTable {
+        &mut self.signals
+    }
+
+    /// 测试夹具：采集点表只读（`detector_api` 测试断言）。
+    pub(crate) fn test_detector(&self) -> &DetectorTable {
+        &self.detector
+    }
+
+    /// 测试夹具：采集点表可写（`detector_api` 测试注样）。
+    pub(crate) fn test_detector_mut(&mut self) -> &mut DetectorTable {
+        &mut self.detector
+    }
+
+    /// 测试夹具：障碍物表只读（`obstacle_api` 测试断言）。
+    pub(crate) fn test_obstacles(&self) -> &ObstacleTable {
+        &self.obstacles
+    }
+
+    /// 测试夹具：行人表只读（`people_api` 测试断言）。
+    pub(crate) fn test_people(&self) -> &crate::people::PeopleTable {
+        &self.people
+    }
+
+    /// 测试夹具：10 Hz 边时间序列表可写（`road_api` 测试注样）。
+    pub(crate) fn test_edge_time_stats_mut(&mut self) -> &mut BTreeMap<i32, EdgeTimeStats> {
+        &mut self.edge_time_stats
+    }
+
+    /// 测试夹具：车辆历史统计表只读。
+    pub(crate) fn test_veh_stats(&self) -> &BTreeMap<String, VehStats> {
+        &self.veh_stats
+    }
+
+    /// 测试夹具：车辆历史统计表可写（`vehicle_api` 测试造条目）。
+    pub(crate) fn test_veh_stats_mut(&mut self) -> &mut BTreeMap<String, VehStats> {
+        &mut self.veh_stats
+    }
+
+    /// 测试夹具：本步出发 id 增量表只读。
+    pub(crate) fn test_departed_tick(&self) -> &[String] {
+        &self.departed_tick
+    }
+
+    /// 测试夹具：本步驶出 id 增量表只读。
+    pub(crate) fn test_arrived_tick(&self) -> &[String] {
+        &self.arrived_tick
+    }
 }
