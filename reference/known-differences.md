@@ -478,7 +478,7 @@
 
 63. **投放初速未按车道限速封顶（源码 `desSpeed=30`）**。源码 `VehicleManagement.java:359-360`
     的 `desSpeed = laneDto.getLane().getSpeed()` 进 `CalculateSpeed:115` 的 `min`；本实现
-    `safe_init_speed`（`src/sim.rs::safe_init_speed`）的二分上界是 `max(30, pred.speed)`，投放瞬间可到 33.33。
+    `safe_init_speed`（`src/sim/demand.rs::safe_init_speed`）的二分上界是 `max(30, pred.speed)`，投放瞬间可到 33.33。
     频率极低（只在前车 >30 m/s 时），方向不可测 ⇒ 登记不实现（与 #60 同属「速度上限」族）。
 
 64. **需求 / 投放 / 入口层的 6 处 latent 差异（本路网绑定 0，换路网或换 `carInput` 才会显现）**

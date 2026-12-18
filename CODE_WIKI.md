@@ -37,7 +37,8 @@ src/
                  + M2 起持 `signals: IntersectionTable`（`new()` 建 / `reset()` 重建 /
                  整秒分支推进相位 / 速度循环信号停线 / zipper 绿灯过滤）
                  + 10 个子模块（见 `wiki/modules.md`；批次 110 / 120 / 125 与 TD-186/187/189 抽出）：
-                   sim/demand.rs 需求/投放子系统（λ 口径、需求源、整秒投放、受阻顺延）
+                   sim/demand.rs 需求/投放子系统（λ 口径、需求源、整秒投放、受阻顺延、投放流水线
+                                 `pick_spawn_lane`/`spawn_on_lane`、入口占位 `entry_clear`、初速 `safe_init_speed`）
                    sim/vsl.rs    RSU / VSL / BSM（`VslControl` 12 字段 + `Default`/`reset` + 15 方法；协议层只走访问器；公开类型 `RsuStatus`）
                    sim/lane_change.rs LC2013 换道（批次 120 / T-125B）
                    sim/protocol.rs    协议视图/命令 seam（TD-187 / T-125F）
@@ -139,7 +140,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/signal.rs` | 2336 |
 | `src/signal_api.rs` | 1680 |
 | `src/sim/chain.rs` | 353 |
-| `src/sim/demand.rs` | 583 |
+| `src/sim/demand.rs` | 708 |
 | `src/sim/follow.rs` | 186 |
 | `src/sim/lane_change.rs` | 1984 |
 | `src/sim/lane_index.rs` | 322 |
@@ -147,12 +148,12 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/observer.rs` | 76 |
 | `src/sim/protocol.rs` | 506 |
 | `src/sim/routing.rs` | 220 |
-| `src/sim/tests.rs` | 7639 |
+| `src/sim/tests.rs` | 7694 |
 | `src/sim/vsl.rs` | 841 |
 | `src/sim/zipper.rs` | 321 |
-| `src/sim.rs` | 2633 |
+| `src/sim.rs` | 2549 |
 | `src/vehicle_api.rs` | 3544 |
-| **合计** | **45353** |
+| **合计** | **45449** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

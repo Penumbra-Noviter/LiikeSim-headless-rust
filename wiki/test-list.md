@@ -508,11 +508,11 @@
 | `set_phase_duration_does_not_hang_on_broken_chain` | `src/signal_api.rs:1546` |
 | `set_phase_duration_keeps_lights` | `src/signal_api.rs:1574` |
 | `set_phase_duration_survives_hostile_params` | `src/signal_api.rs:1608` |
-| `early_return_paths_do_not_consume_a_draw` | `src/sim/demand.rs:490` |
-| `weighted_sampling_draws_once_per_call_and_follows_the_buckets` | `src/sim/demand.rs:514` |
-| `negative_ratios_do_not_shrink_the_sampling_total` | `src/sim/demand.rs:536` |
-| `negative_ratio_does_not_shrink_the_accumulator` | `src/sim/demand.rs:554` |
-| `tie_at_bucket_boundary_belongs_to_the_earlier_type` | `src/sim/demand.rs:573` |
+| `early_return_paths_do_not_consume_a_draw` | `src/sim/demand.rs:615` |
+| `weighted_sampling_draws_once_per_call_and_follows_the_buckets` | `src/sim/demand.rs:639` |
+| `negative_ratios_do_not_shrink_the_sampling_total` | `src/sim/demand.rs:661` |
+| `negative_ratio_does_not_shrink_the_accumulator` | `src/sim/demand.rs:679` |
+| `tie_at_bucket_boundary_belongs_to_the_earlier_type` | `src/sim/demand.rs:698` |
 | `gain_choice_prefers_larger_threshold_margin_when_both_sides_legal_and_safe` | `src/sim/lane_change.rs:1490` |
 | `gain_choice_falls_back_to_willing_side_when_both_sides_legal_but_unsafe` | `src/sim/lane_change.rs:1516` |
 | `gain_choice_reports_dir_not_allowed_when_willing_side_is_the_blocked_one` | `src/sim/lane_change.rs:1554` |
@@ -725,6 +725,7 @@
 | `motion_road_phase_advance_sets_speed_accel_distance_and_position` | `src/sim/tests.rs:7512` |
 | `motion_cross_node_enters_connector_phase_with_negative_position` | `src/sim/tests.rs:7540` |
 | `motion_one_step_landing_sets_entrance_time_and_exit_removes_vehicle` | `src/sim/tests.rs:7592` |
+| `spawn_pipeline_lane_pick_shares_formula_but_seeds_differ_by_path` | `src/sim/tests.rs:7656` |
 | `trim_bsms_drops_oldest_when_over_capacity` | `src/sim/vsl.rs:545` |
 | `build_vsl_zone_tail_is_capped_at_100m` | `src/sim/vsl.rs:569` |
 | `build_vsl_zone_tail_is_clamped_to_a_short_upstream_road` | `src/sim/vsl.rs:599` |
@@ -795,5 +796,5 @@
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3492` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3512` |
 
-共 **784** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/tests.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`。
+共 **785** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/tests.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->

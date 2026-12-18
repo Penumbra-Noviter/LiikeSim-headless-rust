@@ -7637,3 +7637,58 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         assert!(sim2.vehicles.get("out").is_none(), "无下一跳且走到末端的车本步移除");
         assert_eq!(sim2.arrived_tick, vec!["out".to_string()], "驶离车进 arrived_tick");
     }
+
+    /// **T-128D**：投放流水线的选道段 —— 两条路径**共用同一条选道公式**，但
+    /// **seed 派生有意不同**（默认路径混入 `next_id`，栈路径直接取 `self.rng`）。
+    ///
+    /// 夹具：两车道直线路、入口全空（可用车道 = `[1, 2]`，`pick = floor(u × 2)`）。
+    /// 两条路径都把 `sim.rng` / `sim.next_id` 设成同一初值（`next_id = 1` 取「已投放过
+    /// 一辆」的常态；`next_id = 0` 时两路 seed 恰相等，无判别力）。
+    ///
+    /// 期望值来自**测试内独立复刻**的 `lcg` 三行算术并手算到字面量（不用被测函数反算）：
+    /// - `rng = 0x1234_5678_9ABC_DEF0` 的一跳 draw `u = 0.6323331450112164` ⇒ `floor(u×2) = 1`
+    ///   ⇒ **栈路径选 lane 2**，写回 rng `= 0xA1E0_95C2_DEE3_C17F`；
+    /// - 默认路径 seed `= rng ^ (1 × 0x9E37_79B9_7F4A_7C15)` 的 draw `u = 0.38855033041909337`
+    ///   ⇒ `floor(u×2) = 0` ⇒ **选 lane 1**，写回 rng `= 0x6378_08D3_89DA_BE90`。
+    ///
+    /// 可失败性：默认路径去掉 `next_id` 混入（`let seed = seed_after_type;`）⇒ 默认路径落到
+    /// lane 2 且 rng 写回 `0xA1E0…` ⇒ 本条红。
+    #[test]
+    fn spawn_pipeline_lane_pick_shares_formula_but_seeds_differ_by_path() {
+        const RNG: u64 = 0x1234_5678_9ABC_DEF0;
+        const RNG_AFTER_DEFAULT: u64 = 0x6378_08D3_89DA_BE90;
+        const RNG_AFTER_PLANNED: u64 = 0xA1E0_95C2_DEE3_C17F;
+
+        // 默认路径（计数模型）：`try_spawn`
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 0.0), 0.1);
+        sim.rng = RNG;
+        sim.next_id = 1;
+        assert!(sim.try_spawn(0, 1), "前置：入口空");
+        let (id, v) = sim.vehicles.iter().next().expect("应有 1 辆");
+        assert_eq!(id, "1_1_1", "id = {{路段}}_{{next_id}}_1（next_id 初值 1）");
+        assert_eq!(v.lane, 1, "默认路径 seed 混入 next_id ⇒ 抽到 lane 1（手算）");
+        assert_eq!(sim.rng, RNG_AFTER_DEFAULT, "选道消费一跳后写回 self.rng");
+
+        // 栈路径（`LS_DEMAND_STACK`）：`try_spawn_planned` 经 `activate_vehicles` 驱动
+        let mut sim = Simulator::new_with_config(
+            straight_net(1, 300.0, 2, 0.0),
+            0.1,
+            &config_with(&[("LS_DEMAND_STACK", Some("1"))]),
+        );
+        sim.rng = RNG;
+        sim.next_id = 1;
+        sim.demands[0].stacks.insert(
+            5,
+            vec![PlannedVehicle {
+                planned_time: 5,
+                index: 1,
+                vehicle_type: VehicleType::default(),
+            }],
+        );
+        sim.time = 5.0;
+        sim.activate_vehicles();
+        let (id, v) = sim.vehicles.iter().next().expect("应有 1 辆");
+        assert_eq!(id, "1_5_1", "id = {{路段}}_{{计划秒}}_{{桶内序号}}");
+        assert_eq!(v.lane, 2, "栈路径 seed 直接取 self.rng ⇒ 抽到 lane 2（手算）");
+        assert_eq!(sim.rng, RNG_AFTER_PLANNED, "选道消费一跳后写回 self.rng");
+    }

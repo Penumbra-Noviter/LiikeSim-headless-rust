@@ -16,14 +16,19 @@
 //! 其余项保持私有。**没有新增任何 `pub` 面**。
 //!
 //! **与「入口占位 / 初速判据」的边界**：`entry_clear`（入口占位判据）与 `safe_init_speed`
-//! （初速判据）**留在仿真核**，因为它们被投放之外的路径共享读取；本模块只经 `self.` 调用，
-//! 不复制第二份实现。`lcg` 同理留在仿真核（`pub(crate)`，障碍物形状生成共用），本模块经
+//! （初速判据）已随批次 128 / T-128D 归位本模块 —— 两者原先在 `src/sim.rs`，但生产
+//! 调用点只在投放路径（`try_spawn` / `try_spawn_planned`），`sim/tests.rs` 直调
+//! `safe_init_speed` 故以 `pub(super)` 暴露。两条投放路径共用的流水线段收在两个私有 helper：
+//! [`Simulator::pick_spawn_lane`]（可用车道扫描 + 选道）与 [`Simulator::spawn_on_lane`]
+//! （车型参数 → 初速 → 落地）；两条路径的 **seed 派生**与 **id 生成**仍各自显式给出（有意不同，
+//! 语义不可统一）。`lcg` 仍留在仿真核（`pub(crate)`，障碍物形状生成共用），本模块经
 //! `super::lcg` 取用。
 
 use std::collections::BTreeMap;
 
 use crate::network::VehicleType;
 
+use super::follow;
 use super::{lcg, RouteEdge, Simulator, SpawnHold, Vehicle, VehicleParams};
 
 /// 按 ratio 百分比抽样车型（docs/03 §2 车型按 ratio 抽）
@@ -312,26 +317,16 @@ impl Simulator {
             Some(road) => road.lane_num.max(1) as i32,
             None => return true,
         };
-        let mut available: Vec<i32> = Vec::new();
-        for cand in 1..=lane_num {
-            let new_len = if self.cfg.entry_clear_type_len { pd.vehicle_type.length } else { 5.0 };
-            if self.lane_open(road_no, cand) && self.entry_clear(road_no, cand, new_len) {
-                available.push(cand);
-            }
-        }
-        if available.is_empty() {
-            return false;
-        }
+        // #64 第 3 子项：入口判据的新车长。默认 5.0（硬编码现行为），`LS_ENTRY_CLEAR_TYPE_LEN`
+        // 开时用建栈时已绑定的车型 length（原版 `VehicleDto` 出生前已绑定车型）。
+        let new_len = if self.cfg.entry_clear_type_len { pd.vehicle_type.length } else { 5.0 };
         // 车道抽样分布等价于原版 `Collections.shuffle(lanes)` 取 `[0]`（均匀），具体取值不同：
         // 原版无参 shuffle 用 JDK 内部静态 Random（不可复现），这里用主随机源的一条 draw
         // （与默认路径同一种「每次成功投放消耗一次」的形态，但不承诺与之同流）。
-        let mut seed = self.rng;
-        let pick = (lcg(&mut seed) * available.len() as f64).floor() as usize;
-        let lane = available[pick.min(available.len() - 1)];
-        self.rng = seed;
-
-        let params = VehicleParams::from_type(&pd.vehicle_type);
-        let speed = self.safe_init_speed(road_no, lane, &params);
+        // 选道 seed 初值**直接取 `self.rng`**（与默认路径的 `next_id` 混合派生有意不同）。
+        let Some(lane) = self.pick_spawn_lane(road_no, lane_num, new_len, self.rng) else {
+            return false;
+        };
         // id 撞名面：`addVehicle` 允许任意 id，可能正好占住未来某个 `{路段}_{秒}_{k}`。
         // 原版不校验（`vehicleMap.put` 会静默覆盖）；本实现把序号顺延到下一个空位
         // （只在撞名时偏离形态，正常路径逐位等于原版）。
@@ -341,10 +336,14 @@ impl Simulator {
             index += 1;
             id = format!("{}_{}_{}", road_no, pd.planned_time, index);
         }
-        self.commit_natural_spawn(road_no, id, lane, params, speed)
+        self.spawn_on_lane(road_no, id, lane, &pd.vehicle_type)
     }
 
     /// 尝试投放一辆车；返回 false 表示入口车道全部受阻（需顺延）。
+    ///
+    /// 流水线（批次 128 / T-128D 起与 `try_spawn_planned` 共用两段 helper）：
+    /// 抽车型（仅 `LS_ENTRY_CLEAR_TYPE_LEN` 开时提前）→ [`Self::pick_spawn_lane`]（扫描
+    /// 可用出发车道 + 选道）→ 抽车型（默认位置）→ 生成 id → [`Self::spawn_on_lane`]。
     pub(super) fn try_spawn(&mut self, src_idx: usize, road_no: i32) -> bool {
         // 只取 lane_num，不克隆整条 Road（TD-185 / 批次 124）。
         let lane_num = match self.net.roads.get(&road_no) {
@@ -358,40 +357,38 @@ impl Simulator {
         // `isEmergencyLane`，故原版「有限行也可能从受限车道出生」）。
         //
         // 车型表按借用读取，不每车克隆一份 `Vec<VehicleType>`（TD-185 / 批次 124）。
-        let types = &self.demands[src_idx].vehicle_types;
 
         // #64 第 3 子项：入口判据新车长。默认 5.0（硬编码现行为，LS_ENTRY_CLEAR_TYPE_LEN 关）；
         // 开关开时先抽车型、用其 length，与原版 isAvailableDepartureForVehicle（VehicleDto
         // 已绑定车型）同构。抽车型提前 ⇒ RNG 顺序与默认路径不同，仅开关开时生效。
         let (picked_type, seed_after_type) = if self.cfg.entry_clear_type_len {
             let mut s = self.rng;
-            let vt = pick_vehicle_type(&types, &mut s);
+            let types = &self.demands[src_idx].vehicle_types;
+            let vt = pick_vehicle_type(types, &mut s);
             (Some(vt), s)
         } else {
             (None, self.rng)
         };
         let new_len = picked_type.as_ref().map(|t| t.length).unwrap_or(5.0);
 
+        // 选道 seed 派生（默认路径）：`seed_after_type ^ (next_id × 0x9E3779B97F4A7C15)`。
+        // 与栈路径（seed 直接取 `self.rng`）**有意不同**，不可统一。
+        //
         // 这里**不需要** `type_id`，因此车型抽样仍留在原位置（下方 `pick_vehicle_type`），
         // `lcg` 调用次数与顺序与加闸门前逐位相同 ⇒ RNG 顺序天然不变（票面 AC5）——
         // 仅在 `LS_ENTRY_CLEAR_TYPE_LEN` 开时提前抽车型，改变 RNG 顺序。
-        let mut available: Vec<i32> = Vec::new();
-        for cand in 1..=lane_num {
-            if self.lane_open(road_no, cand) && self.entry_clear(road_no, cand, new_len) {
-                available.push(cand);
-            }
-        }
-        if available.is_empty() {
+        let seed = seed_after_type ^ (self.next_id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        let Some(lane) = self.pick_spawn_lane(road_no, lane_num, new_len, seed) else {
             return false;
-        }
-        let mut seed = seed_after_type ^ (self.next_id.wrapping_mul(0x9E37_79B9_7F4A_7C15));
-        let pick = (lcg(&mut seed) * available.len() as f64).floor() as usize;
-        let lane = available[pick.min(available.len() - 1)];
-        self.rng = seed;
+        };
 
-        let vt = picked_type.unwrap_or_else(|| pick_vehicle_type(&types, &mut self.rng));
-        let params = VehicleParams::from_type(&vt);
-        let speed = self.safe_init_speed(road_no, lane, &params);
+        let vt = match picked_type {
+            Some(t) => t,
+            None => {
+                let types = &self.demands[src_idx].vehicle_types;
+                pick_vehicle_type(types, &mut self.rng)
+            }
+        };
         // 生成 id：`{路段}_{序号}_1`。**跳过已被外部投放占用的名字**——`addVehicle` /
         // `addVehicleXY` 允许任意 id，若正好撞上生成器下一个名字（典型：`start` 后立刻
         // `addVehicle{"1_0_1"}`），直接 `insert` 会静默覆盖在网车（位置/里程归零、
@@ -403,7 +400,135 @@ impl Simulator {
             id = format!("{}_{}_1", road_no, self.next_id);
             self.next_id += 1;
         }
+        self.spawn_on_lane(road_no, id, lane, &vt)
+    }
+
+    /// 投放流水线 ①：扫描可用出发车道并随机选道（`try_spawn` / `try_spawn_planned` 共用）。
+    ///
+    /// 扫描口径：`cand` 按 `1..=lane_num` 升序，先过 [`Self::lane_open`]（只查开闭、不查
+    /// 限行）再过 [`Self::entry_clear`]（入口占位 + 新车长 `new_len`）；无可用车道返回
+    /// `None`（调用方语义：本次投放失败 / 顺延，且**不消费** RNG、不写 `self.rng`）。
+    ///
+    /// 选道口径：`pick = floor(lcg(seed) × 可用车道数)`，夹到 `len - 1` 防浮点上界溢出；
+    /// 选完把消费一跳的 LCG 状态写回 `self.rng`。`seed` 的**初值由调用方显式给出** ——
+    /// 两条路径的派生有意不同，见各自调用点。
+    fn pick_spawn_lane(&mut self, road_no: i32, lane_num: i32, new_len: f64, seed: u64)
+        -> Option<i32> {
+        let mut available: Vec<i32> = Vec::new();
+        for cand in 1..=lane_num {
+            if self.lane_open(road_no, cand) && self.entry_clear(road_no, cand, new_len) {
+                available.push(cand);
+            }
+        }
+        if available.is_empty() {
+            return None;
+        }
+        let mut seed = seed;
+        let pick = (lcg(&mut seed) * available.len() as f64).floor() as usize;
+        let lane = available[pick.min(available.len() - 1)];
+        self.rng = seed;
+        Some(lane)
+    }
+
+    /// 投放流水线 ②：选道后的共性落地段（`try_spawn` / `try_spawn_planned` 共用）：
+    /// 车型参数 → 初速判据 → [`Self::commit_natural_spawn`]。`id` 的生成差异（序号
+    /// `{路段}_{全局序号}_1` vs `{路段}_{计划秒}_{桶内序号}`）由调用方各自完成。
+    fn spawn_on_lane(&mut self, road_no: i32, id: String, lane: i32, vtype: &VehicleType) -> bool {
+        let params = VehicleParams::from_type(vtype);
+        let speed = self.safe_init_speed(road_no, lane, &params);
         self.commit_natural_spawn(road_no, id, lane, params, speed)
+    }
+
+    /// 入口是否可投放：车道上没有「车中心 - (新车长+旧车长)/2 < seenDistance」的车。
+    /// 与 `LaneDto.isAvailableDepartureForVehicle` 一致（seenDistance = 10 m，本路网 L=5 → 阈值 15 m）。
+    ///
+    /// **已核实（2026-11-25，`tools/transfer_semantics.py`）**：原版源路段（`carInput` 所在路段）
+    /// 投放的车辆首次出现时 `is_transfer` 恒为 0，**不存在「入口 transfer 态豁免」**；
+    /// `is_transfer=1` 表示车辆已在下游连接器上（`position` 为 connector 相对里程 0–40 m），
+    /// 属于「正在离开该路段」。因此本函数对**所有**车道内车辆一视同仁。
+    /// （早期曾误把连接器里程当入口里程，据此加过 `entry_free_s` 豁免窗口，
+    /// 实测会导致同车道重叠投放并打死系统——负结论见 `DEV_LOG.md` §4.6 的
+    /// 「⚠ 被证伪的推断（勿重犯）」。）
+    ///
+    /// `new_len` = 即将投放的新车长度。原版 `isAvailableDepartureForVehicle` 用的是
+    /// **实际投放车辆**的 `vehicleType.length`（`VehicleDto` 已在 `buildVehicle` 时绑定车型）；
+    /// 本实现默认用硬编码 `5.0`（`LS_ENTRY_CLEAR_TYPE_LEN` 关 = 现行为），开时用真实车型长度。
+    ///
+    /// 批次 128 / T-128D 自 `src/sim.rs` 归位本模块（生产调用点只在这里的投放路径）。
+    pub(super) fn entry_clear(&self, edge: i32, lane: i32, new_len: f64) -> bool {
+        !self.vehicles.values().any(|v| {
+            if v.edge != edge || v.lane != lane {
+                return false;
+            }
+            // #64：连接器相位占位。transfer 车（conn = Some）仍挂在连接器内、
+            // pos 为负；默认把它们算作同车道前车（现行为）。开关开时把它们排除，
+            // 避免需求投放被错误阻塞（Prototype 对拍：绑定率 23.9%）。
+            if self.cfg.entry_clear_exclude_transfer && v.conn.is_some() {
+                return false;
+            }
+            if self.time - v.edge_enter_time < self.cfg.entry_free_s {
+                return false;
+            }
+            v.pos - 0.5 * (new_len + v.params.length) < follow::SEEN_DISTANCE
+        })
+    }
+
+    /// 初始速度（`VehicleManagement.calculateSafeInitSpeed`）：
+    /// 200 m 内无前车取 `normSpeed`，否则二分求跟随模型允许的最大速度。
+    ///
+    /// 批次 128 / T-128D 自 `src/sim.rs` 归位本模块（生产调用点只在这里的投放路径；
+    /// `sim/tests.rs` 直接调用 ⇒ `pub(super)`）。
+    pub(super) fn safe_init_speed(&self, edge: i32, lane: i32, params: &VehicleParams) -> f64 {
+        // 诊断覆盖：`LS_INIT_SPEED=<m/s>` 用于证伪「初速 → 入口 dwell → 注入率」这条因果链。
+        // **批次 44 实测：该链不成立** —— 强行把初速抬到 7.1/9/11 后 edge1 注入率为
+        // 0.578/0.607/0.595（默认 0.602，原版 0.726），并未上升。注入率瓶颈不在初速。
+        // （历史注释曾记「原版 7.1 vs 本实现 5.7 ⇒ 注入率 0.726 vs 0.619」，已被此实测推翻。）
+        if let Some(v) = self.cfg.init_speed_override {
+            return v.clamp(0.0, params.max_speed);
+        }
+        let mut pred: Option<(&Vehicle, f64)> = None;
+        for v in self.vehicles.values() {
+            if v.edge != edge || v.lane != lane {
+                continue;
+            }
+            let gap = v.pos - 0.0;
+            if gap > 0.0 && gap < pred.map(|(_, g)| g).unwrap_or(f64::INFINITY) {
+                pred = Some((v, gap));
+            }
+        }
+        let Some((pv, gap_center)) = pred else { return params.norm_speed };
+        if gap_center > 200.0 {
+            return params.norm_speed;
+        }
+        let gap = gap_center - 0.5 * (params.length + pv.params.length);
+        let v0 = self.lane_speed_cap(edge, lane, params);
+        // 在 [0, max(v0, predSpeed)] 里二分找「下一步速度不小于当前速度」的最大值
+        let mut low = 0.0;
+        let mut high = v0.max(pv.speed);
+        let mut best = 0.0;
+        for _ in 0..50 {
+            if high - low <= 0.05 {
+                break;
+            }
+            let mid = 0.5 * (low + high);
+            // 余量口径：默认 0（对齐原版 `calculateSafeInitSpeed` 只减 XML minGap）；
+            // `LS_INIT_GAP_CONSISTENT` 开则改用**入场跟驰同源**的余量，消除「初速按余量 0
+            // 解出、入场按余量 2.0 约束」的跳变（批次 47 实测新车出场先减速 5.40→4.65）。
+            // 新车投放位置是 pos = 0，故恒在入口区内（`entry_zone > 0` 时）。
+            let gap_extra = if self.cfg.init_gap_consistent {
+                if self.cfg.entry_zone > 0.0 { self.cfg.entry_gap_extra } else { self.cfg.min_gap_extra }
+            } else {
+                0.0
+            };
+            let next = follow::follow_speed_with_extra(self.dt, mid, gap, pv.speed, pv.params.max_decel, params, gap_extra);
+            if next >= mid {
+                best = mid;
+                low = mid;
+            } else {
+                high = mid;
+            }
+        }
+        best
     }
 
     /// 自然投放车的**公共落地段**（两条需求路径共用）：写 `vehicles` / 出发增量 /
