@@ -1481,6 +1481,10 @@ impl Simulator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sim::test_support::*;
+
+    include!("tests/lane_change.rs");
+
     // ---------------- 增益分支目标选择（S1：选哪一侧 / 无目标原因分类） ----------------
     //
     // 期望值全部手算自 LC2013 的两条意愿阈值（左 0.5 / 右 0.75）与「两侧都安全时比

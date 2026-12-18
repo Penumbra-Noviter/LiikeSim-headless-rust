@@ -418,11 +418,8 @@ pub use self::config::{
     parse_dt_arg, parse_port_arg, validate_dt, SimConfig, DEFAULT_SIM_SEED,
 };
 
-/// `env_flag` / `env_flag_default_on` 只在测试里直呼（生产路径经 `SimConfig::from_lookup`）；
-/// 原先是 `sim.rs` 的私有 fn，测试经 `use super::*` 取到。搬走后经 `pub(crate)` 重导出维持同一可见面。
-/// `parse_seed` 同理由测试经 `use super::*` 直呼（T-134A / TD-210）。
-#[cfg(test)]
-pub(crate) use self::config::{env_flag, env_flag_default_on, parse_seed};
+// `env_flag` / `env_flag_default_on` / `parse_seed` 原先只在 `sim::tests` 直呼并在此重导出；
+// 批次 134 / T-134E 把它们的测试归位到 `sim/config.rs` 的 `mod tests` 后不再需要重导出。
 
 /// 「本步是否有位移」的判据下界（米）。本步位移 `step_len = next_speed × dt` **不超过**
 /// 它 ⇒ 视作没动，位移段采集点不产样本。

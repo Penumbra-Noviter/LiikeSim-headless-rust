@@ -38,12 +38,14 @@ src/
   sim.rs         仿真内核（Krauss、逐秒泊松需求、LC2013、zipper 合流、VSL 共享开关、BSM）
                  + M2 起持 `signals: IntersectionTable`（`new()` 建 / `reset()` 重建 /
                  整秒分支推进相位 / 速度循环信号停线 / zipper 绿灯过滤）
-                 + 14 个生产子模块（见 `wiki/modules.md`；批次 110 / 120 / 125 / 128 / 130 / 133 与 TD-186/187/189 抽出）：
+                 + 15 个生产子模块（见 `wiki/modules.md`；批次 110 / 120 / 125 / 128 / 130 / 133 / 134 与 TD-186/187/189 抽出）：
+                   sim/vehicle.rs     车辆实体类型唯一 owner：`VehicleParams` / `LaneChange` / `Conn` / `Landing` / `RouteEdge` /
+                                      `SpawnHold` / `Vehicle` / `Bsm` 与私有几何 helper（批次 134 / T-134B；`sim.rs` 经 `pub use` 重导出）
                    sim/demand.rs 需求/投放子系统（λ 口径、需求源、整秒投放、受阻顺延、投放流水线
                                  `pick_spawn_lane`/`spawn_on_lane`、入口占位 `entry_clear`、初速 `safe_init_speed`）
                    sim/vsl.rs    RSU / VSL / BSM（`VslControl` 12 字段 + `Default` + 14 方法 + 2 个 `pub(crate)` 访问器；协议层只走访问器；公开类型 `RsuStatus`）
                    sim/lane_change.rs LC2013 换道（批次 120 / T-125B）
-                   sim/protocol.rs    协议视图/命令 seam（TD-187 / T-125F；10 命令族零直接字段访问，守护先屏蔽注释/字符串再按 token 识别换行/空白/括号/别名，批次 131 / T-131D）
+                   sim/protocol.rs    协议视图/命令 seam（TD-187 / T-125F；10 命令族 + `queue_stat` 走 `protocol_*`；批次 134 / T-134D 起 `Simulator` 字段全私有 ⇒ 编译器是强制门，源扫描测试降级为文档性检查）
                    sim/observer.rs    步观察者快照 seam（TD-189；显式 ids 入口 `vehicle_samples_for_ids` + `step_ids` 步后外读契约，批次 129 / T-129A）
                    sim/lane_index.rs  车道占用索引与前车查询（T-125C）
                    sim/routing.rs     路径计划与下一跳（T-125E）
@@ -56,12 +58,18 @@ src/
                                       `EdgeStat` / `VehStats` / `EdgeTimeStats`（批次 133 / T-133B；`sim.rs` 经 `pub use` 重导出）
                    sim/config.rs      配置值对象与环境解析唯一 owner：`SimConfig`（字段级 doc + `Default` + `from_env` /
                                       `from_lookup`）、`env_flag` / `env_flag_default_on`、`validate_dt` / `parse_dt_arg` /
-                                      `parse_port_arg`（批次 133 / T-133C；`sim.rs` 经 `pub use` / `#[cfg(test)] pub(crate) use` 重导出）
-                   sim/test_support.rs 共享测试夹具（`straight_road_t102` / `straight_net` / `put_car`；`#[cfg(test)]`；批次 133 / T-133D）
-                   sim/tests.rs       内核测试套件（183 条；`include!` 嵌入 `mod tests`；T-125A；批次 133 剪出 chain/motion/history 片段与夹具）
+                                      `parse_port_arg`、`parse_seed` / `DEFAULT_SIM_SEED`（批次 133 / T-133C；批次 134 / T-134A 收 seed 解析；
+                                      `sim.rs` 经 `pub use` 重导出；测试片段 `sim/tests/config.rs` 11 条）
+                   sim/test_support.rs 共享测试夹具 + `#[cfg(test)]` 字段访问器（批次 133 / T-133D 起；批次 134 / T-134E 扩夹具，T-134D 增访问器）
+                   sim/tests/fixtures.rs 共享夹具片段（17 个夹具；`include!` 嵌入 `sim/test_support.rs` 的 `mod fixtures`；批次 134 / T-134E 整块搬移）
+                   sim/tests.rs       内核核心测试套件（115 条；`include!` 嵌入 `mod tests`；T-125A；批次 133/134 剪出 9 个 owner 片段与夹具）
                    sim/tests/chain.rs    速度链站点直测 4 条（`include!` 嵌入 `sim/chain.rs` 的 `mod tests`；批次 133 / T-133D）
+                   sim/tests/halt_counter.rs 停驶诊断计数口径直测 1 条（`include!` 嵌入 `sim/chain.rs` 的 `mod tests`；批次 134 / T-134E）
                    sim/tests/motion.rs   运动转移站点直测 3 条（`include!` 嵌入 `sim/motion.rs` 的 `mod tests`；批次 133 / T-133D）
+                   sim/tests/capture_points.rs 采集点接线 11 条（`include!` 嵌入 `sim/motion.rs` 的 `mod tests`；批次 134 / T-134E）
                    sim/tests/history.rs  历史统计站点直测 2 条（`include!` 嵌入 `sim/history.rs` 的 `mod tests`；批次 133 评审补搬）
+                   sim/tests/lane_change.rs 换道 11 条 / sim/tests/vehicle.rs 实体与保持期 8 条 / sim/tests/demand.rs 入口与初速 4 条 /
+                   sim/tests/routing.rs 路径 7 条 / sim/tests/zipper.rs 合流 15 条 / sim/tests/config.rs 配置 11 条（批次 134 / T-134E 按 owner 归位）
   halt.rs        停驶判定的**唯一谓词** `is_halted(f64)`（f32 收窄口径；crate 内私有，只在 `lib.rs` 声明）
   vehicle_api.rs M1 车辆实体族 23 条命令装配（参数解析 → Simulator 调用 → 响应串，
                  `COMMANDS` 命令表驱动 `dispatch`，批次 128 / T-128G）；
@@ -159,30 +167,39 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/server_state.rs` | 140 |
 | `src/signal.rs` | 2382 |
 | `src/signal_api.rs` | 1686 |
-| `src/sim/chain.rs` | 363 |
-| `src/sim/config.rs` | 639 |
-| `src/sim/demand.rs` | 683 |
+| `src/sim/chain.rs` | 364 |
+| `src/sim/config.rs` | 649 |
+| `src/sim/demand.rs` | 687 |
 | `src/sim/follow.rs` | 186 |
 | `src/sim/history.rs` | 246 |
-| `src/sim/lane_change.rs` | 1984 |
+| `src/sim/lane_change.rs` | 1988 |
 | `src/sim/lane_index.rs` | 361 |
-| `src/sim/motion.rs` | 260 |
+| `src/sim/motion.rs` | 262 |
 | `src/sim/observer.rs` | 91 |
 | `src/sim/protocol.rs` | 940 |
-| `src/sim/routing.rs` | 256 |
+| `src/sim/routing.rs` | 265 |
 | `src/sim/stats.rs` | 358 |
-| `src/sim/test_support.rs` | 166 |
+| `src/sim/test_support.rs` | 179 |
+| `src/sim/tests/capture_points.rs` | 433 |
 | `src/sim/tests/chain.rs` | 272 |
+| `src/sim/tests/config.rs` | 631 |
+| `src/sim/tests/demand.rs` | 151 |
+| `src/sim/tests/fixtures.rs` | 333 |
+| `src/sim/tests/halt_counter.rs` | 187 |
 | `src/sim/tests/history.rs` | 39 |
+| `src/sim/tests/lane_change.rs` | 275 |
 | `src/sim/tests/motion.rs` | 143 |
-| `src/sim/tests.rs` | 7674 |
-| `src/sim/vehicle.rs` | 548 |
+| `src/sim/tests/routing.rs` | 269 |
+| `src/sim/tests/vehicle.rs` | 244 |
+| `src/sim/tests/zipper.rs` | 622 |
+| `src/sim/tests.rs` | 4537 |
+| `src/sim/vehicle.rs` | 557 |
 | `src/sim/vsl.rs` | 844 |
-| `src/sim/zipper.rs` | 321 |
-| `src/sim.rs` | 1133 |
+| `src/sim/zipper.rs` | 330 |
+| `src/sim.rs` | 1130 |
 | `src/vehicle_api.rs` | 3362 |
 | `src/vehicle_attrs.rs` | 337 |
-| **合计** | **47208** |
+| **合计** | **47274** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

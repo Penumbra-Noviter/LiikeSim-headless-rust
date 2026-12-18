@@ -9,6 +9,12 @@
 //! `sim/chain.rs` / `sim/motion.rs` 的站点直测也要用同一套夹具。夹具单列后，
 //! 新站点测试直接 `use crate::sim::test_support::*;`，不必把夹具复制进每个文件。
 //! `sim::tests` 经 `sim.rs` 的 `mod tests { use super::test_support::*; … }` 维持原调用点。
+//!
+//! 批次 134 / T-134E 把其余 owner 片段（lane_change / vehicle / demand / routing / zipper /
+//! config / capture_points / halt_counter）共用的 17 个夹具从 `sim/tests.rs` 迁入本模块的
+//! `fixtures` 子模块（`src/sim/tests/fixtures.rs`，整块搬移）；批次 134 / T-134D 另加
+//! `#[cfg(test)] pub(crate)` 字段访问器（见文件末 `impl Simulator`），供 `sim.rs` 之外的
+//! 仓内测试模块在字段私有化后读写测试夹具。
 
 use std::collections::{BTreeMap, HashMap};
 
@@ -164,3 +170,10 @@ impl Simulator {
         &self.arrived_tick
     }
 }
+
+/// 共享夹具（`src/sim/tests/fixtures.rs` 片段，保留 4 空格缩进的原搬移块）。
+mod fixtures {
+    include!("tests/fixtures.rs");
+}
+
+pub(super) use self::fixtures::*;

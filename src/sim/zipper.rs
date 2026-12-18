@@ -319,3 +319,12 @@ pub(super) fn build_conn_index(net: &Network) -> HashMap<(i32, i32, i32, i32), u
     }
     index
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::ConnKind;
+    use crate::sim::test_support::*;
+
+    include!("tests/zipper.rs");
+}

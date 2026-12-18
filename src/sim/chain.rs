@@ -360,4 +360,5 @@ mod tests {
     use crate::sim::Conn;
 
     include!("tests/chain.rs");
+    include!("tests/halt_counter.rs");
 }

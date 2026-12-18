@@ -255,6 +255,8 @@ mod tests {
     use super::*;
     use crate::network::{Connector, Network};
     use crate::sim::test_support::*;
+    use crate::sim::MIN_MOVE_FOR_SAMPLE;
 
     include!("tests/motion.rs");
+    include!("tests/capture_points.rs");
 }

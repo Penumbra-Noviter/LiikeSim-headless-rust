@@ -637,3 +637,13 @@ pub fn parse_port_arg(raw: &str) -> Result<u16, String> {
         format!("端口无法解析为 0-65535 的整数，收到 {raw:?}：{e}")
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::{CarInput, Network, VehicleType};
+    use crate::sim::test_support::*;
+    use crate::sim::Simulator;
+
+    include!("tests/config.rs");
+}

@@ -575,7 +575,11 @@ impl Simulator {
 #[cfg(test)]
 mod tests {
     use super::pick_vehicle_type;
-    use crate::network::VehicleType;
+    use crate::network::{Network, VehicleType};
+    use crate::sim::test_support::*;
+    use crate::sim::{Simulator, VehicleParams};
+
+    include!("tests/demand.rs");
 
     /// 造一个只关心 `(id, ratio)` 的车型（其余字段用 XML 家用小轿车默认值）。
     fn vt(id: i32, ratio: f64) -> VehicleType {

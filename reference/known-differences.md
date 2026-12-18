@@ -381,7 +381,7 @@
     ⇒ 判据是「单步累加够不到整秒阈值」，界值 `dt >= 1.0 − WHOLE_SECOND_EPS ⇒ Err`（等号落 `Err` 侧）。
     **默认路径零影响**：默认值与既有端到端脚本都用 `0.1`（`r5` 系脚本同）⇒ G1 轨迹逐字节不变。
     **不加 `LS_*` 开关**：这是输入定义域校验，不是「两种都正当」的行为标定项（对照 §3 的标定项）。
-    断言见 `src/sim/tests.rs::inc_dt_upper_bound_is_strictly_below_one_second`（含阈值紧邻三点）。
+    断言见 `src/sim/tests/config.rs::inc_dt_upper_bound_is_strictly_below_one_second`（含阈值紧邻三点）。
 
 54. **`Connector.length` = 三分支端点几何口径（TD-118 + TD-119，2026-12-10 已对齐原版）**。
     原版 `Connection.length` 既不取 XML `length` 属性、也不取 `<shape>` 折线（`<shape>` 在

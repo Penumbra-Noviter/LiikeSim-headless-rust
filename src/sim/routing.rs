@@ -254,3 +254,12 @@ impl Simulator {
         self.lane_open(edge, lane) && self.change_target_admissible(edge, lane, type_id)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::Network;
+    use crate::sim::test_support::*;
+
+    include!("tests/routing.rs");
+}

@@ -546,3 +546,12 @@ pub struct Bsm {
     /// 车辆加速度（`Vehicle::accel`，与 `getAllVehiclesInfo` 的 `acceleration` 同源）
     pub accel: f64,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::test_support::*;
+    use crate::sim::Simulator;
+
+    include!("tests/vehicle.rs");
+}
