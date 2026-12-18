@@ -1,6 +1,6 @@
-# liikesim-rs
+# LiikeSim-rust
 
-LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：实现 7000 端口 socket 协议，让 `训练程序/main.py` 零改动接入，跑 baseline / train 闭环。
+LiikeSim（`com.nj.simapp` 微观交通仿真）的 **Rust 重写**：实现 7000 端口 socket 协议，让 `训练程序/main.py` 零改动接入，跑 baseline / train 闭环；当前以 `serve` 服务形态交付。
 
 受控配对实测（2026-12-18，3 对交替，标准 3600 s 单回合；基准二进制 `2c9ecba`）：Rust 中位 **42.5 s**（37.6–50.3 s）vs 原版 **2231.9 s**（2221.8–2274.4 s），约 **44–61×**（中位 52.5×）；原版 GC 暂停仅占墙钟 **0.54%**。100 回合训练实测 2.2 h（中位 64.4 s/回合，含训练与客户端开销）。详见 `benchmarks/2026-12-17-paired/REPORT.md`。
 
@@ -14,7 +14,7 @@ LiikeSim（`com.nj.simapp` 微观交通仿真）的 **headless Rust 重写**：�
 ## 范围与边界
 
 - **支持**：base64 包装的路网 XML；Krauss 跟驰、LC2013 换道、zipper 合流、信号相位、VSL、BSM；`--dt` 默认 0.1 s；结果落盘默认 `C:\simfiles\`（`--result-dir` 可覆盖）。
-- **不支持**：原版 JavaFX GUI（含收费站编辑器「应急车道」勾选）。
+- **尚未实现**：原版 JavaFX GUI（含收费站编辑器「应急车道」勾选）；GUI 不再作为项目排除项，后续按需演进。
 - 默认基准只针对 `runs/highM_decoded.xml`；其它/合成路网需自行验证。
 
 ## 快速开始
@@ -54,7 +54,7 @@ pwsh -File scripts\package_dist.ps1              # 编译 release → 二进制 
 pwsh -File scripts\package_dist.ps1 -SkipBuild   # 跳过编译，用现有 target\release
 ```
 
-产物在 `dist\`（已 gitignore）：zip + `使用说明.md` + `SHA256SUMS.txt`；收件人怎么用见 `scripts/dist_usage.md`（headless：起 `serve` 后照常跑训练程序，无 GUI）。
+产物在 `dist\`（已 gitignore）：zip + `使用说明.md` + `SHA256SUMS.txt`；收件人怎么用见 `scripts/dist_usage.md`（起 `serve` 后照常跑训练程序）。
 
 ## 技术栈
 
