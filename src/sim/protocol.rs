@@ -82,6 +82,17 @@ impl Simulator {
         self.net.roads.get(&edge)
     }
 
+    /// RSU 是否存在且处于启用状态（协议层只读判定；替代 `sim.net.rsu` 直读）。
+    ///
+    /// 只读 `net.rsu` 的 `enabled` 与 `name` 两个字段：`rsuId` 未知、停用或路网无 RSU
+    /// 都返回 `false`。判定本体收在内核侧，协议层不再知道 `Network.rsu` 的字段形状。
+    pub(crate) fn protocol_rsu_active(&self, id: &str) -> bool {
+        self.net
+            .rsu
+            .as_ref()
+            .is_some_and(|r| r.enabled && r.name == id)
+    }
+
     /// 全部路段号，**升序**（替代 `sim.net.roads.keys()` + 就地排序，批次 125 / T-125F）。
     ///
     /// 排序放在这里而不是调用方：`getEdgeIdList` / `getAllEdgesInfo` / `getAllLanesInfo`
@@ -409,18 +420,40 @@ mod tests {
     /// 3 族时代没暴露是因为那三个文件里没有同前缀的方法；扩到 8 族时 `road_api.rs`
     /// 立刻撞上。边界定义取 Rust 的标识符字符集（`[A-Za-z0-9_]`）—— 字段名后跟
     /// `.` / `(` / `)` / 空白 / 行尾 / 分号 都算真访问，跟 `_x` / 字母数字 就不算。
+    fn is_ident_byte(b: u8) -> bool {
+        b.is_ascii_alphanumeric() || b == b'_'
+    }
+
     fn field_hits(haystack: &str, needle: &str) -> usize {
+        let (object, field) = needle
+            .split_once('.')
+            .expect("needle 必须形如 object.field");
         let bytes = haystack.as_bytes();
         let mut hits = 0;
         let mut from = 0;
-        while let Some(rel) = haystack[from..].find(needle) {
+        while let Some(rel) = haystack[from..].find(object) {
             let start = from + rel;
-            let end = start + needle.len();
-            let boundary_ok = match bytes.get(end) {
-                None => true,
-                Some(&c) => !(c.is_ascii_alphanumeric() || c == b'_'),
-            };
-            if boundary_ok {
+            let mut i = start + object.len();
+            from = i;
+            // 左侧标识符边界：`mysim.net` 不算访问 `sim.net`。
+            let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
+            // `sim . field` / `sim\n    .field` 与连续写法等价（Rust 允许空白围绕 `.`）。
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i >= bytes.len() || bytes[i] != b'.' {
+                continue;
+            }
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if !haystack[i..].starts_with(field) {
+                continue;
+            }
+            let end = i + field.len();
+            let right_ok = bytes.get(end).is_none_or(|&c| !is_ident_byte(c));
+            if left_ok && right_ok {
                 hits += 1;
             }
             from = end;
@@ -430,15 +463,19 @@ mod tests {
 
     #[test]
     fn protocol_families_do_not_touch_simulator_fields_in_production() {
+        // 全部 10 个命令族模块：8 个实体族 + 结果族 + legacy 族。
+        // result_api 当前不接收 Simulator（只收 ResultRecorder/落盘目录），仍纳入清单
+        // 以防未来签名扩张时静默绕过；nmv_api 曾因「零状态」被漏列，现补回。
         let files = [
             ("vehicle_api.rs", include_str!("../vehicle_api.rs")),
             ("people_api.rs", include_str!("../people_api.rs")),
             ("signal_api.rs", include_str!("../signal_api.rs")),
-            // ---- 批次 125 / T-125F（C6）：从 3 族扩到 8 族 ----
             ("road_api.rs", include_str!("../road_api.rs")),
             ("lane_api.rs", include_str!("../lane_api.rs")),
             ("obstacle_api.rs", include_str!("../obstacle_api.rs")),
             ("detector_api.rs", include_str!("../detector_api.rs")),
+            ("nmv_api.rs", include_str!("../nmv_api.rs")),
+            ("result_api.rs", include_str!("../result_api.rs")),
             ("legacy_api.rs", include_str!("../legacy_api.rs")),
         ];
         let needles = simulator_field_needles();
@@ -486,6 +523,41 @@ mod tests {
     fn simulator_field_derivation_rejects_multiple_fields_on_one_line() {
         let src = "\npub struct Simulator {\n    pub a: u32, pub b: u32,\n}\n";
         let _ = simulator_fields(src);
+    }
+
+    /// 匹配器自检：换行与空白围绕 `.` 等价；前后标识符边界仍收紧。
+    #[test]
+    fn field_matcher_sees_line_breaks_and_spaces() {
+        assert_eq!(field_hits("let rsu = sim\n        .net\n        .rsu;", "sim.net"), 1);
+        assert_eq!(field_hits("let t = sim . time;", "sim.time"), 1);
+        assert_eq!(field_hits("let t = sim\n. time;", "sim.time"), 1);
+        assert_eq!(field_hits("let t = mysim.net;", "sim.net"), 0);
+        assert_eq!(field_hits("let t = xsim.time;", "sim.time"), 0);
+        assert_eq!(field_hits("let t = sim.net_extra;", "sim.net"), 0);
+    }
+
+    /// `protocol_rsu_active` 只取决于 `net.rsu` 的存在、启用位与名字。
+    #[test]
+    fn protocol_rsu_active_matches_enabled_name_only() {
+        use super::Simulator;
+        use crate::network::Rsu;
+        let mut sim = Simulator::new(crate::network::Network::default(), 0.1);
+        assert!(!sim.protocol_rsu_active("RSU_1"));
+        sim.net.rsu = Some(Rsu {
+            name: "RSU_1".to_string(),
+            rsu_no: 1,
+            x: 0.0,
+            y: 0.0,
+            radius: 100.0,
+            road_no: 1,
+            enabled: true,
+        });
+        assert!(sim.protocol_rsu_active("RSU_1"));
+        assert!(!sim.protocol_rsu_active("RSU_2"));
+        if let Some(rsu) = sim.net.rsu.as_mut() {
+            rsu.enabled = false;
+        }
+        assert!(!sim.protocol_rsu_active("RSU_1"));
     }
 
     /// 边界匹配器的自检：既不能漏（`sim.net.roads` 必须命中），也不能误报

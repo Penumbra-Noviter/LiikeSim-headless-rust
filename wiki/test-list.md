@@ -128,11 +128,11 @@
 | `speed_limit_stores_hostile_values_verbatim` | `src/lane_state.rs:244` |
 | `partial_write_keeps_other_fields_on_caller_defaults` | `src/lane_state.rs:267` |
 | `hostile_keys_do_not_collide` | `src/lane_state.rs:286` |
-| `simulation_speed_and_time_texts_are_locked` | `src/legacy_api.rs:333` |
-| `get_single_vehicle_info_missing_vehicle_returns_legacy_error` | `src/legacy_api.rs:348` |
-| `set_rsu_speed_limit_success_submits_target` | `src/legacy_api.rs:358` |
-| `get_rsu_received_bsms_projects_messages_attributes_and_status` | `src/legacy_api.rs:372` |
-| `bsm_cursor_is_exclusive_and_next_sequence_holds_when_no_new_messages` | `src/legacy_api.rs:434` |
+| `simulation_speed_and_time_texts_are_locked` | `src/legacy_api.rs:321` |
+| `get_single_vehicle_info_missing_vehicle_returns_legacy_error` | `src/legacy_api.rs:336` |
+| `set_rsu_speed_limit_success_submits_target` | `src/legacy_api.rs:346` |
+| `get_rsu_received_bsms_projects_messages_attributes_and_status` | `src/legacy_api.rs:360` |
+| `bsm_cursor_is_exclusive_and_next_sequence_holds_when_no_new_messages` | `src/legacy_api.rs:422` |
 | `serve_args_missing_value_is_rejected_for_every_valued_flag` | `src/main.rs:255` |
 | `serve_usage_text_is_the_documented_one` | `src/main.rs:289` |
 | `serve_args_rejects_invalid_port_values` | `src/main.rs:303` |
@@ -541,10 +541,12 @@
 | `accel_escape_moves_away_from_occupied_left_acceleration_lane` | `src/sim/lane_change.rs:1965` |
 | `accel_escape_checks_left_neighbour_first_when_both_sides_occupied` | `src/sim/lane_change.rs:1973` |
 | `accel_escape_does_not_trigger_without_occupied_acceleration_lane` | `src/sim/lane_change.rs:1979` |
-| `protocol_families_do_not_touch_simulator_fields_in_production` | `src/sim/protocol.rs:431` |
-| `simulator_field_derivation_picks_up_a_new_field` | `src/sim/protocol.rs:458` |
-| `simulator_field_derivation_strips_all_pub_visibility_forms` | `src/sim/protocol.rs:466` |
-| `field_matcher_respects_identifier_boundaries` | `src/sim/protocol.rs:493` |
+| `protocol_families_do_not_touch_simulator_fields_in_production` | `src/sim/protocol.rs:464` |
+| `simulator_field_derivation_picks_up_a_new_field` | `src/sim/protocol.rs:495` |
+| `simulator_field_derivation_strips_all_pub_visibility_forms` | `src/sim/protocol.rs:503` |
+| `field_matcher_sees_line_breaks_and_spaces` | `src/sim/protocol.rs:529` |
+| `protocol_rsu_active_matches_enabled_name_only` | `src/sim/protocol.rs:540` |
+| `field_matcher_respects_identifier_boundaries` | `src/sim/protocol.rs:565` |
 | `connector_position_extrapolates_upstream` | `src/sim/tests.rs:34` |
 | `landing_on_connector_endpoint_overlaps_conn_length` | `src/sim/tests.rs:56` |
 | `lane_offset_is_consistent_between_interpolate_and_extrapolate` | `src/sim/tests.rs:88` |
@@ -804,5 +806,5 @@
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3531` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3551` |
 
-共 **793** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/tests.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`。
+共 **795** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/tests.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->

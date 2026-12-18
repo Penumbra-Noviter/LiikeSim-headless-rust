@@ -68,13 +68,7 @@ fn set_rsu_speed_limit(params: &Value, state: &ServerState) -> String {
         return fail("speedLimitKmh must be finite and non-negative".to_string());
     }
     state.with_sim(|sim| {
-        let rsu_ok = sim
-            .net
-            .rsu
-            .as_ref()
-            .map(|r| r.enabled && r.name == rsu_id)
-            .unwrap_or(false);
-        if !rsu_ok {
+        if !sim.protocol_rsu_active(&rsu_id) {
             return fail(format!("RSU does not exist or is inactive: {rsu_id}"));
         }
         if !sim.has_vsl_zone() {
@@ -157,13 +151,7 @@ const BSM_FIELDS: [(&str, fn(&crate::sim::Bsm) -> Value); 11] = [
 fn handle_get_bsms(params: &serde_json::Value, state: &ServerState) -> String {
     let rsu_id = params.get("rsuId").and_then(|v| v.as_str()).unwrap_or("RSU_1").to_string();
     state.with_sim(|sim| {
-    let rsu_ok = sim
-        .net
-        .rsu
-        .as_ref()
-        .map(|r| r.enabled && r.name == rsu_id)
-        .unwrap_or(false);
-    if !rsu_ok {
+    if !sim.protocol_rsu_active(&rsu_id) {
         return format!("RSU does not exist or is inactive: {rsu_id}");
     }
     let after = params.get("afterSequence").and_then(|v| v.as_u64()).unwrap_or(0);
