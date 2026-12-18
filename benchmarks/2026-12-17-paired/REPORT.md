@@ -21,7 +21,7 @@
   `episodes.csv` 的 `wall_seconds`、episode 全部列、`simulation_steps.csv`、服务端日志、
   GC 日志、CPU 采样、端口释放检查；汇总在 `summary.json`。
 - 实测环境指纹（`manifest.json`）：
-  - 源码基线：**`422370f`**（测试开始时当前 HEAD；核查期间另一会话继续提交到 `b21312c`、`0dc6beb`）。
+  - 源码基线：**`2c9ecba`**（测试开始时当前 HEAD；核查期间另一会话继续提交到 `7f1ca88`、`425eb6b`）。
   - Rust 二进制：`target/release/liikesim-rs.exe` SHA256 `4fdb11de183f...81ded5b`（1,231,360 B）。
   - 原版 jar：SHA256 `5dbf6b7a53356fe6c0fcbe6d445ffe4d4067a2e36e4fa0632946e291d305d5d`（282,516,117 B），
     与 `PROJECT_REFERENCE.md` 记录的 `simapp-socket.jar` 哈希一致。
@@ -56,7 +56,7 @@
 结论（限定在本测试条件内）：
 
 - 受控交替、同机同脚本的 3 对实测支持“**端到端实际耗时为几十倍差距**”，本次为 **44–61×**；
-  高于文档此前概称的 30–47×，但这是**当前优化后二进制（422370f）**的结果，不应倒推历史数字。
+  高于文档此前概称的 30–47×，但这是**当前优化后二进制（2c9ecba）**的结果，不应倒推历史数字。
 - 这是“原版产品 vs 当前 Rust 实现”的端到端对比，**不是纯语言/纯引擎对比**：Rust 侧当前
   `episode_wall` 的约 80% 花在 Python/窗口间开销（见 §3 的步耗时合计），端到端比值被客户端压住。
 - Rust 三次的 episode 行（去掉 `wall_seconds` 列）逐位相同（`mean_reward=-6.0457`、`stop=387`）；
@@ -111,8 +111,8 @@ GC 日志头部记录的 JVM 默认堆配置：`InitialHeapSize=531,429,184 B`�
 
 ## 5. `gate.py --full` 在当前 HEAD 的重跑
 
-- 核查期间仓库被并行会话持续提交：HEAD 从 `72ddaef` → `422370f`（23:05）→ `b21312c` → `0dc6beb`。
-- **最终当前 HEAD `0dc6beb` 主工作树（干净）**：
+- 核查期间仓库被并行会话持续提交：HEAD 从 `491b6d4` → `2c9ecba`（23:05）→ `7f1ca88` → `425eb6b`。
+- **最终当前 HEAD `425eb6b` 主工作树（干净）**：
   `python tools/gate.py --full` → **exit 0，12/12 PASS**：
   - build exit 0；`^warning:` 0；
   - tests：**769 passed**（lib 761 + main 7 + traj_diag 1），failed 0（另 1 个 doctest ignored）；
@@ -121,10 +121,10 @@ GC 日志头部记录的 JVM 默认堆配置：`InitialHeapSize=531,429,184 B`�
   - corpora 5/5 PASS；bands 7/7 且指纹 `024c5c7c0b66…` PASS；self_test PASS；
   - switches 39 PASS；deps 空 diff PASS；churn 人写 +56/−22 = 78 ≤ 1000 PASS
     （未给 `--estimate-added/--estimate-deleted`，新规下 1.5× 只作提示、跳过提示不判 FAIL）。
-  - 日志：`gate_full_0dc6beb.log`（本目录）。
-- 另外，在 `422370f`（本次基准所用二进制对应提交）上以 `--estimate-added 110 --estimate-deleted 40`
+  - 日志：`gate_full_425eb6b.log`（本目录）。
+- 另外，在 `2c9ecba`（本次基准所用二进制对应提交）上以 `--estimate-added 110 --estimate-deleted 40`
   跑过一次：**12/12 PASS**，tests 768（lib 760 + main 7 + traj_diag 1），churn 人写 +98/−30 = 128；
-  日志：`gate_full_422370f.log`（本目录）。
+  日志：`gate_full_2c9ecba.log`（本目录）。
 
 ## 6. 边界与诚实声明
 
@@ -135,8 +135,8 @@ GC 日志头部记录的 JVM 默认堆配置：`InitialHeapSize=531,429,184 B`�
    因此这是“同一任务配置下的端到端产品对比”，不是逐车同轨迹的纯实现对比。
 4. 原版用 `java.exe`（无窗）+ `-Djava.awt.headless=false` 启动，与历史 `startup - socket.bat`
    的 `javaw.exe` 只差控制台子系统；JVM 参数、jar 哈希、JRE 版本已记录。
-5. 本次基准二进制的提交是 `422370f`；结束时 HEAD 已是 `0dc6beb`。如需“当前 HEAD 二进制的性能”，
-   应重新跑一轮；本次 gate 则是在当前 HEAD `0dc6beb` 上重跑的。
+5. 本次基准二进制的提交是 `2c9ecba`；结束时 HEAD 已是 `425eb6b`。如需“当前 HEAD 二进制的性能”，
+   应重新跑一轮；本次 gate 则是在当前 HEAD `425eb6b` 上重跑的。
 6. 先前“原版 100 回合链 102.7 h”的说法仍**不获本次数据支持**：按本次单回合均值 2242.7 s 外推
    100 回合约 62.3 h（原版训练回合另可能更慢）。没有单次 100 回合实测记录前，不应把这个数字当作实测事实。
 7. 本测试未改源码、未替换任何现有基准；原始证据留在本机 `runs/paired_bench_20261217/`（未入库）。
@@ -152,7 +152,7 @@ GC 日志头部记录的 JVM 默认堆配置：`InitialHeapSize=531,429,184 B`�
 | `analyze.py` | 读 `episodes.csv`/`simulation_steps.csv`/`gc.log`，算汇总与 GC 重叠 |
 | `manifest.json` | 环境、哈希、参数、HEAD、JVM 参数 |
 | `summary.json` | 3 对运行的汇总（每 run 的墙钟、GC、步级统计、比率） |
-| `gate_full_0dc6beb.log` / `gate_full_422370f.log` | 两次 gate --full 原始输出 |
+| `gate_full_425eb6b.log` / `gate_full_2c9ecba.log` | 两次 gate --full 原始输出 |
 
 **仅保留在本机 `runs/paired_bench_20261217/`（未入库，约 32.5 MB）**
 

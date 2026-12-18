@@ -762,13 +762,13 @@ merge 10.303→**9.940/9.956/10.229** ⇒ 验收 3/7 → **2/7 / 2/7 / 3/7**；e
 
 ### 5.6 受控配对基准（2026-12-18，3 对交替，标准 3600 s 单回合）
 
-- **设计**：同一台机器、同一路网、同一未改 `训练程序/main.py`、同参数（`max_sim_time=3600 / preheat=180 / ctr_period=30 / max_episode=1 / seed=42`）、端口 7000，每次运行全新服务进程；交替顺序 `orig_1, rust_1, orig_2, rust_2, orig_3, rust_3`。原版 jar SHA256 `5dbf6b7a…305d5d`、JRE `1.8.0_421`；Rust 二进制为 HEAD `422370f`（SHA256 `4fdb11de…`）。6 次运行全部 `status=complete`、36000/36000 步 ok。
+- **设计**：同一台机器、同一路网、同一未改 `训练程序/main.py`、同参数（`max_sim_time=3600 / preheat=180 / ctr_period=30 / max_episode=1 / seed=42`）、端口 7000，每次运行全新服务进程；交替顺序 `orig_1, rust_1, orig_2, rust_2, orig_3, rust_3`。原版 jar SHA256 `5dbf6b7a…305d5d`、JRE `1.8.0_421`；Rust 二进制为 HEAD `2c9ecba`（SHA256 `4fdb11de…`）。6 次运行全部 `status=complete`、36000/36000 步 ok。
 - **墙钟（`episodes.csv.wall_seconds`）**：原版 2231.889 / 2274.415 / 2221.808 s（中位 **2231.889**，样本 sd 27.9）；Rust 42.479 / 37.563 / 50.344 s（中位 **42.479**，sd 6.45）。逐对比值 52.54× / 60.55× / 44.13×（中位 **52.54×**，均值比 51.60×，观测范围 44.13–60.55×）。
 - **步级（`simulation_steps.csv`）**：步耗时合计 原版 2204.1/2245.3/2189.7 s vs Rust 8.15/7.30/10.36 s（**211–308×**）；Rust 回合墙钟约 80% 为 Python/窗口间开销（30–40 s），端到端比值被客户端压住。
 - **原版 GC（Java 8，`-XX:+PrintGCDetails -XX:+PrintGCDateStamps -Xloggc:…`，默认 ParallelGC）**：三次 GC 总暂停 14.533/14.341/7.689 s，占墙钟 0.651%/0.631%/0.346%，合计 **0.543%**；单次最大 443–463 ms，p95 3.3–4.3 ms；扣掉全部 GC 后比值仍 43.98–60.17×。**GC 停顿非 44–61× 差距的来源**（“JavaFX 占大头”仍未测）。
 - **确定性**：Rust 三次 episode 行（去 `wall_seconds`）逐位相同（`mean_reward=-6.0457`、`stop=387`）；原版三次不同（−2.0085/−4.0444/−4.0987）。
-- **边界**：n=3、单机单配置、未 CPU 隔离；原版动力学非确定（`new Random()`）；基准二进制为 `422370f`，非结束时 HEAD `0dc6beb`。旧“原版 100 回合链 102.7 h”无实测出处，按本次单回合均值外推约 62.3 h，已撤下。
-- **完整报告与数据**：`benchmarks/2026-12-17-paired/REPORT.md`（同目录含 `harness.py`、`analyze.py`、`summary.json`、`manifest.json`、gate 日志）；原始 32.5 MB CSV/日志留本机 runs/paired_bench_20261217/（未入库）。同轮 `gate.py --full` 在结束时 HEAD `0dc6beb` 为 **12/12 PASS**（日志 `benchmarks/2026-12-17-paired/gate_full_0dc6beb.log`）。
+- **边界**：n=3、单机单配置、未 CPU 隔离；原版动力学非确定（`new Random()`）；基准二进制为 `2c9ecba`，非结束时 HEAD `425eb6b`。旧“原版 100 回合链 102.7 h”无实测出处，按本次单回合均值外推约 62.3 h，已撤下。
+- **完整报告与数据**：`benchmarks/2026-12-17-paired/REPORT.md`（同目录含 `harness.py`、`analyze.py`、`summary.json`、`manifest.json`、gate 日志）；原始 32.5 MB CSV/日志留本机 runs/paired_bench_20261217/（未入库）。同轮 `gate.py --full` 在结束时 HEAD `425eb6b` 为 **12/12 PASS**（日志 `benchmarks/2026-12-17-paired/gate_full_425eb6b.log`）。
 
 ## 6. 决策记录（ADR 摘要）
 

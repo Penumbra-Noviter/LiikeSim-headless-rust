@@ -20,7 +20,7 @@
 
 用法::
 
-    python tools/verify_move.py --base c1ee55c^ --fn cap_zip --to src/sim/zipper.rs --rev HEAD
+    python tools/verify_move.py --base 43ccbe8^ --fn cap_zip --to src/sim/zipper.rs --rev HEAD
     python tools/verify_move.py --base HEAD --fn foo --to src/sim/foo.rs --from src/sim.rs
     python tools/verify_move.py --self-test
 """

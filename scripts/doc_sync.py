@@ -473,8 +473,8 @@ class DocSync:
         """所有已存在文档（`DOCS`）不得含 C0 控制字符（`\\t`/`\\r`/`\\n` 除外）或 U+FFFD。
 
         2026-12-18 立：批次 126 收尾用 PowerShell 双引号包 `python -c "…"` 批改 `TECH_DEBT.md`，
-        反引号被 PowerShell 当转义符吃掉（`verify_t126a.py` 变 `erify_t126a.py`、`b8c70b4` 变
-        `8c70b4`，并写入 `\\x0b`/`\\x08`/`\\x0c` 控制字符），当时只有 `pool_cleanup_check` 因表格列数
+        反引号被 PowerShell 当转义符吃掉（`verify_t126a.py` 变 `erify_t126a.py`、提交哈希
+        首字符被吞，并写入 `\\x0b`/`\\x08`/`\\x0c` 控制字符），当时只有 `pool_cleanup_check` 因表格列数
         偶然报错，**正文丢字无任何门禁**。本检查按行逐字符扫原文（不剥标记区），逐个报告字符位置。
         """
         problems: list[str] = []
