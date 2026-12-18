@@ -547,14 +547,7 @@
 | `accel_escape_moves_away_from_occupied_left_acceleration_lane` | `src/sim/lane_change.rs:1969` |
 | `accel_escape_checks_left_neighbour_first_when_both_sides_occupied` | `src/sim/lane_change.rs:1977` |
 | `accel_escape_does_not_trigger_without_occupied_acceleration_lane` | `src/sim/lane_change.rs:1983` |
-| `protocol_families_do_not_touch_simulator_fields_in_production` | `src/sim/protocol.rs:778` |
-| `simulator_field_derivation_picks_up_a_new_field` | `src/sim/protocol.rs:813` |
-| `simulator_field_derivation_strips_all_pub_visibility_forms` | `src/sim/protocol.rs:821` |
-| `field_matcher_sees_line_breaks_and_spaces` | `src/sim/protocol.rs:848` |
-| `field_matcher_sees_bare_parens_and_raw_identifiers` | `src/sim/protocol.rs:874` |
-| `production_part_ignores_test_marker_inside_string_and_comment` | `src/sim/protocol.rs:892` |
-| `protocol_rsu_active_matches_enabled_name_only` | `src/sim/protocol.rs:902` |
-| `field_matcher_respects_identifier_boundaries` | `src/sim/protocol.rs:927` |
+| `protocol_rsu_active_matches_enabled_name_only` | `src/sim/protocol.rs:321` |
 | `types_resolve_through_the_sim_reexport` | `src/sim/stats.rs:291` |
 | `debug_field_order_starts_with_the_first_listed_field` | `src/sim/stats.rs:307` |
 | `edge_stat_averages_are_none_without_samples` | `src/sim/stats.rs:324` |
@@ -824,5 +817,5 @@
 | `placement_keeps_upstream_edge_on_connector_phase` | `src/vehicle_attrs.rs:305` |
 | `next_edge_id_falls_back_to_minus_one` | `src/vehicle_attrs.rs:330` |
 
-共 **813** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/command_table.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/stats.rs`, `src/sim/tests.rs`, `src/sim/tests/capture_points.rs`, `src/sim/tests/chain.rs`, `src/sim/tests/config.rs`, `src/sim/tests/demand.rs`, `src/sim/tests/halt_counter.rs`, `src/sim/tests/history.rs`, `src/sim/tests/lane_change.rs`, `src/sim/tests/motion.rs`, `src/sim/tests/routing.rs`, `src/sim/tests/vehicle.rs`, `src/sim/tests/zipper.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`, `src/vehicle_attrs.rs`。
+共 **806** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/command_table.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/stats.rs`, `src/sim/tests.rs`, `src/sim/tests/capture_points.rs`, `src/sim/tests/chain.rs`, `src/sim/tests/config.rs`, `src/sim/tests/demand.rs`, `src/sim/tests/halt_counter.rs`, `src/sim/tests/history.rs`, `src/sim/tests/lane_change.rs`, `src/sim/tests/motion.rs`, `src/sim/tests/routing.rs`, `src/sim/tests/vehicle.rs`, `src/sim/tests/zipper.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`, `src/vehicle_attrs.rs`。
 <!-- doc_sync:end -->

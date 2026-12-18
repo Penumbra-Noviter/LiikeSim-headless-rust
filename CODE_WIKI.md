@@ -45,7 +45,7 @@ src/
                                  `pick_spawn_lane`/`spawn_on_lane`、入口占位 `entry_clear`、初速 `safe_init_speed`）
                    sim/vsl.rs    RSU / VSL / BSM（`VslControl` 12 字段 + `Default` + 14 方法 + 2 个 `pub(crate)` 访问器；协议层只走访问器；公开类型 `RsuStatus`）
                    sim/lane_change.rs LC2013 换道（批次 120 / T-125B）
-                   sim/protocol.rs    协议视图/命令 seam（TD-187 / T-125F；10 命令族 + `queue_stat` 走 `protocol_*`；批次 134 / T-134D 起 `Simulator` 字段全私有 ⇒ 编译器是强制门，源扫描测试降级为文档性检查）
+                   sim/protocol.rs    协议视图/命令 seam（TD-187 / T-125F；10 命令族 + `queue_stat` 走 `protocol_*`；批次 134 / T-134D 起 `Simulator` 字段全私有 ⇒ 编译器是强制门；批次 135 / T-135A 删除原 source-scan 词法扫描器与 8 条自测）
                    sim/observer.rs    步观察者快照 seam（TD-189；显式 ids 入口 `vehicle_samples_for_ids` + `step_ids` 步后外读契约，批次 129 / T-129A）
                    sim/lane_index.rs  车道占用索引与前车查询（T-125C）
                    sim/routing.rs     路径计划与下一跳（T-125E）
@@ -176,7 +176,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/lane_index.rs` | 361 |
 | `src/sim/motion.rs` | 262 |
 | `src/sim/observer.rs` | 91 |
-| `src/sim/protocol.rs` | 940 |
+| `src/sim/protocol.rs` | 341 |
 | `src/sim/routing.rs` | 265 |
 | `src/sim/stats.rs` | 358 |
 | `src/sim/test_support.rs` | 179 |
@@ -199,7 +199,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim.rs` | 1130 |
 | `src/vehicle_api.rs` | 3362 |
 | `src/vehicle_attrs.rs` | 337 |
-| **合计** | **47274** |
+| **合计** | **46675** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
