@@ -1079,11 +1079,18 @@ pub struct Simulator {
     pub(crate) time_step: f64,
     pub dt: f64,
     pub vehicles: HashMap<String, Vehicle>,
-    /// 本步 `update_vehicles` 开头收集的按字典序排列的车辆 id（`LaneIndex::ids` 移入这里）。
+    /// 上一步完成后的有序车辆 id 快照（`update_vehicles` 产出的 `LaneIndex::ids`，按字典序）。
     ///
-    /// 供同一步的 `emit_bsms` 复用，免掉每步再克隆排序一遍 `HashMap` keys（TD-183）。
-    /// `emit_bsms` 只在 `step()` 内、紧接 `update_vehicles` 调用；其中已驶出的 id 仍在表里，
-    /// 消费方按 `self.vehicles.get(id)` 跳过即可（与旧实现只遍历在网车逐项等价）。
+    /// **只作步后外读契约与下一拍回收源**（TD-199 / 批次 129）：
+    /// - 写点只有一处 —— `step()` 末尾（把 `update_vehicles` 返回的快照写回）；步内同一步
+    ///   的消费者（`emit_bsms` / `stat_edge_time_series`）收**显式 `&[String]` 参数**，
+    ///   **不得读本字段**；
+    /// - 外读入口 = [`Self::vehicle_samples_from_step_ids`]（`traj_diag` 等步后观察者）；
+    ///   步前/步内读到的是上一步的快照（`reset()` 整对象重建 ⇒ 清空）；
+    /// - 其中可能含**本步已驶出**的 id（`apply_motion` 只摘 `vehicles`、不动本字段），
+    ///   消费方按 `vehicles.get` 跳过（`vehicle_samples_for_ids` 已如此过滤）；
+    /// - 下一拍 `update_vehicles` 开头 `mem::take` 作 `build_lane_index_with_ids` 的
+    ///   `String` 回收源（TD-183/185/189：零克隆、零重排序）。
     step_ids: Vec<String>,
     next_id: u64,
     /// **RSU / VSL / BSM 三个互锁子系统的全部状态**（TD-162 / T-110B）。
@@ -2120,12 +2127,15 @@ impl Simulator {
     ///
     /// **不进任何动力学判定**：本函数只读车辆状态、只写本表，因此默认路径的轨迹
     /// 逐字节不变（G1 护栏）。
-    fn stat_edge_time_series(&mut self) {
+    ///
+    /// 入参 `ids` = 本步 `update_vehicles` 产出的有序车队快照（同一步显式传值，
+    /// TD-199 / 批次 129；不再读 `self.step_ids` 字段）。
+    fn stat_edge_time_series(&mut self, ids: &[String]) {
         let b = Self::time_bucket(self.current_time());
         // 一遍遍历车辆表、按边分流累加（避免对每条边各扫一遍车表 ⇒ O(E×V)）。
         // `BTreeMap` 而非 `HashMap`：写入顺序确定，不依赖 `HashMap` 迭代序。
         let mut acc: BTreeMap<i32, (f64, f64, u32)> = BTreeMap::new();
-        for sample in self.vehicle_samples_from_step_ids() {
+        for sample in self.vehicle_samples_for_ids(ids) {
             let v = sample.vehicle;
             if !v.on_road_phase() {
                 continue;
@@ -2172,20 +2182,22 @@ impl Simulator {
             // `activate_vehicles` 借整个 `self`，嵌套会撞借用检查。
             self.signals.phase_change();
         }
-        {
+        // `update_vehicles` 产出本步的有序车队快照；同一步的 `emit_bsms` /
+        // `stat_edge_time_series` 显式接收该切片（TD-199 / 批次 129），不再经字段传值。
+        let fleet_ids = {
             let _g = crate::prof::guard(crate::prof::UPDATE_VEHICLES);
-            self.update_vehicles();
-        }
+            self.update_vehicles()
+        };
         {
             let _g = crate::prof::guard(crate::prof::EMIT_BSMS);
-            self.emit_bsms();
+            self.emit_bsms(&fleet_ids);
         }
         // 最后一步写每步的速度/加速度时间序列（原版 `SimulationScene.simulationStep:157`
         // 在 `director.vehicleCalculate()` 之后调 `vehicleCountStatistics()`，顺序同此）。
         // 放在 `update_vehicles` 之后：统计的是**本步位移后**的在网车状态。
         {
             let _g = crate::prof::guard(crate::prof::STAT_EDGE_SERIES);
-            self.stat_edge_time_series();
+            self.stat_edge_time_series(&fleet_ids);
         }
         // 最后消化行人 pending 队列（原版 `SetSimulation:186-192` 里 `Simulation.step()` 在
         // 车辆步**之后**执行，`Simulation.step:166-168` 才清理三个 pending 队列）。
@@ -2194,6 +2206,9 @@ impl Simulator {
             let _g = crate::prof::guard(crate::prof::STEP_OTHER);
             self.people.process_pending();
         }
+        // 步末写回字段：此后才对外可读（`vehicle_samples_from_step_ids` 的步后外读契约），
+        // 同时是下一拍 `update_vehicles` 开头 `mem::take` 的 `String` 回收源（TD-183/199）。
+        self.step_ids = fleet_ids;
     }
 
     // ---------------------------------------------------------------- 需求层
@@ -2404,7 +2419,10 @@ impl Simulator {
 
     // ------------------------------------------------------------ 主推进循环
 
-    fn update_vehicles(&mut self) {
+    /// 单车物理步的主推进（阶段次序即行为契约）；**返回本步按字典序的有序车队 id 快照**
+    /// （`LaneIndex::ids`），由 `step()` 显式传给 `emit_bsms` / `stat_edge_time_series`
+    /// 并在步末写回 `self.step_ids`（TD-199 / 批次 129；本函数不再自己写字段）。
+    fn update_vehicles(&mut self) -> Vec<String> {
         {
             let _g = crate::prof::guard(crate::prof::UV_VSL_SWITCH);
             self.update_vsl_switch();
@@ -2495,8 +2513,10 @@ impl Simulator {
             let _g = crate::prof::guard(crate::prof::UV_ADVANCE_LC);
             self.advance_lane_changes();
         }
-        // `LaneIndex::ids` 移交给同一步的 `emit_bsms` 复用（批次 117 / TD-183）。
-        self.step_ids = index.ids;
+        // `LaneIndex::ids` 作为本步有序快照返回给 `step()`：同一步的 `emit_bsms` /
+        // `stat_edge_time_series` 显式接收它（TD-199 / 批次 129），步末再写回
+        // `self.step_ids` 供步后外读与下一拍 `String` 回收（批次 117 / TD-183）。
+        index.ids
     }
 
     // ------------------------------------------------ 信号门控（T-209，共识 §4.3/§5.3）

@@ -7967,3 +7967,148 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         assert!((gap_b - (-3.0)).abs() < 1e-9, "选 bb：gap = 2 − 0.5×(5+5) = −3.0，实际 {gap_b}");
         assert_eq!(speed_b, 7.0, "只摆 bb 时选 bb");
     }
+
+    // ============ T-129A（TD-199）：步内快照显式传值 + `step_ids` 只作步后外读/回收 ============
+
+    /// **T-129A ①（BSM 消费者）**：`emit_bsms` 按**显式传入的 id 切片**发射，不读 `step_ids` 字段。
+    ///
+    /// 夹具：单条 300 m 直线路 + 启用 RSU（圆心取 `a` 的车表几何坐标、半径 100 m ⇒ 两车都在圆内）；
+    /// 两车 `a`(10 m) 与 `b`(40 m) 同车道。**未跑 `step()`** ⇒ `step_ids` 字段为空。
+    ///
+    /// 期望值来源：`ids` 参数的字面量本身（手算：传 `["a"]` ⇒ 1 条、`vehicle_id == "a"`；
+    /// 传 `["a", "b"]` ⇒ 再发 2 条且**按传入序**）。
+    /// 可失败性：若实现忽略参数改读空的 `self.step_ids` ⇒ 第一次调用 0 条 ⇒ 首条断言红。
+    #[test]
+    fn emit_bsms_uses_explicit_ids_slice_not_step_ids_field() {
+        let mut sim = Simulator::new(straight_net(1, 300.0, 2, 0.0), 0.1);
+        put_car(&mut sim, "a", 1, 1, 10.0);
+        put_car(&mut sim, "b", 1, 1, 40.0);
+        let (ax, ay) = sim.vehicle_sample("a").expect("a 在网").x_y();
+        sim.net.rsu = Some(crate::network::Rsu {
+            name: "RSU_1".to_string(),
+            rsu_no: 1,
+            x: ax,
+            y: ay,
+            radius: 100.0,
+            road_no: 1,
+            enabled: true,
+        });
+        assert!(sim.step_ids.is_empty(), "前置：未跑 step() ⇒ 字段为空");
+
+        // 空输入：空切片 ⇒ 一条都不发（不发散、不 panic）。
+        sim.emit_bsms(&[]);
+        assert!(sim.bsms_after(0).is_empty(), "空 id 切片 ⇒ 0 条 BSM");
+
+        sim.emit_bsms(&["a".to_string()]);
+        let sent: Vec<&str> = sim.bsms_after(0).iter().map(|b| b.vehicle_id.as_str()).collect();
+        assert_eq!(sent, vec!["a"], "只传 a ⇒ 只发 a（忽略参数读空字段会得 0 条）");
+
+        sim.emit_bsms(&["a".to_string(), "b".to_string()]);
+        let more: Vec<&str> = sim.bsms_after(1).iter().map(|b| b.vehicle_id.as_str()).collect();
+        assert_eq!(more, vec!["a", "b"], "传 [a, b] ⇒ 按传入序发两条");
+    }
+
+    /// **T-129A ①（边统计消费者）**：`stat_edge_time_series` 按**显式传入的 id 切片**统计，
+    /// 不读 `step_ids` 字段。
+    ///
+    /// 夹具：两条互不相连的 300 m 直线路（边 1 / 边 2），`a` 在边 1、`b` 在边 2；
+    /// 手工设 `a: speed 4.0 / accel 0.5`、`b: speed 9.0 / accel 2.0`。**未跑 `step()`**
+    /// ⇒ `step_ids` 字段为空。只传 `["a"]`。
+    ///
+    /// 期望值（手算，单样本 ⇒ 均值即该样本）：边 1 = `(4.0, 0.5)`；边 2 未传入任何车 ⇒
+    /// 无车口径 `(0.0, 0.0)`（不是 `-1`）。桶号 = `time_bucket(0.0)` = `0`。
+    /// 可失败性：若实现忽略参数改读空的 `self.step_ids` ⇒ 边 1 落 `(0.0, 0.0)` ⇒ 断言红。
+    #[test]
+    fn stat_edge_time_series_uses_explicit_ids_slice_not_step_ids_field() {
+        let mut sim = Simulator::new(two_disjoint_roads_net(), 0.1);
+        put_car(&mut sim, "a", 1, 1, 10.0);
+        put_car(&mut sim, "b", 2, 1, 10.0);
+        {
+            let a = sim.vehicles.get_mut("a").expect("a 在网");
+            a.speed = 4.0;
+            a.accel = 0.5;
+            let b = sim.vehicles.get_mut("b").expect("b 在网");
+            b.speed = 9.0;
+            b.accel = 2.0;
+        }
+        assert!(sim.step_ids.is_empty(), "前置：未跑 step() ⇒ 字段为空");
+        let bucket = Simulator::time_bucket(sim.current_time());
+        assert_eq!(bucket, 0, "前置：时刻 0.0 ⇒ 桶 0");
+
+        // 空输入：空切片 ⇒ 两边都按无车口径 `(0.0, 0.0)`（不是 `-1`、不 panic）。
+        sim.stat_edge_time_series(&[]);
+        assert_eq!(
+            sim.time_vehicle_speed_accel(1).get(&bucket).copied(),
+            Some((0.0, 0.0)),
+            "空 id 切片 ⇒ 边 1 无车口径"
+        );
+        assert_eq!(
+            sim.time_vehicle_speed_accel(2).get(&bucket).copied(),
+            Some((0.0, 0.0)),
+            "空 id 切片 ⇒ 边 2 无车口径"
+        );
+
+        sim.stat_edge_time_series(&["a".to_string()]);
+        assert_eq!(
+            sim.time_vehicle_speed_accel(1).get(&bucket).copied(),
+            Some((4.0, 0.5)),
+            "边 1 只统计传入的 a（均值 = 4.0 / 0.5）"
+        );
+        assert_eq!(
+            sim.time_vehicle_speed_accel(2).get(&bucket).copied(),
+            Some((0.0, 0.0)),
+            "边 2 的 b 未传入 ⇒ 无车口径 (0.0, 0.0)"
+        );
+    }
+
+    /// **T-129A ②（步后外读契约）**：经真实 `sim.step()` 后 `vehicle_samples_from_step_ids()`
+    /// 按 **id 字典序**返回样本，且 `step_ids` 里已不在 `vehicles` 的 id 被跳过。
+    ///
+    /// 夹具：两条互不相连的 300 m 直线路；**先插 `b`（边 1, 40 m）再插 `a`（边 2, 60 m）**
+    /// ⇒ 字典序 `["a", "b"]` 与插入序相反，能区分「有序」与「插入序」。
+    ///
+    /// 期望值来源：字典序字面量；步后把 `a` 从 `vehicles` 摘掉（模拟本步已驶出、字段未同步）
+    /// ⇒ 外读只余 `b`。可失败性：若 `step()` 未写回字段（如 `update_vehicles` 返回空快照）
+    /// ⇒ 步后列表为空 ⇒ 断言红。
+    #[test]
+    fn step_publishes_sorted_snapshot_for_post_step_reads_and_skips_removed_ids() {
+        let mut sim = Simulator::new(two_disjoint_roads_net(), 0.1);
+        put_car(&mut sim, "b", 1, 1, 40.0);
+        put_car(&mut sim, "a", 2, 1, 60.0);
+        assert!(sim.step_ids.is_empty(), "步前：字段为空（构造清空）");
+        assert!(sim.vehicle_samples_from_step_ids().next().is_none(), "步前：外读入口为空");
+
+        sim.step();
+
+        assert_eq!(
+            sim.step_ids,
+            vec!["a".to_string(), "b".to_string()],
+            "步末写回按字典序的有序快照"
+        );
+        let ids: Vec<String> =
+            sim.vehicle_samples_from_step_ids().map(|s| s.id.to_string()).collect();
+        assert_eq!(ids, vec!["a".to_string(), "b".to_string()], "外读按字典序（非插入序 b,a）");
+
+        // 幽灵 id：`a` 被摘出 `vehicles` 而 `step_ids` 未变 ⇒ 外读必须跳过它。
+        assert!(sim.remove_vehicle("a"), "前置：a 在网");
+        let after: Vec<String> =
+            sim.vehicle_samples_from_step_ids().map(|s| s.id.to_string()).collect();
+        assert_eq!(after, vec!["b".to_string()], "已不在网的 id 被跳过");
+    }
+
+    /// **T-129A ② 补（生产端契约）**：`update_vehicles` 直接返回按字典序的有序快照，
+    /// 且**自己不再写** `step_ids` 字段（字段写点收敛到 `step()` 末尾）。
+    ///
+    /// 期望值来源：字典序字面量（插入序为 `b, a`）；字段在 `update_vehicles` 返回后仍空。
+    #[test]
+    fn update_vehicles_returns_sorted_snapshot_and_leaves_step_ids_to_step() {
+        let mut sim = Simulator::new(two_disjoint_roads_net(), 0.1);
+        put_car(&mut sim, "b", 1, 1, 40.0);
+        put_car(&mut sim, "a", 2, 1, 60.0);
+        let snapshot = sim.update_vehicles();
+        assert_eq!(snapshot, vec!["a".to_string(), "b".to_string()], "返回按字典序的快照");
+        assert!(
+            sim.step_ids.is_empty(),
+            "update_vehicles 不再写字段（步末才由 step() 写回）"
+        );
+    }

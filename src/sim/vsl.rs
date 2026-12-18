@@ -264,17 +264,20 @@ impl Simulator {
     }
 
     /// BSM 发射：RSU 圆内每步一条（docs/06：BSM 10 Hz，迟到 >0.1 s 丢弃；headless 不模拟丢包）
-    pub(super) fn emit_bsms(&mut self) {
+    ///
+    /// 入参 `ids` = 本步 `update_vehicles` 产出的有序车队快照（同一步显式传值，
+    /// TD-199 / 批次 129；**不读 `self.step_ids` 字段**）。
+    pub(super) fn emit_bsms(&mut self, ids: &[String]) {
         let rsu = match self.net.rsu.clone() {
             Some(r) if r.enabled => r,
             _ => return,
         };
         let now = self.current_time();
-        // 复用 `update_vehicles` 已按字典序收集好的 `step_ids`（批次 117 / TD-183）：
+        // 直接复用 `update_vehicles` 已按字典序收集好的有序快照（批次 117 / TD-183）：
         // 不再每步克隆 + 排序全部 `vehicles` keys；只有落在 RSU 圆内、真要入缓存的
         // 车才克隆一次 id 进 `Bsm.vehicle_id`。已驶出（本步被移除）的 id 按 get 跳过，
         // 与旧实现只遍历在网车同序等价。
-        for id in &self.step_ids {
+        for id in ids {
             let Some(sample) = self.vehicle_sample(id) else { continue };
             let (x, y) = sample.x_y();
             let veh = sample.vehicle;

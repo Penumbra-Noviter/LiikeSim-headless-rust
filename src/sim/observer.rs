@@ -6,8 +6,10 @@
 //!
 //! `VehicleSample` 只持有 `id + &Vehicle + &Network`，几何量（`x_y` / `heading_radian`）
 //! 按需计算且算法与原各处逐字相同；`vehicle_samples()` 返回**按 id 字典序**的确定性
-//! 快照（供低频外部观察者），`vehicle_samples_from_step_ids()` 复用 `update_vehicles`
-//! 已排好序的 `step_ids`（步内热路径零排序、零克隆）。
+//! 快照（供低频外部观察者）；`vehicle_samples_for_ids(ids)` 按**显式 id 切片**取样本
+//! （同一步消费者与 `step_ids` 外读共用的唯一实现，步内热路径零排序、零克隆）；
+//! 公开的 `vehicle_samples_from_step_ids()` 只是它在 `step_ids` 字段上的委托
+//! （步后外读契约，TD-199 / 批次 129）。
 //!
 //! **默认路径不变**：几何公式未改；`traj_diag` 仍按同一字典序、同一数值范围输出；
 //! G1 逐字节是硬判据。
@@ -61,16 +63,27 @@ impl Simulator {
             .collect()
     }
 
-    /// 步内热路径：复用 `update_vehicles` 已按字典序收集好的 `step_ids`（零排序）。
+    /// 按给定有序 id 切片取车辆样本（同一步消费者与 `step_ids` 外读共用的唯一实现）。
     ///
-    /// 已在本步被移除的 id 由 `vehicle_sample` 的 `get` 跳过，与旧实现「只遍历在网车」
-    /// 同序等价。`traj_diag` 等逐步全量观察者同样直接复用该顺序（TD-185 / 批次 124），
-    /// 不再每步 `keys()` 收集 + 排序。
+    /// **契约**：`ids` 须是 `update_vehicles` 产出的按字典序有序车队快照（`LaneIndex::ids`
+    /// 或步末写回的 `step_ids`）；本方法**不排序、不分配、不克隆**（保留 TD-183/185/189 的
+    /// `String` 回收路径）。其中不在 `vehicles` 表里的 id（本步已驶出）由
+    /// [`Self::vehicle_sample`] 的 `get` 跳过，与旧实现「只遍历在网车」逐项等价。
+    pub(super) fn vehicle_samples_for_ids<'a>(
+        &'a self,
+        ids: &'a [String],
+    ) -> impl Iterator<Item = VehicleSample<'a>> + 'a {
+        ids.iter().filter_map(move |id| self.vehicle_sample(id))
+    }
+
+    /// 步后外读契约：按 `step_ids`（`step()` 末尾写回的有序快照）返回车辆样本（零排序）。
+    ///
+    /// 供 `traj_diag` 等逐步全量观察者在 `step()` **之后**调用（TD-185 / 批次 124），
+    /// 不再每步 `keys()` 收集 + 排序；本方法只是 [`Self::vehicle_samples_for_ids`] 在
+    /// `self.step_ids` 上的委托（TD-199 / 批次 129），公开签名与语义不变。
     pub fn vehicle_samples_from_step_ids(
         &self,
     ) -> impl Iterator<Item = VehicleSample<'_>> + '_ {
-        self.step_ids
-            .iter()
-            .filter_map(move |id| self.vehicle_sample(id))
+        self.vehicle_samples_for_ids(&self.step_ids)
     }
 }

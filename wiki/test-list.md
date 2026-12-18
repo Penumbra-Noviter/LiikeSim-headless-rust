@@ -730,14 +730,18 @@
 | `conn_leader_index_filters_same_connector_excludes_me_and_leaves_downstream_to_fallback` | `src/sim/tests.rs:7845` |
 | `conn_tail_progress_index_takes_min_same_connector_skips_me_and_handles_illegal_len` | `src/sim/tests.rs:7894` |
 | `conn_leader_tie_at_equal_progress_resolves_by_rank` | `src/sim/tests.rs:7941` |
-| `trim_bsms_drops_oldest_when_over_capacity` | `src/sim/vsl.rs:545` |
-| `build_vsl_zone_tail_is_capped_at_100m` | `src/sim/vsl.rs:569` |
-| `build_vsl_zone_tail_is_clamped_to_a_short_upstream_road` | `src/sim/vsl.rs:599` |
-| `build_vsl_zone_limits_vehicle_inside_the_upstream_tail` | `src/sim/vsl.rs:612` |
-| `bsm_carries_source_attribute_set` | `src/sim/vsl.rs:632` |
-| `vsl_control_default_equals_a_fresh_round` | `src/sim/vsl.rs:676` |
-| `rsu_speed_limit_broadcast_is_deferred_to_whole_second_phase` | `src/sim/vsl.rs:743` |
-| `rsu_status_struct_fields_follow_the_source_state` | `src/sim/vsl.rs:803` |
+| `emit_bsms_uses_explicit_ids_slice_not_step_ids_field` | `src/sim/tests.rs:7981` |
+| `stat_edge_time_series_uses_explicit_ids_slice_not_step_ids_field` | `src/sim/tests.rs:8021` |
+| `step_publishes_sorted_snapshot_for_post_step_reads_and_skips_removed_ids` | `src/sim/tests.rs:8073` |
+| `update_vehicles_returns_sorted_snapshot_and_leaves_step_ids_to_step` | `src/sim/tests.rs:8103` |
+| `trim_bsms_drops_oldest_when_over_capacity` | `src/sim/vsl.rs:548` |
+| `build_vsl_zone_tail_is_capped_at_100m` | `src/sim/vsl.rs:572` |
+| `build_vsl_zone_tail_is_clamped_to_a_short_upstream_road` | `src/sim/vsl.rs:602` |
+| `build_vsl_zone_limits_vehicle_inside_the_upstream_tail` | `src/sim/vsl.rs:615` |
+| `bsm_carries_source_attribute_set` | `src/sim/vsl.rs:635` |
+| `vsl_control_default_equals_a_fresh_round` | `src/sim/vsl.rs:679` |
+| `rsu_speed_limit_broadcast_is_deferred_to_whole_second_phase` | `src/sim/vsl.rs:746` |
+| `rsu_status_struct_fields_follow_the_source_state` | `src/sim/vsl.rs:806` |
 | `all_22_attributes_present` | `src/vehicle_api.rs:1324` |
 | `is_transfer_is_integer` | `src/vehicle_api.rs:1339` |
 | `transfer_edge_is_upstream` | `src/vehicle_api.rs:1354` |
@@ -800,5 +804,5 @@
 | `fail_with_survives_hostile_bodies` | `src/vehicle_api.rs:3531` |
 | `protocol_prefixes_are_locked_verbatim` | `src/vehicle_api.rs:3551` |
 
-共 **789** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/tests.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`。
+共 **793** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/tests.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`。
 <!-- doc_sync:end -->

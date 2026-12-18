@@ -42,7 +42,7 @@ src/
                    sim/vsl.rs    RSU / VSL / BSM（`VslControl` 12 字段 + `Default` + 14 方法 + 2 个 `pub(crate)` 访问器；协议层只走访问器；公开类型 `RsuStatus`）
                    sim/lane_change.rs LC2013 换道（批次 120 / T-125B）
                    sim/protocol.rs    协议视图/命令 seam（TD-187 / T-125F）
-                   sim/observer.rs    步观察者快照 seam（TD-189）
+                   sim/observer.rs    步观察者快照 seam（TD-189；显式 ids 入口 `vehicle_samples_for_ids` + `step_ids` 步后外读契约，批次 129 / T-129A）
                    sim/lane_index.rs  车道占用索引与前车查询（T-125C）
                    sim/routing.rs     路径计划与下一跳（T-125E）
                    sim/zipper.rs      合流表与合流准入（T-125E）
@@ -149,15 +149,15 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/lane_change.rs` | 1984 |
 | `src/sim/lane_index.rs` | 361 |
 | `src/sim/motion.rs` | 301 |
-| `src/sim/observer.rs` | 76 |
+| `src/sim/observer.rs` | 89 |
 | `src/sim/protocol.rs` | 506 |
 | `src/sim/routing.rs` | 220 |
-| `src/sim/tests.rs` | 7969 |
-| `src/sim/vsl.rs` | 841 |
+| `src/sim/tests.rs` | 8114 |
+| `src/sim/vsl.rs` | 844 |
 | `src/sim/zipper.rs` | 321 |
-| `src/sim.rs` | 2620 |
+| `src/sim.rs` | 2640 |
 | `src/vehicle_api.rs` | 3583 |
-| **合计** | **45677** |
+| **合计** | **45858** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
