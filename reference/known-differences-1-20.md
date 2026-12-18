@@ -297,7 +297,7 @@
    源码式（`LS_LC_PROB=1`）与默认式的形状差同上不变。
    **批次 77 补充（「不重置」的第二种形态，2026-12-14）**：原版 `UpdateVehicleLocation:219-230`
    在进入 **`Connection` 型**连接器时调 `initAllParameter` 清 4 个增益（`RdConnection` 只清换道状态），
-   本实现两种换段都只清 `veh.change`（`sim.rs` 的换段复位处，`UpdateVehicleLocation` 换段分支）⇒ 增益带着走。实测后果：`edge4 2→1`
+   本实现两种换段都只清 `veh.change`（`src/sim/motion.rs` 的换段复位处，`UpdateVehicleLocation` 换段分支）⇒ 增益带着走。实测后果：`edge4 2→1`
    **217 次**里 209 次进 edge4 前最后在 edge3 lane2、204 次在 edge3 无任何换道、决策发生在进 edge4
    后 ≈0.8 s（完成时刻−进入中位 4.4 s > 执行时长 3.573 s）。
    **批次 79 改判（已实现、入默认）**：上面「登记而不实现」的处置**已被推翻**——实测把它做成

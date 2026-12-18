@@ -36,10 +36,10 @@ src/
   sim.rs         仿真内核（Krauss、逐秒泊松需求、LC2013、zipper 合流、VSL 共享开关、BSM）
                  + M2 起持 `signals: IntersectionTable`（`new()` 建 / `reset()` 重建 /
                  整秒分支推进相位 / 速度循环信号停线 / zipper 绿灯过滤）
-                 + 10 个子模块（见 `wiki/modules.md`；批次 110 / 120 / 125 与 TD-186/187/189 抽出）：
+                 + 11 个生产子模块（见 `wiki/modules.md`；批次 110 / 120 / 125 / 128 与 TD-186/187/189 抽出）：
                    sim/demand.rs 需求/投放子系统（λ 口径、需求源、整秒投放、受阻顺延、投放流水线
                                  `pick_spawn_lane`/`spawn_on_lane`、入口占位 `entry_clear`、初速 `safe_init_speed`）
-                   sim/vsl.rs    RSU / VSL / BSM（`VslControl` 12 字段 + `Default`/`reset` + 15 方法；协议层只走访问器；公开类型 `RsuStatus`）
+                   sim/vsl.rs    RSU / VSL / BSM（`VslControl` 12 字段 + `Default` + 14 方法 + 2 个 `pub(crate)` 访问器；协议层只走访问器；公开类型 `RsuStatus`）
                    sim/lane_change.rs LC2013 换道（批次 120 / T-125B）
                    sim/protocol.rs    协议视图/命令 seam（TD-187 / T-125F）
                    sim/observer.rs    步观察者快照 seam（TD-189）
@@ -47,15 +47,17 @@ src/
                    sim/routing.rs     路径计划与下一跳（T-125E）
                    sim/zipper.rs      合流表与合流准入（T-125E）
                    sim/follow.rs      Krauss 跟驰原语（T-125G）
+                   sim/chain.rs       单车速度链 ⓪–⑧ 九站次序与逐车求值 `evaluate_speed_chain`（批次 128 / T-128A）
+                   sim/motion.rs      运动转移 `apply_motion` + `sample_capture_points` + 进出边记账（批次 128 / T-128B）
                    sim/tests.rs       内核测试套件（T-125A；由 `include!` 嵌入 `mod tests`）
   halt.rs        停驶判定的**唯一谓词** `is_halted(f64)`（f32 收窄口径；crate 内私有，只在 `lib.rs` 声明）
-  vehicle_api.rs M1 车辆实体族 23 条命令装配（参数解析 → Simulator 调用 → 响应串）
+  vehicle_api.rs M1 车辆实体族 23 条命令装配（参数解析 → Simulator 调用 → 响应串，
+                 `COMMANDS` 命令表驱动 `dispatch`，批次 128 / T-128G）
                  + 22 属性单一装配 `vehicle_attrs`；协议侧只经 `dispatch` 一个入口
-                 + 协议文本格式化 `java_list`（Java List 文本）/ `java_double`（错误串里的数字文本）
   signal.rs      M2 信号族相位内核（交叉口构型 / 相位环 `phaseTime` / 整秒 `phase_change` 时钟 /
                  连接器灯色查询 `light_of`）；纯逻辑，可脱离仿真单测
   signal_api.rs  M2 信号族 7 条命令装配（参数解析 → `IntersectionTable` 调用 → 响应串）；
-                 协议侧只经 `dispatch` 一个入口，`server.rs` 用与 `vehicle_api` 并列的 `Option` 链尝试
+                 协议侧只经 `dispatch` 一个入口（`COMMANDS` 命令表驱动，批次 128 / T-128G）
   lane_state.rs  M3 车道动态覆盖层 `LaneOverlay`（限速/开闭/限行）；**旁挂**而非就地改 `Network`，
                  `reset()` 清空即恢复 XML 默认；三个惰性访问器不复制默认值
   road_api.rs    M3 路段族 4 条命令装配（参数解析 → `Simulator` 读 → 响应串）；协议侧只经自己
@@ -79,10 +81,10 @@ src/
   nmv_api.rs     非机动车族 5 条命令装配（**零状态**：只复刻参数校验顺序，全部通过后一律
                  `请求失败：非机动车运行管理器尚未绑定`）；**不实现** runtime / 属性白名单（原版不可达）
   prof.rs        可选性能分段计时（`LIIKESIM_PROFILE=1` 开启、默认关闭；非 `LS_*` 开关，不改任何输出）
-  proto_util.rs  TD-51 协议工具模块（`java_list` / `fail_with` / `int_param` / `finite_f32_param` /
-                 `string_list` / `int_list` / `round_float` / `round_double` /
-                 `java_float_text` / `java_double_text`）；当前消费者 =
-                 各 `*_api` 协议族 + `result`（两份结果文件的数值文本）
+  proto_util.rs  TD-51 协议工具模块（`java_list` / `java_string_list` / `fail_with` / `REQUEST` /
+                 `int_param` / `finite_f32_param` / `string_list` / `int_list` / `java_int_value` /
+                 `java_double_text`）；数值舍入/文本唯一定义在 `java_number.rs`（T-127E 起无再导出）；
+                 当前消费者 = 各 `*_api` 协议族 + `result`（两份结果文件的数值文本）
   result.rs      T-801 结果记账容器（`ResultRecorder`：按车分组的轨迹采样表 + 队列表 + 两份 CSV 文本）；
                  **只读观察**——不进 `sim.rs`，由服务端构造期持有
   result_api.rs  T-801 结果族 1 条命令装配（表头/CRLF/文件名/落盘/容错）；`COMMANDS` 命令表
@@ -435,7 +437,7 @@ cargo test --release                  # 全绿；**以下方机械标记区的�
 > 历史上这两行曾同时留着 `124`/`125` 两个过期数字，而 `--check` 一直是绿的（技术债 TD-36）。
 > 测试数唯一可信来源 = 下方 `test_list` 机械标记区。
 
-> **测试数两套口径（2026-12-15 澄清；2026-12-16 T-111E 去重后更新）**：`wiki/test-list.md` 机械标记里的「共 **N** 个测试」按源码 `#[test] fn` **去重独立函数数**计（口径不变；数值由 `doc_sync --write` 从源码重算，以该文件为准，不手抄）；`cargo test --release` 的 `passed` 是**各 target 累计**。T-111E（TD-175）后 `src/main.rs` 的 26 条私有 `mod` 改为 `use liikesim_rs::{…};` ⇒ 模块测试**只编一遍**，累计 = lib + main + traj_diag（批次 127 实测 **779 = lib 771 + main 7 + traj_diag 1**；`wiki/test-list.md` 独立函数数 779，以机械标记为准）（TD-182：修复 `src/sim.rs` 重复 `#[test]` 后，被吞掉的 `safe_init_speed_is_monotone_in_gap_and_leader_speed` 接入、同时 `init_gap_consistent_switch_is_wired` 不再被 libtest 重复列两次，lib 仍 757；`wiki/test-list.md` 的独立测试函数数 763→764；T-111E 时 762 = lib 755 + main 7；期末四轴 Falsify 补 2 条 lib 测试；前值 **1517 = 755 + 762** 是 lib/bin 各编一遍的双编口径；门禁地板 `tools/gate.py::TEST_MIN_PASSED = 764`）。两数口径不同但都真实：验收全绿看 `cargo test --release`，清单覆盖看 `wiki/test-list.md` 的独立函数数。
+> **测试数两套口径（2026-12-15 澄清；2026-12-16 T-111E 去重后更新）**：`wiki/test-list.md` 机械标记里的「共 **N** 个测试」按源码 `#[test] fn` **去重独立函数数**计（口径不变；数值由 `doc_sync --write` 从源码重算，以该文件为准，不手抄）；`cargo test --release` 的 `passed` 是**各 target 累计**。T-111E（TD-175）后 `src/main.rs` 的 26 条私有 `mod` 改为 `use liikesim_rs::{…};` ⇒ 模块测试**只编一遍**，累计 = lib + main + traj_diag（批次 128 实测 **791 = lib 783 + main 7 + traj_diag 1**；`wiki/test-list.md` 独立函数数 789，以机械标记为准）（TD-182：修复 `src/sim.rs` 重复 `#[test]` 后，被吞掉的 `safe_init_speed_is_monotone_in_gap_and_leader_speed` 接入、同时 `init_gap_consistent_switch_is_wired` 不再被 libtest 重复列两次，lib 仍 757；`wiki/test-list.md` 的独立测试函数数 763→764；T-111E 时 762 = lib 755 + main 7；期末四轴 Falsify 补 2 条 lib 测试；前值 **1517 = 755 + 762** 是 lib/bin 各编一遍的双编口径；门禁地板 `tools/gate.py::TEST_MIN_PASSED = 764`）。两数口径不同但都真实：验收全绿看 `cargo test --release`，清单覆盖看 `wiki/test-list.md` 的独立函数数。
 
 ### 覆盖率口径：**替代证据，不是机器百分比**（M3 立的口径）
 
