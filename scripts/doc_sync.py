@@ -110,6 +110,8 @@ DOCS = (
     "devlog/2026-12-batches130-128.md",
     # devlog/ 批次分卷（2026-12-18 批次 132 收尾滚动：DEV_LOG 批次 131 + 2026-12-18 维护节）
     "devlog/2026-12-batches132-131.md",
+    # devlog/ 批次分卷（2026-12-19 批次 134 收尾滚动：DEV_LOG 批次 133–132）
+    "devlog/2026-12-batches134-132.md",
     # reference/ 3（已知差异主文件 + #1–#20 分卷 + ADR 全文；2026-12-18）
     "reference/known-differences.md",
     "reference/known-differences-1-20.md",
