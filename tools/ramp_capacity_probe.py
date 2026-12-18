@@ -63,6 +63,15 @@ import sys
 from collections import defaultdict
 
 from flow_compare import load
+from _probe_table import (
+    fmt_num as _fmt,
+    fmt_pct_ratio as _pct,
+    quantile_nearest as _q,
+    ratio_or_none as _share,
+    read_csv_header as _header,
+    split_path_label as _split_arg,
+    split_probe_row as _split_row,
+)
 
 __all__ = ["analyse", "report", "gate0", "main"]
 
@@ -92,38 +101,6 @@ NO_LEADER = 999.0  # m，无前车的哨兵（必落到最后一个箱）
 V30_LO, V30_HI = 28.0, 32.0  # m，`v_30` 的取样窗
 MIN_BUCKET_N = 30  # 箱可比样本地板（spec §3.1）
 BEHAV_DV = 1.0  # m/s，行为差的判定阈值（spec §3.3：分辨率下限，不许事后调）
-
-
-def _q(vals: list[float], q: float) -> float | None:
-    """最近秩分位；空列表返回 `None`。"""
-    if not vals:
-        return None
-    s = sorted(vals)
-    return s[min(len(s) - 1, max(0, int(round(q * (len(s) - 1)))) )]
-
-
-def _share(a: int, b: int) -> float | None:
-    """`a/b`；分母为 0 返回 `None`。"""
-    return a / b if b else None
-
-
-def _fmt(v: float | None, digits: int = 2, unit: str = "") -> str:
-    """数值格式化；`None` → `n/a`。"""
-    return "n/a" if v is None else f"{v:.{digits}f}{unit}"
-
-
-def _pct(v: float | None, digits: int = 1) -> str:
-    """比例 → 百分比文本；`None` → `n/a`。"""
-    return "n/a" if v is None else f"{100.0 * v:.{digits}f}%"
-
-
-def _split_row(r: tuple, orig_layout: bool) -> tuple:
-    """拆一行成 `(t, vid, speed, lane, edge, raw_pos, is_conn)`（口径同批次 51 探针）。"""
-    t, vid, _x, _y, sp, lane, edge, pos, position, tr = r
-    is_conn = (tr == 1.0) if tr is not None else (pos is not None and pos < 0.0)
-    raw = (position if position is not None else 0.0) if orig_layout else \
-          (pos if pos is not None else 0.0)
-    return t, vid, sp, int(lane), int(edge), raw, is_conn
 
 
 def _corridor_geom(rows: list[tuple], orig_layout: bool) -> tuple[float, float, list[str]]:
@@ -538,22 +515,6 @@ def report(label: str, st: dict) -> None:
     print(f"  [{label}] ramp_v={_fmt(rp['speed_mean'])} q_frames={q['frames']}"
           f" down={_pct(c['down_share'])} local={_pct(c['local_share'])}"
           f" dwell_p50={_fmt(dw['p50'])}")
-
-
-def _split_arg(arg: str) -> tuple[str, str]:
-    """把 `path:label` 拆成 `(path, label)`；整串是存在的路径时优先（评审 S6）。"""
-    if os.path.exists(arg):
-        return arg, ""
-    path, sep, label = arg.rpartition(":")
-    if sep and path and label and not label.lower().endswith((".csv", ".txt")):
-        return path, label
-    return arg, ""
-
-
-def _header(path: str) -> list[str]:
-    """读 CSV 首行表头（缺列检查用；空文件返回空列表）。"""
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        return [c.strip() for c in fh.readline().split(",") if c.strip()]
 
 
 def main(argv: list[str] | None = None) -> int:

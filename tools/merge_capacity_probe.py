@@ -85,6 +85,15 @@ import sys
 from collections import defaultdict
 
 from flow_compare import load
+from _probe_table import (
+    fmt_num as _fmt,
+    fmt_pct_ratio as _pct,
+    quantile_nearest as _q,
+    ratio_or_none as _share,
+    read_csv_header as _header,
+    split_path_label as _split_arg,
+    split_probe_row as _split_row,
+)
 
 __all__ = ["analyse", "report", "gate0", "main"]
 
@@ -122,29 +131,6 @@ SPEC_REF = {  # spec §3 的已知量级（本实现, 原版），仅作对表�
 }
 
 
-def _q(vals: list[float], q: float) -> float | None:
-    """最近秩分位（`q ∈ [0,1]`）；空列表返回 `None`（不伪造 0）。"""
-    if not vals:
-        return None
-    s = sorted(vals)
-    return s[min(len(s) - 1, max(0, int(round(q * (len(s) - 1)))))]
-
-
-def _share(hit: int, total: int) -> float | None:
-    """`hit/total`；分母为 0 时返回 `None`。"""
-    return hit / total if total else None
-
-
-def _fmt(v: float | None, digits: int = 2, unit: str = "") -> str:
-    """数值格式化；`None` 打成 `n/a`。"""
-    return "n/a" if v is None else f"{v:.{digits}f}{unit}"
-
-
-def _pct(v: float | None, digits: int = 1) -> str:
-    """比例格式化成百分比文本；`None` 打成 `n/a`。"""
-    return "n/a" if v is None else f"{100.0 * v:.{digits}f}%"
-
-
 def _vstop(gap: float, decel: float, headway: float, dt: float) -> float:
     """`maximum_safe_stop_speed` 的逐字复刻（SUMO Krauss，`src/sim.rs:3352`）。"""
     g = gap - 1e-9
@@ -179,22 +165,6 @@ def _follow(ego: float, gap: float, pred: float, extra: float, dt: float) -> flo
     vsafe = max(target, 0.0)
     return min(max(vsafe, max(ego - EMERGENCY_DECEL * dt, 0.0)),
                min(ego + MAX_ACCEL * dt, MAX_SPEED_CAP), MAX_SPEED_CAP)
-
-
-def _split_row(r: tuple, orig_layout: bool) -> tuple:
-    """把一行拆成 `(t, vid, speed, lane, edge, raw_pos, is_conn)`。
-
-    `is_conn`：原版看 `is_transfer`，本实现看 `pos < 0`（`CODE_WIKI.md` §8.3）。
-    `raw_pos` 在连接器行上语义两侧不同：原版是**进度**（需 `conn_len` 换算成负里程），
-    本实现已经是负里程 —— 由调用方按 `orig_layout` 处理。
-    """
-    t, vid, _x, _y, sp, lane, edge, pos, position, tr = r
-    is_conn = (tr == 1.0) if tr is not None else (pos is not None and pos < 0.0)
-    if orig_layout:
-        raw = position if position is not None else 0.0
-    else:
-        raw = pos if pos is not None else 0.0
-    return t, vid, sp, int(lane), int(edge), raw, is_conn
 
 
 def analyse(rows: list[tuple]) -> dict:
@@ -530,25 +500,6 @@ def report(label: str, st: dict) -> None:
     for e in sorted(q5["n"]):
         print(f"  edge{e}: 帧均车数={_fmt(q5['count'][e])}  均速={_fmt(q5['speed'][e])} m/s"
               f"  停驶={_pct(q5['halt_share'][e])}  样本={q5['n'][e]}")
-
-
-def _split_arg(arg: str) -> tuple[str, str]:
-    """把 `path:label` 拆成 `(path, label)`；不像 label 时原样返回并给空 label。
-
-    路径本身存在的**整体**优先（评审 S6：`D:\\tmp` 曾被当成 `path=D` + `label=\\tmp`）。
-    """
-    if os.path.exists(arg):
-        return arg, ""
-    path, sep, label = arg.rpartition(":")
-    if sep and path and label and not label.lower().endswith((".csv", ".txt")):
-        return path, label
-    return arg, ""
-
-
-def _header(path: str) -> list[str]:
-    """读 CSV 首行表头（缺列检查用；空文件返回空列表）。"""
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        return [c.strip() for c in fh.readline().split(",") if c.strip()]
 
 
 def main(argv: list[str] | None = None) -> int:

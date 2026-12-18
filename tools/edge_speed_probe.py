@@ -42,6 +42,18 @@ import sys
 from collections import defaultdict
 
 from flow_compare import load
+from _probe_table import (
+    fmt_num as _fmt,
+    read_csv_header as _header,
+    split_path_label as _split_arg,
+    split_probe_row,
+)
+
+
+def _split_row(r: tuple, orig_layout: bool) -> tuple:
+    """拆行成 `(vid, speed, lane, edge, pos, is_conn)`（口径同批次 51/52 探针）。"""
+    _t, vid, sp, lane, edge, raw, is_conn = split_probe_row(r, orig_layout)
+    return vid, sp, lane, edge, raw, is_conn
 
 __all__ = ["analyse", "report", "gate_free", "gate_cell", "main"]
 
@@ -58,20 +70,6 @@ MIN_FREE = 500  # 自由流样本地板（spec §3.3）
 GAP_BUCKETS = ((5.0, 10.0), (10.0, 15.0), (15.0, 20.0), (20.0, 25.0),
                (25.0, 30.0), (30.0, 40.0), (40.0, 1e9))
 VLEAD_BUCKETS = ((0.0, 3.0), (3.0, 6.0), (6.0, 9.0), (9.0, 12.0), (12.0, 1e9))
-
-
-def _fmt(v: float | None, digits: int = 2) -> str:
-    """格式化；`None` → `n/a`。"""
-    return "n/a" if v is None else f"{v:.{digits}f}"
-
-
-def _split_row(r: tuple, orig_layout: bool) -> tuple:
-    """拆行成 `(vid, speed, lane, edge, pos, is_conn)`（口径同批次 51/52 探针）。"""
-    _t, vid, _x, _y, sp, lane, edge, pos, position, tr = r
-    is_conn = (tr == 1.0) if tr is not None else (pos is not None and pos < 0.0)
-    raw = (position if position is not None else 0.0) if orig_layout else \
-          (pos if pos is not None else 0.0)
-    return vid, sp, int(lane), int(edge), raw, is_conn
 
 
 def analyse(rows: list[tuple]) -> dict:
@@ -251,22 +249,6 @@ def report(label: str, st: dict) -> None:
         for e, r in st["residual"].items():
             print(f"    edge{e}: n={r['n']:7d} mean={r['mean']:+.3f}"
                   f"  |残差| 中位={r['abs_med']:.3f}  p90={r['abs_p90']:.3f}")
-
-
-def _split_arg(arg: str) -> tuple[str, str]:
-    """把 `path:label` 拆开；整串是存在的路径时优先。"""
-    if os.path.exists(arg):
-        return arg, ""
-    path, sep, label = arg.rpartition(":")
-    if sep and path and label and not label.lower().endswith((".csv", ".txt")):
-        return path, label
-    return arg, ""
-
-
-def _header(path: str) -> list[str]:
-    """读 CSV 表头。"""
-    with open(path, "r", encoding="utf-8", errors="replace") as fh:
-        return [c.strip() for c in fh.readline().split(",") if c.strip()]
 
 
 def main(argv: list[str] | None = None) -> int:
