@@ -594,9 +594,11 @@ mod tests {
     /// 批次 131 / T-131D 收紧：
     /// - 注释（`//`、嵌套 `/* */`）与字符串/char 字面量先替换为空格，再按 token 扫描；
     /// - 非 ASCII 字节也算标识符字节（`sim.neté` 是字段 `neté`，不算访问 `net`）；
-    /// - 直接形式 `sim . field`、括号解引用形式 `(*sim).field`、以及简单 `let s = sim; s.field`
-    ///   别名（含 `&mut *sim` RHS）都计入；任意经函数/参数传递的别名不在文本级检查能力内
-    ///   （票面已登记为语义级残余，需编译器级分析）。
+    /// - 直接形式 `sim . field`、括号 place `(sim)` / `(&sim)` / `(&mut sim)` / `(*sim)`、
+    ///   原始标识符 `sim.r#field`、以及简单 `let s = sim; s.field` 别名（含 `&mut *sim` RHS）
+    ///   都计入（T-132A / TD-204 补齐括号与原始标识符两项）；
+    /// - **文本级边界**：任意经函数参数 / 闭包 / 重绑定（非 `let` 的再次赋值）传递的别名
+    ///   不在检查能力内（`TD-204` 已登记，需编译器级分析才能覆盖）。
     fn is_ident_byte(b: u8) -> bool {
         b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
     }
@@ -615,6 +617,16 @@ mod tests {
             if bytes[i].is_ascii_whitespace() {
                 i += 1;
             } else if is_ident_byte(bytes[i]) {
+                // 原始标识符 `r#name` 与 `name` 是同一个标识符（`sim.r#net` 就是字段 `net`）：
+                // 只在标识符边界处吞掉 `r#` 前缀，`r"…"` 这类 raw string 已被 mask_non_code 屏蔽。
+                if bytes[i] == b'r'
+                    && bytes.get(i + 1) == Some(&b'#')
+                    && bytes.get(i + 2).is_some_and(|b| is_ident_byte(*b))
+                    && (i == 0 || !is_ident_byte(bytes[i - 1]))
+                {
+                    i += 2;
+                    continue;
+                }
                 let start = i;
                 while i < bytes.len() && is_ident_byte(bytes[i]) {
                     i += 1;
@@ -628,26 +640,43 @@ mod tests {
         toks
     }
 
-    /// 括号解引用：`(*sim).field` 或 `(&mut *sim).field` 中的 `sim` 位置返回真。
-    fn is_parenthesized_deref(toks: &[Tok<'_>], i: usize) -> bool {
+    /// 括号 place：`(sim).field` / `(&sim).field` / `(&mut sim).field` / `(*sim).field`。
+    ///
+    /// 括号内只有 `&` / `*` / `mut` 限定符时，`sim` 仍是**同一个 place**——自动解引用链照旧
+    /// 落回字段访问（T-132A 补：旧实现只认括号里带 `*` 的形式，`(&sim)` / `(&mut sim)` 漏计）。
+    /// 调用或索引的返回值（`foo(sim).field` / `v[sim].field` / `f::<X>(sim).field`）不是同一
+    /// place，必须排除：判据是左括号前一个 token 不是标识符（表达式关键字 `if` / `while` /
+    /// `match` / `return` / `else` / `in` / `loop` / `break` 除外）或 `)` / `]` / `>`。
+    fn is_parenthesized_place(toks: &[Tok<'_>], i: usize) -> bool {
         if toks.get(i + 1) != Some(&Tok::Punct(b')')) {
             return false;
         }
         let mut j = i;
-        if j == 0 || toks.get(j - 1) != Some(&Tok::Punct(b'*')) {
-            return false;
-        }
-        j -= 1;
         while j > 0 {
             match toks.get(j - 1) {
-                Some(Tok::Punct(b'*')) | Some(Tok::Punct(b'&')) | Some(Tok::Ident("mut")) => {
-                    j -= 1;
+                Some(Tok::Punct(b'*')) | Some(Tok::Punct(b'&')) | Some(Tok::Ident("mut")) => j -= 1,
+                Some(Tok::Punct(b'(')) => {
+                    return match j.checked_sub(2).and_then(|k| toks.get(k)) {
+                        Some(Tok::Ident(word)) => is_expr_keyword(word),
+                        // `foo(sim)` / `v[sim]` / `f::<X>(sim)`：括号前是调用/索引尾部。
+                        Some(Tok::Punct(b')'))
+                        | Some(Tok::Punct(b']'))
+                        | Some(Tok::Punct(b'>')) => false,
+                        _ => true,
+                    };
                 }
-                Some(Tok::Punct(b'(')) => return true,
                 _ => return false,
             }
         }
         false
+    }
+
+    /// 能在表达式位置后紧跟括号的关键字（`if (x).y` 是条件而非调用）。
+    fn is_expr_keyword(word: &str) -> bool {
+        matches!(
+            word,
+            "if" | "while" | "match" | "return" | "else" | "in" | "loop" | "break" | "yield"
+        )
     }
 
     /// 简单直接别名：`let [mut] alias = [&] [mut] [*] object ;` ⇒ 返回 (alias, 分号之后下标)。
@@ -711,7 +740,7 @@ mod tests {
                     let field_at = if toks.get(i + 1) == Some(&Tok::Punct(b'.')) {
                         Some(i + 2)
                     } else if toks.get(i + 1) == Some(&Tok::Punct(b')'))
-                        && is_parenthesized_deref(&toks, i)
+                        && is_parenthesized_place(&toks, i)
                     {
                         (toks.get(i + 2) == Some(&Tok::Punct(b'.'))).then_some(i + 3)
                     } else {
@@ -824,6 +853,28 @@ mod tests {
         assert_eq!(field_hits("let r = sim.neté;", "sim.net"), 0);
         assert_eq!(field_hits("let r = \"sim.net\";", "sim.net"), 0);
         assert_eq!(field_hits("let r = r#\"sim.net\"#;", "sim.net"), 0);
+    }
+
+    /// T-132A（TD-204）：括号 place 与原始标识符字段名都必须计入。
+    ///
+    /// 括号内**无** `*` 时 `sim` 仍是同一 place（`(&sim).net` / `(&mut sim).net` 自动解引用
+    /// 链照样落回字段），原始标识符 `sim.r#net` 就是字段 `net`；而函数调用/索引的返回值
+    /// （`foo(sim)` / `v[sim]`）不是同一 place，不得误报。
+    #[test]
+    fn field_matcher_sees_bare_parens_and_raw_identifiers() {
+        assert_eq!(field_hits("let r = (sim).net;", "sim.net"), 1);
+        assert_eq!(field_hits("let r = (&sim).net;", "sim.net"), 1);
+        assert_eq!(field_hits("let r = (&mut sim).net;", "sim.net"), 1);
+        assert_eq!(field_hits("let r = ( & mut sim ) . net;", "sim.net"), 1);
+        assert_eq!(field_hits("let r = (&&*sim).net;", "sim.net"), 1);
+        assert_eq!(field_hits("let r = sim.r#net;", "sim.net"), 1);
+        assert_eq!(field_hits("let r = (&sim).r#net;", "sim.net"), 1);
+        assert_eq!(field_hits("let r = foo(sim).net;", "sim.net"), 0);
+        assert_eq!(field_hits("let r = v[sim].net;", "sim.net"), 0);
+        assert_eq!(field_hits("let r = f::<X>(sim).net;", "sim.net"), 0);
+        assert_eq!(field_hits("if (sim).net > 0.0 {}", "sim.net"), 1);
+        assert_eq!(field_hits("let r = sim.r#net_extra;", "sim.net"), 0);
+        assert_eq!(field_hits("let r = mysim.r#net;", "sim.net"), 0);
     }
 
     /// T-131D：字符串/块注释里出现测试标记字面行不得截断生产段；真正测试段仍被切掉。
