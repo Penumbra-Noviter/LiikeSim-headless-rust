@@ -29,3 +29,4 @@ pub mod signal;
 pub mod signal_api;
 pub mod sim;
 pub mod vehicle_api;
+mod vehicle_attrs;

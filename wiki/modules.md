@@ -29,7 +29,8 @@
 | `halt.rs`（crate 内私有，TD-163 / 批次 110） | **停驶判定的唯一实现**：`const HALT_SPEED: f32 = 0.1` + `pub(crate) fn is_halted(speed_ms: f64) -> bool`（内部完成 f32 收窄，保持原版 `getSpeed().floatValue() < 0.1` 口径） | 不做协议 I/O、**不含空值语义**（路段无车 `-1` / 排队 `0.0` / 时间序列 `0.0` 各调用点自持）；**否定形式调用点须自行复核 `NaN` 极性**（模块文档「例外」节） |
 | `signal.rs` | 相位构型建表（`phases` / `phase_time` / `phase_light` / `now_light`）、相位环重走与时钟平移、整秒 `phase_change`、`light_of` 连接器灯色查询 | 不做 socket I/O、不推进车辆、不改 `Network` |
 | `signal_api.rs` | M2 信号族 7 条命令的参数解析与响应串、`COMMANDS` 命令表驱动的 `dispatch` 唯一入口（批次 128 / T-128G） | 不改仿真语义（只调 `IntersectionTable` 公有方法与 `Simulator` 公有方法） |
-| `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、22 属性装配、`COMMANDS` 命令表驱动的 `dispatch` 唯一入口（批次 128 / T-128G）；协议文本格式化经 `proto_util` / `java_number`（不再本模块自持） | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数/段方向） |
+| `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、`COMMANDS` 命令表驱动的 `dispatch` 唯一入口（批次 128 / T-128G）；协议文本格式化经 `proto_util` / `java_number`（不再本模块自持）；属性投影经 `pub use` 从 `vehicle_attrs` 重导出（批次 133 / T-133A，调用点零改名） | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数/段方向）；不持有属性口径 |
+| `vehicle_attrs.rs`（crate 私有，批次 133 / T-133A） | **22 个车辆属性投影的唯一实现**：`VEHICLE_ATTRS` 清单、`AttrMode`（Legacy/Strict 两种请求语义）、`Placement` 落位四元组、`attr_value` 22 分支、`vehicle_attrs(sim, v, names, mode)`；两个 adapter 共用（`vehicle_api` 的 23 条命令与 `legacy_api` 的 11 条命令）⇒ seam 真实 | 不含命令解析/dispatch；只读不写状态（只在序列化时 4 位舍入） |
 | `server.rs` | socket 传输层：accept loop、请求行帧 seam `read_request_line`（BufRead + 可注入时钟 → `LineOutcome`：64 KiB 上限、首字节前空闲超时、行完成期限、半行 EOF、非法 UTF-8）、非法 UTF-8/空行处理、响应写帧、`serve` 与 `resolve_result_dir` | 不含命令语义与命令族表（协议层在 `protocol.rs` / `legacy_api.rs`） |
 | `server_state.rs` | 服务端共享状态唯一持有者：`ServerState`（仿真内核锁 + 结果记账观察者 + 构造期落盘目录）与 `SharedState` 别名 | 不做协议 I/O、不解析请求、不拼响应串 |
 | `protocol.rs` | 协议分派层：`Family`（10 族，`Family::ALL` + `claims`）、`dispatch`（JSON 解析 → 逐族查 `COMMANDS` 命令表 → 族入口 → 兜底串）；路由由 10 张族表派生，无手写 68 行路由表（批次 128 / T-128G / T-128H） | 不含传输 I/O、不含各命令语义实现、不持有仿真状态 |
