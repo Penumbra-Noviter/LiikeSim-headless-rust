@@ -111,7 +111,7 @@
       （`x,y` 混连接器负 pos，不可当里程读），「放行环节具体贡献」需同口径剔样重读或交线 H 几何切分。
 
 - **【2026-12-11 批次 30】成对救济（收录范围 × 连接器准入）已实测判负（F2）**：两个旋钮都已是 `LS_*`（`LS_ZIP_APPROACH` 默认 30 / `LS_CONN_GAP` 默认 0），故**零源码改动**跑 8 格矩阵（`{30,0} × {0,3,5,8}`）。
-  ① **`LS_CONN_GAP` 零效果**：6 个 `>0` 格 `conn_blocked` 全 **0**，且 `gap3/5/8` 与 `gap0` 产物 **SHA256 完全相同**（zap30 组四份 = G1 `5B3D9D77…`，见 `PROJECT_REFERENCE` §2.3；zap0 组四份同 `002251DF…`）⇒ **打开准入站也没有一辆车被压**。`conn_adm_sub_tenth` **不算第二条证据**（`sim.rs:2576` 它只在 `conn_blocked>0` 后自增、构造上恒随之为 0）。该站零触发的机理（连接器长约 30 m，后车到路段末端时前车尾部已越过 3–8 m 阈值 ⇒ `tail >= conn_entry_clear` 恒成立 ⇒ 恒 `return None`）是**从 `conn_blocked=0` 反推的推测**，`tail` 分布未实测。要触发需阈值接近连接器长度，那就不是「准入」而是「驻留」语义（`LS_CONN_HOLD` 已实测形状不对）。
+  ① **`LS_CONN_GAP` 零效果**：6 个 `>0` 格 `conn_blocked` 全 **0**，且 `gap3/5/8` 与 `gap0` 产物 **SHA256 完全相同**（zap30 组四份 = G1 `5B3D9D77…`，见 `PROJECT_REFERENCE` §2.3；zap0 组四份同 `002251DF…`）⇒ **打开准入站也没有一辆车被压**。`conn_adm_sub_tenth` **不算第二条证据**（`src/sim/chain.rs::cap_conn_admission` 里它只在 `conn_blocked>0` 后自增、构造上恒随之为 0）。该站零触发的机理（连接器长约 30 m，后车到路段末端时前车尾部已越过 3–8 m 阈值 ⇒ `tail >= conn_entry_clear` 恒成立 ⇒ 恒 `return None`）是**从 `conn_blocked=0` 反推的推测**，`tail` 分布未实测。要触发需阈值接近连接器长度，那就不是「准入」而是「驻留」语义（`LS_CONN_HOLD` 已实测形状不对）。
   ② **8 格 halting 全不进带**（最高 = 默认 0.043），切 `LS_ZIP_APPROACH 30→0` 虽换回 merge(11.086→11.477)/inject(0.616→0.626) 两项 ✗→✓，但 **stop_events 410→35 崩塌 + halting 0.043→0**，归一化误差 4.90→12.53 净亏。与 2026-11-25 旧实测（RSU 停车 0.027→0.001）同向。
   ⇒ **真因不在「入口准入阈值」这一层**（适用域）：本次只扫了 `conn_entry_clear` 一个旋钮 × 2 个 zip 值 ⇒ 否证的**仅是「入口准入阈值」层**；**「连接器内物理空间竞争 / 队列放行时机」完全未测、保持未否证**。要复现原版那个「连接器内 1.00 s 整停」，得重建**连接器内部的物理空间竞争**（原版把跨节点建成真实空间，两条 3→4 连接器按 `transferPos` 排队、互相挤压），那是大机理改动，且历史已示「照抄 zipper 源码口径反而离原版更远」。
   ③ **halting 与 stop_events 是同一批上游停车事件的两面**：唯一能动 halting 的旋钮一动就把 stop_events 打崩 ⇒ 抬一个必动另一个，印证本文件 #2「在网车辆数偏低 + RSU 停车偏低同源」。
@@ -324,7 +324,7 @@
    旧表述为「恒空（训练未用 `--throughput_edge` 时无影响）」，**该表述已于 M3 失效**：
    T-303 在 `stat_leave_edge`（`src/sim/motion.rs::stat_leave_edge`）实现了 `exit_travel` 写入
    （`travel = 离开时刻 − 进入时刻`，按 10 Hz 分桶 `push`），`reset()` 一并清空
-   （`src/sim.rs` 的 `exit_travel` 写入处），并由 `exit_travel_time_equals_leave_minus_enter`（`src/sim/tests.rs` 的 `exit_travel_time_equals_leave_minus_enter`）
+   （`src/sim/motion.rs::stat_leave_edge` 的 `exit_travel` 写入处），并由 `exit_travel_time_equals_leave_minus_enter`（`src/sim/tests.rs` 的 `exit_travel_time_equals_leave_minus_enter`）
    与「reset 后清空」两层测试锁定。
    **剩余的实际差异**不是「空 vs 非空」，而是**值与键集合依赖车流**：本实现与原版的
    `vehicleNumber` 类动态量同理，跨实现不可比 ⇒ `tools/m3_parity_diff.py` 把它的**键集合**归
@@ -361,7 +361,7 @@
     （实测 speed 序列 `[16.67, 16.67, 16.67, 16.67, 17.37]`）。机理曾记为「未明」，**已由在线探针定案**：
     保持期是**步数常数 4**，跨 4 个落位（pos 30/80/100/120）× 6 个车型 × 3 个 `dt`（0.05/0.1/0.2）
     全部恰在第 5 步起步 ⇒ 不是时长、不是距离、也不是标定参数。本实现因此按**源码事实**复刻
-    （`Vehicle::inject_spawn_steps` 初值 4、`update_vehicles` 速度循环内只锁速度不锁位移），
+    （`Vehicle::inject_spawn_steps` 初值 4、`src/sim/chain.rs::evaluate_speed_chain` 内只锁速度不锁位移），
     **不开 `LS_*` 开关**；自然投放（`try_spawn`）初值恒 0，故默认轨迹不受影响。
     复刻后本实现 8 步实测与原版逐位相同（`81.667 → 83.334 → 85.001 → 86.668 → 88.405 → 90.212 → 92.089 → 94.036`）。
     依据：`.scratch/td-burndown/evidence/probe-orig.md` §TD-16（在线实测）+ 本票

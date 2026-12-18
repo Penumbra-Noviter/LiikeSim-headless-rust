@@ -162,8 +162,9 @@
     （实现是 `*self = Self::new_with_config(...)` 整对象重建；T-125D 起 `clear()` 已删，
     契约由 `reset()` 层的复位断言 + `pending_counts()` 的可观测性共同承担）。
 20. **三个语义早退分支在速度约束链（⓪–⑧）**之前**，其中「启动保持期」对自然车默认生效**（TD-45 之后必须记住的一条）。
-    `update_vehicles` 的每车循环里共 **5 处** `continue`：2 处**防御性跳过**（车已不在表 / 路网无此边，
-    都是 `let … else { continue }` 形态）+ **3 处语义早退分支**；那 3 处全在组装
+    `src/sim/chain.rs::evaluate_speed_chain`（原 `update_vehicles` 每车循环，批次 128 / T-128A 搬入）
+    里共 **5 处** `return`：2 处**防御性跳过**（车已不在表 / 路网无此边，
+    都是 `let … else { return }` 形态）+ **3 处语义早退分支**；那 3 处全在组装
     `SpeedChainCtx` 并走 ⓪–⑧ 九站**之前**：
 
     | 早退分支 | 判据字段（锚名） | 默认路径是否进入 |

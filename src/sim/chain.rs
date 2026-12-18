@@ -8,7 +8,7 @@
 //!   hold cap 应用、`next_pedestrian_stop_hold` / `stop_hold` 覆写、速度链诊断计数、
 //!   `next_speed[idx] = Some(final_speed)`、写回 `spawn_hold.decrement()` / `ped_stopped_frame_count`。
 //!
-//! **纯搬移**：算术表达式、比较方向、阈值、常量、统计字段含义、prof guard 名称与位置逐字未动；
+//! **纯搬移**：算术表达式、比较方向、阈值、常量、统计字段含义、prof guard 名称与嵌套关系逐字未动（`SL_*` 随本段搬入本模块）；
 //! 判据是默认路径 G1 逐字节相同。搬的只是「归属文件」——「单车一步速度链」现在有单一归处，
 //! `sim.rs::update_vehicles` 只保留编排（遍历 `ids`、建表、调链、`merge_stats`）。
 //!

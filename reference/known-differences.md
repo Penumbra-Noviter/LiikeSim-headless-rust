@@ -123,7 +123,7 @@
     `throughLane`（`:185`）⇒ 新边上 `(0, overflow)` 也被采样，`overflow = d − remaining − conn_len`。
     修复前本实现这两个边界支**零采样**（只有内推支与跨节点支两个钩子）⇒ 实测：单点驶出步 `num = 0`、
     20 车放大构型末端 `@999.5` 只记 `1/20`、落地步下游点 `num = 0`（M4 期末评审探针 F1/F4）。
-    现补为**四个钩子**（`sim.rs::sample_capture_points` 的唯一调用形状，文档列出四支口径）：
+    现补为**四个钩子**（`src/sim/motion.rs::sample_capture_points` 的唯一调用形状，文档列出四支口径）：
     ① 内推支 `(pos_before, pos_before+d)`；② 跨节点支 `(pos_before, road_len)`；
     ③ 驶出支 `(pos_before, road_len)`（同 ② 口径）；④ 落地支 新边 `(0, overflow)`。
     **口径**：四支共用同一个 `d`（「本步有无位移」的判据，不是区间宽度）与同一个 `speed`
@@ -574,7 +574,7 @@
 > - **机理**：moved 车跳过的是「算 `nextSpeed`」与「推进位移」两件事；
 >   `VehicleFollower.mainVehicleFollower` 的落地段（`lastSpeed/speed/acceleration`）对**所有**
 >   active 车照跑，`nextSpeed` 因此黏在最后一次写入值（从未写过 ⇒ 黏住冻结前速度）。
-> - **本实现**：`src/sim.rs::update_vehicles` 的冻结分支改为「消费 `inject_next_speed` 并刷新
+> - **本实现**：`src/sim/chain.rs::evaluate_speed_chain` 的冻结分支改为「消费 `inject_next_speed` 并刷新
 >   `last_speed/speed/accel`，但不插入 `next_speed` ⇒ 位移循环跳过」，与实测同构。
 >   **这是源码事实，不开 `LS_*` 开关**；默认构建无冻结车（只有 `moveSingleVehicle` 会置位）
 >   ⇒ `G1` 轨迹逐字节不变。
