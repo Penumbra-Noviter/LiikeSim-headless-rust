@@ -11,7 +11,36 @@
 
 use std::collections::HashMap;
 
-use super::*;
+use crate::network::{pos_within_road, LaneInfo, Road};
+
+use super::{
+    follow, lcg, LaneChange, LaneIndex, Other, SimStats, Simulator, Vehicle, VehicleParams,
+};
+
+// ---- LC2013 常量（docs/03 §4、§8 SimPropertyConst）---------------------------
+//
+// 批次 128 / T-128C（TD-198）从 `src/sim.rs` 整块移入：生产读点 9/9 全在本模块
+// （`src/sim/tests.rs` 经 `pub(super)` 可见性读其中几个）。字面量、类型、注释逐字未动；
+// 只把私有 `const` 放宽成 `pub(super)`（`sim` 与其后代可见，不新增对外 `pub` 项）。
+pub(super) const LC_CHANGE_LEFT_THRESHOLD: f64 = 0.5;
+pub(super) const LC_CHANGE_RIGHT_THRESHOLD: f64 = 0.75;
+pub(super) const LC_SAFE_DISTANCE: f64 = 10.0;
+pub(super) const LC_TRAVEL_START_CHANGE: f64 = 15.0;
+pub(super) const LC_SOLID_LOOKAHEAD: f64 = 40.0;
+/// 5 次多项式横向轨迹系数 [t^5, t^4, t^3]（SimPropertyConst.LATERAL_TRAJECTORY_COEFFICIENT）
+pub(super) const LC_LATERAL_COEFF: [f64; 3] = [0.1827, -1.1745, 2.0175];
+/// 驾驶员礼貌度（`polite`，`VehicleDto` 里 `DriverType` 的 `politeness`）。
+///
+/// **源码常量，不是标定项**：原版 `new DriverType(1, "普通驾驶员", "平稳型", 0.5f, 0.8f)`
+/// 全库**只有 `VehicleDto` 字段初始化一处**（`ChangeVehicleState` 只 set 目标车道，不换驾驶员），
+/// 路网 XML 也没有按车型分化驾驶风格的入口。所以整个仿真里每辆车都是这一组参数。
+pub(super) const LC_POLITENESS: f64 = 0.5;
+/// 驾驶风格权重（`factorDrivingStyle`，同上一处 `DriverType`）。
+pub(super) const LC_FACTOR_DRIVING_STYLE: f64 = 0.8;
+/// `calculateLaneChangeProbability` 的返回值下界（源码 `Math.max(0.5, p)`）。
+/// **注意这是「换道概率」的下界，与 `LC_CHANGE_LEFT_THRESHOLD`（意愿阈值）不是同一个量**，
+/// 只是数值都是 0.5。
+pub(super) const LC_PROB_FLOOR: f64 = 0.5;
 
 // ---- LC2013 增益分支目标分类（纯函数，不含仿真状态）-------------------------
 

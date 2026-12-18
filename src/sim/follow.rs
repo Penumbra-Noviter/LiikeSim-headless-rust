@@ -20,7 +20,14 @@
 //! `.followSpeed` / `.freeSpeed`。公式逐字对应关系与「哪些是标定项」的说明保留在
 //! 各函数自己的文档注释里。
 
-use super::*;
+use super::VehicleParams;
+
+/// 新车投放前视距离（`VehicleBuilder` 里 `new VehicleDto(..., 10.0)`）。
+///
+/// 批次 128 / T-128C（TD-198）从 `src/sim.rs` 移入：本模块的 `free_speed_at` 与
+/// `sim.rs::entry_clear`（投放判据）共用同一个值；字面量与注释逐字未动，
+/// 可见性为 `pub(super)`（`sim` 与其后代可见，不新增对外 `pub` 项）。
+pub(super) const SEEN_DISTANCE: f64 = 10.0;
 
 // --------------------------------------------------------------- 跟驰模型
 

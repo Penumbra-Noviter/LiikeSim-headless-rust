@@ -15,8 +15,9 @@
 
 use std::collections::HashMap;
 
-use super::*;
+use super::{Conn, Other, Simulator, Vehicle};
 use super::lane_change::LcVehicle;
+use crate::network::Road;
 
 /// 车道占用索引：每条车道按 `(pos, id)` 升序排列的车辆列表。
 ///

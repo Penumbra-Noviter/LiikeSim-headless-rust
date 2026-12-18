@@ -13,7 +13,7 @@
     // 需求/投放子系统已搬进 `sim::demand`（TD-161 / T-110A）；这里只改 `use` 路径，
     // 断言与测试函数名一律不动。
     use super::demand::{build_demand, demand_lambda, PlannedVehicle};
-    use crate::network::{CarInput, ConnKind, Connector};
+    use crate::network::{CarInput, ConnKind, Connector, LaneInfo};
 
     /// 边 4 的等价几何：起点 (3110.63, 1980.58)，向 +x，两条 3.5 m 车道。
     fn road4() -> Road {

@@ -14,11 +14,14 @@
 //! **默认路径零影响**：只有调用相应协议命令才会进入这些方法；`traj_diag` 不经过
 //! 协议层 ⇒ G1 逐字节不变。
 
+use std::collections::BTreeMap;
+
 use crate::geom::{project_to_connector, project_to_lane};
+use crate::network::Road;
 use crate::people::Person;
 use crate::signal::{DurationError, Intersection, RejectReason};
 
-use super::*;
+use super::{Landing, Simulator, VehStats, Vehicle};
 
 impl Simulator {
     // ------------------------------------------------------------ 车辆协议视图

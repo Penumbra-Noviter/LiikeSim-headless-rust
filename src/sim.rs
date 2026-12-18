@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 use crate::detector::DetectorTable;
 use crate::geom::{lane_center_offset, seg_normal};
 use crate::obstacle::ObstacleTable;
-use crate::network::{pos_within_road, ConnKind, Connector, LaneInfo, Network, Road, VehicleType};
+use crate::network::{ConnKind, Connector, Network, Road, VehicleType};
 use crate::signal::{IntersectionTable, Light};
 
 use self::demand::DemandSource;
@@ -116,28 +116,9 @@ impl VehicleParams {
     }
 }
 
-// ---- LC2013 常量（docs/03 §4、§8 SimPropertyConst）---------------------------
-const LC_CHANGE_LEFT_THRESHOLD: f64 = 0.5;
-const LC_CHANGE_RIGHT_THRESHOLD: f64 = 0.75;
-const LC_SAFE_DISTANCE: f64 = 10.0;
-const LC_TRAVEL_START_CHANGE: f64 = 15.0;
-const LC_SOLID_LOOKAHEAD: f64 = 40.0;
-/// 5 次多项式横向轨迹系数 [t^5, t^4, t^3]（SimPropertyConst.LATERAL_TRAJECTORY_COEFFICIENT）
-const LC_LATERAL_COEFF: [f64; 3] = [0.1827, -1.1745, 2.0175];
-/// 驾驶员礼貌度（`polite`，`VehicleDto` 里 `DriverType` 的 `politeness`）。
-///
-/// **源码常量，不是标定项**：原版 `new DriverType(1, "普通驾驶员", "平稳型", 0.5f, 0.8f)`
-/// 全库**只有 `VehicleDto` 字段初始化一处**（`ChangeVehicleState` 只 set 目标车道，不换驾驶员），
-/// 路网 XML 也没有按车型分化驾驶风格的入口。所以整个仿真里每辆车都是这一组参数。
-const LC_POLITENESS: f64 = 0.5;
-/// 驾驶风格权重（`factorDrivingStyle`，同上一处 `DriverType`）。
-const LC_FACTOR_DRIVING_STYLE: f64 = 0.8;
-/// `calculateLaneChangeProbability` 的返回值下界（源码 `Math.max(0.5, p)`）。
-/// **注意这是「换道概率」的下界，与 `LC_CHANGE_LEFT_THRESHOLD`（意愿阈值）不是同一个量**，
-/// 只是数值都是 0.5。
-const LC_PROB_FLOOR: f64 = 0.5;
-/// 新车投放前视距离（`VehicleBuilder` 里 `new VehicleDto(..., 10.0)`）
-const SEEN_DISTANCE: f64 = 10.0;
+// LC2013 的 9 个 `LC_*` 常量已归位 `src/sim/lane_change.rs`（批次 128 / T-128C，TD-198）：
+// 它们是「换道子系统」的常量，生产读点 9/9 都在那里。`SEEN_DISTANCE` 已归位
+// `src/sim/follow.rs`（跟驰公式 `free_speed_at` 与投放判据 `entry_clear` 共用的前视距离）。
 /// 绿灯 3 s 前瞻的阈值（秒）。
 ///
 /// **源码字面**：`VehicleDto.findStopLine:318` 的 `greenLightTime < 3`。它不是标定量、
@@ -1474,7 +1455,7 @@ pub struct SimConfig {
     /// 历史注释曾把它写成 `0.5·min(gap/20,1)+0.5`（加号，值域 [0.5,1]），与代码不符，已于批次 86
     /// 订正（`PROJECT_REFERENCE.md` §4 #6）。原版公式是
     /// `max(0.5, (1−f)·exp(gap_follower − v_follower) + f·gap_leader/gap2pred)`，
-    /// 其中 `f = factorDrivingStyle = 0.8`（源码常量，见 `LC_FACTOR_DRIVING_STYLE`）。
+    /// 其中 `f = factorDrivingStyle = 0.8`（源码常量，见 `src/sim/lane_change.rs` 的 `LC_FACTOR_DRIVING_STYLE`）。
     /// 两者形状完全不同：原版在「目标车道后有紧贴的后车」时把概率抬高（该后车已让出空间），
     /// 在本实现里没有任何对应项。这是 `DEV_LOG.md` §7.3「源码缺口②：换道概率公式」那条候选
     /// （已按源码实现并实测判负：`LS_LC_PROB=1` 默认关且不建议开，见 §7.8 否证清单）。
@@ -2375,7 +2356,7 @@ impl Simulator {
             if self.time - v.edge_enter_time < self.cfg.entry_free_s {
                 return false;
             }
-            v.pos - 0.5 * (new_len + v.params.length) < SEEN_DISTANCE
+            v.pos - 0.5 * (new_len + v.params.length) < follow::SEEN_DISTANCE
         })
     }
 

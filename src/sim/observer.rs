@@ -12,7 +12,8 @@
 //! **默认路径不变**：几何公式未改；`traj_diag` 仍按同一字典序、同一数值范围输出；
 //! G1 逐字节是硬判据。
 
-use super::*;
+use super::{Simulator, Vehicle};
+use crate::network::Network;
 
 /// 一辆车在观察者视角下的只读样本（几何量惰性计算，避免未使用时付代价）。
 #[derive(Clone, Copy)]
