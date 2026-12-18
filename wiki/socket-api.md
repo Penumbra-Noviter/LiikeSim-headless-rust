@@ -429,7 +429,7 @@ JSON 走**键集合 + 值**比（`tools/m2_parity_diff.py` 的 `set_text` / `jso
 | `getSinglePeopleInfo` 的 `-2^30` 缺省坐标 | 四个取值函数只在该命令内调用，而段 2 已做存在性校验 ⇒ 不可达 |
 | NMV 的 `attributes不是列表类型`（行人族那条串） | 外层 `listValue` 已保证是 `List` ⇒ NMV 侧的形态判断恒假；两族串**不同层不同义** |
 | NMV 的 `nonMotorTypeId == null ⇒ 1` 兜底 | socket 面 `intValue(null)` 先抛 `缺少整数参数`，兜底拿不到 null |
-| NMV 的 3 条成功串 | 必须先绑定 runtime（原版唯一绑定点是 GUI 输入表，本架构无该通道）⇒ 永不可达；不物化 `const`（会破 `^warning:` 门） |
+| NMV 的 3 条成功串 | 必须先绑定 runtime（原版唯一绑定点是 GUI 输入表，当前架构无该通道）⇒ 当前永不可达；不物化 `const`（会破 `^warning:` 门）；2026-12-19 起 GUI 不再排除，接入 GUI 输入表后需补齐成功串 |
 | 行人 social-force 推进 / 车辆让行顾问 / `externalControlled` 标志 | 见 `PROJECT_REFERENCE.md` §4 #35 / #38；前者会让默认路径出现原版没有的分叉，后两者在原版本路网无消费者 |
 
 **本族零新增开关**（仍 25 个 `LS_*`）：能力面由命令调用触发，不调用即零行为 ——

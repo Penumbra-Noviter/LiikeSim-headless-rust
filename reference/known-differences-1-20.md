@@ -317,7 +317,7 @@
    （`FE8A93B2…DD58E19`）。
    **不再是「未实现」**：换成含 `R` 相位的路网即生效（门控真实性由合成路网测试锁定，
    见 `CODE_WIKI.md` §9 的 `gating_stops_at_len_minus_5_5_when_red` / `zipper_ignores_red_connectors`）。
-   本条的剩余差异与信号有关但**不属门控**：灯色上色（`lampChange()` GUI `Paint`）不做、
+   本条的剩余差异与信号有关但**不属门控**：灯色上色（`lampChange()` GUI `Paint`）当前无 GUI 渲染消费者未实现（GUI 不再排除，接入 GUI 时按原版补齐）、
    `offset != 0` 的相位对齐不做（字段解析并保留）、行人相位 `pedPhaseState` 与左转区分支归 M3/M6。
 
 9. **`getSingleEdgeInfo.timeExitVehicleTravelTimeList` 已实现（M3 收尾订正）**。

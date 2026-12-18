@@ -1,5 +1,5 @@
 //! Socket 兼容层：模拟 LiikeSim 的教学 Socket 接口，使现有 Python 训练程序
-//! 零改动接入 headless 仿真内核。
+//! 零改动接入仿真内核。
 //!
 //! 协议：TCP, JSON 单行
 //!   req: {"clientRequestFunction": "...", "clientRequestParameter": {...}}\n

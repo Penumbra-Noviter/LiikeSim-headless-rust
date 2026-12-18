@@ -1,6 +1,6 @@
 //! 微观仿真内核：跟驰（Krauss）、需求生成、道路推进、LC2013 换道、节点合流、BSM 产生。
 //!
-//! 目标：作为 LiikeSim 的 headless 替代，语义对齐 `F:\rs\docs\03_仿真内核与算法.md`
+//! 目标：作为 LiikeSim 的 Rust 替代，语义对齐 `F:\rs\docs\03_仿真内核与算法.md`
 //! 与反编译源码（`KraussModelImpl` / `LC2013ModelImpl` / `VehicleManagement`）：
 //! - 物理步 `timeLength`（默认 0.1），整秒边界才发车（`timeStep == 0` 时 `activateVehicle`）
 //! - 需求 = **逐秒泊松采样**（λ = volume/(endTime-startTime+1)），按整秒分桶，

@@ -233,7 +233,7 @@
     8/8 条（含 3 条参数错误）在协议面**完全不可区分**。本仓按 D3 改写成 `请求失败：` + 内层串，
     并**复刻参数校验顺序**（NMV 的四类内层串 `缺少字符串参数` / `缺少整数参数` / `缺少数值参数` /
     `缺少attributes参数` 都是外层助手在 `requireRuntime()` **之前**抛的）。
-    **不是缺陷**：换成有 GUI 输入表的形态才会生效；本架构无该通道（§2.0 的 2026-12-05 增补段）。
+    **不是缺陷**：换成有 GUI 输入表的形态才会生效；当前架构无该通道（§2.0 的 2026-12-05 增补段）。**2026-12-19 起 GUI 不再作为项目排除项**：后续接入 GUI 输入表时须按原版绑定 runtime 并补齐 5 条命令的成功路径；当前 socket 面仍恒未绑定。
     出处：源码 `SimulationScene.java:75-79`、`NonMotorRuntimeRegistry.java:29-35`（jar 栈实测 `:30`）、
     `ClientRequest.java:1646-1862`；实测见 `evidence/T-601a.md` §5（8/8 CLOSED + jar console 逐字栈）。
 
@@ -257,9 +257,9 @@
     影响面：只有「用 Excel 直接打开」这一种使用方式的形态差异；行数/列序/数值文本口径按原版
     （见 `CODE_WIKI.md` §2.12）。出处：`CONSENSUS.md` D2 + F1、`spec.md` §6 第 1 条。
 
-41. **不做 GUI 结果面板与六类图**（`showAll` 的展示面）。**这是项目定位，不是功能缺口**——
-    与 §2.0.2 第 3/4 行（无头服务不做 GUI / 不做编辑器）同源。`-simdelay.csv` / `-simStopTimes.csv`
-    同理不实现：原版只在 GUI 选中 `roadNo`/`laneNo` 后才写，纯 socket 会话**不可达**（实测确认不生成）。
+41. **GUI 结果面板与六类图当前未实现**（`showAll` 的展示面）。**这是当前交付形态（仅 socket 服务）的限制，不是永久排除项**——
+    2026-12-19 起 GUI 不再作为项目排除项（ADR-12），后续补齐 GUI 时按原版实现。`-simdelay.csv` / `-simStopTimes.csv`
+    当前同样不产出：原版只在 GUI 选中 `roadNo`/`laneNo` 后才写，纯 socket 会话**不可达**（实测确认不生成）；GUI 落地后需一并实现。
     影响面：无协议面影响；协议面仍 68/68。出处：`CONSENSUS.md` P3 + D1、`spec.md` §6 第 2 条 / §7。
 
 42. **不复刻 endTime 自动落盘**：原版在 `isSimulationEnd()` 时自动调 `analysis` 落盘，本实现**只在显式调用
@@ -493,7 +493,7 @@
     - **投放车道抽样与换道共用 `Simulator.rng`**（原版四处随机互不共流）：每次投放约 3096 次/跑，
       ⇒ 任何「改变投放次数的开关」都会顺带改变换道抽样序列，**A/B 归因会被污染**（方法论级提醒）。
       **已登记为方法论提醒（批次 101）**：不改代码（迁移独立流会动 G1）；未来 A/B 必须把换道 RNG 序列作为协变量控制。
-    - **应急车道未建模 —— 登记为「不在范围（headless 不可达）」而非 latent 行为差**（批次 102 只读复核）：
+    - **应急车道未建模 —— 当前登记为「XML 装载不可达」而非 latent 行为差；原「不在范围」定性已于 2026-12-19 取消**（批次 102 只读复核）：
       `emergency` 是 GUI `Lane` 模型的布尔属性（`components/route/Lane.java:63` 的
       `SimpleBooleanProperty emergency`），唯一写入点是收费站编辑器的「是否为应急车道」勾选框
       （`components/tollstation/TollStationUtils.java:301` 的 `lane.setEmergency(newValue)`，同一回调
@@ -505,12 +505,13 @@
       读侧 `:431` 只处理 `acceleration`，全文件 `emergency` 零命中），收费站配置
       （`components/tollstation/TollStationService.java:282` 的 `createTollStations`）也只写
       `tsNo/roadNo/laneNo/tsName/location/speed/duration/typeNo`。
-      ⇒ 任何**XML 装载的 headless 跑**（含原版自己 save→reload）都读回 `isEmergencyLane=false`；
+      ⇒ 任何**XML 装载的跑**（含原版自己 save→reload）都读回 `isEmergencyLane=false`；
       本实现 `network.rs` 的 `LaneInfo` 不解析该属性正是同构，且仿真核的「当前车道关/应急」闸门已在
       批次 87（TD-150）落地（`lane_open` 只查开闭覆盖层，默认无覆盖层 ⇒ 与 `emergency` 恒 `false` 等价）。
       **判据**：`git grep -n emergency <RS>\decompiled` 里仿真核命中只在 `LaneDto` / `VehicleManagement` /
       仿真实体 `Lane`，落盘路径（`XMLUtils` / `TollStationService`）零命中。
-      ⇒ **登记为「不在范围」**（headless 服务不跑 GUI，flag 无输入路径），不是 latent 行为差，也无 A/B 意义。
+      ⇒ **当前实现登记为「XML 装载不可达」**（当前仅 socket 服务、无 GUI 输入路径，flag 恒 false），不是 latent 行为差、当前无 A/B 意义。
+      **2026-12-19 起 GUI 不再作为项目排除项**：若后续补齐 GUI/收费站编辑器，须按原版实现「应急车道」内存属性及仿真核消费路径（见 `PROJECT_REFERENCE.md` §2.0.2 / ADR-12）。
 
 65. **通信 / 统计层 2 处口径差（对 7 项轨迹零影响）**（批次 88 第二轮审计 audit-rsu，只读）：
     - **VSL 目标「变化」不向已在区车重施**：源码 `OBUAppLayer.java:53-58` 每 1 s 广播按「值变化」重施；

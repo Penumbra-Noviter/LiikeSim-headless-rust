@@ -1,4 +1,4 @@
-//! liikesim-rs：LiikeSim 教学仿真器的 Rust headless 重写（socket 兼容服务）。
+//! liikesim-rs：LiikeSim 教学仿真器的 Rust 重写（socket 兼容服务）。
 //!
 //! 当前状态（权威见 `PROJECT_REFERENCE.md`）：验收轨迹 7 项 6/7、八项口径 6/8
 //! （唯一 ✗ = `mean_vehicle_count`；e2e 第 8 项 `mean_reward` 已由 ADR-11 冻结，不重开）。
@@ -12,7 +12,7 @@
 //!   使 `训练程序/main.py` 零改动接入；`serve` 子命令即服务入口。
 //! - 诊断：`diag` 子命令打印路网解析摘要；`src/bin/` 另有轨迹导出等诊断二进制。
 //!
-//! 不在此范围：原版 JavaFX GUI；e2e 第 8 项已冻结（ADR-11）。
+//! 尚未实现：原版 JavaFX GUI（GUI 不再作为项目排除项，后续按需演进）；e2e 第 8 项已冻结（ADR-11）。
 //!
 //! 用法：
 //!   liikesim-rs serve --net <路网.xml> --dt 0.1 --port 7000 [--result-dir <落盘根>]
@@ -225,7 +225,7 @@ fn main() {
             }
         }
         _ => {
-            println!("liikesim-rs 0.2.0 — LiikeSim headless 原型");
+            println!("liikesim-rs 0.2.0 — LiikeSim 原型");
             println!("子命令:");
             println!("  serve --net <路网.xml> [--dt 0.1] [--port 7000] [--result-dir <落盘根>]");
             println!("                                                    启动 socket 服务");

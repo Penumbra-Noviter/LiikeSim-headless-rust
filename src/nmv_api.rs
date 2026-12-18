@@ -5,13 +5,13 @@
 //! 原版 5 条命令全部经 `NonMotorRuntimeRegistry` 取 runtime，而绑定点唯一的写入方是
 //! **GUI 输入表**（`SimulationScene.java:75-79` 的 `RootLayout.allNMVInputs`，其初值是空表、
 //! 只由 `NonMotorizedVehService:361` / `RouteEventsUtils:244` 两个 GUI 路径填充）。
-//! 本架构无 GUI ⇒ 该表恒空 ⇒ runtime **恒未绑定** ⇒ 5 条命令**恒抛**
+//! 当前架构无 GUI 输入表 ⇒ 该表恒空 ⇒ runtime **恒未绑定** ⇒ 5 条命令**恒抛**
 //! `IllegalStateException("非机动车运行管理器尚未绑定")`（`NonMotorRuntimeRegistry.java:29-35`）。
 //! 原版对未捕获异常**关连接、零响应**（`ClientHandler.java:29-43`），本仓按 D3 改写成
 //! `请求失败：` + 该内层串（`PROJECT_REFERENCE.md` §4 #22/#31）。
 //!
-//! 因此本模块**不实现** runtime、状态机、几何、4 属性白名单 —— 它们在本架构下**不可达**，
-//! 实现出来就是「发明行为」（`CONSENSUS.md` §1.4 末段 + §1.5）。
+//! 当前不实现 runtime、状态机、几何、4 属性白名单 —— 它们在无 GUI 输入表的形态下**不可达**；
+//! 接入 GUI 输入表后需按原版补齐成功路径（GUI 不再作为项目排除项，见 ADR-12；当前不造投机面）。
 //!
 //! ## 5 条命令的校验顺序（不可换，`socket/ClientRequest.java:252-269`）
 //!
