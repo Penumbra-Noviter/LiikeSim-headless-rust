@@ -175,13 +175,14 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/tests/chain.rs` | 272 |
 | `src/sim/tests/history.rs` | 39 |
 | `src/sim/tests/motion.rs` | 143 |
-| `src/sim/tests.rs` | 7673 |
+| `src/sim/tests.rs` | 7674 |
+| `src/sim/vehicle.rs` | 548 |
 | `src/sim/vsl.rs` | 844 |
 | `src/sim/zipper.rs` | 321 |
-| `src/sim.rs` | 1639 |
+| `src/sim.rs` | 1099 |
 | `src/vehicle_api.rs` | 3362 |
 | `src/vehicle_attrs.rs` | 337 |
-| **合计** | **47031** |
+| **合计** | **47040** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

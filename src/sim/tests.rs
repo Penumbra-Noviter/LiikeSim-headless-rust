@@ -9,6 +9,7 @@
 // 故一律写 `"../sim.rs"`。
 
     use super::*;
+    use super::vehicle::{extrapolate_back, interpolate};
     use super::lane_change::*;
     // 需求/投放子系统已搬进 `sim::demand`（TD-161 / T-110A）；这里只改 `use` 路径，
     // 断言与测试函数名一律不动。
@@ -103,7 +104,7 @@
         // 委托同一性的逐位锁：外推结果与「直接用 `geom::seg_normal` 重组」完全相同。
         let (_, gnx, gny) = crate::geom::seg_normal(diag.points[0], diag.points[1]).unwrap();
         let (gux, guy) = (gny, -gnx);
-        let goff = lane_center_offset(&diag, 2);
+        let goff = crate::geom::lane_center_offset(&diag, 2);
         assert_eq!(
             extrapolate_back(&diag, 50.0, 2),
             (0.0 - gux * 50.0 + gnx * goff, 0.0 - guy * 50.0 + gny * goff),
