@@ -7692,3 +7692,109 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         assert_eq!(v.lane, 2, "栈路径 seed 直接取 self.rng ⇒ 抽到 lane 2（手算）");
         assert_eq!(sim.rng, RNG_AFTER_PLANNED, "选道消费一跳后写回 self.rng");
     }
+
+    /// **T-128E**：车辆出生入口的两来源差异锁（`insert_external_vehicle` vs 自然投放）。
+    ///
+    /// 两者共用同一张 `vehicles` 表与同一套公共默认值（`accel`/`distance`/换道增益全 0、
+    /// `willing`/`mandatory` false、`inject_next_speed`/`final_target_lane` None、`route_map` 空、
+    /// `route_edge = Unset`、`ped_stopped_frame_count` 0、`frozen` false、`edge_enter_time = self.time`），
+    /// 但 4 组字段**有意不同**：
+    ///
+    /// | 字段 | 外部注入 | 自然投放 |
+    /// |---|---|---|
+    /// | `conn_t0` | `self.time`（= 3.0） | 0.0 |
+    /// | `speed` / `last_speed` | `normSpeed` / 0.0 | 初速（< normSpeed）/ 同初速 |
+    /// | `spawn_hold` | `Injected(INJECT_SPAWN_HOLD_STEPS)` | `NaturalSpawn(cfg.spawn_hold_steps)` |
+    /// | `veh_stats` / `entrance_t` / 入场计数 | 条目建、`edges` 空、不计数 | 写 `edges[1].entrance_t = Some(3.0)` 且计数 +1 |
+    ///
+    /// 期望值来源：`VehicleParams::default().norm_speed`（XML 家用小轿车 `normSpeed`）、
+    /// `INJECT_SPAWN_HOLD_STEPS`（= 4）、`cfg.spawn_hold_steps` 默认值（同一常量）；
+    /// 「初速 < normSpeed」是定性方向（入口前车 15 m / 7 m/s 时二分解 ≈ 4.60 m/s，
+    /// 逐点数值由 `safe_init_speed_matches_java_reference_pointwise` 独立锁）。
+    ///
+    /// 可失败性：`birth_vehicle` 里 `last_speed: args.last_speed` → `last_speed: args.speed`
+    /// 或 `conn_t0: args.conn_t0` → `conn_t0: 0.0` ⇒ 外部车的对应断言红。
+    #[test]
+    fn birth_sources_share_defaults_but_keep_documented_differences() {
+        let params = VehicleParams::default();
+        let mut sim = Simulator::new(straight_net(1, 300.0, 1, 0.0), 0.1);
+        sim.time = 3.0;
+        // 入口前车：pos 15 ⇒ `entry_clear` 仍放行（15 − 0.5×(5+5) = 10，不 < SEEN_DISTANCE 10）；
+        // `safe_init_speed` 看到它 ⇒ 自然投放初速 < normSpeed。
+        put_car(&mut sim, "lead", 1, 1, 15.0);
+        sim.vehicles.get_mut("lead").expect("前车在网").speed = 7.0;
+
+        // 自然投放（`try_spawn` → `commit_natural_spawn` → `birth_vehicle`）
+        assert!(sim.try_spawn(0, 1), "前置：入口可投放");
+        // 外部注入（`insert_external_vehicle` → `birth_vehicle`）
+        sim.insert_external_vehicle("ext", &params, Landing::on_road(1, 1, 100.0));
+
+        let nat = sim.vehicles.get("1_0_1").expect("自然车 id = {路段}_{next_id}_1");
+        let ext = sim.vehicles.get("ext").expect("外部车在网");
+
+        // —— 差异组 ——
+        assert_eq!(nat.conn_t0, 0.0, "自然投放 conn_t0 = 0.0");
+        assert_eq!(ext.conn_t0, 3.0, "外部注入 conn_t0 = self.time");
+        assert_eq!(ext.speed, params.norm_speed, "外部注入初速 = normSpeed（不走 safe_init_speed）");
+        assert_eq!(ext.last_speed, 0.0, "外部注入 lastSpeed = 0");
+        assert!(
+            nat.speed < params.norm_speed,
+            "自然投放初速走 safe_init_speed（入口有前车 15 m / 7 m/s）⇒ {} 应 < {}",
+            nat.speed,
+            params.norm_speed
+        );
+        assert_eq!(nat.last_speed, nat.speed, "自然投放 lastSpeed = 初速");
+        assert_eq!(
+            nat.spawn_hold,
+            SpawnHold::NaturalSpawn(sim.cfg.spawn_hold_steps),
+            "自然投放：NaturalSpawn(cfg.spawn_hold_steps)"
+        );
+        assert_eq!(
+            ext.spawn_hold,
+            SpawnHold::Injected(INJECT_SPAWN_HOLD_STEPS),
+            "外部注入：Injected(INJECT_SPAWN_HOLD_STEPS)"
+        );
+
+        // veh_stats / entrance_t / 入场计数
+        let nat_stat = sim.veh_stats.get("1_0_1").expect("自然车统计条目出生即建");
+        assert_eq!(
+            nat_stat.edges.get(&1).and_then(|e| e.entrance_t),
+            Some(3.0),
+            "自然投放写 edges[1].entrance_t = Some(current_time)"
+        );
+        assert_eq!(
+            sim.time_entrance_vehicle_count(1).values().sum::<u32>(),
+            1,
+            "自然投放记一次入场计数"
+        );
+        let ext_stat = sim.veh_stats.get("ext").expect("外部车统计条目出生即建");
+        assert!(ext_stat.edges.is_empty(), "外部注入不写 entrance_t（edges 为空）");
+        assert_eq!(
+            sim.time_entrance_vehicle_count(1).values().sum::<u32>(),
+            1,
+            "外部注入不记入场计数"
+        );
+
+        // —— 相同默认组（两来源逐字段一致）——
+        for (tag, v) in [("natural", nat), ("external", ext)] {
+            assert_eq!(v.accel, 0.0, "{tag}: accel 默认 0");
+            assert_eq!(v.distance, 0.0, "{tag}: distance 默认 0");
+            assert_eq!(
+                (v.left_speed_gain, v.left_space_gain, v.right_speed_gain, v.right_space_gain),
+                (0.0, 0.0, 0.0, 0.0),
+                "{tag}: 换道增益四项默认 0"
+            );
+            assert!(!v.willing && !v.mandatory, "{tag}: 意愿/强制默认 false");
+            assert_eq!(v.inject_next_speed, None, "{tag}: 无注入速度");
+            assert_eq!(v.final_target_lane, None, "{tag}: 无目标车道");
+            assert!(v.route_map.is_empty(), "{tag}: 无路径计划覆盖");
+            assert_eq!(v.route_edge, RouteEdge::Unset, "{tag}: routeEdge 未改写");
+            assert_eq!(v.ped_stopped_frame_count, 0, "{tag}: 行人停驶计数默认 0");
+            assert!(!v.frozen, "{tag}: 未冻结");
+            assert_eq!(v.edge_enter_time, 3.0, "{tag}: edge_enter_time = self.time");
+            assert_eq!(v.route, Vec::<i32>::new(), "{tag}: route = route_for(1) = []");
+            assert_eq!(v.params.type_id, params.type_id, "{tag}: 车型参数同源");
+        }
+        assert!(sim.departed_tick.contains(&"1_0_1".to_string()), "自然车进 departed_tick");
+        assert!(sim.departed_tick.contains(&"ext".to_string()), "外部车进 departed_tick");
+    }

@@ -280,6 +280,33 @@ impl Landing {
     }
 }
 
+/// 「车辆出生（入网）」的**差异入参**（批次 128 / T-128E）。
+///
+/// 两个出生来源（外部注入 [`Simulator::insert_external_vehicle`] / 自然投放
+/// `sim::demand::commit_natural_spawn`）**只显式传各自不同的项**；[`Vehicle`] 27 个字段的
+/// 公共默认值收敛在 [`Simulator::birth_vehicle`] 唯一一处。逐项差异（其余字段两来源同值，
+/// 如 `edge_enter_time = self.time`、`accel`/`distance`/换道增益类全 0、`route_edge = Unset`）：
+/// * `conn_t0`：外部注入 = `self.time`；自然投放 = `0.0`；
+/// * `speed` / `last_speed`：外部注入 = `params.norm_speed` / `0.0`；自然投放 = 初速 / 同初速；
+/// * `spawn_hold`：外部注入 = `Injected(INJECT_SPAWN_HOLD_STEPS)`；自然投放 = `NaturalSpawn(cfg.spawn_hold_steps)`；
+/// * `entrance_t`：`Some(t)` = 自然投放（写 `edges[edge].entrance_t = Some(t)` 并记入场计数）；
+///   `None` = 外部注入（不写 `entrance_t`、不记入场计数）。
+///
+/// 私有可见性（`sim` 及其后代可见）；不新增对外 `pub` 面。
+struct BirthArgs<'a> {
+    id: &'a str,
+    edge: i32,
+    lane: i32,
+    pos: f64,
+    conn: Option<Conn>,
+    conn_t0: f64,
+    speed: f64,
+    last_speed: f64,
+    params: VehicleParams,
+    spawn_hold: SpawnHold,
+    entrance_t: Option<f64>,
+}
+
 /// `routeEdgeId` 字段的三态（原版 `VehicleDto.routeEdgeId` 是可变字段）。
 ///
 /// 用枚举而非 `Option<i32>`：`Some(-1)` 与 `None` 语义完全不同
@@ -2214,10 +2241,11 @@ impl Simulator {
     /// 本函数不消耗任何 RNG（G1 护栏），也不改动其它车辆的任何字段。
     ///
     /// 调用方负责先做校验（车型/重复 id/边/车道定序看命令层）；本函数不返回错误。
+    ///
+    /// 出生登记委托 [`Self::birth_vehicle`]（批次 128 / T-128E：两个来源共用唯一出生入口）。
     pub fn insert_external_vehicle(&mut self, id: &str, params: &VehicleParams, landing: Landing) {
-        let route = self.route_for(landing.edge);
-        let vehicle = Vehicle {
-            id: id.to_string(),
+        self.birth_vehicle(BirthArgs {
+            id,
             edge: landing.edge,
             lane: landing.lane,
             pos: landing.pos,
@@ -2225,12 +2253,47 @@ impl Simulator {
             conn_t0: self.time,
             // 原版外部车的初速取车型 normSpeed，`lastSpeed` 为 0
             speed: params.norm_speed,
-            accel: 0.0,
             last_speed: 0.0,
+            params: *params,
+            // 外部注入车起算保持期（TD-16：原版前 4 步保持初速、第 5 步才加速）。
+            spawn_hold: SpawnHold::Injected(INJECT_SPAWN_HOLD_STEPS),
+            // 外部注入车**不写 `entrance_t`、不记入场计数**（见上）
+            entrance_t: None,
+        });
+    }
+
+    /// **车辆出生的唯一入口**（批次 128 / T-128E）：[`Vehicle`] 27 个字段的公共默认值
+    /// 收敛在此处；两个出生来源（外部注入 [`Self::insert_external_vehicle`] / 自然投放
+    /// `sim::demand::commit_natural_spawn`）经 [`BirthArgs`] 只显式传差异项。
+    ///
+    /// 登记顺序与副作用（两个来源共用，逐位保持既有行为）：
+    /// 1. `route = route_for(edge)`（在插入**之前**算）；
+    /// 2. `vehicles.insert(id, Vehicle { … })`；
+    /// 3. `departed_tick.push(id)`（「本步出发」增量，`ChangeVehicleState.addVehicle` 同
+    ///    `departVehicle` 的记录点）；
+    /// 4. `veh_stats.entry(id).or_default()`（「曾出现」统计出生即建）；`args.entrance_t = Some(t)`
+    ///    时再写 `edges[edge].entrance_t = Some(t)` 并记 [`Self::stat_entrance_count`]
+    ///    （`timeEntranceVehicleCount`）；外部注入传 `None` ⇒ 两处都不写。
+    ///
+    /// 可见性私有（`sim` 及其后代可见：外部注入在 `sim.rs`、自然投放在 `sim::demand`）。
+    fn birth_vehicle(&mut self, args: BirthArgs<'_>) {
+        let route = self.route_for(args.edge);
+        let id = args.id.to_string();
+        self.vehicles.insert(id.clone(), Vehicle {
+            id: id.clone(),
+            edge: args.edge,
+            lane: args.lane,
+            pos: args.pos,
+            conn: args.conn,
+            conn_t0: args.conn_t0,
+            speed: args.speed,
+            accel: 0.0,
+            last_speed: args.last_speed,
             distance: 0.0,
+            // 两来源同值（`self.time`）⇒ 收归出生入口，不由 `BirthArgs` 传
             edge_enter_time: self.time,
             route,
-            params: *params,
+            params: args.params,
             change: None,
             left_speed_gain: 0.0,
             left_space_gain: 0.0,
@@ -2242,16 +2305,24 @@ impl Simulator {
             final_target_lane: None,
             route_map: BTreeMap::new(),
             route_edge: RouteEdge::Unset,
-            // 外部注入车起算保持期（TD-16：原版前 4 步保持初速、第 5 步才加速）。
-            spawn_hold: SpawnHold::Injected(INJECT_SPAWN_HOLD_STEPS),
+            spawn_hold: args.spawn_hold,
             ped_stopped_frame_count: 0,
             frozen: false,
-        };
-        self.vehicles.insert(id.to_string(), vehicle);
+        });
         // 「本步出发」增量（`ChangeVehicleState.addVehicle` 同 `departVehicle` 的记录点）
-        self.departed_tick.push(id.to_string());
-        // 「曾出现」统计出生即建；**不写 entrance_t**（见上）
-        self.veh_stats.entry(id.to_string()).or_default();
+        self.departed_tick.push(id.clone());
+        // 「曾出现」统计出生即建；自然投放再写 `entrance_t`（外部注入传 `None`，保持 `None`）
+        {
+            let stats = self.veh_stats.entry(id).or_default();
+            if let Some(t) = args.entrance_t {
+                stats.edges.entry(args.edge).or_default().entrance_t = Some(t);
+            }
+        }
+        // `timeEntranceVehicleCount` 的唯一写入点（源码 `VehicleManagement.departVehicle:327-331`）：
+        // **只在投放时记**；车辆后续「驶入新边」不记（工单「已知陷阱 2」——两个不同时机）。
+        if let Some(t) = args.entrance_t {
+            self.stat_entrance_count(args.edge, t);
+        }
     }
 
     /// 把在网车辆搬到新落位并**冻结**（原版 `ChangeVehicleState.moveVehicleToXY`）。

@@ -29,7 +29,7 @@ use std::collections::BTreeMap;
 use crate::network::VehicleType;
 
 use super::follow;
-use super::{lcg, RouteEdge, Simulator, SpawnHold, Vehicle, VehicleParams};
+use super::{lcg, BirthArgs, Simulator, SpawnHold, Vehicle, VehicleParams};
 
 /// 按 ratio 百分比抽样车型（docs/03 §2 车型按 ratio 抽）
 fn pick_vehicle_type(types: &[VehicleType], seed: &mut u64) -> VehicleType {
@@ -533,6 +533,9 @@ impl Simulator {
 
     /// 自然投放车的**公共落地段**（两条需求路径共用）：写 `vehicles` / 出发增量 /
     /// 「曾出现」统计 / `timeEntranceVehicleCount`。返回 `true`（调用方语义：已入网）。
+    ///
+    /// 出生登记委托 `sim.rs` 的 [`Simulator::birth_vehicle`]（批次 128 / T-128E：两个来源
+    /// 共用唯一出生入口）；本函数只填自然投放一侧的差异项。
     fn commit_natural_spawn(
         &mut self,
         road_no: i32,
@@ -541,53 +544,25 @@ impl Simulator {
         params: VehicleParams,
         speed: f64,
     ) -> bool {
-        let route = self.route_for(road_no);
-        self.vehicles.insert(id.clone(), Vehicle {
-            id: id.clone(),
+        let t = self.current_time();
+        self.birth_vehicle(BirthArgs {
+            id: &id,
             edge: road_no,
             lane,
             pos: 0.0,
             conn: None,
             conn_t0: 0.0,
             speed,
-            accel: 0.0,
             last_speed: speed,
-            distance: 0.0,
-            edge_enter_time: self.time,
-            route,
             params,
-            change: None,
-            left_speed_gain: 0.0,
-            left_space_gain: 0.0,
-            right_speed_gain: 0.0,
-            right_space_gain: 0.0,
-            willing: false,
-            mandatory: false,
-            inject_next_speed: None,
-            final_target_lane: None,
-            route_map: BTreeMap::new(),
-            route_edge: RouteEdge::Unset,
             // 自然投放车的保持期（**源码事实，默认 `INJECT_SPAWN_HOLD_STEPS` = 4**）：原版
             // `PedestrianYieldAdvisorImpl.java:43-50` 的 `clearFrameCount` 初值 0 对全体车生效、
             // `< 5` 时返回当前速度不加速 ⇒ 自然车出生后速度恒定恰好 4 步（T-002 实测占 99.5%）。
             // `LS_SPAWN_HOLD_STEPS=0` 是**显式关闭**（回退装置，须复现旧 G1）。
             spawn_hold: SpawnHold::NaturalSpawn(self.cfg.spawn_hold_steps),
-            ped_stopped_frame_count: 0,
-            frozen: false,
+            // 自然投放：写 `edges[road_no].entrance_t = Some(t)` 并记 `timeEntranceVehicleCount`
+            entrance_t: Some(t),
         });
-        // 本步出发增量 + 「曾出现」统计出生即建（原版 `departVehicle` / `allVehicleMap` 同点）
-        self.departed_tick.push(id.clone());
-        let t = self.current_time();
-        self.veh_stats
-            .entry(id)
-            .or_default()
-            .edges
-            .entry(road_no)
-            .or_default()
-            .entrance_t = Some(t);
-        // `timeEntranceVehicleCount` 的唯一写入点（源码 `VehicleManagement.departVehicle:327-331`）。
-        // **只在投放时记**：车辆后续「驶入新边」不记（工单「已知陷阱 2」——两个不同时机）。
-        self.stat_entrance_count(road_no, t);
         true
     }
 }
