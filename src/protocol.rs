@@ -1,4 +1,4 @@
-//! 协议分派层：68 条 socket 命令的统一登记表与族路由。
+//! 协议分派层：68 条 socket 命令按 10 个命令族路由，路由由每族的 `COMMANDS` 命令表派生。
 //!
 //! 传输（accept loop / 行时限 / 写帧）在 `server.rs`；共享状态在 `server_state.rs`；
 //! legacy 命令语义在 `legacy_api.rs`；各实体/结果族在其 `*_api.rs`。
@@ -112,121 +112,78 @@ impl Family {
     }
 }
 
-/// **命令族规范表**：`命令名 → 族` 的唯一登记处（TD-84，T-801-01 消费）。
-///
-/// 为什么存在：8 个族原先以平级 `.or_else` 钩子串在 `dispatch` 的兜底分支里，「一条命令
-/// 只属一个族」没有任何断言——一条复制粘贴写重名的命令会被前位钩子静默吞掉，**成死代码
-/// 且全部测试仍然绿**。改成表驱动后，`dispatch` 先查这张表定位族再调族入口，
-/// 「一条命令恰好属一个族」变成可机器校验的断言（见 `src/server.rs` 的 `tests` 里 6 条
-/// T-801-01 断言，对应票面 AC1–AC6）。
-///
-/// 登记纪律：新增命令 = ① 在族模块内实现并加进该族的认领处（8 个实体族 = 该族 `COMMANDS`
-/// 命令表；结果族 / legacy 族 = 该族 `dispatch` 的 match 臂）；
-/// ② **在本表的对应族段里加一行**。只做 ① 不做 ② ⇒ 该命令永远走不到（`dispatch` 查不到表项
-/// 即落兜底串），是一个**静默**的失效。
-///
-/// # 残留风险（如实登记，不假装已覆盖）
-///
-/// 这条结构性缺口**已由双向断言覆盖**（T-801-10 消费，2026-12-05；T-128G 起 8 个实体族的
-/// 实现侧来源改为其 `COMMANDS` 命令表）：测试
-/// `every_family_dispatch_arms_equal_its_claim_list_and_table_entries` 对 8 个实体族直接读
-/// 各族 `COMMANDS` 表、对结果族 / legacy 族扫 `include_str!` 源码里的 `dispatch` match 臂，
-/// 再与「手写字面量清单」和「本表的该族条目」**两向集合相等**比对。
-/// ⇒「只实现、不登记本表」现在**会红**（实测：给 `vehicle_api::dispatch` 插一条表外臂 ⇒ 2 条断言 FAILED；
-/// 同一变异在 T-801-10 之前是 611/611 全绿、命令成死代码）。旧版注释这里写的「本文件的断言抓不到它」已过期。
-///
-/// **仍存的盲区（结构上抓不到，不是「已覆盖」）**：match 臂的三种写法 —— ① `"a" | "b" => …`（多模式一臂）、
-/// ② 带 guard 的臂（`if … =>`）、③ 命令名先存常量再匹配。提取器只认「行首为 `"` 且闭合引号紧跟 `=>`」的形状；
-/// 结果族 / legacy 族两个入口**都不属**这类（实体 8 族已不靠 match 臂认领）。另：`tools/proto_smoke.py`
-/// 是另一层独立护栏，但它只在恰好调用了这条新命令时才红 —— 所以「实现侧 / 手写清单 / 本表」三处的
-/// 双向断言才是主判据。
-///
-/// 表内 68 条 = 9 个实体/结果族（57 条）+ legacy 族（11 条）。
-/// 所有命令都在本表登记，`dispatch` 不再有内联 match 臂。
-pub(crate) const COMMAND_FAMILY_TABLE: &[(&str, Family)] = &[
-    // ---- 车辆族 23 条 ----
-    ("getMultipleVehiclesInfo", Family::Vehicle),
-    ("setSingleVehicleSpeed", Family::Vehicle),
-    ("setMultipleVehiclesSpeed", Family::Vehicle),
-    ("setSingleVehicleAcceleration", Family::Vehicle),
-    ("setMultipleVehiclesAcceleration", Family::Vehicle),
-    ("setSingleVehicleMaxSpeed", Family::Vehicle),
-    ("setMultipleVehiclesMaxSpeed", Family::Vehicle),
-    ("setSingleVehicleRoute", Family::Vehicle),
-    ("setMultipleVehiclesRoute", Family::Vehicle),
-    ("addVehicle", Family::Vehicle),
-    ("addVehicleXY", Family::Vehicle),
-    ("moveSingleVehicle", Family::Vehicle),
-    ("moveMultipleVehicles", Family::Vehicle),
-    ("removeVehicle", Family::Vehicle),
-    ("getDepartedVehicleIdList", Family::Vehicle),
-    ("getArrivedVehicleIdList", Family::Vehicle),
-    ("getAllVehiclesStatistics", Family::Vehicle),
-    ("getSingleVehicleDistanceToLaneLeft", Family::Vehicle),
-    ("getSingleVehicleDistanceToLaneRight", Family::Vehicle),
-    ("getSingleVehicleDistanceToLaneCenter", Family::Vehicle),
-    ("getSingleVehicleForwardPathPoints", Family::Vehicle),
-    ("setSingleVehicleTargetLane", Family::Vehicle),
-    ("setMultipleVehiclesTargetLane", Family::Vehicle),
-    // ---- 信号族 7 条 ----
-    ("getTrafficLightIdList", Family::Signal),
-    ("getSingleTrafficLightInfo", Family::Signal),
-    ("getMultipleTrafficLightsInfo", Family::Signal),
-    ("getAllTrafficLightsInfo", Family::Signal),
-    ("setCurrentPhaseId", Family::Signal),
-    ("setPhaseState", Family::Signal),
-    ("setPhaseDuration", Family::Signal),
-    // ---- 路段族 4 条 ----
-    ("getEdgeIdList", Family::Road),
-    ("getSingleEdgeInfo", Family::Road),
-    ("getMultipleEdgesInfo", Family::Road),
-    ("getAllEdgesInfo", Family::Road),
-    // ---- 车道族 6 条（与路段族合计 10 条，对应 M3 的「路段+车道」口径）----
-    ("getLaneIdList", Family::Lane),
-    ("getSingleLaneInfo", Family::Lane),
-    ("getAllLanesInfo", Family::Lane),
-    ("setLaneSpeedLimit", Family::Lane),
-    ("setLaneOpen", Family::Lane),
-    ("setLaneVehicleTypeRestriction", Family::Lane),
-    // ---- 检测器族 4 条 ----
-    ("getDataCaptureIdList", Family::Detector),
-    ("getSingleDataCaptureInfo", Family::Detector),
-    ("getMultipleDataCapturesInfo", Family::Detector),
-    ("getAllDataCapturesInfo", Family::Detector),
-    // ---- 障碍物族 2 条 ----
-    ("addObstacle", Family::Obstacle),
-    ("getAllObstaclesInfo", Family::Obstacle),
-    // ---- 行人族 5 条 ----
-    ("addPeopleXY", Family::People),
-    ("moveSinglePeople", Family::People),
-    ("removePeople", Family::People),
-    ("getPeopleIdList", Family::People),
-    ("getSinglePeopleInfo", Family::People),
-    // ---- 非机动车族 5 条 ----
-    ("getNonMotorIdList", Family::Nmv),
-    ("getSingleNonMotorInfo", Family::Nmv),
-    ("addNonMotorXY", Family::Nmv),
-    ("moveSingleNonMotor", Family::Nmv),
-    ("removeNonMotor", Family::Nmv),
-    // ---- 结果族 1 条（T-801-03 新增的第 9 族；`spec.md` §4.8 的「表内 57 条」）----
-    ("showSimulationResult", Family::Result),
-    // ---- legacy 族 11 条（从 server.rs 内联臂迁出；统一登记进本表）----
-    ("start", Family::Legacy),
-    ("simulationStep", Family::Legacy),
-    ("simulationRestart", Family::Legacy),
-    ("getSimulationTime", Family::Legacy),
-    ("getSimulationSpeed", Family::Legacy),
-    ("setRsuSpeedLimit", Family::Legacy),
-    ("getRsuReceivedBsms", Family::Legacy),
-    ("getAllVehiclesInfo", Family::Legacy),
-    ("getVehicleCount", Family::Legacy),
-    ("getVehicleIdList", Family::Legacy),
-    ("getSingleVehicleInfo", Family::Legacy),
-];
+/// 判断 `func` 是否在某族 `COMMANDS` 表里（线性查找，与 match 同量级，不分配）。
+fn table_claims<T>(table: &[(&str, T)], func: &str) -> bool {
+    table.iter().any(|(name, _)| *name == func)
+}
 
-/// 顶层协议分派：解析 JSON → 查 `COMMAND_FAMILY_TABLE` 定位族 → 调族入口。
+/// 10 个族各自的 `COMMANDS` 命令表（T-128H 起**唯一**的命令登记处）。
 ///
-/// 表外命令与「表登记了但族入口不认领」都落既有兜底串 `请求失败：未实现 <func>`
+/// 历史（为什么不再是 68 行手写路由表）：8 个族原先以平级钩子串在 `dispatch` 的兜底分支里，
+/// 「一条命令只属一个族」没有断言；T-801-01 加了手写 `命令名 → 族` 表 + 10 份手写认领清单 +
+/// match 臂三源比对；T-128G/H 把每个族的命令表下沉到族模块（`COMMANDS`），路由改由
+/// `Family::ALL` + [`Family::claims`] 逐族查表派生 ⇒ 手写路由表与手写清单全部删除，
+/// 「命令名只在族表出现一次」由表级断言守卫（总 68 / 每族条数 / 全局无重名）。
+impl Family {
+    /// 全部 10 族（路由候选与测试枚举的唯一族清单；顺序固定）。
+    pub(crate) const ALL: [Family; 10] = [
+        Family::Vehicle,
+        Family::Signal,
+        Family::Road,
+        Family::Lane,
+        Family::Detector,
+        Family::Obstacle,
+        Family::People,
+        Family::Nmv,
+        Family::Result,
+        Family::Legacy,
+    ];
+
+    /// 本族是否认领 `func`：查该族 `COMMANDS` 命令表。
+    pub(crate) fn claims(self, func: &str) -> bool {
+        match self {
+            Family::Vehicle => table_claims(crate::vehicle_api::COMMANDS, func),
+            Family::Signal => table_claims(crate::signal_api::COMMANDS, func),
+            Family::Road => table_claims(crate::road_api::COMMANDS, func),
+            Family::Lane => table_claims(crate::lane_api::COMMANDS, func),
+            Family::Detector => table_claims(crate::detector_api::COMMANDS, func),
+            Family::Obstacle => table_claims(crate::obstacle_api::COMMANDS, func),
+            Family::People => table_claims(crate::people_api::COMMANDS, func),
+            Family::Nmv => table_claims(crate::nmv_api::COMMANDS, func),
+            Family::Result => table_claims(crate::result_api::COMMANDS, func),
+            Family::Legacy => table_claims(crate::legacy_api::COMMANDS, func),
+        }
+    }
+
+    /// 本族命令名（升序）—— 测试期枚举族表用（族表是唯一命令来源，测试不再手抄清单）。
+    #[cfg(test)]
+    pub(crate) fn command_names(self) -> Vec<&'static str> {
+        match self {
+            Family::Vehicle => sorted_table_names(crate::vehicle_api::COMMANDS),
+            Family::Signal => sorted_table_names(crate::signal_api::COMMANDS),
+            Family::Road => sorted_table_names(crate::road_api::COMMANDS),
+            Family::Lane => sorted_table_names(crate::lane_api::COMMANDS),
+            Family::Detector => sorted_table_names(crate::detector_api::COMMANDS),
+            Family::Obstacle => sorted_table_names(crate::obstacle_api::COMMANDS),
+            Family::People => sorted_table_names(crate::people_api::COMMANDS),
+            Family::Nmv => sorted_table_names(crate::nmv_api::COMMANDS),
+            Family::Result => sorted_table_names(crate::result_api::COMMANDS),
+            Family::Legacy => sorted_table_names(crate::legacy_api::COMMANDS),
+        }
+    }
+}
+
+/// 取一张命令表的命令名（升序；不去重，重复由调用方的表级断言抓出）。
+#[cfg(test)]
+fn sorted_table_names<T>(table: &[(&'static str, T)]) -> Vec<&'static str> {
+    let mut names: Vec<&'static str> = table.iter().map(|(name, _)| *name).collect();
+    names.sort_unstable();
+    names
+}
+
+/// 顶层协议分派：解析 JSON → 查各族 `COMMANDS` 命令表定位族 → 调族入口。
+///
+/// 表外命令与「族表登记了但族入口不认领」都落既有兜底串 `请求失败：未实现 <func>`
 /// （后者由 `every_table_command_is_dispatchable_and_unknown_commands_fall_back` 守卫）。
 pub(crate) fn dispatch(req: &str, state: &ServerState) -> String {
     let parsed: Value = match serde_json::from_str(req) {
@@ -235,7 +192,7 @@ pub(crate) fn dispatch(req: &str, state: &ServerState) -> String {
     };
     let func = parsed.get("clientRequestFunction").and_then(|v| v.as_str()).unwrap_or("");
     let params = parsed.get("clientRequestParameter").cloned().unwrap_or(Value::Null);
-    let Some((_, family)) = COMMAND_FAMILY_TABLE.iter().find(|(name, _)| *name == func) else {
+    let Some(family) = Family::ALL.iter().copied().find(|family| family.claims(func)) else {
         return format!("请求失败：未实现 {func}");
     };
     family
@@ -245,11 +202,11 @@ pub(crate) fn dispatch(req: &str, state: &ServerState) -> String {
 
 /// 协议层不变量断言的测试模块（TD-166 / T-110D：从 `server.rs` 搬入）。
 ///
-/// **为什么是 `pub(crate)` 而不是 `mod tests`**：传输侧（`server.rs` 的测试）需要 `use`
-/// 本模块的 10 份族认领清单常量与几个扫描 helper（那些断言的**主语**是协议表，但夹具要
-/// 构造 `ServerState`/socket ⇒ 只能留在传输侧）。两侧共用 ⇒ 清单只在这里定义一份，
-/// 传输侧 `use crate::protocol::tests::{…}` 取用，**不得各留副本**。
-/// 这是**测试期**可见性：`#[cfg(test)]` 门控下对生产二进制零影响，不新增任何生产 API。
+/// T-128H 起不再有 10 份手写族认领清单与源码扫描 helper：`Family::command_names`（命令表
+/// 派生）是测试侧枚举命令的唯一来源，传输侧（`server.rs` 的测试）直接经它取命令名做
+/// 端到端分派断言。**为什么保留 `pub(crate) mod tests`**：本模块的接线/表级断言需要
+/// `include_str!("protocol.rs")` 自扫源码，与传输侧的运行时夹具分层不同；`#[cfg(test)]`
+/// 门控下对生产二进制零影响，不新增任何生产 API。
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -380,160 +337,25 @@ pub(crate) mod tests {
         assert_family_wired_once("Nmv", "nmv_api");
     }
 
-    // ============ T-801-01：命令族规范表（TD-84）============
+    // ============ 表级不变量（T-801-01 → T-128H 派生自族表）============
     //
-    // 断言分工：AC1/AC2 是**结构**断言（表的形状），AC3/AC4 是**行为**断言（族入口与顶层分派
-    // 的真实应答），AC5/AC6 是**架构**断言（链已消失、68 条命令统一登记进表）。
-    //
-    // 期望值来源（防恒真）：下面 10 份命令清单是**独立于 `COMMAND_FAMILY_TABLE` 的第二来源**——
-    // 出处 = 10 个族入口（9 个 `*_api` + `legacy_api` 的 dispatch）的 match 臂 + `tools/proto_smoke.py` 逐条真实调用的
-    // 56 条命令（第三方断言，`AGENTS.md` §4 第 6 条）。若只改表不改清单（或反之），
-    // AC1 的名字级比较与 AC3/AC4 必红；若表与清单一起改错，`proto_smoke` 会红。
+    // T-128H 起协议层不再有手写 `命令名 → 族` 表与 10 份手写认领清单：唯一命令来源是 10 个
+    // 族模块各自的 `COMMANDS` 命令表（`Family::command_names` 从表派生）。
+    // 这里保留三条表级不变量（总 68 / 每族条数 / 全局无重名），行为侧断言在
+    // `server::tests::every_table_command_is_claimed_by_exactly_one_family` 与
+    // `every_table_command_is_dispatchable_and_unknown_commands_fall_back`。
 
-    /// 车辆族 23 条（`vehicle_api` 的 dispatch 认领集合，M1 全量）。
-    pub(crate) const VEHICLE_COMMANDS: [&str; 23] = [
-        "getMultipleVehiclesInfo",
-        "setSingleVehicleSpeed",
-        "setMultipleVehiclesSpeed",
-        "setSingleVehicleAcceleration",
-        "setMultipleVehiclesAcceleration",
-        "setSingleVehicleMaxSpeed",
-        "setMultipleVehiclesMaxSpeed",
-        "setSingleVehicleRoute",
-        "setMultipleVehiclesRoute",
-        "addVehicle",
-        "addVehicleXY",
-        "moveSingleVehicle",
-        "moveMultipleVehicles",
-        "removeVehicle",
-        "getDepartedVehicleIdList",
-        "getArrivedVehicleIdList",
-        "getAllVehiclesStatistics",
-        "getSingleVehicleDistanceToLaneLeft",
-        "getSingleVehicleDistanceToLaneRight",
-        "getSingleVehicleDistanceToLaneCenter",
-        "getSingleVehicleForwardPathPoints",
-        "setSingleVehicleTargetLane",
-        "setMultipleVehiclesTargetLane",
-    ];
-
-    /// 信号族 7 条（`signal_api` 的 dispatch 认领集合）。
-    pub(crate) const SIGNAL_COMMANDS: [&str; 7] = [
-        "getTrafficLightIdList",
-        "getSingleTrafficLightInfo",
-        "getMultipleTrafficLightsInfo",
-        "getAllTrafficLightsInfo",
-        "setCurrentPhaseId",
-        "setPhaseState",
-        "setPhaseDuration",
-    ];
-
-    /// 路段族 4 条（`road_api` 的 dispatch 认领集合）。
-    pub(crate) const ROAD_COMMANDS: [&str; 4] = [
-        "getEdgeIdList",
-        "getSingleEdgeInfo",
-        "getMultipleEdgesInfo",
-        "getAllEdgesInfo",
-    ];
-
-    /// 车道族 6 条（`lane_api` 的 dispatch 认领集合；与路段族合计 10 条 = 票面 AC1 的「路段+车道」）。
-    pub(crate) const LANE_COMMANDS: [&str; 6] = [
-        "getLaneIdList",
-        "getSingleLaneInfo",
-        "getAllLanesInfo",
-        "setLaneSpeedLimit",
-        "setLaneOpen",
-        "setLaneVehicleTypeRestriction",
-    ];
-
-    /// 检测器族 4 条（`detector_api` 的 dispatch 认领集合）。
-    pub(crate) const DETECTOR_COMMANDS: [&str; 4] = [
-        "getDataCaptureIdList",
-        "getSingleDataCaptureInfo",
-        "getMultipleDataCapturesInfo",
-        "getAllDataCapturesInfo",
-    ];
-
-    /// 障碍物族 2 条（`obstacle_api` 的 dispatch 认领集合）。
-    pub(crate) const OBSTACLE_COMMANDS: [&str; 2] = ["addObstacle", "getAllObstaclesInfo"];
-
-    /// 行人族 5 条（`people_api` 的 dispatch 认领集合）。
-    pub(crate) const PEOPLE_COMMANDS: [&str; 5] = [
-        "addPeopleXY",
-        "moveSinglePeople",
-        "removePeople",
-        "getPeopleIdList",
-        "getSinglePeopleInfo",
-    ];
-
-    /// 非机动车族 5 条（`nmv_api` 的 dispatch 认领集合）。
-    pub(crate) const NMV_COMMANDS: [&str; 5] = [
-        "getNonMotorIdList",
-        "getSingleNonMotorInfo",
-        "addNonMotorXY",
-        "moveSingleNonMotor",
-        "removeNonMotor",
-    ];
-
-    /// 结果族 1 条（`result_api` 的 dispatch 认领集合；T-801-03 新增的第 9 族）。
+    /// 表级不变量：10 张族表合计恰好 **68** 条，每族条数 = 23/7/4/6/4/2/5/5/1/11（road+lane=10）。
     ///
-    /// 独立来源：`socket/ClientRequest.java:213` 的 `case "showSimulationResult"` ——
-    /// 这是 68 条协议面里本批之前唯一未实现的那一条。
-    pub(crate) const RESULT_COMMANDS: [&str; 1] = ["showSimulationResult"];
-
-    /// legacy 族 11 条命令（回合/时钟/RSU/整车快照），实现在 `src/legacy_api.rs`，
-    /// 全部登记进 `COMMAND_FAMILY_TABLE`（`Family::Legacy`），不再是 `dispatch` 内联臂。
-    pub(crate) const LEGACY_COMMANDS: [&str; 11] = [
-        "start",
-        "simulationStep",
-        "simulationRestart",
-        "getSimulationTime",
-        "getSimulationSpeed",
-        "setRsuSpeedLimit",
-        "getRsuReceivedBsms",
-        "getAllVehiclesInfo",
-        "getVehicleCount",
-        "getVehicleIdList",
-        "getSingleVehicleInfo",
-    ];
-
-    /// 升序去重前的「排序副本」：用于按名字集合（而非顺序）比较。
-    fn sorted_names(names: &[&'static str]) -> Vec<&'static str> {
-        let mut v: Vec<&'static str> = names.to_vec();
-        v.sort_unstable();
-        v
-    }
-
-    /// 表内某族的命令名（按名字升序）。
-    pub(crate) fn table_names_of(family: Family) -> Vec<&'static str> {
-        let mut v: Vec<&'static str> = COMMAND_FAMILY_TABLE
-            .iter()
-            .filter(|(_, f)| *f == family)
-            .map(|(n, _)| *n)
-            .collect();
-        v.sort_unstable();
-        v
-    }
-
-    /// AC1：表存在、总条数 **68**，且**按族**的条数与名字集合都等于独立清单。
+    /// 期望值来源（防恒真，独立于族表）：`wiki/socket-api.md` §2 的 68 条协议面口径与
+    /// `tools/proto_smoke.py` 的逐条真实调用（第三方断言，`AGENTS.md` §4 第 6 条）。
     ///
-    /// 可失败性：① 把车辆族的某条命令改登记成别的族 ⇒ 车辆 22 / 该族 +1，条数断言红；
-    /// ② 删掉表里一条命令 ⇒ 总条数 56，且该族名字集合少一个 ⇒ 红；
-    /// ③ 把某条命令**改名**（表里写错一个字）⇒ 名字集合比较红（条数仍对，这条更严）；
-    /// ④ 漏登记 `showSimulationResult` ⇒ 结果族条数 0 ≠ 1 ⇒ 红（T-801-03 的 AC2）。
+    /// 可失败性：删掉任一族表一条命令 ⇒ 总数与该族条数同时红；把命令挪到别的族 ⇒ 两族条数红。
     #[test]
-    fn command_family_table_has_68_entries_grouped_23_7_10_4_2_5_5_1_and_legacy_11() {
-        let count = |family: Family| {
-            COMMAND_FAMILY_TABLE
-                .iter()
-                .filter(|(_, f)| *f == family)
-                .count()
-        };
-        assert_eq!(
-            COMMAND_FAMILY_TABLE.len(),
-            68,
-            "规范表必须恰好 68 条（协议面 68 全部统一登记；漏一条即「命令落兜底串」）"
-        );
+    fn family_command_tables_cover_68_commands_grouped_by_family() {
+        let count = |family: Family| family.command_names().len();
+        let total: usize = Family::ALL.iter().map(|family| count(*family)).sum();
+        assert_eq!(total, 68, "10 张族表合计必须恰好 68 条（协议面 68 全部有归属）");
         assert_eq!(count(Family::Vehicle), 23, "车辆族条数");
         assert_eq!(count(Family::Signal), 7, "信号族条数");
         assert_eq!(
@@ -549,60 +371,74 @@ pub(crate) mod tests {
         assert_eq!(count(Family::Nmv), 5, "非机动车族条数");
         assert_eq!(count(Family::Result), 1, "结果族条数（第 9 族，只含 showSimulationResult）");
         assert_eq!(count(Family::Legacy), 11, "legacy 族条数（从 server.rs 内联臂迁出）");
-
-        // 名字级（比条数更严）：每族的表内名字集合 == 独立清单的名字集合
-        assert_eq!(table_names_of(Family::Vehicle), sorted_names(&VEHICLE_COMMANDS), "车辆族名字集合");
-        assert_eq!(table_names_of(Family::Signal), sorted_names(&SIGNAL_COMMANDS), "信号族名字集合");
-        assert_eq!(table_names_of(Family::Road), sorted_names(&ROAD_COMMANDS), "路段族名字集合");
-        assert_eq!(table_names_of(Family::Lane), sorted_names(&LANE_COMMANDS), "车道族名字集合");
-        assert_eq!(
-            table_names_of(Family::Detector),
-            sorted_names(&DETECTOR_COMMANDS),
-            "检测器族名字集合"
-        );
-        assert_eq!(
-            table_names_of(Family::Obstacle),
-            sorted_names(&OBSTACLE_COMMANDS),
-            "障碍物族名字集合"
-        );
-        assert_eq!(table_names_of(Family::People), sorted_names(&PEOPLE_COMMANDS), "行人族名字集合");
-        assert_eq!(table_names_of(Family::Nmv), sorted_names(&NMV_COMMANDS), "非机动车族名字集合");
-        assert_eq!(table_names_of(Family::Result), sorted_names(&RESULT_COMMANDS), "结果族名字集合");
-        assert_eq!(table_names_of(Family::Legacy), sorted_names(&LEGACY_COMMANDS), "legacy 族名字集合");
     }
 
-    /// AC2：表内命令名**两两不重**（去重后大小 == 表长）。
+    /// 表级不变量：10 张族表的命令名**两两不重**（全局去重后 == 总条数）。
     ///
-    /// 可失败性：把 `getEdgeIdList` 再登记一行到车辆族 ⇒ 去重后 67 ≠ 68 ⇒ 红。
-    /// 为什么需要它（AC3 抓不到的一面）：同一条命令在**同一个**族里登记两次时，
-    /// 「恰好一族认领」仍只数出 1 个族 ⇒ 只有本断言能红。
+    /// 同时覆盖两面：① 同一条命令出现在两个族 ⇒ 路由 `Family::ALL.find(claims)` 只会命中前者，
+    /// 后者成死登记；② 同一条命令在同一族表里写两遍 ⇒ 去重后少 1。
+    ///
+    /// 可失败性：把 `getEdgeIdList` 再登记进车辆族表 ⇒ 去重后 67 ≠ 68 ⇒ 红。
     #[test]
-    fn command_family_table_has_no_duplicate_command_names() {
-        let mut names: Vec<&str> = COMMAND_FAMILY_TABLE.iter().map(|(n, _)| *n).collect();
+    fn family_command_tables_have_no_duplicate_command_names() {
+        let mut names: Vec<&'static str> = Family::ALL
+            .iter()
+            .flat_map(|family| family.command_names())
+            .collect();
         let total = names.len();
         names.sort_unstable();
         names.dedup();
         assert_eq!(
             names.len(),
             total,
-            "表内命令名去重后必须与表长相等；不等 ⇒ 有命令被登记了两次（其中一处是死登记）"
+            "族表命令名全局去重后必须与总条数相等；不等 ⇒ 有命令被登记两次（其中一处是死登记）"
         );
     }
 
-    /// AC5：顶层分派**不再**用平级 `or_else` 钩子链，且函数体内真的查了规范表。
+    /// 表级不变量：路由由族表派生（`dispatch` 体遍历 `Family::ALL` 并逐族 `claims`），
+    /// 每个族表命令名恰好被 1 个族 `claims` 认领，未知 / 形近命令不被任何族认领。
     ///
-    /// 结构锚（口径修正，见证据文件「证伪票面」）：票面写的是 `Select-String 'or_else'`
-    /// 计数 == 0，但那**永远不可能为 0** —— 本文件既有 6 处 `unwrap_or_else`（`serde_json`
-    /// 序列化兜底 + 本函数兜底）字面上都含 `or_else`。真正标示「平级钩子链」的形态是
-    /// `.or_else` 后面紧跟左括号（方法调用形态），其计数在改造前是 7（8 个族链出 7 个连接）。
+    /// 与 `server::tests::every_table_command_is_claimed_by_exactly_one_family` 互补：
+    /// 这里只测 `Family::claims` 的路由判定本身（纯表，不依赖 `ServerState`）。
+    ///
+    /// 可失败性：把某命令同时登记进两个族表 ⇒ 「恰好 1 个族认领」红；
+    /// 把 `claims` 的等值比较改成大小写不敏感 ⇒ 形近命令断言红。
+    #[test]
+    fn every_command_name_is_claimed_by_exactly_one_family() {
+        for family in Family::ALL {
+            for name in family.command_names() {
+                let claiming: Vec<Family> = Family::ALL
+                    .iter()
+                    .copied()
+                    .filter(|candidate| candidate.claims(name))
+                    .collect();
+                assert_eq!(
+                    claiming,
+                    vec![family],
+                    "{name} 必须恰好被 1 个族认领（期望 {family:?}，实际 {claiming:?}）"
+                );
+            }
+        }
+        for stranger in ["", "getLaneIdListX", "GetLaneIdList", "getLaneIdList "] {
+            for family in Family::ALL {
+                assert!(
+                    !family.claims(stranger),
+                    "{stranger:?} 不在族表内，{family:?} 不得认领它"
+                );
+            }
+        }
+    }
+
+    /// 表级不变量：路由由族表派生（`dispatch` 体遍历 `Family::ALL` 并逐族 `claims`），
+    /// 且顶层分派**不再**用平级 `or_else` 钩子链。
     ///
     /// needle 用 `concat!` 在编译期拼出 ⇒ 源码里不出现该完整字面量，本测试不会数到自己
     /// （本段注释同样刻意不写出完整形态，否则 `include_str!` 会把注释数进去）。
     ///
-    /// 可失败性：把 `dispatch` 的兜底臂恢复成 7 个 `.or_else` 连接 ⇒ 计数 7 ≠ 0 ⇒ 红；
-    /// 把查表换成别的实现（表常量不再出现在函数体内）⇒ 第二条断言红。
+    /// 可失败性：把 `dispatch` 的兜底臂恢复成 7 个链式钩子 ⇒ 计数 7 ≠ 0 ⇒ 红；
+    /// 把查表换成别处的手写路由表（函数体不再出现 `Family::ALL` / `claims(`）⇒ 第二、三条断言红。
     #[test]
-    fn dispatch_uses_the_command_family_table_and_has_no_or_else_chain() {
+    fn dispatch_uses_family_tables_and_has_no_or_else_chain() {
         let src = include_str!("protocol.rs");
         let chain_marker = concat!(".or", "_else(");
         assert_eq!(
@@ -616,213 +452,13 @@ pub(crate) mod tests {
         let end = start + src[start..].find("\n}").expect("dispatch 之后没有顶格收尾括号");
         let body = &src[start..end];
         assert!(
-            body.contains("COMMAND_FAMILY_TABLE"),
-            "dispatch 函数体必须查 COMMAND_FAMILY_TABLE（表不能是摆设常量）"
+            body.contains("Family::ALL"),
+            "dispatch 函数体必须遍历 Family::ALL（族路由由族表派生，不能是摆设常量）"
         );
-    }
-
-    // ============ T-801-10：实现侧认领集合的双向一致性（复核 A-4）============
-    //
-    // 缺口原状（`evidence/CODE-REVIEW-W1W2.md` A-4 实测）：上面 9 份清单是**人手抄来的**
-    // 第二来源，与 `COMMAND_FAMILY_TABLE` 比对只回答「表与清单是否一致」这一个问题。
-    // 往某族 `dispatch` 里加一条臂、既不登记表也不进清单 ⇒ 表与清单两侧都没变 ⇒ 全绿，
-    // 而客户端收到 `请求失败：未实现 <新命令>`、实现在族里躺着（实测 611/611 全绿）。
-    // ⇒ 断言里必须引入**第三个来源：实现源码本身**（`match` 臂是「这条命令真的会被应答」
-    // 的唯一事实源）。三方两两比较后，「实现加了臂但表没登记」与「表登记了但实现没有」
-    // 两侧都会红。
-
-    /// 从某族模块的**源码**里抽出其「实现侧认领集合」—— 实现层声称自己应答哪些命令名。
-    ///
-    /// 两种形态（T-128G 过渡态）：
-    /// - **match 臂**（`Result` / `Legacy` 两族仍如此）：`pub fn dispatch(` 体内行首 `"…" =>`；
-    /// - **命令表**（8 个实体族，T-128G 起）：`const COMMANDS` 表体内行首 `("…", handler)`。
-    ///
-    /// 为什么两种形态共用一个函数：传输侧（`server.rs`）的既有测试仍调用本函数读
-    /// 车辆族模块源码的实现侧认领集合，而 `server.rs` 不在 T-128G 的改动范围内；
-    /// T-128H 把协议注册表改为由族表派生、把传输侧测试改为读族表后，本函数与源码扫描一并移除。
-    ///
-    /// match 臂扫描口径（三条，目的是**宁可漏报也不误报**）：
-    /// 1. 只扫 `pub fn dispatch(` 起、到该函数体那个**顶格** `}`（第 0 列）之间的行；
-    /// 2. 只认「去掉缩进后以 `"` 开头、且闭合引号后紧跟 `=>`」的行 —— 即标准 match 臂；
-    /// 3. 升序返回，**不去重**（重复臂由调用方单独断言，免得把「写了两次」静默折成一条）。
-    ///
-    /// 已知盲区（如实登记，不假装已覆盖）：`"a" | "b" => …`、带 guard 的臂、或把命令名
-    /// 放进常量/变量再匹配时抓不到。`Result` / `Legacy` 两个族入口当前的写法都不属这类，
-    /// 但它是**结构上**抓不到，不是「已验证永不发生」—— 将来改写法前先看这里。
-    pub(crate) fn dispatch_arm_names(file_src: &'static str) -> Vec<&'static str> {
-        let arms = match_arm_names(file_src);
-        if arms.is_empty() {
-            table_names_from_source(file_src)
-        } else {
-            arms
-        }
-    }
-
-    /// 从某族模块源码 `pub fn dispatch(` 体内的 match 臂抽命令名（升序，不去重）。
-    fn match_arm_names(file_src: &'static str) -> Vec<&'static str> {
-        let head = "pub fn dispatch(";
-        let mut heads = file_src.match_indices(head);
-        let start = heads
-            .next()
-            .map(|(i, _)| i)
-            .expect("族模块里必须有一个 pub fn dispatch( 定义");
         assert!(
-            heads.next().is_none(),
-            "族模块里的族入口必须恰好定义一次（多于一个 ⇒ 本扫描的口径失效）"
+            body.contains("claims("),
+            "dispatch 函数体必须经 Family::claims 查族表"
         );
-        let rest = &file_src[start..];
-        let end = rest
-            .find("\n}")
-            .expect("族入口的函数体必须有一个顶格收尾括号");
-        let mut names: Vec<&'static str> = Vec::new();
-        for line in rest[..end].lines() {
-            let Some(tail) = line.trim_start().strip_prefix('"') else {
-                continue;
-            };
-            let Some(close) = tail.find('"') else {
-                continue;
-            };
-            if !tail[close + 1..].trim_start().starts_with("=>") {
-                continue;
-            }
-            names.push(&tail[..close]);
-        }
-        names.sort_unstable();
-        names
-    }
-
-    /// 从某族模块源码的 `const COMMANDS` 表块里抽命令名（升序，不去重）。
-    ///
-    /// 表行形如 `    ("getEdgeIdList", get_edge_id_list_handler),`：只认行首 `("` 且
-    /// 闭合引号后紧跟 `,` 的行。
-    fn table_names_from_source(file_src: &'static str) -> Vec<&'static str> {
-        let Some(start) = file_src.find("const COMMANDS") else {
-            return Vec::new();
-        };
-        let rest = &file_src[start..];
-        let end = rest.find("];").unwrap_or(rest.len());
-        let mut names: Vec<&'static str> = Vec::new();
-        for line in rest[..end].lines() {
-            let Some(tail) = line.trim_start().strip_prefix("(\"") else {
-                continue;
-            };
-            let Some(close) = tail.find('"') else {
-                continue;
-            };
-            if !tail[close + 1..].trim_start().starts_with(',') {
-                continue;
-            }
-            names.push(&tail[..close]);
-        }
-        names.sort_unstable();
-        names
-    }
-
-    /// 8 个实体族的命令表（T-128G）：`Family → 该族模块的 COMMANDS 表`。
-    ///
-    /// 结果族 / legacy 族仍以 match 臂表达认领 ⇒ 返回 `None`（调用方走 [`dispatch_arm_names`]）。
-    /// 各族模块的 `Handler` 是同一底层 fn 指针类型的别名 ⇒ 8 张表可归一到同一签名。
-    fn entity_command_table(
-        family: Family,
-    ) -> Option<&'static [(&'static str, fn(&Value, &mut crate::sim::Simulator) -> String)]> {
-        match family {
-            Family::Vehicle => Some(crate::vehicle_api::COMMANDS),
-            Family::Signal => Some(crate::signal_api::COMMANDS),
-            Family::Road => Some(crate::road_api::COMMANDS),
-            Family::Lane => Some(crate::lane_api::COMMANDS),
-            Family::Detector => Some(crate::detector_api::COMMANDS),
-            Family::Obstacle => Some(crate::obstacle_api::COMMANDS),
-            Family::People => Some(crate::people_api::COMMANDS),
-            Family::Nmv => Some(crate::nmv_api::COMMANDS),
-            Family::Result | Family::Legacy => None,
-        }
-    }
-
-    /// `a` 里不在 `b` 里的元素（两表都升序 ⇒ 差集也升序）。断言失败信息用它直接指出差集。
-    fn only_in<'a>(a: &[&'a str], b: &[&str]) -> Vec<&'a str> {
-        a.iter().copied().filter(|n| !b.contains(n)).collect()
-    }
-
-    /// 升序 **+ 去重**的清单副本（`:sorted_names` 的集合化版本）。
-    pub(crate) fn sorted_unique(names: &[&'static str]) -> Vec<&'static str> {
-        let mut v = sorted_names(names);
-        v.dedup();
-        v
-    }
-
-    /// 10 族的（族, 该族模块源码, 字面量认领清单）三元组 —— 三方比较的两个「非表」来源。
-    ///
-    /// 清单侧仍取上面 9 份字面量（**不**从 `COMMAND_FAMILY_TABLE` 反算，否则又是自洽）；
-    /// 源码侧用 `include_str!` 把族模块原文嵌进测试二进制（编译期取，与运行时文件系统无关）。
-    fn family_source_triples() -> [(Family, &'static str, &'static [&'static str]); 10] {
-        [
-            (Family::Vehicle, include_str!("vehicle_api.rs"), &VEHICLE_COMMANDS[..]),
-            (Family::Signal, include_str!("signal_api.rs"), &SIGNAL_COMMANDS[..]),
-            (Family::Road, include_str!("road_api.rs"), &ROAD_COMMANDS[..]),
-            (Family::Lane, include_str!("lane_api.rs"), &LANE_COMMANDS[..]),
-            (Family::Detector, include_str!("detector_api.rs"), &DETECTOR_COMMANDS[..]),
-            (Family::Obstacle, include_str!("obstacle_api.rs"), &OBSTACLE_COMMANDS[..]),
-            (Family::People, include_str!("people_api.rs"), &PEOPLE_COMMANDS[..]),
-            (Family::Nmv, include_str!("nmv_api.rs"), &NMV_COMMANDS[..]),
-            (Family::Result, include_str!("result_api.rs"), &RESULT_COMMANDS[..]),
-            (Family::Legacy, include_str!("legacy_api.rs"), &LEGACY_COMMANDS[..]),
-        ]
-    }
-
-    /// AC1/AC2/AC3（T-801-10；T-128G 起实现侧来源随族形态分两路）：**10 个族逐个**做两向集合相等比较 ——
-    /// ① `实现侧认领集合 == 该族字面量认领清单`（第二来源，防扫描器自己漂）；
-    /// ② `实现侧认领集合 == COMMAND_FAMILY_TABLE 里该族的条目`（这才是「加臂不登记」的判据）。
-    ///
-    /// 实现侧认领集合的来源（T-128G）：8 个实体族直接读其 `COMMANDS` 命令表的名字
-    /// （表是这些族 `dispatch` 的唯一分派来源）；结果族 / legacy 族仍扫 `dispatch` 的 match 臂。
-    ///
-    /// 为什么必须是**集合相等**而不是子集：只查「清单里的都在实现里」漏掉第 ① 向（多一条臂），
-    /// 只查「实现里的都在表里」漏掉第 ② 向（表多登记、实现没有 ⇒ 客户端稳收「未实现」）。
-    ///
-    /// 可失败性（三条都实测过，原文见 `evidence/T-801-10.md` 突变①/②/③）：
-    /// - 在 `vehicle_api::dispatch` 里加一条**表外**臂（如 `"t801_probe_cmd"`）⇒ 该族实现侧多一条
-    ///   ⇒ 两条断言同时红，信息里带族名与差集（这正是 A-4 那 611/611 全绿场景，本票起会红）；
-    /// - 从规范表删掉某族一条命令（实现不动）⇒ 「表 vs 实现」红（`实现多出 [...]`）；
-    /// - 从族 `dispatch` 删掉一条臂（表与清单不动）⇒ 同样红（`表多出 [...]`）。
-    #[test]
-    fn every_family_dispatch_arms_equal_its_claim_list_and_table_entries() {
-        for (family, file_src, claim_list) in family_source_triples() {
-            let mut arms = match entity_command_table(family) {
-                Some(table) => {
-                    let mut names: Vec<&'static str> = table.iter().map(|(name, _)| *name).collect();
-                    names.sort_unstable();
-                    names
-                }
-                None => dispatch_arm_names(file_src),
-            };
-            let raw_len = arms.len();
-            arms.dedup();
-            assert_eq!(
-                arms.len(),
-                raw_len,
-                "{family:?}：实现侧有重复的认领条目（同一命令写了两遍 ⇒ 后一条是死代码）"
-            );
-
-            let claimed = sorted_unique(claim_list);
-            let tabled = table_names_of(family);
-
-            let impl_only = only_in(&arms, &claimed);
-            let list_only = only_in(&claimed, &arms);
-            assert!(
-                impl_only.is_empty() && list_only.is_empty(),
-                "{family:?}：实现 vs 认领清单不一致 —— 实现多出 {impl_only:?}（加了臂没进清单）/ \
-                 清单多出 {list_only:?}（清单写了但实现没有）；期望 {claimed:?} 实际 {arms:?}"
-            );
-
-            let impl_only_table = only_in(&arms, &tabled);
-            let table_only = only_in(&tabled, &arms);
-            assert!(
-                impl_only_table.is_empty() && table_only.is_empty(),
-                "{family:?}：实现 vs COMMAND_FAMILY_TABLE 不一致 —— 实现多出 {impl_only_table:?}\
-                 （未登记规范表 ⇒ 客户端只会收到「请求失败：未实现 …」，实现在族里躺成死代码）/ \
-                 表多出 {table_only:?}（表登记了但实现没有）；期望 {tabled:?} 实际 {arms:?}"
-            );
-        }
     }
 
     /// AC2 第 2 条：本文件对结果族入口的**字面命中数必须恰好为 1**。

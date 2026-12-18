@@ -300,12 +300,7 @@ fn frame_response(resp: &str) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::protocol::{COMMAND_FAMILY_TABLE, Family, dispatch};
-    use crate::protocol::tests::{
-        DETECTOR_COMMANDS, LANE_COMMANDS, LEGACY_COMMANDS, NMV_COMMANDS, OBSTACLE_COMMANDS,
-        PEOPLE_COMMANDS, RESULT_COMMANDS, ROAD_COMMANDS, SIGNAL_COMMANDS, VEHICLE_COMMANDS,
-        dispatch_arm_names, sorted_unique, table_names_of,
-    };
+    use crate::protocol::{Family, dispatch};
     use crate::server_state::{ServerState, SharedState};
     use crate::network::Network;
     use crate::result_api::test_support::TempDir;
@@ -1270,73 +1265,24 @@ mod tests {
         assert_eq!(ask(&state, "不存在的命令", "{}"), "请求失败：未实现 不存在的命令");
     }
 
-    // ============ T-801-01：命令族规范表（TD-84）的传输侧取用 ============
+    // ============ T-801-01 → T-128H：命令族表的传输侧取用 ============
     //
-    // 10 份族认领清单常量与规范表的结构断言已归 `crate::protocol::tests`（T-110D 搬移）；
-    // 本文件只保留需要 `ServerState` 的端到端断言（AC3/AC4/AC6）与其 helper。
+    // T-128H 起族路由由 10 张族表（各族 `COMMANDS`）派生（`Family::ALL` + `Family::claims`），
+    // 协议层不再有手写 68 行路由表与 10 份手写认领清单；本文件只保留需要 `ServerState` 的
+    // 端到端断言（AC3/AC4/AC6）与其 helper（命令名从族表派生枚举）。
 
-    /// 全部 10 个族（AC3 要「逐个探测族入口」，故需要一份枚举值清单）。
+    /// 68 条「命令 → 族」期望对：由 10 张族表（`Family::ALL` 逐族 `command_names`）派生枚举。
     ///
-    /// 不放进生产代码（`impl Family` 里）是有意的：那个常量只在测试里用，留在生产侧
-    /// 会多一行 `dead_code` warning，而 `^warning:` ≤ 18 是本仓硬门。
-    ///
-    /// T-801-03 把第 9 族（结果族）加进来：新增一族**必须**同步本清单，否则
-    /// `every_table_command_is_claimed_by_exactly_one_family` 的「恰好一族认领」仍只覆盖 8 族
-    /// —— 一条被结果族偷偷认领的重复命令会漏检。
-    const ALL_FAMILIES: [Family; 10] = [
-        Family::Vehicle,
-        Family::Signal,
-        Family::Road,
-        Family::Lane,
-        Family::Detector,
-        Family::Obstacle,
-        Family::People,
-        Family::Nmv,
-        Family::Result,
-        Family::Legacy,
-    ];
-
-    /// 68 条「命令 → 族」期望对，**全部**由 `crate::protocol::tests` 里的 10 份独立清单拼出。
-    ///
-    /// 关键：不迭代 `COMMAND_FAMILY_TABLE` 自己（那是「用实现重算期望值」的恒真写法）。
-    /// 证伪记录（T-801-03）：T-801-01 时代这里写「7 份」，实际当时已是 8 份 —— 属文档笔误，
-    /// 本票随第 9 族一并订正为「9 份」。
+    /// 不再手抄清单：族表是唯一命令来源；独立来源是 `tools/proto_smoke.py` 逐条真实调用与
+    /// `crate::protocol::tests` 的 68 条总量断言（表被整体删条时它们先红）。
     fn expected_command_families() -> Vec<(&'static str, Family)> {
-        let mut out: Vec<(&'static str, Family)> = Vec::new();
-        for name in VEHICLE_COMMANDS {
-            out.push((name, Family::Vehicle));
-        }
-        for name in SIGNAL_COMMANDS {
-            out.push((name, Family::Signal));
-        }
-        for name in ROAD_COMMANDS {
-            out.push((name, Family::Road));
-        }
-        for name in LANE_COMMANDS {
-            out.push((name, Family::Lane));
-        }
-        for name in DETECTOR_COMMANDS {
-            out.push((name, Family::Detector));
-        }
-        for name in OBSTACLE_COMMANDS {
-            out.push((name, Family::Obstacle));
-        }
-        for name in PEOPLE_COMMANDS {
-            out.push((name, Family::People));
-        }
-        for name in NMV_COMMANDS {
-            out.push((name, Family::Nmv));
-        }
-        for name in RESULT_COMMANDS {
-            out.push((name, Family::Result));
-        }
-        for name in LEGACY_COMMANDS {
-            out.push((name, Family::Legacy));
-        }
-        out
+        Family::ALL
+            .iter()
+            .flat_map(|&family| family.command_names().into_iter().map(move |name| (name, family)))
+            .collect()
     }
 
-    /// AC3：表内每条命令**恰好被 1 个族入口认领**，其余 9 个族必须回 `None`。
+    /// AC3：族表内每条命令**恰好被 1 个族入口认领**，其余 9 个族必须回 `None`。
     ///
     /// 探测方式：直接调 `Family::entry`（族入口的真实认领语义），参数用空对象 `{}`
     /// ——认领判定只看命令名，与参数内容无关；所有族入口在缺参数时只回错误串、不改状态。
@@ -1344,16 +1290,16 @@ mod tests {
     /// 也顺带证明「认领判定本身不 panic」——但它不把「写了几个文件」当断言（那是
     /// `result_api` 单测的职责）。
     ///
-    /// 可失败性：① 让车辆族入口也认领 `getLaneIdList`（在 `vehicle_api::dispatch` 里加一条臂）
-    /// ⇒ 该命令被 2 个族认领 ⇒ 红；② 把表里某条命令改登记成别的族 ⇒ 那个族回 `None`、
-    /// 真族回 `Some` ⇒ 认领集合变成「另一个族」或空 ⇒ 红。
+    /// 可失败性：① 让车辆族入口也认领 `getLaneIdList`（把该命令加进车辆族 `COMMANDS` 表）
+    /// ⇒ 该命令被 2 个族认领 ⇒ 红；② 把某条命令挪到别的族表 ⇒ 那个族回 `Some`、原族回 `None`
+    /// ⇒ 认领集合变成「另一个族」或空 ⇒ 红。
     #[test]
     fn every_table_command_is_claimed_by_exactly_one_family() {
         let (state, _tmp) = state_and_dir();
         let no_params = serde_json::Value::Object(serde_json::Map::new());
         for (name, owner) in expected_command_families() {
             let mut claiming: Vec<Family> = Vec::new();
-            for family in ALL_FAMILIES {
+            for family in Family::ALL {
                 if family.entry(name, &no_params, &state).is_some() {
                     claiming.push(family);
                 }
@@ -1365,13 +1311,13 @@ mod tests {
             );
         }
 
-        // 反方向（0 认领）：表外命令必须**没有**任何族认领，否则「表未登记」的命令
+        // 反方向（0 认领）：族表外命令必须**没有**任何族认领，否则「未登记」的命令
         // 会被某个族偷偷处理，`dispatch` 的兜底就永远不可达（AC4 的反向断言）。
         for stranger in ["不存在的命令", "getUnknownCommand"] {
-            for family in ALL_FAMILIES {
+            for family in Family::ALL {
                 assert!(
                     family.entry(stranger, &no_params, &state).is_none(),
-                    "{stranger} 不在表内，{family:?} 不得认领它"
+                    "{stranger} 不在族表内，{family:?} 不得认领它"
                 );
             }
         }
@@ -1420,23 +1366,32 @@ mod tests {
         );
     }
 
-    /// AC6：11 条 legacy 命令**在**表内（统一登记），且 `68` 条协议面全部可分派。
+    /// AC6：11 条 legacy 命令都在 `Legacy` 族表内，且 `68` 条协议面全部可分派。
     ///
-    /// 可失败性：把任一 legacy 命令移出表 ⇒ 表长 67 / 名字集合少一条 ⇒ 红；
-    /// 把 legacy 命令登记到别的族 ⇒ `every_table_command_is_claimed_by_exactly_one_family` 红。
+    /// 可失败性：把任一 legacy 命令移出族表 ⇒ 族条数 10 ≠ 11 / 总数 67 ⇒ 红；
+    /// 把 legacy 命令登记到别的族表 ⇒ `every_table_command_is_claimed_by_exactly_one_family` 红。
     #[test]
     fn legacy_commands_are_registered_in_table_and_the_total_is_68() {
-        for name in LEGACY_COMMANDS {
-            assert!(
-                COMMAND_FAMILY_TABLE.iter().any(|(n, f)| *n == name && *f == Family::Legacy),
-                "{name} 必须在规范表内登记为 Legacy"
-            );
+        let legacy = Family::Legacy.command_names();
+        assert_eq!(legacy.len(), 11, "legacy 族条数（从 server.rs 内联臂迁出）");
+        for name in &legacy {
+            assert!(Family::Legacy.claims(name), "{name} 必须由 Legacy 族表认领");
+            let others: Vec<Family> = Family::ALL
+                .iter()
+                .copied()
+                .filter(|family| *family != Family::Legacy && family.claims(name))
+                .collect();
+            assert!(others.is_empty(), "{name} 只能归 Legacy 族，实际还被 {others:?} 认领");
         }
-        assert_eq!(COMMAND_FAMILY_TABLE.len(), 68, "协议面 68 条全部在规范表内");
+        let total: usize = Family::ALL
+            .iter()
+            .map(|family| family.command_names().len())
+            .sum();
+        assert_eq!(total, 68, "协议面 68 条全部在族表内");
 
         // 行为侧：11 条 legacy 命令都必须由 Legacy 族入口应答（不得落兜底串）
         let (state, _tmp) = state_and_dir();
-        for name in LEGACY_COMMANDS {
+        for name in legacy {
             let resp = ask(&state, name, "{}");
             assert_ne!(
                 resp,
@@ -1446,35 +1401,33 @@ mod tests {
         }
     }
 
-    /// AC1（T-801-10）：车辆族（最大的族，23 条）的认领集合由**三条独立来源**共同锁定。
+    /// AC1（T-801-10 → T-128H 族表口径）：车辆族（最大的族，23 条）的认领集合 ——
+    /// 条数 + 逐条族表认领（唯一归属）+ 逐条族入口可答 + 逐条顶层分派不落兜底串。
     ///
-    /// 评审 A-4 说「vehicle 族是 7 个族里唯一没有认领集合测试的」—— 就 `src/vehicle_api.rs`
-    /// 这个文件而言成立（该文件的单测只有零散单条 `dispatch(..).expect("本模块认领该命令")`，
-    /// 没有整集合断言）；就**仓库**而言不成立：车辆族 23 条的字面量清单
-    /// [`VEHICLE_COMMANDS`] 与「逐条经族入口探测」都在 T-801-01 就落地了（下面三条断言
-    /// 各自指向它们）。本票补的是第三条腿（实现源码扫描），并把三条腿显式绑在一个用例里，
-    /// 让「车辆族认领集合」这件事不再需要跨三个测试拼图。
-    ///
-    /// 可失败性：清单少一条 ⇒ 第 1 条红；实现里摘掉一条臂 ⇒ 第 2 条红；表少登记一条 ⇒
-    /// 第 3 条红。
+    /// 可失败性：车辆族表少一条 ⇒ 条数断言红；某条被别的族表也认领 ⇒ 唯一归属红；
+    /// 某条族入口不认 ⇒ `Family::Vehicle.entry` 红；顶层分派查不到 ⇒ 最后一条红。
     #[test]
-    fn vehicle_family_claim_set_is_pinned_by_three_independent_sources() {
-        // ① 字面量清单恰好 23 条，且与表内车辆族条目逐名相等（T-801-01 已立，此处显式复核）
+    fn vehicle_family_claim_set_has_23_commands_and_all_are_dispatchable() {
+        let names = Family::Vehicle.command_names();
         assert_eq!(
-            VEHICLE_COMMANDS.len(),
+            names.len(),
             23,
-            "车辆族认领集合必须恰好 23 条（M1 全量；改数必须同时改表与实现）"
-        );
-        assert_eq!(
-            table_names_of(Family::Vehicle),
-            sorted_unique(&VEHICLE_COMMANDS),
-            "车辆族：规范表条目 vs 字面量清单"
+            "车辆族认领集合必须恰好 23 条（M1 全量；改数必须同时改族表与实现）"
         );
 
-        // ② 23 条逐条经**族入口**探测：认领者是车辆族，且不是兜底串（真实行为可答）
         let (state, _tmp) = state_and_dir();
         let no_params = serde_json::Value::Object(serde_json::Map::new());
-        for name in VEHICLE_COMMANDS {
+        for name in &names {
+            assert!(
+                Family::Vehicle.claims(name),
+                "车辆族表必须认领 {name}（查表不中 ⇒ 客户端收「未实现」）"
+            );
+            let others: Vec<Family> = Family::ALL
+                .iter()
+                .copied()
+                .filter(|family| *family != Family::Vehicle && family.claims(name))
+                .collect();
+            assert!(others.is_empty(), "{name} 只能归车辆族，实际还被 {others:?} 认领");
             assert!(
                 Family::Vehicle.entry(name, &no_params, &state).is_some(),
                 "车辆族必须认领 {name}（族入口回 None ⇒ 客户端收「未实现」）"
@@ -1486,13 +1439,6 @@ mod tests {
                 "{name} 经顶层分派必须落到车辆族入口，实际得到兜底串 {resp:?}"
             );
         }
-
-        // ③ 实现侧（`vehicle_api::dispatch` 的 match 臂）与清单逐名相等
-        assert_eq!(
-            dispatch_arm_names(include_str!("vehicle_api.rs")),
-            sorted_unique(&VEHICLE_COMMANDS),
-            "车辆族：实现侧 match 臂 vs 字面量清单"
-        );
     }
 
     // ============ T-801-03：第 9 族（结果族，1 条命令）============

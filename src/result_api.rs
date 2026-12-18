@@ -182,7 +182,24 @@ impl ResultFileKind {
     }
 }
 
-/// 结果族协议入口（第 9 族，只含 1 条命令）。
+/// 本族命令处理函数的统一签名：`(参数对象, 结果记账器, 落盘根) -> 响应文本`。
+pub(crate) type Handler = fn(&Value, &mut ResultRecorder, &Path) -> String;
+
+/// `showSimulationResult` 的表内 handler：协议参数整体忽略，调 [`show_simulation_result`]。
+fn show_simulation_result_handler(
+    _params: &Value,
+    recorder: &mut ResultRecorder,
+    result_dir: &Path,
+) -> String {
+    show_simulation_result(recorder, result_dir)
+}
+
+/// 本族**命令表**：`命令名 → 处理函数`（第 9 族只含 1 条命令），[`dispatch`] 的唯一分派来源（T-128H）。
+pub(crate) const COMMANDS: &[(&str, Handler)] = &[
+    ("showSimulationResult", show_simulation_result_handler),
+];
+
+/// 结果族协议入口（第 9 族，只含 1 条命令）：查 [`COMMANDS`] 表，命中则调该条 handler。
 ///
 /// 认领 `showSimulationResult` ⇒ `Some(成功串)`；其余命令一律 `None`
 /// （交回 `server::dispatch` 的既有兜底串）。
@@ -196,10 +213,8 @@ pub fn dispatch(
     recorder: &mut ResultRecorder,
     result_dir: &Path,
 ) -> Option<String> {
-    match func {
-        "showSimulationResult" => Some(show_simulation_result(recorder, result_dir)),
-        _ => None,
-    }
+    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
+    Some(handler(_params, recorder, result_dir))
 }
 
 /// 命令本体：把各结果文件各落一份，然后回成功串。

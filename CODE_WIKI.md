@@ -85,14 +85,15 @@ src/
                  各 `*_api` 协议族 + `result`（两份结果文件的数值文本）
   result.rs      T-801 结果记账容器（`ResultRecorder`：按车分组的轨迹采样表 + 队列表 + 两份 CSV 文本）；
                  **只读观察**——不进 `sim.rs`，由服务端构造期持有
-  result_api.rs  T-801 结果族 1 条命令装配（表头/CRLF/文件名/落盘/容错）；协议侧只经 `dispatch`
-                 一个入口，落盘根 `C:\simfiles\` 由构造期注入、协议参数不参与
+  result_api.rs  T-801 结果族 1 条命令装配（表头/CRLF/文件名/落盘/容错）；`COMMANDS` 命令表
+                 驱动 `dispatch`（批次 128 / T-128H）一个入口，落盘根 `C:\simfiles\` 由构造期注入、协议参数不参与
   server.rs      socket 传输层（accept loop、读时限/行上限、响应写帧、`serve`、`resolve_result_dir`）
   server_state.rs 服务端共享状态（`ServerState`：仿真内核锁 + 结果记账观察者 + 构造期落盘目录）
-  protocol.rs    协议分派层：`Family`（10 族）、`COMMAND_FAMILY_TABLE`（68 条全量登记）、
-                 `dispatch`（JSON 解析 → 查表 → 族入口 → 兜底串）；8 个实体族模块各持
-                 `COMMANDS` 命令表（批次 128 / T-128G，表的唯一分派来源是该族 `dispatch`）
+  protocol.rs    协议分派层：`Family`（10 族，`Family::ALL` + `claims`）、`dispatch`（JSON 解析 →
+                 逐族查 `COMMANDS` 命令表 → 族入口 → 兜底串）；路由由 10 张族表派生，无手写 68 行
+                 路由表（批次 128 / T-128G / T-128H）
   legacy_api.rs  legacy 族 11 条命令（回合/时钟/RSU/车辆快照）的参数解析与响应装配、BSM 投影
+                 （`COMMANDS` 命令表驱动 `dispatch`，批次 128 / T-128H）
   main.rs        CLI（serve / diag）
   lib.rs         库入口，只做 `pub mod` 声明
   bin/
@@ -120,7 +121,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/java_number.rs` | 668 |
 | `src/lane_api.rs` | 1532 |
 | `src/lane_state.rs` | 302 |
-| `src/legacy_api.rs` | 446 |
+| `src/legacy_api.rs` | 477 |
 | `src/lib.rs` | 30 |
 | `src/main.rs` | 432 |
 | `src/network.rs` | 2172 |
@@ -131,12 +132,12 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/people_api.rs` | 1608 |
 | `src/prof.rs` | 144 |
 | `src/proto_util.rs` | 949 |
-| `src/protocol.rs` | 843 |
+| `src/protocol.rs` | 479 |
 | `src/queue_stat.rs` | 429 |
 | `src/result.rs` | 601 |
-| `src/result_api.rs` | 1301 |
+| `src/result_api.rs` | 1316 |
 | `src/road_api.rs` | 1960 |
-| `src/server.rs` | 1962 |
+| `src/server.rs` | 1908 |
 | `src/server_state.rs` | 140 |
 | `src/signal.rs` | 2336 |
 | `src/signal_api.rs` | 1706 |
@@ -154,7 +155,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/zipper.rs` | 321 |
 | `src/sim.rs` | 2620 |
 | `src/vehicle_api.rs` | 3583 |
-| **合计** | **46049** |
+| **合计** | **45677** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

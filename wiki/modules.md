@@ -28,10 +28,10 @@
 | `signal.rs` | 相位构型建表（`phases` / `phase_time` / `phase_light` / `now_light`）、相位环重走与时钟平移、整秒 `phase_change`、`light_of` 连接器灯色查询 | 不做 socket I/O、不推进车辆、不改 `Network` |
 | `signal_api.rs` | M2 信号族 7 条命令的参数解析与响应串、`COMMANDS` 命令表驱动的 `dispatch` 唯一入口（批次 128 / T-128G） | 不改仿真语义（只调 `IntersectionTable` 公有方法与 `Simulator` 公有方法） |
 | `vehicle_api.rs` | M1 23 条命令的参数解析与响应串、22 属性装配、`COMMANDS` 命令表驱动的 `dispatch` 唯一入口（批次 128 / T-128G）；协议文本格式化经 `proto_util` / `java_number`（不再本模块自持） | 不改仿真语义（只调 `Simulator` 公有方法与 `geom` 纯函数/段方向） |
-| `server.rs` | socket 传输层：accept loop、读时限/行上限、非法 UTF-8/空行处理、响应写帧、`serve` 与 `resolve_result_dir` | 不含命令语义、命令族表与命令匹配臂（协议层在 `protocol.rs` / `legacy_api.rs`） |
+| `server.rs` | socket 传输层：accept loop、读时限/行上限、非法 UTF-8/空行处理、响应写帧、`serve` 与 `resolve_result_dir` | 不含命令语义与命令族表（协议层在 `protocol.rs` / `legacy_api.rs`） |
 | `server_state.rs` | 服务端共享状态唯一持有者：`ServerState`（仿真内核锁 + 结果记账观察者 + 构造期落盘目录）与 `SharedState` 别名 | 不做协议 I/O、不解析请求、不拼响应串 |
-| `protocol.rs` | 协议分派层：`Family`（10 族）、`COMMAND_FAMILY_TABLE`（68 条全量登记）、`dispatch`（JSON 解析 → 查表 → 族入口 → 兜底串）；8 个实体族的 `COMMANDS` 命令表驱动各自的 `dispatch`（批次 128 / T-128G） | 不含传输 I/O、不含各命令语义实现、不持有仿真状态 |
-| `legacy_api.rs` | legacy 族 11 条命令（回合/时钟/RSU/车辆快照）的参数解析、状态操作与响应串；`setRsuSpeedLimit` 校验、`getRsuReceivedBsms` 属性/游标/truncated、legacy 车辆属性装配 | 不做传输 I/O；只调 `Simulator` 公有方法与 `vehicle_api::vehicle_attrs` |
+| `protocol.rs` | 协议分派层：`Family`（10 族，`Family::ALL` + `claims`）、`dispatch`（JSON 解析 → 逐族查 `COMMANDS` 命令表 → 族入口 → 兜底串）；路由由 10 张族表派生，无手写 68 行路由表（批次 128 / T-128G / T-128H） | 不含传输 I/O、不含各命令语义实现、不持有仿真状态 |
+| `legacy_api.rs` | legacy 族 11 条命令（回合/时钟/RSU/车辆快照）的参数解析、状态操作与响应串、`COMMANDS` 命令表驱动的 `dispatch`（批次 128 / T-128H）；`setRsuSpeedLimit` 校验、`getRsuReceivedBsms` 属性/游标/truncated、legacy 车辆属性装配 | 不做传输 I/O；只调 `Simulator` 公有方法与 `vehicle_api::vehicle_attrs` |
 | `lane_state.rs` | M3 车道动态覆盖层的**唯一存储**（`LaneOverlay`）与三个惰性访问器：`speed_limit` / `is_open` / `is_banned`；`reset()` 清空 | 不做协议 I/O、不拼响应串、不改 `Network`（旁挂）、不复制 XML 默认值 |
 | `road_api.rs` | M3 路段族 4 条命令的参数解析与响应串、9 属性白名单、`COMMANDS` 命令表驱动的 `dispatch`（族入口，表内 4 条；批次 128 / T-128G） | 不改仿真语义（只调 `Simulator` 公有读方法与 `round4_f32`）；**不转发到 `lane_api`** |
 | `lane_api.rs` | M3 车道族 6 条命令（3 读 + 3 写）的参数解析与响应串、7 属性白名单、3 条写入 → `LaneOverlay`、`COMMANDS` 命令表驱动的 `dispatch`（族入口，表内 6 条；批次 128 / T-128G） | 不改仿真语义（只调 `Simulator` 公有方法与 `LaneOverlay` 写方法） |
@@ -46,7 +46,7 @@
 | `nmv_api.rs` | M6 非机动车族 5 条命令的**参数校验顺序**（零状态）+ `COMMANDS` 命令表驱动的 `dispatch`（族入口，表内 5 条；批次 128 / T-128G）：全部通过后一律 `请求失败：非机动车运行管理器尚未绑定` | 不实现 runtime / 状态机 / 几何 / 属性白名单；**不物化成功串**（原版不可达，无消费者的 `const` 会破 `^warning:` 门） |
 | `result.rs` | T-801 结果记账的**唯一存储**（`ResultRecorder`：`BTreeMap<车辆编号, 有序采样>` + 队列表）与两份 CSV 文本：`push_trajectory` / `push_queue_row` / `record_step` / `clear` / 两个 `*_csv_text`；口径细节见 `wiki/socket-api.md` §2.12 | 不做协议 I/O、**不写仿真器任何字段**（只借只读引用）、不参与任何排序键 / 随机源；不落盘（那是 `result_api`） |
 | `queue_stat.rs` | **队列聚合口径的唯一实现**（TD-91，从 `result.rs` 切走的一种变化原因）：哪些车参与（在路段相位 `on_road_phase()` + `speed < 0.1`）、车道范围（`node_id != 0`）、长度用**几何折线长** − 车里程、`floor()` 且起点 `0.0`；唯一公开入口 `record_queue` | **不碰任何文本拼装**（队列 CSV 的列序 / `CRLF` / 数值文本与轨迹 CSV 是**同一种**变化原因 ⇒ 留 `result.rs`）；不写 `Simulator` 任何字段（只读）；不排序行（最终序在 `queue_csv_text`） |
-| `result_api.rs` | T-801 结果族 1 条命令（`showSimulationResult`）：表头 + 行文本 → 两份文件（命名让位 / 各自独立容错 / 写失败仍回成功串）；`dispatch` 是族入口 | 不聚合（只问 `ResultRecorder` 要文本）；**不读客户端参数**（落盘根是构造期注入的 `C:\simfiles\`） |
+| `result_api.rs` | T-801 结果族 1 条命令（`showSimulationResult`）：表头 + 行文本 → 两份文件（命名让位 / 各自独立容错 / 写失败仍回成功串）；`COMMANDS` 命令表驱动的 `dispatch` 是族入口（批次 128 / T-128H） | 不聚合（只问 `ResultRecorder` 要文本）；**不读客户端参数**（落盘根是构造期注入的 `C:\simfiles\`） |
 | `main.rs` | CLI 参数解析、起服务或跑诊断 | 不含业务逻辑 |
 
 依赖方向单向：`main → server → protocol → {legacy_api, result_api, vehicle_api, signal_api, road_api, lane_api, detector_api, obstacle_api, people_api, nmv_api} → {geom, signal, lane_state, detector, obstacle, people, proto_util} → network`，其中 `server` / `protocol` / `legacy_api` 共享 `server_state::ServerState`；

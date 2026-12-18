@@ -8,86 +8,117 @@ use serde_json::Value;
 use crate::server_state::ServerState;
 use crate::vehicle_api;
 
-/// 认领 11 条 legacy 命令并返回响应文本；不认领返回 `None`。
-pub fn dispatch(func: &str, params: &Value, state: &ServerState) -> Option<String> {
-    Some(match func {
-        "start" => {
-            // 重置并回 "开启仿真成功"。同一臂必须**同时**清空结果记账（spec §4.2「清零」）：
-            // 上一局的轨迹不得出现在这一局的结果文件里（原版 clear() 不清 carTrajectoryMap 的
-            // 泄漏不复刻，CONSENSUS D7(a)）。
-            state.reset_round();
-            "开启仿真成功".to_string()
+/// 本族命令处理函数的统一签名：`(参数对象, 服务端共享状态) -> 响应文本`。
+pub(crate) type Handler = fn(&Value, &ServerState) -> String;
+
+/// `start`：重置并回「开启仿真成功」。
+///
+/// 同一臂必须**同时**清空结果记账（spec §4.2「清零」）：上一局的轨迹不得出现在这一局的
+/// 结果文件里（原版 clear() 不清 carTrajectoryMap 的泄漏不复刻，CONSENSUS D7(a)）。
+fn start(_params: &Value, state: &ServerState) -> String {
+    state.reset_round();
+    "开启仿真成功".to_string()
+}
+
+/// `simulationStep`：推进一步并记录该步采样，回「仿真步进成功」。
+///
+/// 每步**无条件**记账（`CONSENSUS.md` D3b / `spec.md` §4.2）：采样点在本步 `step()` 返回之后
+/// （原版顺序：`vehicleCalculate` → 统计 → 轨迹）。记账是**只读观察**：
+/// `ResultRecorder::record_step` 只读 `&Simulator`，不写仿真器任何字段
+/// （`src/sim.rs` 全批零 diff）。锁序固定 sim → recorder（全文件同序 ⇒ 不会死锁）。
+fn simulation_step(_params: &Value, state: &ServerState) -> String {
+    state.step_and_record();
+    "仿真步进成功".to_string()
+}
+
+/// `simulationRestart`：重置并回「重启仿真成功」。
+///
+/// 与 `start` 是**两个不同的处理函数**，各自清账（M5 修复轮 M2 的教训：只接一条命令的缺陷
+/// 会被另一条的绿灯掩盖 ⇒ 两条都要有自己的断言）。
+fn simulation_restart(_params: &Value, state: &ServerState) -> String {
+    state.reset_round();
+    "重启仿真成功".to_string()
+}
+
+/// `getSimulationTime`：返回 time + timeStep，保留 4 位小数（逆向事实，docs/02 §1.5）。
+fn get_simulation_time(_params: &Value, state: &ServerState) -> String {
+    let t = state.with_sim(|sim| sim.current_time());
+    format!("{t:.4}")
+}
+
+/// `getSimulationSpeed`：返回 simulationSpeedChange/60（逆向事实，docs/02 §1.5）；
+/// 1 倍速 = 1/60 = 0.0166667（Python 端再用它 × time_step 作 sleep）。
+fn get_simulation_speed(_params: &Value, _state: &ServerState) -> String {
+    "0.016666666666666666".to_string()
+}
+
+/// `setRsuSpeedLimit`：协议保真（批次 91 / TD-152，源码 `ClientRequest.java:298-321` +
+/// `CommunicationInterface.java:27-37` + `RSUAppLayer.java:104-112`）：
+/// 成功串 `设置RSU目标限速成功`；失败串 `设置RSU目标限速失败：{原因}`，原因三条：
+/// `RSU does not exist or is inactive: {id}` / `speedLimitKmh must be finite and non-negative`
+/// / `RSU has no VSL control zone: {id}`。**提交只记目标**，广播记账在 1 s 相位。
+fn set_rsu_speed_limit(params: &Value, state: &ServerState) -> String {
+    let rsu_id = params.get("rsuId").and_then(|v| v.as_str()).unwrap_or("");
+    let kmh = params.get("speedLimitKmh").and_then(|v| v.as_f64());
+    let fail = |msg: String| format!("设置RSU目标限速失败：{msg}");
+    let Some(kmh) = kmh else {
+        return fail("speedLimitKmh must be finite and non-negative".to_string());
+    };
+    if !kmh.is_finite() || kmh < 0.0 {
+        return fail("speedLimitKmh must be finite and non-negative".to_string());
+    }
+    state.with_sim(|sim| {
+        let rsu_ok = sim
+            .net
+            .rsu
+            .as_ref()
+            .map(|r| r.enabled && r.name == rsu_id)
+            .unwrap_or(false);
+        if !rsu_ok {
+            return fail(format!("RSU does not exist or is inactive: {rsu_id}"));
         }
-        "simulationStep" => {
-            // 每步**无条件**记账（`CONSENSUS.md` D3b / `spec.md` §4.2）：采样点在本步
-            // `step()` 返回之后（原版顺序：`vehicleCalculate` → 统计 → 轨迹）。
-            // 记账是**只读观察**：`ResultRecorder::record_step` 只读 `&Simulator`，
-            // 不写仿真器任何字段（`src/sim.rs` 全批零 diff）。
-            // 锁序固定 sim → recorder（全文件同序 ⇒ 不会死锁）。
-            state.step_and_record();
-            "仿真步进成功".to_string()
+        if !sim.has_vsl_zone() {
+            return fail(format!("RSU has no VSL control zone: {rsu_id}"));
         }
-        "simulationRestart" => {
-            // 与 `start` 是**两个不同的匹配臂**，各自清账（M5 修复轮 M2 的教训：
-            // 只接一条臂的缺陷会被另一条的绿灯掩盖 ⇒ 两条都要有自己的断言）。
-            state.reset_round();
-            "重启仿真成功".to_string()
-        }
-        "getSimulationTime" => {
-            // 逆向事实（docs/02 §1.5）：返回 time + timeStep，保留 4 位小数
-            let t = state.with_sim(|sim| sim.current_time());
-            format!("{t:.4}")
-        }
-        "getSimulationSpeed" => {
-            // 逆向事实（docs/02 §1.5）：返回 simulationSpeedChange/60，
-            // 1 倍速 = 1/60 = 0.0166667（Python 端再用它 × time_step 作 sleep）
-            "0.016666666666666666".to_string()
-        }
-        "setRsuSpeedLimit" => {
-            // 协议保真（批次 91 / TD-152，源码 `ClientRequest.java:298-321` +
-            // `CommunicationInterface.java:27-37` + `RSUAppLayer.java:104-112`）：
-            // 成功串 `设置RSU目标限速成功`；失败串 `设置RSU目标限速失败：{原因}`，原因三条：
-            //   `RSU does not exist or is inactive: {id}` / `speedLimitKmh must be finite and non-negative`
-            //   / `RSU has no VSL control zone: {id}`。**提交只记目标**，广播记账在 1 s 相位。
-            let rsu_id = params.get("rsuId").and_then(|v| v.as_str()).unwrap_or("");
-            let kmh = params.get("speedLimitKmh").and_then(|v| v.as_f64());
-            let fail = |msg: String| format!("设置RSU目标限速失败：{msg}");
-            let Some(kmh) = kmh else {
-                return Some(fail("speedLimitKmh must be finite and non-negative".to_string()));
-            };
-            if !kmh.is_finite() || kmh < 0.0 {
-                return Some(fail("speedLimitKmh must be finite and non-negative".to_string()));
-            }
-            state.with_sim(|sim| {
-                let rsu_ok = sim
-                    .net
-                    .rsu
-                    .as_ref()
-                    .map(|r| r.enabled && r.name == rsu_id)
-                    .unwrap_or(false);
-                if !rsu_ok {
-                    return fail(format!("RSU does not exist or is inactive: {rsu_id}"));
-                }
-                if !sim.has_vsl_zone() {
-                    return fail(format!("RSU has no VSL control zone: {rsu_id}"));
-                }
-                sim.set_rsu_speed_limit(kmh);
-                "设置RSU目标限速成功".to_string()
-            })
-        }
-        "getRsuReceivedBsms" => handle_get_bsms(params, state),
-        "getAllVehiclesInfo" => handle_get_all_vehicles(params, state),
-        "getVehicleCount" => {
-            let c = state.with_sim(|sim| sim.vehicle_count());
-            format!("{c}")
-        }
-        "getVehicleIdList" => state.with_sim(|sim| {
-            let ids = sim.protocol_vehicle_ids();
-            serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
-        }),
-        "getSingleVehicleInfo" => handle_get_single_vehicle(params, state),
-        _ => return None,
+        sim.set_rsu_speed_limit(kmh);
+        "设置RSU目标限速成功".to_string()
     })
+}
+
+/// `getVehicleCount`：当前活动车辆数。
+fn get_vehicle_count(_params: &Value, state: &ServerState) -> String {
+    let c = state.with_sim(|sim| sim.vehicle_count());
+    format!("{c}")
+}
+
+/// `getVehicleIdList`：当前活动车辆 id 的 JSON 数组文本。
+fn get_vehicle_id_list(_params: &Value, state: &ServerState) -> String {
+    state.with_sim(|sim| {
+        let ids = sim.protocol_vehicle_ids();
+        serde_json::to_string(&ids).unwrap_or_else(|_| "[]".to_string())
+    })
+}
+
+/// 本族**命令表**：`命令名 → 处理函数`（11 条回合/时钟/RSU/车辆快照命令），
+/// [`dispatch`] 的唯一分派来源（T-128H）。
+pub(crate) const COMMANDS: &[(&str, Handler)] = &[
+    ("start", start),
+    ("simulationStep", simulation_step),
+    ("simulationRestart", simulation_restart),
+    ("getSimulationTime", get_simulation_time),
+    ("getSimulationSpeed", get_simulation_speed),
+    ("setRsuSpeedLimit", set_rsu_speed_limit),
+    ("getRsuReceivedBsms", handle_get_bsms),
+    ("getAllVehiclesInfo", handle_get_all_vehicles),
+    ("getVehicleCount", get_vehicle_count),
+    ("getVehicleIdList", get_vehicle_id_list),
+    ("getSingleVehicleInfo", handle_get_single_vehicle),
+];
+
+/// 认领 11 条 legacy 命令并返回响应文本；不认领返回 `None`（查 [`COMMANDS`] 表）。
+pub fn dispatch(func: &str, params: &Value, state: &ServerState) -> Option<String> {
+    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
+    Some(handler(params, state))
 }
 
 const MAX_BSM_PER_RESPONSE: usize = 2000;
