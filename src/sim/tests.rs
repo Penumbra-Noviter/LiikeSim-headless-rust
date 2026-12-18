@@ -3721,14 +3721,14 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
     #[test]
     fn phase_flips_on_21st_whole_second_tick() {
         let mut sim = Simulator::new(signal_net((20, 20), ("GGG", "RRR")), 0.1);
-        assert_eq!(sim.signals.intersection(1).expect("交叉口 1").now_phase, 1, "起步相位");
+        assert_eq!(sim.signals.intersection(1).expect("交叉口 1").now_phase(), 1, "起步相位");
 
         for _ in 0..200 {
             sim.step();
         }
         assert_eq!(sim.time, 20.0, "200 步 × dt=0.1 = 20 个整秒");
         assert_eq!(
-            sim.signals.intersection(1).expect("交叉口 1").now_phase,
+            sim.signals.intersection(1).expect("交叉口 1").now_phase(),
             1,
             "20 次整秒 tick 后仍必须是相位 1：第 21 次才翻转（反例：断言 == 2 必红）"
         );
@@ -3738,7 +3738,7 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         }
         assert_eq!(sim.time, 21.0, "再 10 步 = 第 21 次整秒 tick");
         assert_eq!(
-            sim.signals.intersection(1).expect("交叉口 1").now_phase,
+            sim.signals.intersection(1).expect("交叉口 1").now_phase(),
             2,
             "第 21 次整秒 tick 必须翻转（时长单位 = 仿真秒）"
         );
@@ -3757,9 +3757,9 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         let ids: Vec<i32> = sim.signals.intersections().keys().copied().collect();
         assert_eq!(ids, vec![1, 2], "节点集合 = 全部 num>0 的 <node>（与 tl 无关）");
         let inter = sim.signals.intersection(1).expect("节点 1 有配时");
-        assert_eq!(inter.phases.len(), 2);
-        assert_eq!(inter.cycle_time, 40, "phaseTime 累计 = 20 + 20");
-        assert!(sim.signals.intersection(2).expect("节点 2 在表内").phases.is_empty(),
+        assert_eq!(inter.phases().len(), 2);
+        assert_eq!(inter.cycle_time(), 40, "phaseTime 累计 = 20 + 20");
+        assert!(sim.signals.intersection(2).expect("节点 2 在表内").phases().is_empty(),
                 "节点 2 无 <signalTiming> ⇒ 空相位（存在但不门控）");
         assert!(sim.signals.warnings().is_empty(), "本构型合法：{:?}", sim.signals.warnings());
     }
@@ -3779,8 +3779,8 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         }
         let inter = sim.signals.intersection(1).expect("交叉口 1");
         assert_eq!(sim.time, 41.0);
-        assert_eq!(inter.now_phase, 1, "第 41 次 tick 环回到起始相位");
-        assert_eq!(inter.now_cycle_time, 1, "环点归 1（不是 0、不是 41）");
+        assert_eq!(inter.now_phase(), 1, "第 41 次 tick 环回到起始相位");
+        assert_eq!(inter.now_cycle_time(), 1, "环点归 1（不是 0、不是 41）");
 
         // 反例守卫：第 40 次 tick 时应恰好停在环尾（now_cycle_time == cycle_time），相位仍是 2
         let mut sim40 = Simulator::new(signal_net((20, 20), ("GGG", "RRR")), 0.1);
@@ -3788,8 +3788,8 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
             sim40.step();
         }
         let inter40 = sim40.signals.intersection(1).expect("交叉口 1");
-        assert_eq!(inter40.now_phase, 2, "第 40 次 tick 尚未环回");
-        assert_eq!(inter40.now_cycle_time, 40, "第 40 次 tick 恰好等于 cycle_time");
+        assert_eq!(inter40.now_phase(), 2, "第 40 次 tick 尚未环回");
+        assert_eq!(inter40.now_cycle_time(), 40, "第 40 次 tick 恰好等于 cycle_time");
     }
 
     /// 验收 4：`duration` 的单位是**仿真秒**（不是步数）：两相位都设 5 ⇒ 稳定后相邻两次翻转
@@ -3801,10 +3801,10 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
     fn duration_unit_is_sim_seconds_not_steps() {
         let mut sim = Simulator::new(signal_net((5, 5), ("GGG", "RRR")), 0.1);
         let mut flips: Vec<f64> = Vec::new();
-        let mut last = sim.signals.intersection(1).expect("交叉口 1").now_phase;
+        let mut last = sim.signals.intersection(1).expect("交叉口 1").now_phase();
         for _ in 0..400 {
             sim.step();
-            let now = sim.signals.intersection(1).expect("交叉口 1").now_phase;
+            let now = sim.signals.intersection(1).expect("交叉口 1").now_phase();
             if now != last {
                 flips.push(sim.time);
                 last = now;
@@ -3832,20 +3832,20 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
             sim.step();
         }
         let moved = sim.signals.intersection(1).expect("交叉口 1");
-        assert_eq!((moved.now_phase, moved.now_cycle_time), (2, 21), "先跑出非初值");
+        assert_eq!((moved.now_phase(), moved.now_cycle_time()), (2, 21), "先跑出非初值");
 
         sim.reset();
         {
             let inter = sim.signals.intersection(1).expect("交叉口 1");
-            assert_eq!(inter.now_phase, 1, "回 min(phases)");
-            assert_eq!(inter.now_cycle_time, 0, "时钟归零");
-            assert_eq!(inter.cycle_time, 40, "环总时长回 XML 构型");
-            assert_eq!(inter.phases[&1].duration, 20, "相位时长回 XML 构型");
-            assert_eq!(inter.phases[&2].duration, 20);
+            assert_eq!(inter.now_phase(), 1, "回 min(phases)");
+            assert_eq!(inter.now_cycle_time(), 0, "时钟归零");
+            assert_eq!(inter.cycle_time(), 40, "环总时长回 XML 构型");
+            assert_eq!(inter.phases()[&1].duration, 20, "相位时长回 XML 构型");
+            assert_eq!(inter.phases()[&2].duration, 20);
         }
         sim.reset();
         let inter = sim.signals.intersection(1).expect("交叉口 1");
-        assert_eq!((inter.now_phase, inter.now_cycle_time, inter.cycle_time), (1, 0, 40),
+        assert_eq!((inter.now_phase(), inter.now_cycle_time(), inter.cycle_time()), (1, 0, 40),
                    "连续两次 reset 状态一致且不 panic");
     }
 
@@ -3870,8 +3870,8 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
             "全绿相位下 100 次 tick 后仍恒绿"
         );
         let inter = sim.signals.intersection(1).expect("交叉口 1");
-        assert!(inter.now_light.values().all(|&l| l == crate::signal::Light::Green),
-                "now_light 与初值逐元素相同：{:?}", inter.now_light);
+        assert!(inter.now_light().values().all(|&l| l == crate::signal::Light::Green),
+                "now_light 与初值逐元素相同：{:?}", inter.now_light());
     }
 
     // ================== T-209：信号门控（红/黄停线，G6） ==================
@@ -4150,7 +4150,7 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         // 起拍：nowCycleTime = 0 ⇒ 剩余 5 s ≥ 3 ⇒ 不触发
         let index = sim.build_lane_index();
         let v = sim.vehicles.get("lead").expect("车在网").clone();
-        assert_eq!(sim.signals.intersection(1).expect("交叉口 1").now_phase, 1, "前提：当前相位 1");
+        assert_eq!(sim.signals.intersection(1).expect("交叉口 1").now_phase(), 1, "前提：当前相位 1");
         assert_eq!(
             sim.signal_stop_gap(&index, &v), None,
             "绿灯剩余 5 s（≥ 3）⇒ 前瞻不得触发"
@@ -4160,12 +4160,12 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         for _ in 0..30 {
             sim.step();
         }
-        let now = sim.signals.intersection(1).expect("交叉口 1").now_cycle_time;
+        let now = sim.signals.intersection(1).expect("交叉口 1").now_cycle_time();
         assert_eq!(now, 3, "30 步 = 3 次整秒 tick");
         let index = sim.build_lane_index();
         let v = sim.vehicles.get("lead").expect("车在网").clone();
         assert_eq!(
-            sim.signals.intersection(1).expect("交叉口 1").now_phase, 1,
+            sim.signals.intersection(1).expect("交叉口 1").now_phase(), 1,
             "仍在相位 1（5 s 时长，第 6 次 tick 才翻）"
         );
         assert!(
@@ -4984,7 +4984,7 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         // 前置事实：相位 1 的累计末时刻已被 `saturating_add` 饱和成 `i32::MAX`
         // ⇒ 新 seam 给出的剩余绿灯时间必须是极大值（下一相位对同灯位为绿，走叠加分支仍饱和）。
         assert_eq!(
-            sim.signals.intersection(1).expect("交叉口 1").now_cycle_time, 0,
+            sim.signals.intersection(1).expect("交叉口 1").now_cycle_time(), 0,
             "前置：时钟从 0 起"
         );
         let remaining = sim

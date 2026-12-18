@@ -157,7 +157,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/road_api.rs` | 1938 |
 | `src/server.rs` | 2220 |
 | `src/server_state.rs` | 140 |
-| `src/signal.rs` | 2336 |
+| `src/signal.rs` | 2382 |
 | `src/signal_api.rs` | 1686 |
 | `src/sim/chain.rs` | 363 |
 | `src/sim/config.rs` | 639 |
@@ -182,7 +182,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim.rs` | 1099 |
 | `src/vehicle_api.rs` | 3362 |
 | `src/vehicle_attrs.rs` | 337 |
-| **合计** | **47040** |
+| **合计** | **47086** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

@@ -43,33 +43,37 @@ pub struct Phase {
 }
 
 /// 一个交叉口的信号构型与当前时钟状态。
+///
+/// **写面只走 [`Intersection::apply_state`] / [`Intersection::apply_duration`] /
+/// [`Intersection::apply_phase`]**：相位表、灯色映射与时钟字段都是私有的，
+/// 外部只经只读访问器读取（批次 134 / T-134C，TD-209）。
 #[derive(Debug, Clone, Default)]
 pub struct Intersection {
     /// 节点号（= XML `<node num>`）
     pub id: i32,
     /// 相位表，键 = [`Phase::no`]
-    pub phases: BTreeMap<i32, Phase>,
+    phases: BTreeMap<i32, Phase>,
     /// 相位起点累计末时刻（秒），键 = [`Phase::no`]
-    pub phase_time: BTreeMap<i32, i32>,
+    phase_time: BTreeMap<i32, i32>,
     /// 相位环：当前相位 → 下一相位。
     ///
     /// **私有**（TD-44 / T-724）：环只有两个内部读者 —— 本模块的
     /// [`Intersection::remaining_green_time`] 与 [`IntersectionTable::phase_change`]。
     /// 「剩余绿灯时间」的计算搬回本模块后，本字段失去唯一外部读者（仿真内核），故撤 `pub`。
-    /// 相位号/灯色/时钟的对外读面仍走其余字段。
+    /// 相位号/灯色/时钟的对外读面仍走只读访问器。
     now_to_next: BTreeMap<i32, i32>,
     /// 每个相位下「灯位号(1 基) → 灯」
-    pub phase_light: BTreeMap<i32, BTreeMap<i32, Light>>,
+    phase_light: BTreeMap<i32, BTreeMap<i32, Light>>,
     /// 当前相位下的「灯位号 → 灯」
-    pub now_light: BTreeMap<i32, Light>,
+    now_light: BTreeMap<i32, Light>,
     /// 环总时长（秒）
-    pub cycle_time: i32,
+    cycle_time: i32,
     /// 当前相位号（0 = 无相位）
-    pub now_phase: i32,
+    now_phase: i32,
     /// 当前相位已过秒数
-    pub now_cycle_time: i32,
+    now_cycle_time: i32,
     /// 相位偏移（秒，XML `offset`）；本实现只存不用于对齐
-    pub offset: i32,
+    offset: i32,
     /// 本节点**全部**参与信号判定的灯位号（1 基），= 原版 `connectionHashMap.keySet()`。
     ///
     /// 写入侧（`apply_state`）重建某个相位的灯映射时，必须遍历**这个集合**而不是
@@ -77,6 +81,48 @@ pub struct Intersection {
     /// 若某个灯位在旧串里是脏字符（本实现自定的降级，原版会加载期报错），
     /// 按旧键集重建就会永久丢掉该灯位。私有字段：协议层不需要它。
     link_indices: BTreeSet<i32>,
+}
+
+impl Intersection {
+    /// 相位表只读视图（键 = 相位号；批次 134 / T-134C）。
+    pub fn phases(&self) -> &BTreeMap<i32, Phase> {
+        &self.phases
+    }
+
+    /// 各相位起点累计末时刻只读视图（秒）。
+    pub fn phase_time(&self) -> &BTreeMap<i32, i32> {
+        &self.phase_time
+    }
+
+    /// 各相位灯位映射只读视图（`相位号 → (灯位号 → 灯)`）。
+    pub fn phase_light(&self) -> &BTreeMap<i32, BTreeMap<i32, Light>> {
+        &self.phase_light
+    }
+
+    /// 当前相位灯位映射只读视图（`灯位号 → 灯`）。
+    pub fn now_light(&self) -> &BTreeMap<i32, Light> {
+        &self.now_light
+    }
+
+    /// 环总时长（秒）。
+    pub fn cycle_time(&self) -> i32 {
+        self.cycle_time
+    }
+
+    /// 当前相位号（0 = 无相位）。
+    pub fn now_phase(&self) -> i32 {
+        self.now_phase
+    }
+
+    /// 当前相位已过秒数。
+    pub fn now_cycle_time(&self) -> i32 {
+        self.now_cycle_time
+    }
+
+    /// 相位偏移（秒，XML `offset`；本实现只存不用于对齐）。
+    pub fn offset(&self) -> i32 {
+        self.offset
+    }
 }
 
 /// 写入被拒的原因。
