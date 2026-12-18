@@ -404,61 +404,339 @@ mod tests {
         fields.into_iter().map(|f| format!("sim.{f}")).collect()
     }
 
-    fn production_part(src: &str) -> String {
-        let normalized = src.replace("\r\n", "\n");
-        normalized
-            .split("\n#[cfg(test)]\nmod tests")
-            .next()
-            .expect("源文件缺少测试模块分隔")
-            .to_string()
+    /// 把注释/字符串字面量（含嵌套块注释、普通/字节字符串、raw string、char literal）替换成
+    /// 等长空格（保留换行）；行号与字节偏移不变，返回合法 UTF-8。
+    ///
+    /// 批次 131 / T-131D：字段守护只看代码字形，不能被注释/字符串里的 `sim.net` 触发器，
+    /// 也不能把注释中的假 `#[cfg(test)]` 当作测试段起点。
+    fn blank_range(out: &mut [u8], start: usize, end: usize) {
+        for b in &mut out[start..end] {
+            if *b != b'\n' && *b != b'\r' {
+                *b = b' ';
+            }
+        }
     }
 
-    /// 命中数（**按 Rust 标识符边界**匹配，不是裸子串）。
+    fn utf8_char_len(b: u8) -> usize {
+        if b < 0x80 {
+            1
+        } else if b >> 5 == 0b110 {
+            2
+        } else if b >> 4 == 0b1110 {
+            3
+        } else if b >> 3 == 0b11110 {
+            4
+        } else {
+            1
+        }
+    }
+
+    /// 若 `i` 处是 char literal（不是 lifetime），返回其结束字节下标（闭引号之后）。
+    fn char_literal_end(b: &[u8], i: usize) -> Option<usize> {
+        let mut j = i + 1;
+        if j >= b.len() {
+            return None;
+        }
+        if b[j] == b'\\' {
+            j += 1;
+            if j >= b.len() {
+                return None;
+            }
+            match b[j] {
+                b'x' => {
+                    j += 3; // x + 两个十六进制位
+                }
+                b'u' => {
+                    j += 1;
+                    if b.get(j) != Some(&b'{') {
+                        return None;
+                    }
+                    j += 1;
+                    while j < b.len() && b[j] != b'}' {
+                        j += 1;
+                    }
+                    if j >= b.len() {
+                        return None;
+                    }
+                    j += 1;
+                }
+                _ => j += 1,
+            }
+            if b.get(j) == Some(&b'\'') {
+                Some(j + 1)
+            } else {
+                None
+            }
+        } else {
+            let clen = utf8_char_len(b[j]);
+            if j + clen < b.len() && b[j + clen] == b'\'' {
+                Some(j + clen + 1)
+            } else {
+                None
+            }
+        }
+    }
+
+    /// 若 `i` 处开始 raw string（`r"..."` / `r#"..."#` / `br"..."` / `br##"..."##`），
+    /// 返回（开引号下标, 井号数）；不是 raw string 返回 `None`。
+    fn raw_string_open(b: &[u8], i: usize) -> Option<(usize, usize)> {
+        if i > 0 && is_ident_byte(b[i - 1]) {
+            return None;
+        }
+        let mut j = i;
+        if b.get(j) == Some(&b'b') {
+            j += 1;
+        }
+        if b.get(j) != Some(&b'r') {
+            return None;
+        }
+        j += 1;
+        let mut hashes = 0;
+        while b.get(j) == Some(&b'#') {
+            hashes += 1;
+            j += 1;
+        }
+        (b.get(j) == Some(&b'"')).then_some((j, hashes))
+    }
+
+    fn mask_non_code(src: &str) -> String {
+        let bytes = src.as_bytes();
+        let mut out = bytes.to_vec();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
+                let start = i;
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                blank_range(&mut out, start, i);
+                continue;
+            }
+            if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                let start = i;
+                i += 2;
+                let mut depth = 1usize;
+                while i < bytes.len() && depth > 0 {
+                    if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                blank_range(&mut out, start, i.min(bytes.len()));
+                continue;
+            }
+            if let Some((quote, hashes)) = raw_string_open(bytes, i) {
+                let start = i;
+                i = quote + 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'"' {
+                        let mut k = i + 1;
+                        let mut seen = 0usize;
+                        while seen < hashes && bytes.get(k) == Some(&b'#') {
+                            seen += 1;
+                            k += 1;
+                        }
+                        if seen == hashes {
+                            i = k;
+                            break;
+                        }
+                    }
+                    i += 1;
+                }
+                blank_range(&mut out, start, i.min(bytes.len()));
+                continue;
+            }
+            if bytes[i] == b'"' {
+                let start = i;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' {
+                        i = (i + 2).min(bytes.len());
+                    } else if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    } else {
+                        i += 1;
+                    }
+                }
+                blank_range(&mut out, start, i.min(bytes.len()));
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                if let Some(end) = char_literal_end(bytes, i) {
+                    blank_range(&mut out, i, end);
+                    i = end;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        String::from_utf8(out).expect("mask_non_code 保持 UTF-8")
+    }
+
+    fn production_part(src: &str) -> String {
+        let normalized = src.replace("\r\n", "\n");
+        let masked = mask_non_code(&normalized);
+        let pos = masked
+            .find("\n#[cfg(test)]\nmod tests")
+            .expect("源文件缺少测试模块分隔");
+        normalized[..pos].to_string()
+    }
+
+    /// 命中数：**按 token / 标识符边界匹配**，不是裸子串；先屏蔽注释与字符串。
     ///
-    /// 批次 125 / T-125F 修：`prod.contains("sim.time")` 这种裸子串会误命中
-    /// `sim.time_entrance_vehicle_count(...)` 这类**合法的方法调用**（方法名以字段名开头），
-    /// 3 族时代没暴露是因为那三个文件里没有同前缀的方法；扩到 8 族时 `road_api.rs`
-    /// 立刻撞上。边界定义取 Rust 的标识符字符集（`[A-Za-z0-9_]`）—— 字段名后跟
-    /// `.` / `(` / `)` / 空白 / 行尾 / 分号 都算真访问，跟 `_x` / 字母数字 就不算。
+    /// 批次 131 / T-131D 收紧：
+    /// - 注释（`//`、嵌套 `/* */`）与字符串/char 字面量先替换为空格，再按 token 扫描；
+    /// - 非 ASCII 字节也算标识符字节（`sim.neté` 是字段 `neté`，不算访问 `net`）；
+    /// - 直接形式 `sim . field`、括号解引用形式 `(*sim).field`、以及简单 `let s = sim; s.field`
+    ///   别名（含 `&mut *sim` RHS）都计入；任意经函数/参数传递的别名不在文本级检查能力内
+    ///   （票面已登记为语义级残余，需编译器级分析）。
     fn is_ident_byte(b: u8) -> bool {
-        b.is_ascii_alphanumeric() || b == b'_'
+        b.is_ascii_alphanumeric() || b == b'_' || b >= 0x80
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum Tok<'a> {
+        Ident(&'a str),
+        Punct(u8),
+    }
+
+    fn lex_code(code: &str) -> Vec<Tok<'_>> {
+        let bytes = code.as_bytes();
+        let mut toks = Vec::new();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i].is_ascii_whitespace() {
+                i += 1;
+            } else if is_ident_byte(bytes[i]) {
+                let start = i;
+                while i < bytes.len() && is_ident_byte(bytes[i]) {
+                    i += 1;
+                }
+                toks.push(Tok::Ident(&code[start..i]));
+            } else {
+                toks.push(Tok::Punct(bytes[i]));
+                i += 1;
+            }
+        }
+        toks
+    }
+
+    /// 括号解引用：`(*sim).field` 或 `(&mut *sim).field` 中的 `sim` 位置返回真。
+    fn is_parenthesized_deref(toks: &[Tok<'_>], i: usize) -> bool {
+        if toks.get(i + 1) != Some(&Tok::Punct(b')')) {
+            return false;
+        }
+        let mut j = i;
+        if j == 0 || toks.get(j - 1) != Some(&Tok::Punct(b'*')) {
+            return false;
+        }
+        j -= 1;
+        while j > 0 {
+            match toks.get(j - 1) {
+                Some(Tok::Punct(b'*')) | Some(Tok::Punct(b'&')) | Some(Tok::Ident("mut")) => {
+                    j -= 1;
+                }
+                Some(Tok::Punct(b'(')) => return true,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    /// 简单直接别名：`let [mut] alias = [&] [mut] [*] object ;` ⇒ 返回 (alias, 分号之后下标)。
+    fn parse_simple_alias<'a>(
+        toks: &[Tok<'a>],
+        i: usize,
+        object: &str,
+    ) -> Option<(&'a str, usize)> {
+        let mut j = i + 1;
+        if toks.get(j) == Some(&Tok::Ident("mut")) {
+            j += 1;
+        }
+        let Tok::Ident(alias) = *toks.get(j)? else {
+            return None;
+        };
+        j += 1;
+        if toks.get(j) == Some(&Tok::Punct(b':')) {
+            j += 1;
+            while j < toks.len()
+                && toks[j] != Tok::Punct(b'=')
+                && toks[j] != Tok::Punct(b';')
+            {
+                j += 1;
+            }
+        }
+        if toks.get(j) != Some(&Tok::Punct(b'=')) {
+            return None;
+        }
+        j += 1;
+        while matches!(
+            toks.get(j),
+            Some(Tok::Punct(b'&')) | Some(Tok::Punct(b'*')) | Some(Tok::Ident("mut"))
+        ) {
+            j += 1;
+        }
+        if toks.get(j) == Some(&Tok::Ident(object))
+            && toks.get(j + 1) == Some(&Tok::Punct(b';'))
+        {
+            Some((alias, j + 2))
+        } else {
+            None
+        }
+    }
+
+    fn field_hits_in_code(code: &str, object: &str, field: &str) -> usize {
+        let toks = lex_code(code);
+        let mut aliases: Vec<&str> = Vec::new();
+        let mut hits = 0;
+        let mut i = 0;
+        while i < toks.len() {
+            if toks[i] == Tok::Ident("let") {
+                if let Some((alias, next)) = parse_simple_alias(&toks, i, object) {
+                    aliases.push(alias);
+                    i = next;
+                    continue;
+                }
+            }
+            if let Tok::Ident(name) = toks[i] {
+                let is_object = name == object || aliases.iter().any(|a| *a == name);
+                if is_object {
+                    let field_at = if toks.get(i + 1) == Some(&Tok::Punct(b'.')) {
+                        Some(i + 2)
+                    } else if toks.get(i + 1) == Some(&Tok::Punct(b')'))
+                        && is_parenthesized_deref(&toks, i)
+                    {
+                        (toks.get(i + 2) == Some(&Tok::Punct(b'.'))).then_some(i + 3)
+                    } else {
+                        None
+                    };
+                    if let Some(at) = field_at {
+                        if let Some(Tok::Ident(got)) = toks.get(at) {
+                            if *got == field {
+                                hits += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        hits
     }
 
     fn field_hits(haystack: &str, needle: &str) -> usize {
         let (object, field) = needle
             .split_once('.')
             .expect("needle 必须形如 object.field");
-        let bytes = haystack.as_bytes();
-        let mut hits = 0;
-        let mut from = 0;
-        while let Some(rel) = haystack[from..].find(object) {
-            let start = from + rel;
-            let mut i = start + object.len();
-            from = i;
-            // 左侧标识符边界：`mysim.net` 不算访问 `sim.net`。
-            let left_ok = start == 0 || !is_ident_byte(bytes[start - 1]);
-            // `sim . field` / `sim\n    .field` 与连续写法等价（Rust 允许空白围绕 `.`）。
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if i >= bytes.len() || bytes[i] != b'.' {
-                continue;
-            }
-            i += 1;
-            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            if !haystack[i..].starts_with(field) {
-                continue;
-            }
-            let end = i + field.len();
-            let right_ok = bytes.get(end).is_none_or(|&c| !is_ident_byte(c));
-            if left_ok && right_ok {
-                hits += 1;
-            }
-            from = end;
-        }
-        hits
+        let code = mask_non_code(haystack);
+        field_hits_in_code(&code, object, field)
     }
 
     #[test]
@@ -525,7 +803,8 @@ mod tests {
         let _ = simulator_fields(src);
     }
 
-    /// 匹配器自检：换行与空白围绕 `.` 等价；前后标识符边界仍收紧。
+    /// 匹配器自检：换行与空白围绕 `.` 等价；前后标识符边界仍收紧；
+    /// 批次 131 / T-131D 加注释屏蔽、括号解引用、简单别名与 Unicode 边界。
     #[test]
     fn field_matcher_sees_line_breaks_and_spaces() {
         assert_eq!(field_hits("let rsu = sim\n        .net\n        .rsu;", "sim.net"), 1);
@@ -534,6 +813,27 @@ mod tests {
         assert_eq!(field_hits("let t = mysim.net;", "sim.net"), 0);
         assert_eq!(field_hits("let t = xsim.time;", "sim.time"), 0);
         assert_eq!(field_hits("let t = sim.net_extra;", "sim.net"), 0);
+        assert_eq!(field_hits("let r = sim /* c */ . net;", "sim.net"), 1);
+        assert_eq!(field_hits("let r = sim\n// c\n.net;", "sim.net"), 1);
+        assert_eq!(field_hits("let r = sim\n/* c */\n.net;", "sim.net"), 1);
+        assert_eq!(field_hits("let r = sim /* /* nested */ */ .net;", "sim.net"), 1);
+        assert_eq!(field_hits("let r = (*sim).net;", "sim.net"), 1);
+        assert_eq!(field_hits("let r = (&mut *sim).net;", "sim.net"), 1);
+        assert_eq!(field_hits("let s = sim; s.net;", "sim.net"), 1);
+        assert_eq!(field_hits("let s = &mut *sim; s.net;", "sim.net"), 1);
+        assert_eq!(field_hits("let r = sim.neté;", "sim.net"), 0);
+        assert_eq!(field_hits("let r = \"sim.net\";", "sim.net"), 0);
+        assert_eq!(field_hits("let r = r#\"sim.net\"#;", "sim.net"), 0);
+    }
+
+    /// T-131D：字符串/块注释里出现测试标记字面行不得截断生产段；真正测试段仍被切掉。
+    #[test]
+    fn production_part_ignores_test_marker_inside_string_and_comment() {
+        let src = "fn prod() {\n    let _ = \"\n#[cfg(test)]\nmod tests\";\n    /*\n#[cfg(test)]\nmod tests\n*/\n    let r = sim.net;\n}\n#[cfg(test)]\nmod tests {\n    fn t() {}\n}\n";
+        let prod = production_part(src);
+        assert!(prod.contains("let r = sim.net;"), "假标记不得截断生产段");
+        assert!(prod.contains("fn prod()"));
+        assert!(!prod.contains("fn t()"));
     }
 
     /// `protocol_rsu_active` 只取决于 `net.rsu` 的存在、启用位与名字。
