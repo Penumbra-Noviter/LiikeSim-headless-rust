@@ -14,8 +14,14 @@
 //!
 //! **搬移边界（有意留下不搬的）**：`MIN_MOVE_FOR_SAMPLE` / `WHOLE_SECOND_EPS` / `has_moved`
 //! 留在 `sim.rs` —— 前两者被 `step()` 与采样守卫直接消费，属编排侧常量，不属配置。
+//! `LS_SEED` 的整数解析器 `parse_seed` 与默认种子 `DEFAULT_SIM_SEED` 也仍留在 `sim.rs`
+//! （本模块经显式 `use super::{…}` 引用，不在本文件重定义；剩余归位候选见 TD-210）。
 
-use super::*;
+use super::{
+    CONN_ENTRY_CLEAR, DEFAULT_ENTRY_FREE_S, DEFAULT_ENTRY_GAP_EXTRA, DEFAULT_ENTRY_ZONE_M,
+    DEFAULT_MIN_GAP_EXTRA, DEFAULT_SIM_SEED, INJECT_SPAWN_HOLD_STEPS, WHOLE_SECOND_EPS,
+    ZIP_APPROACH_ZONE, ZIP_EXTRA_GAP, ZIP_ZONE, parse_seed,
+};
 
 /// 布尔 `LS_*` 开关取值（默认关）。
 ///
@@ -326,7 +332,7 @@ pub struct SimConfig {
     /// **默认关 = 保持既有标定行为**（G1 逐字节）。TD-147 实测：翻默认会让**更多换道跑完**
     /// （当前 62.5% 的起手被跨路段清掉），`lane_changes` 由 2338 **升到 24xx**、离带更远
     /// ⇒ 判负、保留作对照（同 `LS_FOLLOW_LANE_CAP`/`LS_LC_RESET_GAIN` 的处置）。
-    /// 详见 `DEVLOG.md`〈批次 76〉与 `TECH_DEBT.md` 复核关闭表的 TD-147。
+    /// 详见 `DEV_LOG.md`〈批次 76〉与 `TECH_DEBT.md` 复核关闭表的 TD-147。
     pub lc_lane_width: bool,
     /// `LS_NO_LC_RESET_HOP`（**默认开**，`=1` 关）：进入 **`Connection` 型**连接器时清 4 个增益累积器。
     ///

@@ -234,3 +234,13 @@ impl Simulator {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::Network;
+    use crate::sim::test_support::*;
+    use crate::sim::{Landing, VehicleParams};
+
+    include!("tests/history.rs");
+}

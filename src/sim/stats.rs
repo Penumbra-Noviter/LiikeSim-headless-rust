@@ -1,8 +1,11 @@
 //! 仿真内核的**诊断计数**口径（批次 133 / T-133B 自 `sim.rs` 抽出）。
 //!
-//! 五个类型 + 一张字段清单宏，全部只服务诊断输出，不参与任何行为分支：
-//! `SimStats`（单步计数，字段由 `sim_stats_fields!` 生成）、`SpawnStats`（投放成败）、
-//! `EdgeStat` / `VehStats`（逐边 / 逐车累加）、`EdgeTimeStats`（10 Hz 时间序列）。
+//! 五个类型 + 一张字段清单宏：`SimStats`（单步计数，字段由 `sim_stats_fields!` 生成）、
+//! `SpawnStats`（投放成败）、`EdgeStat` / `VehStats`（逐边 / 逐车累加）、
+//! `EdgeTimeStats`（10 Hz 时间序列）。`SimStats` / `SpawnStats` 只服务诊断输出；
+//! `EdgeStat` / `VehStats` / `EdgeTimeStats` 同时是协议 `time*` 查询与历史统计的数据源
+//! （见 `sim/protocol.rs` 的 `protocol_veh_stats_iter`、`sim/history.rs`、`road_api.rs`），
+//! 改动会牵动 `proto_smoke` 与 5 份 golden 语料 —— **不是纯诊断面**。
 //!
 //! **为什么是独立 module**：`sim.rs` 原本把「仿真编排」与「诊断口径」混在一个 2489 行的
 //! 模块里，接口 56 项；诊断口径的改动（加一个计数器、改一个字段语义）与编排逻辑的改动
@@ -294,11 +297,13 @@ mod tests {
         let _: crate::sim::EdgeTimeStats = crate::sim::EdgeTimeStats::default();
     }
 
-    /// **字段顺序契约**：`sim_stats_fields!` 的清单顺序即 `Debug` 输出顺序，`traj_diag` 的
-    /// `[stats] SimStats {...}` 行与既有 stderr 比对工具按字段名/顺序识别。
+    /// **字段顺序抽检（本 module 内）**：`sim_stats_fields!` 的清单顺序即 `Debug` 输出顺序，
+    /// `traj_diag` 的 `[stats] SimStats {...}` 行按字段顺序被既有 stderr 比对工具识别。
     ///
-    /// 断言「首字段是 `veh_steps`」这一**位置事实**：在宏清单里调换任意两个字段的位置都会
-    /// 改变 `Debug` 输出的首项或后续顺序 ⇒ 本条变红（这是可失败的，不是恒真）。
+    /// 这里只断「首字段是 `veh_steps`」与前四字段的相对序（局部可失败：改首项/前四项次序即红）。
+    /// **全部字段**的名字与顺序由既有
+    /// `src/sim/tests.rs::sim_stats_field_names_and_order_match_pre_macro_declaration` 的
+    /// 全量 Debug 串字面量锁住 —— 本测试不声称「调换任意两字段都会红」。
     #[test]
     fn debug_field_order_starts_with_the_first_listed_field() {
         let s = SimStats::default();
@@ -331,8 +336,9 @@ mod tests {
         assert_eq!(e.average_acceleration(), Some(-1.0));
     }
 
-    /// `AddAssign<&SimStats>` 逐字段累加 —— 只在本 module 内自证一条最小编译期契约：
-    /// 累加后每个字段都变（漏加一个字段会让对应断言红）。
+    /// `AddAssign<&SimStats>` 由 `sim_stats_fields!` 宏生成；这里只抽检 4 个代表字段的累加
+    /// （本 module 的轻量自检）。**全部字段**的逐字段等价由既有
+    /// `src/sim/tests.rs::add_assign_is_equivalent_to_hand_written_fieldwise_sum`（T-705）锁住。
     #[test]
     fn add_assign_touches_every_field() {
         let mut acc = SimStats::default();

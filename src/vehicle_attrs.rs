@@ -231,6 +231,7 @@ pub fn vehicle_attrs(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::network::Network;
 
     /// 测试用「直接摆车」：与 `vehicle_api` 测试里的 `put_vehicle` 同一套字面量口径
     /// （自然车来源、不延迟加速、无换道/路径计划）。
@@ -268,7 +269,7 @@ mod tests {
     }
 
     /// **直测 seam（不经 dispatch）**：22 属性的键集合与顺序契约由清单本身给出；
-    /// 这里断言「清单 22 项 + 无重复 + 装配结果与清单键集合一致」。
+    /// 这里断言「清单 22 项 + 无重复 + **直呼 `vehicle_attrs` 的装配结果**与清单键集合一致」。
     #[test]
     fn vehicle_attrs_keys_match_the_declared_list() {
         assert_eq!(VEHICLE_ATTRS.len(), 22, "22 属性清单长度");
@@ -276,6 +277,28 @@ mod tests {
         uniq.sort_unstable();
         uniq.dedup();
         assert_eq!(uniq.len(), 22, "清单内不得有重复键");
+
+        // 直呼 seam（不经 dispatch）：Legacy + 空列表 = 全量 22 键。
+        let sim = Simulator::new(Network::default(), 0.1);
+        let v = vehicle_at(1, 1, 0.0);
+        let all =
+            vehicle_attrs(&sim, &v, &[], AttrMode::Legacy).expect("Legacy 空列表应装全量");
+        let mut got: Vec<&str> = all.keys().map(String::as_str).collect();
+        got.sort_unstable();
+        assert_eq!(got, uniq, "装配键集合必须与 22 属性清单逐键一致");
+
+        // Strict 只装配被请求的键；未知键 → Err（内层消息，前缀由调用方补）。
+        let one = vehicle_attrs(&sim, &v, &["speed".to_string()], AttrMode::Strict)
+            .expect("Strict 已知键应成功");
+        assert_eq!(
+            one.keys().map(String::as_str).collect::<Vec<_>>(),
+            vec!["speed"],
+            "Strict 只装配请求的键"
+        );
+        assert!(
+            vehicle_attrs(&sim, &v, &["nope".to_string()], AttrMode::Strict).is_err(),
+            "Strict 未知键必须报错"
+        );
     }
 
     /// `placement` 的两种相位口径：连接器相位保留上游 edge/lane 且 `isTransfer = 1`。

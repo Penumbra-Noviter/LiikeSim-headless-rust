@@ -774,6 +774,9 @@ mod tests {
         // result_api 当前不接收 Simulator（只收 ResultRecorder/落盘目录），仍纳入清单
         // 以防未来签名扩张时静默绕过；nmv_api 曾因「零状态」被漏列，现补回。
         let files = [
+            // 批次 133 / T-133A：22 属性投影自 vehicle_api.rs 搬进 vehicle_attrs.rs，
+            // 它改走 `protocol_vehicle_*` seam ⇒ 随同纳入守护（否则搬移会让覆盖面静默缩水）。
+            ("vehicle_attrs.rs", include_str!("../vehicle_attrs.rs")),
             ("vehicle_api.rs", include_str!("../vehicle_api.rs")),
             ("people_api.rs", include_str!("../people_api.rs")),
             ("signal_api.rs", include_str!("../signal_api.rs")),

@@ -275,7 +275,7 @@ fn lane_number(road: &Road) -> i32 {
 /// **无车口径与 `vehicleAverageSpeed` 相反**（票面语义要点 8）：时间序列的空指标是
 /// 「该桶没有采样」，原版那 4 张表在没有车的时候**根本不写键** ⇒ 空表序列化成 `{}`；
 /// 而 `timeVehicleAverageSpeed` 一旦有键，其值就是 `VehicleStatistics` 写入的
-/// **`0.0`**（无车时明确写 0，见 `sim.rs::EdgeTimeStats::speed_accel` 的文档）。
+/// **`0.0`**（无车时明确写 0，见 `sim/stats.rs::EdgeTimeStats::speed_accel` 的文档）。
 fn time_series_attr(sim: &Simulator, edge: i32, name: &str) -> Value {
     match name {
         "timeEntranceVehicleCount" => {
@@ -303,7 +303,7 @@ fn time_series_attr(sim: &Simulator, edge: i32, name: &str) -> Value {
 /// `timeVehicleAverageSpeed` / `timeVehicleAverageAcceleration`：同一张表的两个投影。
 ///
 /// T-303 把两者合并成 `BTreeMap<i64, (f64, f64)>`（同点同源、桶键必然一致，
-/// 见 `sim.rs::EdgeTimeStats::speed_accel`），本函数按 `pick` 取其中一列。
+/// 见 `sim/stats.rs::EdgeTimeStats::speed_accel`），本函数按 `pick` 取其中一列。
 fn speed_or_accel(
     sim: &Simulator,
     edge: i32,
@@ -1079,7 +1079,7 @@ mod tests {
     /// 两半必须**同时**被断言（票面 AC6 要求「两条测试断言」，此处两条互相独立：
     /// `vehicle_average_speed_without_cars_is_minus_one` 与这一条）。
     /// 期望值 `0.0` 来源：源码 `VehicleStatistics.edgeStatistic` 无车时写 `0.0f` 字面量
-    /// （`sim.rs::EdgeTimeStats::speed_accel` 注释与 T-303 的测试同一出处）。
+    /// （`sim/stats.rs::EdgeTimeStats::speed_accel` 注释与 T-303 的测试同一出处）。
     #[test]
     fn time_average_speed_without_cars_is_zero_not_minus_one() {
         let mut sim = sim_with(net_with(vec![road(1, 2)]));

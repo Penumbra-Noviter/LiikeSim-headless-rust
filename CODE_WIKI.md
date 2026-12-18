@@ -38,7 +38,7 @@ src/
   sim.rs         仿真内核（Krauss、逐秒泊松需求、LC2013、zipper 合流、VSL 共享开关、BSM）
                  + M2 起持 `signals: IntersectionTable`（`new()` 建 / `reset()` 重建 /
                  整秒分支推进相位 / 速度循环信号停线 / zipper 绿灯过滤）
-                 + 12 个生产子模块（见 `wiki/modules.md`；批次 110 / 120 / 125 / 128 / 130 与 TD-186/187/189 抽出）：
+                 + 14 个生产子模块（见 `wiki/modules.md`；批次 110 / 120 / 125 / 128 / 130 / 133 与 TD-186/187/189 抽出）：
                    sim/demand.rs 需求/投放子系统（λ 口径、需求源、整秒投放、受阻顺延、投放流水线
                                  `pick_spawn_lane`/`spawn_on_lane`、入口占位 `entry_clear`、初速 `safe_init_speed`）
                    sim/vsl.rs    RSU / VSL / BSM（`VslControl` 12 字段 + `Default` + 14 方法 + 2 个 `pub(crate)` 访问器；协议层只走访问器；公开类型 `RsuStatus`）
@@ -52,11 +52,23 @@ src/
                    sim/chain.rs       单车速度链 ⓪–⑧ 九站次序与逐车求值 `evaluate_speed_chain`（批次 128 / T-128A）
                    sim/motion.rs      运动转移 `apply_motion` + `sample_capture_points`（批次 128 / T-128B；进出边记账实现归 history）
                    sim/history.rs     车辆/边历史统计唯一 owner（出生/每步采样/进出边/10 Hz 时间序列与读访问器；批次 130 / T-130C）
-                   sim/tests.rs       内核测试套件（T-125A；由 `include!` 嵌入 `mod tests`）
+                   sim/stats.rs       诊断计数口径唯一 owner：`SimStats` 字段清单宏 `sim_stats_fields!` + `SpawnStats` /
+                                      `EdgeStat` / `VehStats` / `EdgeTimeStats`（批次 133 / T-133B；`sim.rs` 经 `pub use` 重导出）
+                   sim/config.rs      配置值对象与环境解析唯一 owner：`SimConfig`（字段级 doc + `Default` + `from_env` /
+                                      `from_lookup`）、`env_flag` / `env_flag_default_on`、`validate_dt` / `parse_dt_arg` /
+                                      `parse_port_arg`（批次 133 / T-133C；`sim.rs` 经 `pub use` / `#[cfg(test)] pub(crate) use` 重导出）
+                   sim/test_support.rs 共享测试夹具（`straight_road_t102` / `straight_net` / `put_car`；`#[cfg(test)]`；批次 133 / T-133D）
+                   sim/tests.rs       内核测试套件（183 条；`include!` 嵌入 `mod tests`；T-125A；批次 133 剪出 chain/motion/history 片段与夹具）
+                   sim/tests/chain.rs    速度链站点直测 4 条（`include!` 嵌入 `sim/chain.rs` 的 `mod tests`；批次 133 / T-133D）
+                   sim/tests/motion.rs   运动转移站点直测 3 条（`include!` 嵌入 `sim/motion.rs` 的 `mod tests`；批次 133 / T-133D）
+                   sim/tests/history.rs  历史统计站点直测 2 条（`include!` 嵌入 `sim/history.rs` 的 `mod tests`；批次 133 评审补搬）
   halt.rs        停驶判定的**唯一谓词** `is_halted(f64)`（f32 收窄口径；crate 内私有，只在 `lib.rs` 声明）
   vehicle_api.rs M1 车辆实体族 23 条命令装配（参数解析 → Simulator 调用 → 响应串，
-                 `COMMANDS` 命令表驱动 `dispatch`，批次 128 / T-128G）
-                 + 22 属性单一装配 `vehicle_attrs`；协议侧只经 `dispatch` 一个入口
+                 `COMMANDS` 命令表驱动 `dispatch`，批次 128 / T-128G）；
+                 协议侧只经 `dispatch` 一个入口（22 属性投影经 `pub use` 取自 `vehicle_attrs.rs`）
+  vehicle_attrs.rs 22 属性投影唯一实现 `vehicle_attrs` + `AttrMode`（`Legacy` / `Strict`）与私有
+                 `Placement` / `placement` / `attr_value` / `num`（crate 私有 `mod`；
+                 批次 133 / T-133A 自 `vehicle_api.rs` 抽出；`vehicle_api` / `legacy_api` 两个 adapter 共用）
   signal.rs      M2 信号族相位内核（交叉口构型 / 相位环 `phaseTime` / 整秒 `phase_change` 时钟 /
                  连接器灯色查询 `light_of`）；纯逻辑，可脱离仿真单测
   signal_api.rs  M2 信号族 7 条命令装配（参数解析 → `IntersectionTable` 调用 → 响应串）；
@@ -148,27 +160,28 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/signal.rs` | 2336 |
 | `src/signal_api.rs` | 1686 |
 | `src/sim/chain.rs` | 363 |
-| `src/sim/config.rs` | 605 |
+| `src/sim/config.rs` | 611 |
 | `src/sim/demand.rs` | 683 |
 | `src/sim/follow.rs` | 186 |
-| `src/sim/history.rs` | 236 |
+| `src/sim/history.rs` | 246 |
 | `src/sim/lane_change.rs` | 1984 |
 | `src/sim/lane_index.rs` | 361 |
 | `src/sim/motion.rs` | 260 |
 | `src/sim/observer.rs` | 91 |
-| `src/sim/protocol.rs` | 929 |
+| `src/sim/protocol.rs` | 932 |
 | `src/sim/routing.rs` | 256 |
-| `src/sim/stats.rs` | 352 |
+| `src/sim/stats.rs` | 358 |
 | `src/sim/test_support.rs` | 86 |
 | `src/sim/tests/chain.rs` | 272 |
+| `src/sim/tests/history.rs` | 39 |
 | `src/sim/tests/motion.rs` | 143 |
-| `src/sim/tests.rs` | 7713 |
+| `src/sim/tests.rs` | 7673 |
 | `src/sim/vsl.rs` | 844 |
 | `src/sim/zipper.rs` | 321 |
 | `src/sim.rs` | 1661 |
 | `src/vehicle_api.rs` | 3362 |
-| `src/vehicle_attrs.rs` | 314 |
-| **合计** | **46978** |
+| `src/vehicle_attrs.rs` | 337 |
+| **合计** | **47025** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

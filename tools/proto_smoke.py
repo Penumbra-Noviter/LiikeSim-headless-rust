@@ -142,7 +142,7 @@ from _spawn import no_window
 
 __all__ = ["Check", "Fixture", "ProtoSocket", "Smoke", "main"]
 
-# 22 个车辆属性名（`CONSENSUS.md` §1.4 原文，与 `src/vehicle_api.rs::VEHICLE_ATTRS` 同源）。
+# 22 个车辆属性名（`CONSENSUS.md` §1.4 原文，与 `src/vehicle_attrs.rs::VEHICLE_ATTRS` 同源）。
 ALL_ATTRS: list[str] = [
     "speed", "lastSpeed", "acceleration", "isTransfer", "edgeId", "laneId", "position",
     "lateralOffset", "xCoordinate", "yCoordinate", "zCoordinate", "angle", "routeEdgeId",
