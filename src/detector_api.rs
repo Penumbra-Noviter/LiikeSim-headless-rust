@@ -112,19 +112,45 @@ impl InfoError {
     }
 }
 
-/// 检测器族协议入口：认领则返回响应文本，不认领返回 `None`。
+/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
+pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
+
+/// `getDataCaptureIdList` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_data_capture_id_list_handler(_params: &Value, sim: &mut Simulator) -> String {
+    get_data_capture_id_list(sim)
+}
+
+/// `getSingleDataCaptureInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_single_data_capture_info_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_single_data_capture_info(params, sim)
+}
+
+/// `getMultipleDataCapturesInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_multiple_data_captures_info_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_multiple_data_captures_info(params, sim)
+}
+
+/// `getAllDataCapturesInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_all_data_captures_info_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_all_data_captures_info(params, sim)
+}
+
+/// 本族**命令表**：`命令名 → 处理函数`，[`dispatch`] 的唯一分派来源（T-128G）。
 ///
-/// 形状与 4 个既有协议 module **逐字同构**（`server.rs` 的 `.or_else` 链直接用）。
+/// 表内 4 条即本族认领集合（T-413/T-414/T-415 全部落地）。
+pub(crate) const COMMANDS: &[(&str, Handler)] = &[
+    ("getDataCaptureIdList", get_data_capture_id_list_handler),
+    ("getSingleDataCaptureInfo", get_single_data_capture_info_handler),
+    ("getMultipleDataCapturesInfo", get_multiple_data_captures_info_handler),
+    ("getAllDataCapturesInfo", get_all_data_captures_info_handler),
+];
+
+/// 检测器族协议入口：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`。
+///
+/// 不认领返回 `None`，交回 `server::dispatch` 的既有兜底（`请求失败：未实现 <func>`）。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
-    match func {
-        "getDataCaptureIdList" => Some(get_data_capture_id_list(sim)),
-        "getSingleDataCaptureInfo" => Some(get_single_data_capture_info(params, sim)),
-        "getMultipleDataCapturesInfo" => Some(get_multiple_data_captures_info(params, sim)),
-        "getAllDataCapturesInfo" => Some(get_all_data_captures_info(params, sim)),
-        // 4 条检测器族命令全部认领；其它命令交回 `server::dispatch` 的既有兜底
-        // （`请求失败：未实现 <func>`）。
-        _ => None,
-    }
+    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
+    Some(handler(params, sim))
 }
 
 /// `getDataCaptureIdList`：全部采集点编号，Java List 文本，**升序**。
@@ -560,29 +586,23 @@ mod tests {
         );
     }
 
-    /// 检测器族 4 条命令的名字（**终态即全量 4 条**，与 [`dispatch`] 的 `match` 分支一一对应）。
-    const DETECTOR_COMMANDS: [&str; 4] = [
-        "getDataCaptureIdList",
-        "getSingleDataCaptureInfo",
-        "getMultipleDataCapturesInfo",
-        "getAllDataCapturesInfo",
-    ];
-
     /// 验收 8（AC8，认领边界·正例）：**4 条检测器族命令全部认领**。
     ///
     /// 形状照 `lane_api::dispatch_claims_all_six_lane_commands`：认领的必须给出
-    /// **非兜底串**；且集合恰好 4 条（`match` 里无遗漏）。
+    /// **非兜底串**；且集合恰好 4 条（T-128G 起命令表 [`COMMANDS`] 是唯一认领处）。
     #[test]
     fn dispatch_claims_all_four_detector_commands() {
         let mut sim = sim_with_points(&three_points());
 
-        let claimed: Vec<&str> = DETECTOR_COMMANDS
+        assert_eq!(COMMANDS.len(), 4, "认领集合必须恰好 4 条（表内无遗漏）");
+        let claimed: Vec<&str> = COMMANDS
             .iter()
-            .copied()
+            .map(|(name, _)| *name)
             .filter(|f| dispatch(f, &json!({}), &mut sim).is_some())
             .collect();
         assert_eq!(
-            claimed, DETECTOR_COMMANDS,
+            claimed,
+            COMMANDS.iter().map(|(name, _)| *name).collect::<Vec<_>>(),
             "认领集合必须恰好是这 4 条（本票起 4 条全认领，不再有 `未实现`）"
         );
 

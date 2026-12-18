@@ -53,22 +53,37 @@ use crate::proto_util::{fail_with, int_param};
 use crate::proto_util::java_string_list as java_list;
 use crate::sim::Simulator;
 
-/// 本模块认领的车道族命令（`spec.md` §5.1）—— **测试侧清单**。
+/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
+pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
+
+/// `getLaneIdList` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_lane_id_list_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_lane_id_list(params, sim)
+}
+
+/// `getSingleLaneInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_single_lane_info_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_single_lane_info(params, sim)
+}
+
+/// `getAllLanesInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_all_lanes_info_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_all_lanes_info(params, sim)
+}
+
+/// 本族**命令表**：`命令名 → 处理函数`（`spec.md` §5.1），[`dispatch`] 的唯一分派来源（T-128G）。
 ///
-/// 生产路径由 [`dispatch`] 的 `match` 承担；这份清单存在的意义是让「认领集合恰好 6 条」
-/// 可被逐字断言：`match` 漏掉某条命令时，测试立刻红。`#[cfg(test)]` 而非生产常量，
-/// 是因为生产路径读它只会变成一次 `contains` 冗余判断（`match` 已经表达了同一事实）。
-#[cfg(test)]
-const LANE_COMMANDS: [&str; 6] = [
-    "getLaneIdList",
-    "getSingleLaneInfo",
-    "getAllLanesInfo",
-    "setLaneSpeedLimit",
-    "setLaneOpen",
-    "setLaneVehicleTypeRestriction",
+/// 表内 6 条即本族认领集合；族内测试断言表条数与分派行为。
+pub(crate) const COMMANDS: &[(&str, Handler)] = &[
+    ("getLaneIdList", get_lane_id_list_handler),
+    ("getSingleLaneInfo", get_single_lane_info_handler),
+    ("getAllLanesInfo", get_all_lanes_info_handler),
+    ("setLaneSpeedLimit", set_lane_speed_limit),
+    ("setLaneOpen", set_lane_open),
+    ("setLaneVehicleTypeRestriction", set_lane_vehicle_type_restriction),
 ];
 
-/// 车道族命令的**唯一入口**。
+/// 车道族命令的**唯一入口**：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`。
 ///
 /// 返回 `None` = 本模块不认这条命令，交回 `server::dispatch` 的既有分支
 /// （最终落到 `请求失败：未实现 <func>`）。
@@ -76,16 +91,8 @@ const LANE_COMMANDS: [&str; 6] = [
 /// 六条命令**一律**返回 `Some`：失败也走 `Some(错误串)` —— 缺键 / 坏类型 / 越界 id
 /// 都只产错误串，不 panic、不断连接（用户裁决 D3/D4；`signal_api` 的四条不变量同源）。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
-    match func {
-        "getLaneIdList" => Some(get_lane_id_list(params, sim)),
-        "getSingleLaneInfo" => Some(get_single_lane_info(params, sim)),
-        "getAllLanesInfo" => Some(get_all_lanes_info(params, sim)),
-        "setLaneSpeedLimit" => Some(set_lane_speed_limit(params, sim)),
-        "setLaneOpen" => Some(set_lane_open(params, sim)),
-        "setLaneVehicleTypeRestriction" => Some(set_lane_vehicle_type_restriction(params, sim)),
-        // 未认领的命令交回 `server::dispatch` 的既有兜底（`请求失败：未实现 <func>`）。
-        _ => None,
-    }
+    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
+    Some(handler(params, sim))
 }
 
 // ---------------------------------------------------------------- 失败串
@@ -576,7 +583,8 @@ mod tests {
     #[test]
     fn dispatch_claims_all_six_lane_commands() {
         let mut sim = sim_highm();
-        for func in LANE_COMMANDS {
+        assert_eq!(COMMANDS.len(), 6, "认领集合必须恰好 6 条");
+        for func in COMMANDS.iter().map(|(name, _)| *name) {
             let resp = dispatch(func, &json!({}), &mut sim)
                 .unwrap_or_else(|| panic!("{func} 必须被认领"));
             assert_ne!(
@@ -585,7 +593,6 @@ mod tests {
                 "{func} 不得落到既有兜底串（那说明没被认领）"
             );
         }
-        assert_eq!(LANE_COMMANDS.len(), 6, "认领集合必须恰好 6 条");
     }
 
     /// 路段族命令与未知命令一律 `None`（「认领恰好 6 条」的可失败判据）。

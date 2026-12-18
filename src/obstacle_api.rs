@@ -11,8 +11,8 @@
 //! | T-501a | `addObstacle`（写侧） | 已认领 |
 //! | T-501b | `getAllObstaclesInfo`（读侧） | 已认领 |
 //!
-//! 终态：**两条都在 [`dispatch`] 的两个 `match` 臂里返回 `Some`**，不再有任何命令落回
-//! `请求失败：未实现 <func>` 兜底。
+//! 终态：**两条都在 [`COMMANDS`] 命令表里**（[`dispatch`] 查表后返回 `Some`），
+//! 不再有任何命令落回 `请求失败：未实现 <func>` 兜底。
 //!
 //! ## 前缀：3 个（三个都有写入点，故都可声明）
 //!
@@ -111,17 +111,28 @@ impl ObstacleError {
     }
 }
 
-/// 障碍物族协议入口：认领则返回响应文本，不认领返回 `None`。
+/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
+pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
+
+/// `getAllObstaclesInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_all_obstacles_info_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_all_obstacles_info(params, sim)
+}
+
+/// 本族**命令表**：`命令名 → 处理函数`，[`dispatch`] 的唯一分派来源（T-128G）。
 ///
 /// 终态认领 **2 条**：`addObstacle`（写侧，T-501a）与 `getAllObstaclesInfo`（读侧，T-501b）。
+pub(crate) const COMMANDS: &[(&str, Handler)] = &[
+    ("addObstacle", add_obstacle),
+    ("getAllObstaclesInfo", get_all_obstacles_info_handler),
+];
+
+/// 障碍物族协议入口：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`。
+///
 /// 其余命令一律返回 `None`，交回 `server::dispatch` 的兜底串 `请求失败：未实现 <func>`。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
-    match func {
-        "addObstacle" => Some(add_obstacle(params, sim)),
-        "getAllObstaclesInfo" => Some(get_all_obstacles_info(params, sim)),
-        // 其余命令一律交回 `server::dispatch` 的既有兜底 `请求失败：未实现 <func>`。
-        _ => None,
-    }
+    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
+    Some(handler(params, sim))
 }
 
 // 三属性的白名单由 `get_all_obstacles_info` 的 `match` 臂**唯一**表达（源码
@@ -1099,7 +1110,11 @@ mod tests {
     #[test]
     fn dispatch_claims_all_two_obstacle_commands() {
         let mut sim = new_sim();
-        for func in ["addObstacle", "getAllObstaclesInfo"] {
+        assert_eq!(COMMANDS.len(), 2, "认领集合必须恰好 2 条（表内无遗漏）");
+        let mut names: Vec<&str> = COMMANDS.iter().map(|(name, _)| *name).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["addObstacle", "getAllObstaclesInfo"], "表内命令名集合");
+        for func in names {
             assert!(
                 dispatch(func, &json!({"attributes": ["obstacleType"]}), &mut sim).is_some(),
                 "{func} 必须被认领"

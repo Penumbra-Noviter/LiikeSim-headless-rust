@@ -110,21 +110,36 @@ impl PeopleError {
     }
 }
 
-/// 行人族协议入口：认领则返回响应文本，不认领返回 `None`。
+/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
+pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
+
+/// `getPeopleIdList` 的表内 handler：实现只读 `&Simulator`（签名即「不写状态」的类型级证据）。
+fn get_people_id_list_handler(_params: &Value, sim: &mut Simulator) -> String {
+    get_people_id_list(sim)
+}
+
+/// `getSinglePeopleInfo` 的表内 handler：实现只读 `&Simulator`（签名即「不写状态」的类型级证据）。
+fn get_single_people_info_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_single_people_info(params, sim)
+}
+
+/// 本族**命令表**：`命令名 → 处理函数`，[`dispatch`] 的唯一分派来源（T-128G）。
 ///
-/// `T-601c` 起认领**五条**（3 写 + 2 读）。其余命令一律 `None`，交回
-/// `server::dispatch` 的兜底串 —— 本族范围内**没有**可交回的了。
+/// `T-601c` 起表内**五条**（3 写 + 2 读）；写侧三条写待落地队列，读侧两条只读表。
+pub(crate) const COMMANDS: &[(&str, Handler)] = &[
+    ("addPeopleXY", add_people_xy),
+    ("moveSinglePeople", move_single_people),
+    ("removePeople", remove_people),
+    ("getPeopleIdList", get_people_id_list_handler),
+    ("getSinglePeopleInfo", get_single_people_info_handler),
+];
+
+/// 行人族协议入口：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`。
+///
+/// 其余命令一律 `None`，交回 `server::dispatch` 的兜底串。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
-    match func {
-        "addPeopleXY" => Some(add_people_xy(params, sim)),
-        "moveSinglePeople" => Some(move_single_people(params, sim)),
-        "removePeople" => Some(remove_people(params, sim)),
-        // 读侧两条只读表：`&Simulator` 就够（签名即「不写状态」的类型级证据）。
-        "getPeopleIdList" => Some(get_people_id_list(sim)),
-        "getSinglePeopleInfo" => Some(get_single_people_info(params, sim)),
-        // 其余命令（其它族 / 未知 / 空串）交回 `server::dispatch` 的兜底。
-        _ => None,
-    }
+    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
+    Some(handler(params, sim))
 }
 
 /// `addPeopleXY`（`socket/ClientRequest.java:1683-1699` + `ChangePedestrianState.java:31-39`）。

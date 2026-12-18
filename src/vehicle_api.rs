@@ -1159,47 +1159,86 @@ fn get_single_vehicle_forward_path_points(params: &Value, sim: &Simulator) -> St
     java_list(&inner)
 }
 
-/// 车辆实体族命令的**唯一入口**。
+/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
+pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
+
+/// `getMultipleVehiclesInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_multiple_vehicles_info_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_multiple_vehicles_info(params, sim)
+}
+
+/// `getDepartedVehicleIdList` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_departed_vehicle_id_list_handler(_params: &Value, sim: &mut Simulator) -> String {
+    get_departed_vehicle_id_list(sim)
+}
+
+/// `getArrivedVehicleIdList` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_arrived_vehicle_id_list_handler(_params: &Value, sim: &mut Simulator) -> String {
+    get_arrived_vehicle_id_list(sim)
+}
+
+/// `getAllVehiclesStatistics` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_all_vehicles_statistics_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_all_vehicles_statistics(params, sim)
+}
+
+/// `getSingleVehicleDistanceToLaneLeft` 的表内 handler：固定 `LaneBoundary::Left` 调 [`vehicle_lane_distance`]。
+fn vehicle_lane_distance_left_handler(params: &Value, sim: &mut Simulator) -> String {
+    vehicle_lane_distance(params, sim, LaneBoundary::Left)
+}
+
+/// `getSingleVehicleDistanceToLaneRight` 的表内 handler：固定 `LaneBoundary::Right` 调 [`vehicle_lane_distance`]。
+fn vehicle_lane_distance_right_handler(params: &Value, sim: &mut Simulator) -> String {
+    vehicle_lane_distance(params, sim, LaneBoundary::Right)
+}
+
+/// `getSingleVehicleDistanceToLaneCenter` 的表内 handler：固定 `LaneBoundary::Center` 调 [`vehicle_lane_distance`]。
+fn vehicle_lane_distance_center_handler(params: &Value, sim: &mut Simulator) -> String {
+    vehicle_lane_distance(params, sim, LaneBoundary::Center)
+}
+
+/// `getSingleVehicleForwardPathPoints` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_single_vehicle_forward_path_points_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_single_vehicle_forward_path_points(params, sim)
+}
+
+/// 本族**命令表**：`命令名 → 处理函数`，[`dispatch`] 的唯一分派来源（T-128G）。
+///
+/// **M1 的 23 条已全部在表**：T-103 的多车属性、T-104 的 6 条写入、T-105 的 2 条目标车道、
+/// T-106 的 2 条路径、T-107 的 5 条增删摆位、T-108 的 7 条读取补充。
+pub(crate) const COMMANDS: &[(&str, Handler)] = &[
+    ("getMultipleVehiclesInfo", get_multiple_vehicles_info_handler),
+    ("setSingleVehicleSpeed", set_single_vehicle_speed),
+    ("setMultipleVehiclesSpeed", set_multiple_vehicles_speed),
+    ("setSingleVehicleAcceleration", set_single_vehicle_acceleration),
+    ("setMultipleVehiclesAcceleration", set_multiple_vehicles_acceleration),
+    ("setSingleVehicleMaxSpeed", set_single_vehicle_max_speed),
+    ("setMultipleVehiclesMaxSpeed", set_multiple_vehicles_max_speed),
+    ("setSingleVehicleRoute", set_single_vehicle_route),
+    ("setMultipleVehiclesRoute", set_multiple_vehicles_route),
+    ("addVehicle", add_vehicle),
+    ("addVehicleXY", add_vehicle_xy),
+    ("moveSingleVehicle", move_single_vehicle),
+    ("moveMultipleVehicles", move_multiple_vehicles),
+    ("removeVehicle", remove_vehicle),
+    ("getDepartedVehicleIdList", get_departed_vehicle_id_list_handler),
+    ("getArrivedVehicleIdList", get_arrived_vehicle_id_list_handler),
+    ("getAllVehiclesStatistics", get_all_vehicles_statistics_handler),
+    ("getSingleVehicleDistanceToLaneLeft", vehicle_lane_distance_left_handler),
+    ("getSingleVehicleDistanceToLaneRight", vehicle_lane_distance_right_handler),
+    ("getSingleVehicleDistanceToLaneCenter", vehicle_lane_distance_center_handler),
+    ("getSingleVehicleForwardPathPoints", get_single_vehicle_forward_path_points_handler),
+    ("setSingleVehicleTargetLane", set_single_vehicle_target_lane),
+    ("setMultipleVehiclesTargetLane", set_multiple_vehicles_target_lane),
+];
+
+/// 车辆实体族命令的**唯一入口**：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`。
 ///
 /// 返回 `None` = 本模块不认这条命令，交回 `server::dispatch` 的既有分支
-/// （最终落到 `请求失败：未实现 <func>`）。**M1 的 23 条已全部认领**：T-103 的多车属性、
-/// T-104 的 6 条写入、T-105 的 2 条目标车道、T-106 的 2 条路径、T-107 的 5 条增删摆位、
-/// T-108 的 7 条读取补充（本票）。
+/// （最终落到 `请求失败：未实现 <func>`）。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
-    match func {
-        "getMultipleVehiclesInfo" => Some(get_multiple_vehicles_info(params, sim)),
-        "setSingleVehicleSpeed" => Some(set_single_vehicle_speed(params, sim)),
-        "setMultipleVehiclesSpeed" => Some(set_multiple_vehicles_speed(params, sim)),
-        "setSingleVehicleAcceleration" => Some(set_single_vehicle_acceleration(params, sim)),
-        "setMultipleVehiclesAcceleration" => Some(set_multiple_vehicles_acceleration(params, sim)),
-        "setSingleVehicleMaxSpeed" => Some(set_single_vehicle_max_speed(params, sim)),
-        "setMultipleVehiclesMaxSpeed" => Some(set_multiple_vehicles_max_speed(params, sim)),
-        "setSingleVehicleRoute" => Some(set_single_vehicle_route(params, sim)),
-        "setMultipleVehiclesRoute" => Some(set_multiple_vehicles_route(params, sim)),
-        "addVehicle" => Some(add_vehicle(params, sim)),
-        "addVehicleXY" => Some(add_vehicle_xy(params, sim)),
-        "moveSingleVehicle" => Some(move_single_vehicle(params, sim)),
-        "moveMultipleVehicles" => Some(move_multiple_vehicles(params, sim)),
-        "removeVehicle" => Some(remove_vehicle(params, sim)),
-        "getDepartedVehicleIdList" => Some(get_departed_vehicle_id_list(sim)),
-        "getArrivedVehicleIdList" => Some(get_arrived_vehicle_id_list(sim)),
-        "getAllVehiclesStatistics" => Some(get_all_vehicles_statistics(params, sim)),
-        "getSingleVehicleDistanceToLaneLeft" => {
-            Some(vehicle_lane_distance(params, sim, LaneBoundary::Left))
-        }
-        "getSingleVehicleDistanceToLaneRight" => {
-            Some(vehicle_lane_distance(params, sim, LaneBoundary::Right))
-        }
-        "getSingleVehicleDistanceToLaneCenter" => {
-            Some(vehicle_lane_distance(params, sim, LaneBoundary::Center))
-        }
-        "getSingleVehicleForwardPathPoints" => {
-            Some(get_single_vehicle_forward_path_points(params, sim))
-        }
-        "setSingleVehicleTargetLane" => Some(set_single_vehicle_target_lane(params, sim)),
-        "setMultipleVehiclesTargetLane" => Some(set_multiple_vehicles_target_lane(params, sim)),
-        _ => None,
-    }
+    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
+    Some(handler(params, sim))
 }
 
 #[cfg(test)]

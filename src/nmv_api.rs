@@ -63,21 +63,51 @@ fn unbound() -> String {
     fail_with(prefix::REQUEST, UNBOUND)
 }
 
-/// 非机动车族协议入口：认领则返回响应文本（恒为未绑定串），不认领返回 `None`。
+/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
+pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
+
+/// `getNonMotorIdList` 的表内 handler：零参数校验，忽略参数与仿真器，恒回 [`unbound`]。
+fn get_non_motor_id_list_handler(_params: &Value, _sim: &mut Simulator) -> String {
+    unbound()
+}
+
+/// `getSingleNonMotorInfo` 的表内 handler：忽略仿真器（本模块零状态），调原实现。
+fn get_single_non_motor_info_handler(params: &Value, _sim: &mut Simulator) -> String {
+    get_single_non_motor_info(params)
+}
+
+/// `addNonMotorXY` 的表内 handler：忽略仿真器（本模块零状态），调原实现。
+fn add_non_motor_xy_handler(params: &Value, _sim: &mut Simulator) -> String {
+    add_non_motor_xy(params)
+}
+
+/// `moveSingleNonMotor` 的表内 handler：忽略仿真器（本模块零状态），调原实现。
+fn move_single_non_motor_handler(params: &Value, _sim: &mut Simulator) -> String {
+    move_single_non_motor(params)
+}
+
+/// `removeNonMotor` 的表内 handler：忽略仿真器（本模块零状态），调原实现。
+fn remove_non_motor_handler(params: &Value, _sim: &mut Simulator) -> String {
+    remove_non_motor(params)
+}
+
+/// 本族**命令表**：`命令名 → 处理函数`，[`dispatch`] 的唯一分派来源（T-128G）。
+pub(crate) const COMMANDS: &[(&str, Handler)] = &[
+    // 零校验：即使传 `{"x":"bad"}` 也必须回未绑定串，不得回参数错（票面 AC6）。
+    ("getNonMotorIdList", get_non_motor_id_list_handler),
+    ("getSingleNonMotorInfo", get_single_non_motor_info_handler),
+    ("addNonMotorXY", add_non_motor_xy_handler),
+    ("moveSingleNonMotor", move_single_non_motor_handler),
+    ("removeNonMotor", remove_non_motor_handler),
+];
+
+/// 非机动车族协议入口：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`（恒为未绑定串）。
 ///
-/// `_sim` **不被读取**：本模块零状态（票面契约 D）。保留该形参是为了与
-/// `vehicle_api::dispatch` / `people_api::dispatch` 等六个族入口**同签名**，
-/// 否则 `server::dispatch` 的 `.or_else` 链就得多写一个闭包适配。
+/// 不认领返回 `None`。`_sim` **不被读取**：本模块零状态（票面契约 D）。保留该形参是为了与
+/// `vehicle_api::dispatch` / `people_api::dispatch` 等六个族入口**同签名**。
 pub fn dispatch(func: &str, params: &Value, _sim: &mut Simulator) -> Option<String> {
-    match func {
-        // 零校验：即使传 `{"x":"bad"}` 也必须回未绑定串，不得回参数错（票面 AC6）。
-        "getNonMotorIdList" => Some(unbound()),
-        "getSingleNonMotorInfo" => Some(get_single_non_motor_info(params)),
-        "addNonMotorXY" => Some(add_non_motor_xy(params)),
-        "moveSingleNonMotor" => Some(move_single_non_motor(params)),
-        "removeNonMotor" => Some(remove_non_motor(params)),
-        _ => None,
-    }
+    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
+    Some(handler(params, _sim))
 }
 
 /// `getSingleNonMotorInfo`（`ClientRequest.java:1814-1822` + `NonMotorValueRetrieval.java:29-45`）。
@@ -289,23 +319,16 @@ mod tests {
             .unwrap_or_else(|| panic!("{func} 必须被本族认领"))
     }
 
-    /// 5 条命令名（顺序同 `ClientRequest.java:252-269`）。
-    const ALL: [&str; 5] = [
-        "getNonMotorIdList",
-        "getSingleNonMotorInfo",
-        "addNonMotorXY",
-        "moveSingleNonMotor",
-        "removeNonMotor",
-    ];
-
     /// 验收 AC1（`nmv_commands_are_all_claimed`）：5 条全部 `Some`，且**不含** `未实现`。
     ///
     /// `json!({})` 对需要参数的 4 条会回参数错 —— 本条只锁「被认领」这件事，
     /// 终态应答（带全参）由 `nmv_commands_always_report_unbound` 锁。
+    /// 命令集合取自命令表 [`COMMANDS`]（T-128G 起唯一认领处）。
     /// 可失败性：漏接任一臂 ⇒ 走 `server::dispatch` 的 `请求失败：未实现 <func>` 兜底 ⇒ 红。
     #[test]
     fn nmv_commands_are_all_claimed() {
-        for func in ALL {
+        assert_eq!(COMMANDS.len(), 5, "认领集合必须恰好 5 条");
+        for func in COMMANDS.iter().map(|(name, _)| *name) {
             let resp = ask(func, json!({}));
             assert!(!resp.contains("未实现"), "{func} 必须被认领，实际 {resp:?}");
         }
@@ -600,7 +623,7 @@ mod tests {
     /// 同理本文件的**注释**也不得出现这三个字面量（下面用两段式描述代替）。
     #[test]
     fn nmv_never_returns_success_or_attribute_whitelist() {
-        for func in ALL {
+        for func in COMMANDS.iter().map(|(name, _)| *name) {
             let resp = ask(func, json!({}));
             assert!(!resp.contains("成功"), "{func} 不得返回成功串（本架构下不可达），实际 {resp:?}");
         }

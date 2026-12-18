@@ -120,22 +120,26 @@ impl Family {
 /// 「一条命令恰好属一个族」变成可机器校验的断言（见 `src/server.rs` 的 `tests` 里 6 条
 /// T-801-01 断言，对应票面 AC1–AC6）。
 ///
-/// 登记纪律：新增命令 = ① 在族模块内实现并加进该族 `dispatch` 的 match 臂；
+/// 登记纪律：新增命令 = ① 在族模块内实现并加进该族的认领处（8 个实体族 = 该族 `COMMANDS`
+/// 命令表；结果族 / legacy 族 = 该族 `dispatch` 的 match 臂）；
 /// ② **在本表的对应族段里加一行**。只做 ① 不做 ② ⇒ 该命令永远走不到（`dispatch` 查不到表项
 /// 即落兜底串），是一个**静默**的失效。
 ///
 /// # 残留风险（如实登记，不假装已覆盖）
 ///
-/// 这条结构性缺口**已由双向断言覆盖**（T-801-10 消费，2026-12-05）：测试
-/// `every_family_dispatch_arms_equal_its_claim_list_and_table_entries` 用 `include_str!` 把 10 个族模块的源码
-/// 嵌进来、抽出各自 `dispatch` 的 match 臂，再与「手写字面量清单」和「本表的该族条目」**两向集合相等**比对。
+/// 这条结构性缺口**已由双向断言覆盖**（T-801-10 消费，2026-12-05；T-128G 起 8 个实体族的
+/// 实现侧来源改为其 `COMMANDS` 命令表）：测试
+/// `every_family_dispatch_arms_equal_its_claim_list_and_table_entries` 对 8 个实体族直接读
+/// 各族 `COMMANDS` 表、对结果族 / legacy 族扫 `include_str!` 源码里的 `dispatch` match 臂，
+/// 再与「手写字面量清单」和「本表的该族条目」**两向集合相等**比对。
 /// ⇒「只实现、不登记本表」现在**会红**（实测：给 `vehicle_api::dispatch` 插一条表外臂 ⇒ 2 条断言 FAILED；
 /// 同一变异在 T-801-10 之前是 611/611 全绿、命令成死代码）。旧版注释这里写的「本文件的断言抓不到它」已过期。
 ///
 /// **仍存的盲区（结构上抓不到，不是「已覆盖」）**：match 臂的三种写法 —— ① `"a" | "b" => …`（多模式一臂）、
 /// ② 带 guard 的臂（`if … =>`）、③ 命令名先存常量再匹配。提取器只认「行首为 `"` 且闭合引号紧跟 `=>`」的形状；
-/// 当前 10 个族入口**一个都不属**这类。另：`tools/proto_smoke.py` 是另一层独立护栏，但它只在恰好调用了
-/// 这条新命令时才红 —— 所以「实现臂 / 手写清单 / 本表」三处的双向断言才是主判据。
+/// 结果族 / legacy 族两个入口**都不属**这类（实体 8 族已不靠 match 臂认领）。另：`tools/proto_smoke.py`
+/// 是另一层独立护栏，但它只在恰好调用了这条新命令时才红 —— 所以「实现侧 / 手写清单 / 本表」三处的
+/// 双向断言才是主判据。
 ///
 /// 表内 68 条 = 9 个实体/结果族（57 条）+ legacy 族（11 条）。
 /// 所有命令都在本表登记，`dispatch` 不再有内联 match 臂。
@@ -627,21 +631,35 @@ pub(crate) mod tests {
     // 的唯一事实源）。三方两两比较后，「实现加了臂但表没登记」与「表登记了但实现没有」
     // 两侧都会红。
 
-    /// 从某族模块的**源码**里抽出其 `dispatch` 的 `match` 臂命令名 —— 实现侧的「声称认领集合」。
+    /// 从某族模块的**源码**里抽出其「实现侧认领集合」—— 实现层声称自己应答哪些命令名。
     ///
-    /// 为什么扫源码：本仓无可反射枚举 `match` 分支的机制，而 `match` 臂是唯一决定
-    /// 「该命令真的会被本族应答」的地方。源码即断言对象在本文件已有先例（T-413 的
-    /// `*_family_entry_appears_exactly_once*`、T-801-01 的 `dispatch_uses_the_command_family_table…`）。
+    /// 两种形态（T-128G 过渡态）：
+    /// - **match 臂**（`Result` / `Legacy` 两族仍如此）：`pub fn dispatch(` 体内行首 `"…" =>`；
+    /// - **命令表**（8 个实体族，T-128G 起）：`const COMMANDS` 表体内行首 `("…", handler)`。
     ///
-    /// 扫描口径（三条，目的是**宁可漏报也不误报**）：
+    /// 为什么两种形态共用一个函数：传输侧（`server.rs`）的既有测试仍调用本函数读
+    /// 车辆族模块源码的实现侧认领集合，而 `server.rs` 不在 T-128G 的改动范围内；
+    /// T-128H 把协议注册表改为由族表派生、把传输侧测试改为读族表后，本函数与源码扫描一并移除。
+    ///
+    /// match 臂扫描口径（三条，目的是**宁可漏报也不误报**）：
     /// 1. 只扫 `pub fn dispatch(` 起、到该函数体那个**顶格** `}`（第 0 列）之间的行；
     /// 2. 只认「去掉缩进后以 `"` 开头、且闭合引号后紧跟 `=>`」的行 —— 即标准 match 臂；
     /// 3. 升序返回，**不去重**（重复臂由调用方单独断言，免得把「写了两次」静默折成一条）。
     ///
     /// 已知盲区（如实登记，不假装已覆盖）：`"a" | "b" => …`、带 guard 的臂、或把命令名
-    /// 放进常量/变量再匹配时抓不到。这 10 个族入口当前的写法一个都不属这类，但它是**结构上**
-    /// 抓不到，不是「已验证永不发生」—— 将来改写法前先看这里。
+    /// 放进常量/变量再匹配时抓不到。`Result` / `Legacy` 两个族入口当前的写法都不属这类，
+    /// 但它是**结构上**抓不到，不是「已验证永不发生」—— 将来改写法前先看这里。
     pub(crate) fn dispatch_arm_names(file_src: &'static str) -> Vec<&'static str> {
+        let arms = match_arm_names(file_src);
+        if arms.is_empty() {
+            table_names_from_source(file_src)
+        } else {
+            arms
+        }
+    }
+
+    /// 从某族模块源码 `pub fn dispatch(` 体内的 match 臂抽命令名（升序，不去重）。
+    fn match_arm_names(file_src: &'static str) -> Vec<&'static str> {
         let head = "pub fn dispatch(";
         let mut heads = file_src.match_indices(head);
         let start = heads
@@ -671,6 +689,53 @@ pub(crate) mod tests {
         }
         names.sort_unstable();
         names
+    }
+
+    /// 从某族模块源码的 `const COMMANDS` 表块里抽命令名（升序，不去重）。
+    ///
+    /// 表行形如 `    ("getEdgeIdList", get_edge_id_list_handler),`：只认行首 `("` 且
+    /// 闭合引号后紧跟 `,` 的行。
+    fn table_names_from_source(file_src: &'static str) -> Vec<&'static str> {
+        let Some(start) = file_src.find("const COMMANDS") else {
+            return Vec::new();
+        };
+        let rest = &file_src[start..];
+        let end = rest.find("];").unwrap_or(rest.len());
+        let mut names: Vec<&'static str> = Vec::new();
+        for line in rest[..end].lines() {
+            let Some(tail) = line.trim_start().strip_prefix("(\"") else {
+                continue;
+            };
+            let Some(close) = tail.find('"') else {
+                continue;
+            };
+            if !tail[close + 1..].trim_start().starts_with(',') {
+                continue;
+            }
+            names.push(&tail[..close]);
+        }
+        names.sort_unstable();
+        names
+    }
+
+    /// 8 个实体族的命令表（T-128G）：`Family → 该族模块的 COMMANDS 表`。
+    ///
+    /// 结果族 / legacy 族仍以 match 臂表达认领 ⇒ 返回 `None`（调用方走 [`dispatch_arm_names`]）。
+    /// 各族模块的 `Handler` 是同一底层 fn 指针类型的别名 ⇒ 8 张表可归一到同一签名。
+    fn entity_command_table(
+        family: Family,
+    ) -> Option<&'static [(&'static str, fn(&Value, &mut crate::sim::Simulator) -> String)]> {
+        match family {
+            Family::Vehicle => Some(crate::vehicle_api::COMMANDS),
+            Family::Signal => Some(crate::signal_api::COMMANDS),
+            Family::Road => Some(crate::road_api::COMMANDS),
+            Family::Lane => Some(crate::lane_api::COMMANDS),
+            Family::Detector => Some(crate::detector_api::COMMANDS),
+            Family::Obstacle => Some(crate::obstacle_api::COMMANDS),
+            Family::People => Some(crate::people_api::COMMANDS),
+            Family::Nmv => Some(crate::nmv_api::COMMANDS),
+            Family::Result | Family::Legacy => None,
+        }
     }
 
     /// `a` 里不在 `b` 里的元素（两表都升序 ⇒ 差集也升序）。断言失败信息用它直接指出差集。
@@ -704,9 +769,12 @@ pub(crate) mod tests {
         ]
     }
 
-    /// AC1/AC2/AC3（T-801-10）：**10 个族逐个**做两向集合相等比较 ——
-    /// ① `实现侧 match 臂 == 该族字面量认领清单`（第二来源，防扫描器自己漂）；
-    /// ② `实现侧 match 臂 == COMMAND_FAMILY_TABLE 里该族的条目`（这才是「加臂不登记」的判据）。
+    /// AC1/AC2/AC3（T-801-10；T-128G 起实现侧来源随族形态分两路）：**10 个族逐个**做两向集合相等比较 ——
+    /// ① `实现侧认领集合 == 该族字面量认领清单`（第二来源，防扫描器自己漂）；
+    /// ② `实现侧认领集合 == COMMAND_FAMILY_TABLE 里该族的条目`（这才是「加臂不登记」的判据）。
+    ///
+    /// 实现侧认领集合的来源（T-128G）：8 个实体族直接读其 `COMMANDS` 命令表的名字
+    /// （表是这些族 `dispatch` 的唯一分派来源）；结果族 / legacy 族仍扫 `dispatch` 的 match 臂。
     ///
     /// 为什么必须是**集合相等**而不是子集：只查「清单里的都在实现里」漏掉第 ① 向（多一条臂），
     /// 只查「实现里的都在表里」漏掉第 ② 向（表多登记、实现没有 ⇒ 客户端稳收「未实现」）。
@@ -719,13 +787,20 @@ pub(crate) mod tests {
     #[test]
     fn every_family_dispatch_arms_equal_its_claim_list_and_table_entries() {
         for (family, file_src, claim_list) in family_source_triples() {
-            let mut arms = dispatch_arm_names(file_src);
+            let mut arms = match entity_command_table(family) {
+                Some(table) => {
+                    let mut names: Vec<&'static str> = table.iter().map(|(name, _)| *name).collect();
+                    names.sort_unstable();
+                    names
+                }
+                None => dispatch_arm_names(file_src),
+            };
             let raw_len = arms.len();
             arms.dedup();
             assert_eq!(
                 arms.len(),
                 raw_len,
-                "{family:?}：实现侧有重复的 match 臂（同一命令写了两遍 ⇒ 后一条是死代码）"
+                "{family:?}：实现侧有重复的认领条目（同一命令写了两遍 ⇒ 后一条是死代码）"
             );
 
             let claimed = sorted_unique(claim_list);

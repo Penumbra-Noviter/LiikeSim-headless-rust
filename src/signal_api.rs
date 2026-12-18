@@ -19,21 +19,47 @@ use crate::proto_util::{int_param, java_int_value};
 use crate::signal::{DurationError, Intersection, RejectReason};
 use crate::sim::Simulator;
 
-/// 信号族命令的**唯一入口**。
+/// 本族命令处理函数的统一签名：`(参数对象, 仿真器) -> 响应文本`。
+pub(crate) type Handler = fn(&Value, &mut Simulator) -> String;
+
+/// `getTrafficLightIdList` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_traffic_light_id_list_handler(_params: &Value, sim: &mut Simulator) -> String {
+    get_traffic_light_id_list(sim)
+}
+
+/// `getSingleTrafficLightInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_single_traffic_light_info_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_single_traffic_light_info(params, sim)
+}
+
+/// `getMultipleTrafficLightsInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_multiple_traffic_lights_info_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_multiple_traffic_lights_info(params, sim)
+}
+
+/// `getAllTrafficLightsInfo` 的表内 handler：实现只读 `&Simulator`，适配统一 `Handler` 签名。
+fn get_all_traffic_lights_info_handler(params: &Value, sim: &mut Simulator) -> String {
+    get_all_traffic_lights_info(params, sim)
+}
+
+/// 本族**命令表**：`命令名 → 处理函数`，[`dispatch`] 的唯一分派来源（T-128G）。
+pub(crate) const COMMANDS: &[(&str, Handler)] = &[
+    ("getTrafficLightIdList", get_traffic_light_id_list_handler),
+    ("getSingleTrafficLightInfo", get_single_traffic_light_info_handler),
+    ("getMultipleTrafficLightsInfo", get_multiple_traffic_lights_info_handler),
+    ("getAllTrafficLightsInfo", get_all_traffic_lights_info_handler),
+    ("setCurrentPhaseId", set_current_phase_id),
+    ("setPhaseState", set_phase_state),
+    ("setPhaseDuration", set_phase_duration),
+];
+
+/// 信号族命令的**唯一入口**：查 [`COMMANDS`] 表，命中则调该条 handler 返回 `Some(响应文本)`。
 ///
 /// 返回 `None` = 本模块不认这条命令，交回 `server::dispatch` 的既有分支
 /// （最终落到 `请求失败：未实现 <func>`）。
 pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<String> {
-    match func {
-        "getTrafficLightIdList" => Some(get_traffic_light_id_list(sim)),
-        "getSingleTrafficLightInfo" => Some(get_single_traffic_light_info(params, sim)),
-        "getMultipleTrafficLightsInfo" => Some(get_multiple_traffic_lights_info(params, sim)),
-        "getAllTrafficLightsInfo" => Some(get_all_traffic_lights_info(params, sim)),
-        "setCurrentPhaseId" => Some(set_current_phase_id(params, sim)),
-        "setPhaseState" => Some(set_phase_state(params, sim)),
-        "setPhaseDuration" => Some(set_phase_duration(params, sim)),
-        _ => None,
-    }
+    let (_, handler) = COMMANDS.iter().find(|(name, _)| *name == func)?;
+    Some(handler(params, sim))
 }
 
 /// `getMultipleTrafficLightsInfo`：一次查多个交叉口，`{id: {attrs}}`。
