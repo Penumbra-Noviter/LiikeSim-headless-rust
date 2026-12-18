@@ -149,15 +149,15 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/lane_change.rs` | 1984 |
 | `src/sim/lane_index.rs` | 361 |
 | `src/sim/motion.rs` | 301 |
-| `src/sim/observer.rs` | 89 |
+| `src/sim/observer.rs` | 91 |
 | `src/sim/protocol.rs` | 506 |
 | `src/sim/routing.rs` | 220 |
 | `src/sim/tests.rs` | 8114 |
 | `src/sim/vsl.rs` | 844 |
 | `src/sim/zipper.rs` | 321 |
-| `src/sim.rs` | 2640 |
+| `src/sim.rs` | 2641 |
 | `src/vehicle_api.rs` | 3583 |
-| **合计** | **45858** |
+| **合计** | **45861** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

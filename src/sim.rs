@@ -1086,7 +1086,8 @@ pub struct Simulator {
     ///   的消费者（`emit_bsms` / `stat_edge_time_series`）收**显式 `&[String]` 参数**，
     ///   **不得读本字段**；
     /// - 外读入口 = [`Self::vehicle_samples_from_step_ids`]（`traj_diag` 等步后观察者）；
-    ///   步前/步内读到的是上一步的快照（`reset()` 整对象重建 ⇒ 清空）；
+    ///   步前读到的是上一步的快照；`step()` 内 `mem::take` 回收后至步末写回前字段为空
+    ///   （步内消费者收显式参数，不读本字段）；`reset()` 整对象重建 ⇒ 清空；
     /// - 其中可能含**本步已驶出**的 id（`apply_motion` 只摘 `vehicles`、不动本字段），
     ///   消费方按 `vehicles.get` 跳过（`vehicle_samples_for_ids` 已如此过滤）；
     /// - 下一拍 `update_vehicles` 开头 `mem::take` 作 `build_lane_index_with_ids` 的

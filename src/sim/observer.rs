@@ -7,7 +7,8 @@
 //! `VehicleSample` 只持有 `id + &Vehicle + &Network`，几何量（`x_y` / `heading_radian`）
 //! 按需计算且算法与原各处逐字相同；`vehicle_samples()` 返回**按 id 字典序**的确定性
 //! 快照（供低频外部观察者）；`vehicle_samples_for_ids(ids)` 按**显式 id 切片**取样本
-//! （同一步消费者与 `step_ids` 外读共用的唯一实现，步内热路径零排序、零克隆）；
+//! （`stat_edge_time_series` 与 `step_ids` 外读共用；`emit_bsms` 因借用约束逐 id 直接调
+//! [`Simulator::vehicle_sample`] —— 同一底层原语；步内热路径零排序、零克隆）；
 //! 公开的 `vehicle_samples_from_step_ids()` 只是它在 `step_ids` 字段上的委托
 //! （步后外读契约，TD-199 / 批次 129）。
 //!
@@ -63,7 +64,8 @@ impl Simulator {
             .collect()
     }
 
-    /// 按给定有序 id 切片取车辆样本（同一步消费者与 `step_ids` 外读共用的唯一实现）。
+    /// 按给定有序 id 切片取车辆样本（`stat_edge_time_series` 与 `step_ids` 外读共用；
+    /// `emit_bsms` 因借用约束逐 id 直接调 [`Self::vehicle_sample`]——同一底层原语）。
     ///
     /// **契约**：`ids` 须是 `update_vehicles` 产出的按字典序有序车队快照（`LaneIndex::ids`
     /// 或步末写回的 `step_ids`）；本方法**不排序、不分配、不克隆**（保留 TD-183/185/189 的

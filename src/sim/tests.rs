@@ -7976,7 +7976,7 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
     /// 两车 `a`(10 m) 与 `b`(40 m) 同车道。**未跑 `step()`** ⇒ `step_ids` 字段为空。
     ///
     /// 期望值来源：`ids` 参数的字面量本身（手算：传 `["a"]` ⇒ 1 条、`vehicle_id == "a"`；
-    /// 传 `["a", "b"]` ⇒ 再发 2 条且**按传入序**）。
+    /// 传 `["b", "a"]` ⇒ 再发 2 条且**按传入序**（非字典序，可判别「排序后发射」））。
     /// 可失败性：若实现忽略参数改读空的 `self.step_ids` ⇒ 第一次调用 0 条 ⇒ 首条断言红。
     #[test]
     fn emit_bsms_uses_explicit_ids_slice_not_step_ids_field() {
@@ -8003,9 +8003,9 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         let sent: Vec<&str> = sim.bsms_after(0).iter().map(|b| b.vehicle_id.as_str()).collect();
         assert_eq!(sent, vec!["a"], "只传 a ⇒ 只发 a（忽略参数读空字段会得 0 条）");
 
-        sim.emit_bsms(&["a".to_string(), "b".to_string()]);
+        sim.emit_bsms(&["b".to_string(), "a".to_string()]);
         let more: Vec<&str> = sim.bsms_after(1).iter().map(|b| b.vehicle_id.as_str()).collect();
-        assert_eq!(more, vec!["a", "b"], "传 [a, b] ⇒ 按传入序发两条");
+        assert_eq!(more, vec!["b", "a"], "传 [b, a] ⇒ 按传入序发两条（区别于排序后发射）");
     }
 
     /// **T-129A ①（边统计消费者）**：`stat_edge_time_series` 按**显式传入的 id 切片**统计，
