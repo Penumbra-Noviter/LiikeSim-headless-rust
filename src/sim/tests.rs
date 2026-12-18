@@ -2349,12 +2349,13 @@
             &rest[..end]
         }
 
-        // 两处被锁对象现在分居两个文件（批次 125 / T-125A 把测试体搬出 `sim.rs`）：
-        // * `from_lookup` 是**生产段**函数 ⇒ 读 `../sim.rs`；
+        // 两处被锁对象现在分居两个文件（批次 125 / T-125A 把测试体搬出 `sim.rs`；
+        // 批次 133 / T-133C 又把 `from_lookup` 与整个 `SimConfig` 搬到 `sim/config.rs`）：
+        // * `from_lookup` 是**生产段**函数 ⇒ 读 `config.rs`；
         // * `field_by_name` 是**测试模块内**的开关名映射表 ⇒ 读本文件自身。
         // 读自身时锚点带行首缩进 `\n    fn `，避免先命中本函数里的同名字符串字面量
         // （教训见 KB〈源码结构锁的切片锚点要带缩进防自匹配〉）。
-        let src = include_str!("../sim.rs").replace("\r\n", "\n");
+        let src = include_str!("config.rs").replace("\r\n", "\n");
         let self_src = include_str!("tests.rs").replace("\r\n", "\n");
         let lookup_body = body_of(&src, "\n    pub fn from_lookup(");
         // 只看代码、不看 `//` 行注释：注释里提到 `env::var` 不应假红，也不应被当成开关名。

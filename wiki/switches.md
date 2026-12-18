@@ -6,7 +6,7 @@
 
 全部为环境变量（不是 CLI 参数），`=1` 或数值。**默认值即当前标定构建**。
 
-> **本节（`LS_*`）的布尔开关按取值判定，四态语义固定**（`src/sim.rs` 的 `env_flag` /
+> **本节（`LS_*`）的布尔开关按取值判定，四态语义固定**（`src/sim/config.rs` 的 `env_flag` /
 > `env_flag_default_on` 是唯一判定点）：
 >
 > | 取值 | 默认关型（`env_flag`） | 默认开型（`env_flag_default_on`，即 `LS_NO_*` / `LS_IGNORE_CONN_LEADER`） |
