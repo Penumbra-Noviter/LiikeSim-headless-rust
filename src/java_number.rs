@@ -241,12 +241,12 @@ pub(crate) fn special_text(x: f64) -> Option<&'static str> {
 ///    死分支。非有限值到底会不会出现取决于仿真的数值域 —— 本注释**不**声称它不会发生
 ///    （要这么声称得先有实测，T-801-11 没做这个实验）。
 ///
-/// ## 为什么 `geom::java_float` 不并入本入口
+/// ## 与 `geom::java_float` 的关系（批次 131 / T-131C 收口）
 ///
-/// [`crate::geom::java_float`] 收 `f64`，是「**4 位四舍五入 + 文本**」的复合函数（舍入语义写在
-/// 它的名字与表头上）；本入口只管文本。合并需要跨浮点全域证明「舍入 ⊕ 文本」等价，
-/// 而收益只是少一层调用 ⇒ 不在 T-801-02 范围（票面 §文件范围已裁决）。
-/// 两者共享的只有**文本**口径，那份口径在本函数里只有一份实现。
+/// [`crate::geom::java_float`] 已改为调用本模块的 [`round_float`] + [`float_text`]
+/// （仅保留非有限值可读分支 [`special_text`]）；原先 f64 四舍五入副本已删除。
+/// 因此原版 `Utils.roundFloat` 的舍入与文本只在本模块维护一份，`1e9` 等极限值统一
+/// 饱和到 `214748.36`，负半值也按原版 `Math.round`（向 +∞ 取整）而非 Rust `f64::round`。
 pub fn float_text(x: f32) -> String {
     if let Some(special) = special_text(f64::from(x)) {
         return special.to_string();

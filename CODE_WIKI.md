@@ -34,7 +34,7 @@ src/
                  Write(&mut Simulator)、dispatch 查表；8 个实体族共用；crate 私有，批次 130 / T-130A）
   geom.rs        纯几何（无仿真状态）：车道横向偏移、XY → (edge,lane,pos) 反解、连接器反解、
                  车道边界垂距、前推路径点、车道几何折线长 `lane_polyline_len`、路段段方向角
-                 `segment_longitudinal_radian`、Java 浮点文本 `java_float`
+                 `segment_longitudinal_radian`、Java 浮点文本 `java_float`（委托 `java_number::round_float + float_text`）
   sim.rs         仿真内核（Krauss、逐秒泊松需求、LC2013、zipper 合流、VSL 共享开关、BSM）
                  + M2 起持 `signals: IntersectionTable`（`new()` 建 / `reset()` 重建 /
                  整秒分支推进相位 / 速度循环信号停线 / zipper 绿灯过滤）
@@ -122,7 +122,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/command_table.rs` | 100 |
 | `src/detector.rs` | 477 |
 | `src/detector_api.rs` | 1277 |
-| `src/geom.rs` | 1343 |
+| `src/geom.rs` | 1344 |
 | `src/halt.rs` | 124 |
 | `src/java_number.rs` | 668 |
 | `src/lane_api.rs` | 1515 |
@@ -162,7 +162,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/zipper.rs` | 321 |
 | `src/sim.rs` | 2489 |
 | `src/vehicle_api.rs` | 3556 |
-| **合计** | **46342** |
+| **合计** | **46343** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

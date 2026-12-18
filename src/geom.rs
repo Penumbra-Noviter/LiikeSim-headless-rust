@@ -12,6 +12,7 @@
 //! 调用方顺序约定（`addVehicleXY` / `moveSingleVehicle` 的 XY 摆位）：先
 //! [`project_to_lane`]，未命中再 [`project_to_connector`]。
 
+use crate::java_number::{float_text, round_float, special_text};
 use crate::network::{Connector, Network, Road};
 
 /// 折线段的两个端点 `(起点, 终点)`（均在世界坐标 (x, y)）。
@@ -23,42 +24,24 @@ type LaneKey = (f64, i32, i32);
 /// 连接器候选的排序键：`(横向距离, from_edge, from_lane, to_edge, to_lane)`。
 type ConnKey = (f64, i32, i32, i32, i32);
 
-/// Java 风格的 4 位浮点文本：4 位四舍五入 + 去尾零 + 整数值补 `.0`。
+/// Java 风格的 4 位浮点文本：`Utils.roundFloat(x, 4)` + `Float.toString`。
 ///
-/// 源码依据 `Utils.roundFloat(x, 4)` → `Float.toString(...)`：原版对协议里每个
-/// 浮点值都先 4 位四舍五入再交给 `toString`，故 `-1.0`/`0.0`/`1.75` 都带小数点。
+/// 源码依据 `Utils.roundFloat(x, 4)` → `Float.toString(...)`（`Interface/Utils.java:7-13`）：
+/// 原版先转 `float`，`value.floatValue() * scale`（f32 乘）后 `Math.round(float)`（int 饱和）
+/// 再除以 `scale`，最后以 Java `Float.toString` 输出。批次 131 / T-131C 起本函数**委托**
+/// [`crate::java_number::round_float`] 与 [`crate::java_number::float_text`]（舍入与文本唯一
+/// 实现），不再保留第二套 f64 四舍五入；`1e9` 等极限值随原版饱和为 `214748.36`。
 ///
-/// 已知限制（spec Further Notes 4，不在本函数内修补）：Java `Float.toString` 的最短
-/// 往返表示无法在零依赖下逐字符复刻——指数形式（`1.0E20`）与 `float`(32 位) 精度截断
-/// 两处与本实现不同。4 位四舍五入本身是硬契约，由 T-110 的 1e-3 容差吸收上述差异。
+/// 非有限值分支保留 [`special_text`] 的 `NaN` / `Infinity` / `-Infinity` 可读文本：
+/// 几何上游拒绝非有限值，这是既有防御输出，不声称等于原版 `Utils.roundFloat(NaN)`（原版 `0.0`）。
 ///
-/// 非有限值按 Java 的文本给（`NaN`/`Infinity`/`-Infinity`）：几何上不可达（上游一律拒绝），
-/// 但避免输出 `NaN.0` 这类畸形串。
+/// 已知限制：`float_text` 在 `|v| < 1e-3` 或 `|v| >= 1e7` 不输出 Java 科学计数法（本仓已知差异；
+/// 几何调用点常见坐标/距离不进入该区间）。4 位四舍五入与常规量级文本是硬契约。
 pub fn java_float(x: f64) -> String {
-    if x.is_nan() {
-        return "NaN".to_string();
+    if let Some(special) = special_text(x) {
+        return special.to_string();
     }
-    if x.is_infinite() {
-        return if x > 0.0 { "Infinity" } else { "-Infinity" }.to_string();
-    }
-    // 4 位四舍五入：等价 Java `Math.round(x * 1e4) / 1e4`（`round` 为 half-up）。
-    // 极大值乘 1e4 会溢出成 inf，此时保留原值（该量级下小数位无意义）。
-    let scaled = x * 1e4;
-    let y = if scaled.is_finite() { scaled.round() / 1e4 } else { x };
-    let mut s = format!("{y}");
-    if let Some(dot) = s.find('.') {
-        while s.len() > dot + 1 && s.ends_with('0') {
-            s.pop();
-        }
-    }
-    // `-0.0` 在 Rust 里打印成 `-0`；四舍五入到 0 的负数必须回到 `0.0`（工单 §6.7）。
-    if s == "-0" {
-        s = "0".to_string();
-    }
-    if !s.contains('.') {
-        s.push_str(".0");
-    }
-    s
+    float_text(round_float(x, 4) as f32)
 }
 
 /// 车道中心相对路段中心线的横向偏移（沿 [`seg_normal`] 的法向，正 = 车道号增大方向）。
@@ -1339,5 +1322,23 @@ mod tests {
         assert_eq!(java_float(f64::NEG_INFINITY), "-Infinity");
         // 有限极大值：不得因 `x * 1e4` 溢出而变成 `inf`
         assert!(!java_float(f64::MAX).contains("inf"), "{}", java_float(f64::MAX));
+    }
+
+    /// T-131C：期望值来自 JDK 21 直接运行原版 `Utils.roundFloat(value, 4)` + `Float.toString`
+    /// （`.scratch/td-consume-131/oracle/OracleRoundFloat.java`），不是 Rust 实现重算。
+    /// `-0.00005` 与 `-1.23455` 在旧 `f64::round` 下会朝远离零方向舍入（分别得 `-0.0001` / `-1.2346`）。
+    #[test]
+    fn java_float_matches_java_round_float_oracle_cases() {
+        for (input, expect) in [
+            (-0.00005, "0.0"),
+            (-1.23455, "-1.2345"),
+            (1.23455, "1.2346"),
+            (838.8609, "838.8609"),
+            (1_000_000_000.0, "214748.36"),
+            (-1_000_000_000.0, "-214748.36"),
+            (1e20, "214748.36"),
+        ] {
+            assert_eq!(java_float(input), expect, "input={input}");
+        }
     }
 }
