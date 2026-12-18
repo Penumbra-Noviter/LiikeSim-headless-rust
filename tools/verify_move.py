@@ -35,6 +35,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+from _spawn import no_window
+
 __all__ = [
     "FnBlock",
     "compare_blocks",
@@ -163,7 +165,7 @@ def _git(root: Path, args: Sequence[str]) -> tuple[int, str]:
     try:
         proc = subprocess.run(["git", *args], cwd=str(root), stdout=subprocess.PIPE,
                               stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                              errors="replace")
+                              errors="replace", **no_window())
     except OSError as exc:
         return 127, f"无法执行 git：{exc}"
     return proc.returncode, proc.stdout or ""
