@@ -383,19 +383,35 @@ impl Simulator {
     pub fn set_type_max_speed(&mut self, type_id: i32, v: f64) {
         self.vsl.type_max_speed.insert(type_id, v);
     }
-    /// BSM 缓冲区的可变引用（**协议层测试注入合成 BSM 用**）。
+    /// 测试夹具：把 `messages` 整体灌成 BSM 缓存，并由缓冲区**派生**两个游标
+    /// （TD-213 / T-138A）。
+    ///
+    /// - 非空：`next_bsm_seq`（已发出的最后一条序号）= 尾条序号，
+    ///   `bsm_first_seq`（仍可读的最早序号）= 首条序号 ⇒ 生产不变量
+    ///   `bsm_first_seq == bsms[0].sequence` 由本方法维护，夹具不再手写。
+    /// - 空：`next_bsm_seq = 0`、`bsm_first_seq = 1`（= `lastSequence + 1`，与 `Default` 一致）。
     ///
     /// 生产路径不写本缓冲区：BSM 只由 [`Simulator::emit_bsms`] 追加、[`Simulator::trim_bsms`]
-    /// 淘汰。`pub(crate)` 而非 `pub`：字段本身是 `pub(super)`，协议层生产代码读不到它。
+    /// 淘汰。`pub(crate)` 且 `#[cfg(test)]`：协议层生产代码没有灌缓存的入口。
     #[cfg(test)]
-    pub(crate) fn bsms_mut(&mut self) -> &mut VecDeque<Bsm> {
-        &mut self.vsl.bsms
+    pub(crate) fn seed_bsms(&mut self, messages: impl IntoIterator<Item = Bsm>) {
+        self.vsl.bsms = messages.into_iter().collect();
+        self.vsl.next_bsm_seq = self.vsl.bsms.back().map(|b| b.sequence).unwrap_or(0);
+        self.vsl.bsm_first_seq = self
+            .vsl
+            .bsms
+            .front()
+            .map(|b| b.sequence)
+            .unwrap_or(self.vsl.next_bsm_seq + 1);
     }
 
-    /// 直接设定 BSM 游标对 `(lastSequence, firstAvailableSequence)`（**协议层测试用**）。
+    /// 直接设定 BSM 游标对 `(lastSequence, firstAvailableSequence)`（**仅协议层淘汰模拟用**）。
     ///
-    /// 用于构造「缓存已淘汰」的观测状态（`firstAvailableSequence > 1`）而无需真的灌满 10 万条。
-    /// 语义与两个字段同义：`next_bsm_seq` = 已发出条数、`bsm_first_seq` = 仍可读的最早序号。
+    /// 唯一的调用点是 `src/server.rs::bsm_attribute_validation_and_empty_buffer_fields`：
+    /// 空缓存上造 `firstAvailableSequence = 5 / lastSequence = 10` 的**不可达**观测态来判别
+    /// `truncated` 口径（无需真灌满 10 万条）。其余夹具请用 [`Simulator::seed_bsms`] 让游标
+    /// 从缓冲区派生。
+    /// 语义与两个字段同义：`next_bsm_seq` = 已发出的最后一条序号、`bsm_first_seq` = 仍可读的最早序号。
     #[cfg(test)]
     pub(crate) fn set_bsm_seq_cursor(&mut self, next_seq: u64, first_seq: u64) {
         self.vsl.next_bsm_seq = next_seq;
@@ -539,23 +555,19 @@ mod tests {
     /// **超一条（`len == BSM_CAP + 1`）⇒ 淘汰最旧一条、游标推进到新的 `bsms[0]`**（TD-173）。
     ///
     /// 这是 `trim_bsms` 淘汰路径唯一的边界样本（既有测试**零覆盖**该路径）。
-    /// 夹具只经测试专用 [`Simulator::bsms_mut`] 灌缓冲（`1..=CAP+1`），**不调**
-    /// `set_bsm_seq_cursor`：默认游标 `bsm_first_seq = 1` 与 `bsms[0].sequence = 1` 一致，
-    /// 生产不变量成立。
+    /// 夹具只经测试专用 [`Simulator::seed_bsms`] 灌缓冲（`1..=CAP+1`）：游标由缓冲区派生
+    /// （`first = bsms[0].sequence = 1`），生产不变量由 `seed_bsms` 维护。
     ///
     /// 可失败性：`drop = CAP - len` ⇒ usize 下溢 panic（本轮实测：编译不报、运行 panic ⇒ 红）；
     /// 漏写 `bsm_first_seq` ⇒ 游标停在 1 ⇒ 红。
     #[test]
     fn trim_bsms_drops_oldest_when_over_capacity() {
         let mut sim = Simulator::new(Network::default(), 0.1);
-        {
-            let buf = sim.bsms_mut();
-            buf.extend((1..=BSM_CAP as u64 + 1).map(bsm));
-        }
+        sim.seed_bsms((1..=BSM_CAP as u64 + 1).map(bsm));
         sim.trim_bsms();
-        let buf = sim.bsms_mut();
+        let buf = sim.bsms_after(0);
         assert_eq!(buf.len(), BSM_CAP, "超一条 ⇒ 恰好淘汰一条");
-        assert_eq!(buf.front().map(|b| b.sequence), Some(2), "淘汰的是最旧的 1 号");
+        assert_eq!(buf.first().map(|b| b.sequence), Some(2), "淘汰的是最旧的 1 号");
         assert_eq!(sim.first_available_bsm_sequence(), 2, "游标推进到新的最早序号");
     }
 

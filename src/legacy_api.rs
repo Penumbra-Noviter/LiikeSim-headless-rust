@@ -362,7 +362,7 @@ mod tests {
         let (state, _tmp) = state_and_dir(net_with_rsu_and_accel_lane());
         {
             let mut sim = state.test_sim();
-            sim.bsms_mut().push_back(Bsm {
+            sim.seed_bsms([Bsm {
                 sequence: 1,
                 vehicle_id: "v1".to_string(),
                 generation_time: 0.1,
@@ -374,8 +374,7 @@ mod tests {
                 vy: 5.0,
                 heading: 6.0,
                 accel: 7.0,
-            });
-            sim.set_bsm_seq_cursor(1, 1);
+            }]);
             sim.set_rsu_speed_limit(45.0);
             for _ in 0..10 {
                 sim.step();
@@ -424,22 +423,19 @@ mod tests {
         let (state, _tmp) = state_and_dir(net_with_rsu_and_accel_lane());
         {
             let mut sim = state.test_sim();
-            for seq in 1..=3u64 {
-                sim.bsms_mut().push_back(Bsm {
-                    sequence: seq,
-                    vehicle_id: format!("v{seq}"),
-                    generation_time: seq as f64 / 10.0,
-                    receive_time: seq as f64 / 10.0,
-                    x: seq as f64,
-                    y: 0.0,
-                    speed_ms: 10.0,
-                    vx: 10.0,
-                    vy: 0.0,
-                    heading: 0.0,
-                    accel: 0.0,
-                });
-            }
-            sim.set_bsm_seq_cursor(3, 1);
+            sim.seed_bsms((1..=3u64).map(|seq| Bsm {
+                sequence: seq,
+                vehicle_id: format!("v{seq}"),
+                generation_time: seq as f64 / 10.0,
+                receive_time: seq as f64 / 10.0,
+                x: seq as f64,
+                y: 0.0,
+                speed_ms: 10.0,
+                vx: 10.0,
+                vy: 0.0,
+                heading: 0.0,
+                accel: 0.0,
+            }));
         }
 
         // 游标 = 2 ⇒ 只应返回第 3 条（排他：不含 2）。
