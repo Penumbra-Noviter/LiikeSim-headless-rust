@@ -351,3 +351,13 @@ impl Simulator {
         Some(capped)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::{ConnKind, Connector, Network, Road};
+    use crate::sim::test_support::*;
+    use crate::sim::Conn;
+
+    include!("tests/chain.rs");
+}

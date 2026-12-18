@@ -249,3 +249,12 @@ impl Simulator {
     // （批次 130 / T-130C）：本模块仍按原调用时点调用同名 Simulator 方法；历史表
     // 的写入语义只由 history 拥有。
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::network::{Connector, Network};
+    use crate::sim::test_support::*;
+
+    include!("tests/motion.rs");
+}
