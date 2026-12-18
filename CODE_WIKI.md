@@ -160,7 +160,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/signal.rs` | 2336 |
 | `src/signal_api.rs` | 1686 |
 | `src/sim/chain.rs` | 363 |
-| `src/sim/config.rs` | 611 |
+| `src/sim/config.rs` | 639 |
 | `src/sim/demand.rs` | 683 |
 | `src/sim/follow.rs` | 186 |
 | `src/sim/history.rs` | 246 |
@@ -178,10 +178,10 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/tests.rs` | 7673 |
 | `src/sim/vsl.rs` | 844 |
 | `src/sim/zipper.rs` | 321 |
-| `src/sim.rs` | 1661 |
+| `src/sim.rs` | 1639 |
 | `src/vehicle_api.rs` | 3362 |
 | `src/vehicle_attrs.rs` | 337 |
-| **合计** | **47025** |
+| **合计** | **47031** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

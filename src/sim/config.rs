@@ -14,14 +14,42 @@
 //!
 //! **搬移边界（有意留下不搬的）**：`MIN_MOVE_FOR_SAMPLE` / `WHOLE_SECOND_EPS` / `has_moved`
 //! 留在 `sim.rs` —— 前两者被 `step()` 与采样守卫直接消费，属编排侧常量，不属配置。
-//! `LS_SEED` 的整数解析器 `parse_seed` 与默认种子 `DEFAULT_SIM_SEED` 也仍留在 `sim.rs`
-//! （本模块经显式 `use super::{…}` 引用，不在本文件重定义；剩余归位候选见 TD-210）。
+//! `LS_SEED` 的整数解析器 [`parse_seed`] 与默认种子 [`DEFAULT_SIM_SEED`] 随本模块同住
+//! （批次 134 / T-134A，TD-210）：`SimConfig::seed` 的解析概念不再跨两文件。
 
 use super::{
     CONN_ENTRY_CLEAR, DEFAULT_ENTRY_FREE_S, DEFAULT_ENTRY_GAP_EXTRA, DEFAULT_ENTRY_ZONE_M,
-    DEFAULT_MIN_GAP_EXTRA, DEFAULT_SIM_SEED, INJECT_SPAWN_HOLD_STEPS, WHOLE_SECOND_EPS,
-    ZIP_APPROACH_ZONE, ZIP_EXTRA_GAP, ZIP_ZONE, parse_seed,
+    DEFAULT_MIN_GAP_EXTRA, INJECT_SPAWN_HOLD_STEPS, WHOLE_SECOND_EPS, ZIP_APPROACH_ZONE,
+    ZIP_EXTRA_GAP, ZIP_ZONE,
 };
+
+/// 主随机源 [`Simulator::rng`] 的**默认初值**（T-003 之前是散落在 `new_with_config` 与
+/// `reset()` 两处的同一字面量；提成常量后两侧同源，避免「构造用 A、复位用 B」的口径漂移）。
+///
+/// 本常量同时是 `LS_SEED` 未设时的默认 seed（见 [`SimConfig::seed`]）：
+/// 默认路径（`traj_diag 3700s`）不设 `LS_SEED` ⇒ `self.rng` 初值仍等于本常量 ⇒
+/// **默认轨迹逐字节不变（G1 护栏，ADR-001 方案 B）**。
+///
+/// 与 [`OBSTACLE_RNG_SEED`] 刻意不同（`CONSENSUS.md` §3-b）：主源被车辆动力学消费，
+/// 障碍物源独立 ⇒ `addObstacle` 的黄金语料不随车辆投放顺序漂移。
+pub const DEFAULT_SIM_SEED: u64 = 0x5DEE_CE66_D0F1_1234;
+
+/// 解析 `LS_SEED` 字符串为 `u64`：接受十进制（`"42"`）与 `0x` 前缀十六进制（`"0xDEE"`）。
+///
+/// 失败（非数字 / 负号 / 溢出）返回 `None` ⇒ 调用点按「未设」处理、落回默认 seed。
+/// 这是与 `num`（`f64` 解析）不同的路径：seed 是**整数**语义，用 `f64` 中转会在
+/// `> 2^53` 时丢精度，而 `u64` 全域都是合法 seed 值域。
+pub(crate) fn parse_seed(raw: &str) -> Option<u64> {
+    let s = raw.trim();
+    let (body, radix) = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        (hex, 16)
+    } else {
+        (s, 10)
+    };
+    // `u64::from_str_radix` 不接受 `_` 分隔符（那是字面量语法），先剔掉再解析
+    let cleaned: String = body.chars().filter(|c| *c != '_').collect();
+    u64::from_str_radix(&cleaned, radix).ok()
+}
 
 /// 布尔 `LS_*` 开关取值（默认关）。
 ///

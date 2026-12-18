@@ -724,33 +724,8 @@ pub(crate) fn lcg(rng: &mut u64) -> f64 {
 /// `new_with_config` 与 `reset()` 都用本常量 ⇒ 「命令序列 → 形状」一一对应。
 const OBSTACLE_RNG_SEED: u64 = 0x0B57_AC1E_5DEE_0001;
 
-/// 主随机源 [`Simulator::rng`] 的**默认初值**（T-003 之前是散落在 `new_with_config` 与
-/// `reset()` 两处的同一字面量；提成常量后两侧同源，避免「构造用 A、复位用 B」的口径漂移）。
-///
-/// 本常量同时是 `LS_SEED` 未设时的默认 seed（见 [`SimConfig::seed`]）：
-/// 默认路径（`traj_diag 3700s`）不设 `LS_SEED` ⇒ `self.rng` 初值仍等于本常量 ⇒
-/// **默认轨迹逐字节不变（G1 护栏，ADR-001 方案 B）**。
-///
-/// 与 [`OBSTACLE_RNG_SEED`] 刻意不同（`CONSENSUS.md` §3-b）：主源被车辆动力学消费，
-/// 障碍物源独立 ⇒ `addObstacle` 的黄金语料不随车辆投放顺序漂移。
-pub const DEFAULT_SIM_SEED: u64 = 0x5DEE_CE66_D0F1_1234;
-
-/// 解析 `LS_SEED` 字符串为 `u64`：接受十进制（`"42"`）与 `0x` 前缀十六进制（`"0xDEE"`）。
-///
-/// 失败（非数字 / 负号 / 溢出）返回 `None` ⇒ 调用点按「未设」处理、落回默认 seed。
-/// 这是与 `num`（`f64` 解析）不同的路径：seed 是**整数**语义，用 `f64` 中转会在
-/// `> 2^53` 时丢精度，而 `u64` 全域都是合法 seed 值域。
-fn parse_seed(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    let (body, radix) = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
-        (hex, 16)
-    } else {
-        (s, 10)
-    };
-    // `u64::from_str_radix` 不接受 `_` 分隔符（那是字面量语法），先剔掉再解析
-    let cleaned: String = body.chars().filter(|c| *c != '_').collect();
-    u64::from_str_radix(&cleaned, radix).ok()
-}
+// `DEFAULT_SIM_SEED` / `parse_seed` 已搬到 `config.rs`（批次 134 / T-134A，TD-210）：
+// 它们是 `SimConfig::seed` 的解析概念。这里只重导出维持既有路径与测试可见面。
 
 // 诊断计数口径已搬到 `stats.rs`（批次 133 / T-133B）：`SimStats` 家族的声明、
 // 字段清单宏与累加实现都在那里。这里只做**重导出**，让 `crate::sim::SimStats`
@@ -970,12 +945,15 @@ struct SpeedChainCtx<'a> {
 // （`validate_dt` / `parse_dt_arg` / `parse_port_arg`）都在那里。这里只做**重导出**，
 // 让 `crate::sim::SimConfig` 这类既有路径零改名。
 mod config;
-pub use self::config::{parse_dt_arg, parse_port_arg, validate_dt, SimConfig};
+pub use self::config::{
+    parse_dt_arg, parse_port_arg, validate_dt, SimConfig, DEFAULT_SIM_SEED,
+};
 
 /// `env_flag` / `env_flag_default_on` 只在测试里直呼（生产路径经 `SimConfig::from_lookup`）；
 /// 原先是 `sim.rs` 的私有 fn，测试经 `use super::*` 取到。搬走后经 `pub(crate)` 重导出维持同一可见面。
+/// `parse_seed` 同理由测试经 `use super::*` 直呼（T-134A / TD-210）。
 #[cfg(test)]
-pub(crate) use self::config::{env_flag, env_flag_default_on};
+pub(crate) use self::config::{env_flag, env_flag_default_on, parse_seed};
 
 /// 「本步是否有位移」的判据下界（米）。本步位移 `step_len = next_speed × dt` **不超过**
 /// 它 ⇒ 视作没动，位移段采集点不产样本。
