@@ -16,9 +16,43 @@ use serde_json::{json, Map, Value};
 
 use crate::attr_query::{attr_names, UnknownPolicy};
 use crate::command_table::{dispatch as command_dispatch, CommandHandler};
-use crate::proto_util::{int_param, java_int_value};
+use crate::proto_util::{fail_with, int_param, java_int_value, REQUEST};
 use crate::signal::{DurationError, Intersection, RejectReason};
 use crate::sim::Simulator;
+
+// ---------------------------------------------------------------- 失败串（TD-214）
+
+/// 四条互异协议前缀的**唯一组织点**，正文由 [`fail_with`] 拼接（TD-214 / 批次 140）。
+///
+/// 前缀文本是**契约文本**：`tools/proto_smoke.py` 的 211 项断言与 `tools/golden/` 的
+/// 黄金响应会把它们与本实现的实际输出逐字节对齐，改动任何一个字都是行为差异。
+/// 因此这些字符串**只是集中到这里**，文本一字未改。
+///
+/// `请求失败：` **不在**本表声明 —— 它已由 [`crate::proto_util::REQUEST`] 单一持有，
+/// 本模块直接 `use` 使用（再声明一份就是两处 owner）。
+mod prefix {
+    /// `getSingle|Multiple|AllTrafficLightsInfo` 的域内失败前缀。
+    pub const GET_INFO: &str = "获取信号灯信息失败：";
+    /// `setCurrentPhaseId` 的族内失败前缀。
+    pub const SET_PHASE: &str = "设置信号灯相位失败：";
+    /// `setPhaseState` 的族内失败前缀。
+    pub const SET_PHASE_STATE: &str = "设置信号灯相位状态失败：";
+    /// `setPhaseDuration` 的族内失败前缀。
+    pub const SET_PHASE_DURATION: &str = "设置信号灯相位持续时间失败：";
+    /// **全族前缀表**：`(名字, 文本)`。协议层 `protocol.rs` 的契约审计从这里枚举
+    /// （TD-214 / 批次 140）；本模块的 `signal_prefixes_are_locked_verbatim` 逐字锁它。
+    /// 新增前缀必须同时登记到此表与协议层中央契约清单。
+    ///
+    /// `#[cfg_attr(not(test), allow(dead_code))]`：本票内唯一消费者是测试，
+    /// 而 `^warning:` 的硬门是 0 —— 与 `obstacle.rs:183` / `people.rs:236` 同处置。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const PREFIXES: &[(&str, &str)] = &[
+        ("GET_INFO", GET_INFO),
+        ("SET_PHASE", SET_PHASE),
+        ("SET_PHASE_STATE", SET_PHASE_STATE),
+        ("SET_PHASE_DURATION", SET_PHASE_DURATION),
+    ];
+}
 
 /// 本族**命令表**：`命令名 → (效果, 处理函数)`，[`dispatch`] 的唯一分派来源（T-128G / T-130A）。
 ///
@@ -57,11 +91,11 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
 fn get_multiple_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
     let ids = match int_list(params, "trafficLightIdList", "trafficLightIdList") {
         Ok(v) => v,
-        Err(e) => return format!("获取信号灯信息失败：{e}"),
+        Err(e) => return fail_with(prefix::GET_INFO, e),
     };
     let names = match light_attr_names(params) {
         Ok(n) => n,
-        Err(e) => return format!("获取信号灯信息失败：{e}"),
+        Err(e) => return fail_with(prefix::GET_INFO, e),
     };
     let mut out = Map::new();
     for id in ids {
@@ -87,7 +121,7 @@ fn get_multiple_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
 fn get_all_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
     let names = match light_attr_names(params) {
         Ok(n) => n,
-        Err(e) => return format!("获取信号灯信息失败：{e}"),
+        Err(e) => return fail_with(prefix::GET_INFO, e),
     };
     let mut out = Map::new();
     for (id, inter) in sim.protocol_signal_intersections() {
@@ -201,20 +235,20 @@ fn light_attrs(inter: &Intersection, names: &[String]) -> Map<String, Value> {
 fn get_single_traffic_light_info(params: &Value, sim: &Simulator) -> String {
     let id = match int_param(params, "trafficLightId") {
         Ok(id) => id,
-        Err(e) => return format!("请求失败：{e}"),
+        Err(e) => return fail_with(REQUEST, e),
     };
     let Some(inter) = sim.protocol_signal_intersection(id) else {
-        return format!("获取信号灯信息失败：交叉口{id}不存在");
+        return fail_with(prefix::GET_INFO, format_args!("交叉口{id}不存在"));
     };
     // 校验顺序：交叉口存在性在前（原版先取 dto 再校验 attributes），故这里在拿到 inter 之后
     // 才解析 attributes —— 顺序若颠倒，`trafficLightId:99 + attributes:{}` 会回
     // `attributes不是列表类型` 而非 `交叉口99不存在`。
     let names = match light_attr_names(params) {
         Ok(n) => n,
-        Err(e) => return format!("获取信号灯信息失败：{e}"),
+        Err(e) => return fail_with(prefix::GET_INFO, e),
     };
     if inter.phases().is_empty() {
-        return format!("获取信号灯信息失败：交叉口{id}当前相位为空");
+        return fail_with(prefix::GET_INFO, format_args!("交叉口{id}当前相位为空"));
     }
     let out = light_attrs(inter, &names);
     serde_json::to_string(&Value::Object(out)).unwrap_or_else(|_| "{}".to_string())
@@ -254,11 +288,11 @@ fn set_current_phase_id(params: &Value, sim: &mut Simulator) -> String {
     // ① ② 参数解析**先于**一切形态校验（D4：缺键优先落到参数解析层）
     let id = match int_param(params, "trafficLightId") {
         Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
+        Err(e) => return fail_with(REQUEST, e),
     };
     let phase_id = match int_param(params, "phaseId") {
         Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
+        Err(e) => return fail_with(REQUEST, e),
     };
     // ③④⑤⑥ 交给内核 seam；拒因在这里装配成串
     match sim.protocol_signal_apply_phase(id, phase_id) {
@@ -266,18 +300,18 @@ fn set_current_phase_id(params: &Value, sim: &mut Simulator) -> String {
         // ⚠ **无冒号**：原版 `ChangeTrafficLightsState:25` 是 `"交叉口" + trafficLightId + "不存在"`，
         // 而 setPhaseState 那条（`:49`）是 `"交叉口:" + …`。这条不对称是原版缺陷，必须逐字复刻。
         Err(RejectReason::NoIntersection) => {
-            format!("设置信号灯相位失败：交叉口{id}不存在")
+            fail_with(prefix::SET_PHASE, format_args!("交叉口{id}不存在"))
         }
         Err(RejectReason::NoPhase) => {
-            format!("设置信号灯相位失败：相位{phase_id}不存在")
+            fail_with(prefix::SET_PHASE, format_args!("相位{phase_id}不存在"))
         }
         // setCurrentPhaseId 不调 `setPhaseState` 的两条长度/字符校验，这两支不可达；
         // 仍如实装配（不 panic），防止将来内核侧改动造成静默吞错。
         Err(RejectReason::LengthMismatch) => {
-            "设置信号灯相位失败：相位状态长度不匹配".to_string()
+            fail_with(prefix::SET_PHASE, "相位状态长度不匹配")
         }
         Err(RejectReason::BadChar) => {
-            "设置信号灯相位失败：相位状态包含G、R、Y以外的字符".to_string()
+            fail_with(prefix::SET_PHASE, "相位状态包含G、R、Y以外的字符")
         }
     }
 }
@@ -303,11 +337,11 @@ fn set_phase_state(params: &Value, sim: &mut Simulator) -> String {
     // ①② 数字类参数
     let id = match int_param(params, "trafficLightId") {
         Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
+        Err(e) => return fail_with(REQUEST, e),
     };
     let phase_id = match int_param(params, "phaseId") {
         Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
+        Err(e) => return fail_with(REQUEST, e),
     };
     // ③ 文本类参数。
     //
@@ -319,7 +353,7 @@ fn set_phase_state(params: &Value, sim: &mut Simulator) -> String {
     // `toString()` 得到 `"1"`/`"[a, b]"` 这类脏串再落到长度校验，本实现不复刻那条路径。
     let state = match params.get("state") {
         Some(Value::String(s)) => s.as_str(),
-        _ => return "请求失败：state不是字符串类型".to_string(),
+        _ => return fail_with(REQUEST, "state不是字符串类型"),
     };
     // ④~⑨ 交给内核 seam
     match sim.protocol_signal_apply_state(id, phase_id, state) {
@@ -327,16 +361,16 @@ fn set_phase_state(params: &Value, sim: &mut Simulator) -> String {
         // ⚠ **有冒号**：原版 `ChangeTrafficLightsState:49` 是 `"交叉口:" + …`（与本文件
         // `set_current_phase_id` 的无冒号版本**必须不同**，这是原版缺陷的逐字复刻）。
         Err(RejectReason::NoIntersection) => {
-            format!("设置信号灯相位状态失败：交叉口:{id}不存在")
+            fail_with(prefix::SET_PHASE_STATE, format_args!("交叉口:{id}不存在"))
         }
         Err(RejectReason::NoPhase) => {
-            format!("设置信号灯相位状态失败：相位{phase_id}不存在")
+            fail_with(prefix::SET_PHASE_STATE, format_args!("相位{phase_id}不存在"))
         }
         Err(RejectReason::LengthMismatch) => {
-            "设置信号灯相位状态失败：相位状态长度不匹配".to_string()
+            fail_with(prefix::SET_PHASE_STATE, "相位状态长度不匹配")
         }
         Err(RejectReason::BadChar) => {
-            "设置信号灯相位状态失败：相位状态包含G、R、Y以外的字符".to_string()
+            fail_with(prefix::SET_PHASE_STATE, "相位状态包含G、R、Y以外的字符")
         }
     }
 }
@@ -362,15 +396,15 @@ fn set_phase_duration(params: &Value, sim: &mut Simulator) -> String {
     // ①②③ 参数解析**先于**一切形态校验（D4）
     let id = match int_param(params, "trafficLightId") {
         Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
+        Err(e) => return fail_with(REQUEST, e),
     };
     let phase_id = match int_param(params, "phaseId") {
         Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
+        Err(e) => return fail_with(REQUEST, e),
     };
     let duration = match int_param(params, "duration") {
         Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
+        Err(e) => return fail_with(REQUEST, e),
     };
     // ④~⑦ 交给内核 seam
     match sim.protocol_signal_apply_duration(id, phase_id, duration) {
@@ -379,18 +413,21 @@ fn set_phase_duration(params: &Value, sim: &mut Simulator) -> String {
         // `set_current_phase_id` 的无冒号版本（`:25`）**相反**，与 `set_phase_state`（`:49`）同侧。
         // 三条命令各自装配 —— 这是结构上防止冒号不对称被抹平的唯一办法。
         Err(DurationError::NoIntersection) => {
-            format!("设置信号灯相位持续时间失败：交叉口:{id}不存在")
+            fail_with(prefix::SET_PHASE_DURATION, format_args!("交叉口:{id}不存在"))
         }
         Err(DurationError::NoPhase) => {
-            format!("设置信号灯相位持续时间失败：相位{phase_id}不存在")
+            fail_with(prefix::SET_PHASE_DURATION, format_args!("相位{phase_id}不存在"))
         }
         Err(DurationError::NonPositiveDuration) => {
-            "设置信号灯相位持续时间失败：相位时间duration应该为正值".to_string()
+            fail_with(prefix::SET_PHASE_DURATION, "相位时间duration应该为正值")
         }
         // **本实现自定，非源码事实**（用户裁决 D2）：原版此处无环守卫会挂死，无串可抄；
         // 前缀逐字照抄（`ClientRequest:1156`），内层串自定义。
         Err(DurationError::BrokenChain { phase_id }) => {
-            format!("设置信号灯相位持续时间失败：相位配置错误：相位{phase_id}的下一相位不存在")
+            fail_with(
+                prefix::SET_PHASE_DURATION,
+                format_args!("相位配置错误：相位{phase_id}的下一相位不存在"),
+            )
         }
     }
 }
@@ -1682,5 +1719,134 @@ mod tests {
         for _ in 0..30 {
             s.step();
         }
+    }
+
+    // ============ TD-214 / 批次 140：前缀表 + 生产段结构守卫 ============
+
+    /// 四条前缀的**逐字黄金锁**：期望值照抄协议契约原文（`probe-signals.json` 的实测响应）。
+    ///
+    /// 这是 TD-214 收敛的**不变量**：收敛只许搬位置，不许改字。任何一处措辞漂移
+    /// （含把全角「：」换成半角）都会在这里失败，而不是等 `proto_smoke.py` 的端到端
+    /// 断言才发现。表与常量两处也必须逐项一致 —— 只改常量不改表（或反之）同样是漂移。
+    #[test]
+    fn signal_prefixes_are_locked_verbatim() {
+        assert_eq!(prefix::GET_INFO, "获取信号灯信息失败：");
+        assert_eq!(prefix::SET_PHASE, "设置信号灯相位失败：");
+        assert_eq!(prefix::SET_PHASE_STATE, "设置信号灯相位状态失败：");
+        assert_eq!(prefix::SET_PHASE_DURATION, "设置信号灯相位持续时间失败：");
+
+        // 前缀一律以**全角冒号**收尾（原版契约的形态）：半角会静默改变协议文本
+        for (name, p) in prefix::PREFIXES {
+            assert!(p.ends_with('：'), "{name} 必须以全角冒号收尾，实际 {p:?}");
+            assert!(!p.contains(':'), "{name} 不得含半角冒号，实际 {p:?}");
+        }
+
+        // 表与常量不得漂移（顺序 = 登记顺序，名字也要锁：协议层契约清单按名字枚举）
+        let expected: [(&str, &str); 4] = [
+            ("GET_INFO", prefix::GET_INFO),
+            ("SET_PHASE", prefix::SET_PHASE),
+            ("SET_PHASE_STATE", prefix::SET_PHASE_STATE),
+            ("SET_PHASE_DURATION", prefix::SET_PHASE_DURATION),
+        ];
+        assert_eq!(
+            prefix::PREFIXES.len(),
+            expected.len(),
+            "本族只有 4 条互异前缀（`请求失败：` 归 proto_util::REQUEST，不在此表）"
+        );
+        for ((name, text), (want_name, want_text)) in prefix::PREFIXES.iter().zip(expected) {
+            assert_eq!(*name, want_name, "前缀表第 {want_name} 项的名字漂移");
+            assert_eq!(*text, want_text, "{want_name} 的文本与常量不一致");
+        }
+    }
+
+    /// **生产段结构守卫**：`#[cfg(test)]` 之前的代码里不得再出现任何失败前缀字面量。
+    ///
+    /// 为什么锁结构：本票只许「把失败串从哪里来」从内联字面量改成
+    /// `fail_with(前缀常量, 正文)`。一旦有人在生产段重新写出
+    /// `format!("获取信号灯信息失败：{e}")`，`signal_prefixes_are_locked_verbatim`
+    /// **依然全绿**（常量没变），而协议文本的 owner 又裂回调用点。
+    ///
+    /// 判据顺序（T-139E A4 教训）：**先跳过空行与 `//` 注释行，再匹配前缀字面量**。
+    /// 反过来的话，本文件生产段里那些逐字引用前缀的文档注释（模块头、`light_attr_names` /
+    /// `set_current_phase_id` / `set_phase_duration` 的校验顺序说明里都直接引用了失败串）
+    /// 会被当成内联用法，造成假红。
+    ///
+    /// 两处豁免，各自带独立判据（免「删掉被豁免的东西就全绿」）：
+    /// 1. `mod prefix` 块整块剔除 —— 前缀字面量的**合法归属处**就是那张表
+    ///    （与 `vehicle_api::prefix` / `lane_api::prefix` 同形态）。剔除后另断言该块
+    ///    确实含每条前缀，删表即红。
+    /// 2. 注释行（见上）。跳过注释会让守卫的扫描面变窄，故另断言真正被扫的代码行数
+    ///    大于一个下界，防「守卫扫空也绿」。
+    #[test]
+    fn signal_family_has_no_inline_failure_prefix_in_production() {
+        let src = include_str!("signal_api.rs");
+        // 生产段 = `#[cfg(test)]` 之前的一切（本文件只有一处该属性）
+        let production = src.split("#[cfg(test)]").next().expect("至少有一段");
+
+        // ① 剔除 `mod prefix { … }` 整块：按花括号配平，不靠行数猜
+        let mut table = String::new();
+        let mut body: Vec<(usize, &str)> = Vec::new();
+        let mut in_table = false;
+        let mut depth = 0usize;
+        for (i, line) in production.lines().enumerate() {
+            if !in_table && line.trim_start().starts_with("mod prefix {") {
+                in_table = true;
+                depth = 1;
+                table.push_str(line);
+                table.push('\n');
+                continue;
+            }
+            if in_table {
+                table.push_str(line);
+                table.push('\n');
+                depth += line.matches('{').count();
+                depth -= line.matches('}').count();
+                if depth == 0 {
+                    in_table = false;
+                }
+                continue;
+            }
+            body.push((i + 1, line));
+        }
+        assert!(!in_table, "`mod prefix` 块未闭合 ⇒ 守卫的扫描面不确定");
+
+        // 被剔除的块必须真的就是前缀表（否则「剔除」成了放行）
+        assert!(!table.is_empty(), "生产段必须存在 `mod prefix` 块");
+        for (name, p) in prefix::PREFIXES {
+            assert!(
+                table.contains(p),
+                "`mod prefix` 里没有 {name} 的字面量 {p:?} ⇒ 被剔除的不是前缀表，守卫失效"
+            );
+        }
+
+        // ② 逐行判定：先跳过空行 / 注释行，再匹配前缀字面量（顺序即判据核心）
+        let mut scanned = 0usize;
+        let mut hits: Vec<(usize, &str)> = Vec::new();
+        for (lineno, line) in body {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with("//") {
+                continue;
+            }
+            scanned += 1;
+            for (name, p) in prefix::PREFIXES {
+                if line.contains(p) {
+                    hits.push((lineno, name));
+                }
+            }
+            if line.contains(crate::proto_util::REQUEST) {
+                hits.push((lineno, "REQUEST"));
+            }
+        }
+        assert!(
+            hits.is_empty(),
+            "生产段仍有内联失败前缀，必须以 fail_with(前缀, 正文) 拼接：{hits:?}"
+        );
+        // 实测：生产段 450 行、前缀表 23 行、真正被扫的代码行 209（本票落地时）。
+        // 下界取 150 而不是 1：`starts_with("//")` 这类跳过判据若被写成「跳过一切」，
+        // 扫描面会塌成个位数 —— 那种守卫永远绿，等于没有。
+        assert!(
+            scanned > 150,
+            "真正被扫的生产段代码行只有 {scanned} 行（本票落地时实测 209）⇒ 守卫的跳过判据可能吞掉了整个扫描面"
+        );
     }
 }
