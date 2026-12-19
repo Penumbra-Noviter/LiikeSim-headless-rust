@@ -46,6 +46,20 @@ use crate::result::ResultRecorder;
 /// `server::ServerState::new` 的构造期参数。
 pub const DEFAULT_RESULT_DIR: &str = r"C:\simfiles\";
 
+/// 解析本次进程的**结果文件落盘根**：CLI 覆盖优先，否则生产默认值（[`DEFAULT_RESULT_DIR`]）。
+///
+/// `None` ⇒ [`DEFAULT_RESULT_DIR`]（`spec.md` §4.6）。`Some(dir)` ⇒ 逐字采用 —— 给第三方断言工具
+/// （`tools/proto_smoke.py`）的注入口：它得真读回落盘文件，而并发跑多个工具会互相看见对方的新文件
+/// ⇒ 假红（TD-96）。走 CLI 而非 `LS_*`：落盘根是**进程实例**属性，且 `LS_*` 的计数是硬门。
+/// R3 不变 —— 本函数只在启动时调用一次，之后 `result_dir` 是 `ServerState` 的构造期字段，
+/// 客户端参数碰不到。**落盘根概念的唯一 owner**：默认常量与本解析同在本文件（批次 144 / TD-218）。
+pub fn resolve_result_dir(override_dir: Option<&Path>) -> PathBuf {
+    match override_dir {
+        Some(dir) => dir.to_path_buf(),
+        None => PathBuf::from(DEFAULT_RESULT_DIR),
+    }
+}
+
 /// 命令成功串（`socket/ClientRequest.java:1513`，逐字）。
 ///
 /// 失败串 `显示仿真结果失败` **不物化**：它只在内层 `SetSimulation.showSimulationResult`
@@ -1312,5 +1326,26 @@ mod tests {
         assert_eq!(DEFAULT_RESULT_DIR, r"C:\simfiles\", "落盘根目录必须逐字照抄原版静态字段");
         assert_eq!(SUCCESS_TEXT, "显示仿真结果成功", "成功串必须逐字");
         assert!(!SUCCESS_TEXT.contains(CRLF), "响应串不得带换行（帧层契约）");
+    }
+
+    /// TD-96（票 26 AC1/AC3）：落盘根的两路来源 —— 无覆盖取生产常量，有覆盖逐字采用（批次 144 从
+    /// `server.rs` 搬到概念 owner 本文件）。期望值来自**独立**事实：`None` 支取 `spec.md` §4.6 的
+    /// 路径字面量（**不**引用 `DEFAULT_RESULT_DIR`，用常量算期望会掩盖「常量本身被改」的变异）；
+    /// `Some` 支取本测试自建的临时目录 —— 它不等于 `C:\simfiles\`，故忽略入参就必然红。
+    ///
+    /// 可失败性：`None` 支改成 `C:/simfiles/` ⇒ 红；`Some` 支忽略入参 ⇒ 红。
+    #[test]
+    fn resolve_result_dir_uses_override_or_production_default() {
+        assert_eq!(
+            resolve_result_dir(None),
+            PathBuf::from(r"C:\simfiles\"),
+            "无 CLI 覆盖时必须落生产常量（不传参的启动行为与今天完全一致）"
+        );
+        let tmp = TempDir::new("resolve_result_dir");
+        assert_eq!(
+            resolve_result_dir(Some(tmp.path())),
+            tmp.path(),
+            "CLI 覆盖必须逐字采用（第三方断言层的并发隔离靠这一支）"
+        );
     }
 }
