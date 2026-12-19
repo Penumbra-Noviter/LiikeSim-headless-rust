@@ -146,7 +146,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/halt.rs` | 124 |
 | `src/java_number.rs` | 668 |
 | `src/lane_api.rs` | 1515 |
-| `src/lane_state.rs` | 302 |
+| `src/lane_state.rs` | 315 |
 | `src/legacy_api.rs` | 461 |
 | `src/lib.rs` | 32 |
 | `src/main.rs` | 432 |
@@ -194,13 +194,13 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/tests/zipper.rs` | 622 |
 | `src/sim/tests.rs` | 4537 |
 | `src/sim/vehicle.rs` | 557 |
-| `src/sim/view.rs` | 775 |
+| `src/sim/view.rs` | 1349 |
 | `src/sim/vsl.rs` | 870 |
 | `src/sim/zipper.rs` | 330 |
 | `src/sim.rs` | 1135 |
 | `src/vehicle_api.rs` | 3362 |
 | `src/vehicle_attrs.rs` | 337 |
-| **合计** | **47605** |
+| **合计** | **48192** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界

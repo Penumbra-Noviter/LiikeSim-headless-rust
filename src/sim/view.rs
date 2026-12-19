@@ -544,6 +544,340 @@ impl super::Simulator {
 }
 
 // ---------------------------------------------------------------------------
+// 每步一帧
+// ---------------------------------------------------------------------------
+
+/// 一辆车在一帧里的状态。
+///
+/// `x` / `y` / `heading` 与内核观察者 seam（`sim::observer::VehicleSample`）**同一实现**：
+/// 投影不再重算几何，避免「画出来的位置 ≠ 车所在的位置」。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VehicleFrame {
+    /// 车辆 id（`vehicles` 表的键，字典序升序排列）。
+    pub id: String,
+    /// 车辆中心 x（世界坐标，米）。
+    pub x: f64,
+    /// 车辆中心 y（世界坐标，米）。
+    pub y: f64,
+    /// 车头方向角（弧度，`atan2(Δy, Δx)` 口径）。
+    pub heading: f64,
+    /// 当前速度（m/s）。
+    pub speed: f64,
+    /// 当前加速度（m/s²）。
+    pub accel: f64,
+    /// 车长（米）。
+    pub length: f64,
+    /// 车宽（米）。
+    pub width: f64,
+    /// 车型 id。
+    pub type_id: i32,
+    /// 当前所在路段编号。
+    pub edge: i32,
+    /// 当前所在车道号。
+    pub lane: i32,
+    /// 车道里程（米）。**`pos < 0` 表示车在连接器上**（`pos = progress - conn.length`），
+    /// 此时 `edge` 是**下游**路段、坐标沿连接器插值 ⇒ 消费者画图时要走 `connector.path`。
+    pub pos: f64,
+    /// 是否在连接器上（等价于 `pos < 0.0`，为消费者省一次比较；两者永远同值）。
+    pub on_connector: bool,
+}
+
+/// 本步的进出场事件（**本步增量**，不是累计）。
+///
+/// 取自内核既有的 `departed_tick` / `arrived_tick` 两张本步增量表 —— 投影不自己算
+/// 「相邻两帧 id 集合差分」：那需要跨帧状态，而内核已经维护了权威增量。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameEvents {
+    /// 本步驶入路网的车辆 id（投放顺序）。
+    pub departed: Vec<String>,
+    /// 本步驶出路网的车辆 id（到达顺序）。
+    pub arrived: Vec<String>,
+}
+
+/// 一个灯位的当前灯色。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LinkLightView {
+    /// 灯位号（XML `linkIndex`，1 基）。
+    pub link_index: i32,
+    /// 灯色：`"red"` / `"yellow"` / `"green"`。
+    ///
+    /// 用字符串而非本 crate 的 `Light` 枚举：DTO 要能被不依赖本 crate 的消费者反序列化。
+    pub light: String,
+}
+
+/// 一个信控节点的**当前**灯色（静态构型在 `StaticView.signals`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalStateView {
+    /// 节点编号。
+    pub node_id: i32,
+    /// 当前相位号（`0` = 无相位）。
+    pub phase: i32,
+    /// 各灯位当前灯色，按 `link_index` 升序。
+    pub lights: Vec<LinkLightView>,
+}
+
+/// 一条车道的运行期覆盖层（**只输出被写过的项**）。
+///
+/// 三个字段都是 `Option`：`None` = 该字段从没被写过（用 XML 默认值），
+/// `Some(v)` = 被命令层写成 `v`。**不要把 `None` 填成默认值** —— 那会让消费者
+/// 分不清「用户显式设成默认值」与「没设过」。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneOverlayView {
+    /// 路段编号。
+    pub edge: i32,
+    /// 车道号。
+    pub lane: i32,
+    /// 限速覆盖值（m/s）。
+    pub speed_limit: Option<f64>,
+    /// 开闭覆盖值。
+    pub open: Option<bool>,
+    /// 限行车型 id 覆盖值。
+    pub banned_types: Option<Vec<i32>>,
+}
+
+/// RSU / VSL 的运行期状态（静态属性在 `StaticView.rsu`）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsuStateView {
+    /// 是否已提交目标限速（`0 km/h` 也是合法目标）。
+    pub has_target: bool,
+    /// 目标限速（km/h）。
+    pub target_kmh: f64,
+    /// 是否已至少广播过一次。
+    pub has_broadcast: bool,
+    /// 上次广播的限速值（km/h）。
+    pub last_broadcast_kmh: f64,
+    /// 上次广播的仿真时刻（秒）。
+    pub last_broadcast_time: f64,
+}
+
+/// 一个障碍物（落石）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObstacleView {
+    /// 障碍物 id。
+    pub id: String,
+    /// 障碍物类型（`obstacle_type`）。
+    pub obstacle_type: String,
+    /// 中心坐标 `[x, y]`。
+    pub center: [f64; 2],
+    /// 轮廓顶点序列。
+    pub points: Vec<[f64; 2]>,
+}
+
+/// 一个行人（socket 外部注入）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonView {
+    /// 行人 id。
+    pub id: i32,
+    /// 位置 x。
+    pub x: f64,
+    /// 位置 y。
+    pub y: f64,
+    /// 速度幅值（m/s）。
+    pub speed: f64,
+    /// 速度 x 分量。
+    pub vx: f64,
+    /// 速度 y 分量。
+    pub vy: f64,
+}
+
+/// 一个采集点的静态身份（逐秒统计不进本帧：见模块文档「刻意不做」）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DetectorView {
+    /// 采集点编号。
+    pub id: i32,
+    /// 所属路段编号。
+    pub road_no: i32,
+    /// 所属车道号。
+    pub lane_no: i32,
+}
+
+/// 帧视图：每步一帧的**全部运行期状态**。
+///
+/// # 全部动态段每帧填充，不设开关
+///
+/// 默认路网（`highM`）下 `lane_overlays` / `obstacles` / `people` / `detectors` 恒空、
+/// `signals` 两个节点 ⇒ 成本可忽略。**加开关的代价是默认路径出现两套语义**
+/// （「字段为空」到底表示「没有」还是「没采集」），而 `Option`/空 `Vec` 的二义性
+/// 正是本项目历史上吃过亏的那类歧义（见 `AGENTS.md` §3.1 的开关纪律）。
+///
+/// # 排序契约
+///
+/// `vehicles` 按 `id` 字典序、`signals` 按 `node_id`、各节点 `lights` 按 `link_index`、
+/// `lane_overlays` 按 `(edge, lane)`、`obstacles` / `people` / `detectors` 按 `id`
+/// —— 全部升序。消费者可以逐帧逐元素 diff。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FrameView {
+    /// schema 版本（= [`VIEW_SCHEMA_VERSION`]）。
+    pub schema_version: u32,
+    /// 调用方自增的帧序号（本模块不持有计数器）。
+    pub seq: u64,
+    /// 仿真时刻（秒）= `Simulator::current_time()`（`time + timeStep` 口径）。
+    pub sim_time: f64,
+    /// 在网车辆，按 `id` 字典序升序。
+    pub vehicles: Vec<VehicleFrame>,
+    /// 本步进出场事件。
+    pub events: FrameEvents,
+    /// 各信控节点当前灯色，按 `node_id` 升序。
+    pub signals: Vec<SignalStateView>,
+    /// 车道运行期覆盖层（只含被写过的项），按 `(edge, lane)` 升序。
+    pub lane_overlays: Vec<LaneOverlayView>,
+    /// RSU / VSL 运行期状态；路网无 RSU 时为 `None`。
+    pub rsu: Option<RsuStateView>,
+    /// 障碍物，按 `id` 升序。
+    pub obstacles: Vec<ObstacleView>,
+    /// 行人，按 `id` 升序。
+    pub people: Vec<PersonView>,
+    /// 采集点身份，按 `id` 升序。
+    pub detectors: Vec<DetectorView>,
+}
+
+impl super::Simulator {
+    /// 帧视图（`&self`）：每步一帧的完整运行期状态。
+    ///
+    /// `seq` 由调用方自增（内核不持有观察者节拍）。**只读**：不调 RNG、不写状态。
+    ///
+    /// 车辆走 [`Self::vehicle_samples`]（公开、按 id 字典序排序的观察者 seam），
+    /// 不直读 `self.vehicles`：`traj_diag` 等既有观察者用的是同一条 seam，
+    /// 投影若另开一份排序/几何实现，两边的「同一帧」就会悄悄分叉。
+    pub fn view_frame(&self, seq: u64) -> FrameView {
+        FrameView {
+            schema_version: VIEW_SCHEMA_VERSION,
+            seq,
+            sim_time: self.current_time(),
+            vehicles: self
+                .vehicle_samples()
+                .into_iter()
+                .map(|s| {
+                    let (x, y) = s.x_y();
+                    let v = s.vehicle;
+                    VehicleFrame {
+                        id: s.id.to_string(),
+                        x,
+                        y,
+                        heading: s.heading_radian(),
+                        speed: v.speed,
+                        accel: v.accel,
+                        length: v.params.length,
+                        width: v.params.width,
+                        type_id: v.params.type_id,
+                        edge: v.edge,
+                        lane: v.lane,
+                        pos: v.pos,
+                        on_connector: v.pos < 0.0,
+                    }
+                })
+                .collect(),
+            events: FrameEvents {
+                departed: self.departed_tick.clone(),
+                arrived: self.arrived_tick.clone(),
+            },
+            signals: self.signal_state_views(),
+            lane_overlays: self
+                .lanes
+                .iter()
+                .map(|((edge, lane), st)| LaneOverlayView {
+                    edge: *edge,
+                    lane: *lane,
+                    speed_limit: st.speed_limit,
+                    open: st.open,
+                    banned_types: st.banned_types.clone(),
+                })
+                .collect(),
+            rsu: self.rsu_state_view(),
+            obstacles: self
+                .obstacles
+                .iter()
+                .map(|o| ObstacleView {
+                    id: o.id().to_string(),
+                    obstacle_type: o.obstacle_type().to_string(),
+                    center: o.center(),
+                    points: o.points().to_vec(),
+                })
+                .collect(),
+            people: self.person_views(),
+            detectors: self
+                .detector
+                .id_list()
+                .into_iter()
+                .filter_map(|id| {
+                    self.detector.point(id).map(|p| DetectorView {
+                        id,
+                        road_no: p.road_no(),
+                        lane_no: p.lane_no(),
+                    })
+                })
+                .collect(),
+        }
+    }
+
+    /// 各信控节点的当前灯色（节点按 `node_id` 升序、灯位按 `link_index` 升序）。
+    fn signal_state_views(&self) -> Vec<SignalStateView> {
+        self.signals
+            .intersections()
+            .iter()
+            .map(|(node_id, inter)| SignalStateView {
+                node_id: *node_id,
+                phase: inter.now_phase(),
+                lights: inter
+                    .now_light()
+                    .iter()
+                    .map(|(link_index, light)| LinkLightView {
+                        link_index: *link_index,
+                        light: match light {
+                            crate::signal::Light::Red => "red",
+                            crate::signal::Light::Yellow => "yellow",
+                            crate::signal::Light::Green => "green",
+                        }
+                        .to_string(),
+                    })
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// RSU / VSL 运行期状态；无 RSU ⇒ `None`。
+    fn rsu_state_view(&self) -> Option<RsuStateView> {
+        self.net.rsu.as_ref()?;
+        let s = self.rsu_status();
+        Some(RsuStateView {
+            has_target: s.has_target,
+            target_kmh: s.target_kmh,
+            has_broadcast: s.has_broadcast,
+            last_broadcast_kmh: s.last_broadcast_kmh,
+            last_broadcast_time: s.last_broadcast_time,
+        })
+    }
+
+    /// 行人视图（按 `id` 升序；重复 id 只取首个，与 `PeopleTable::get` 同口径）。
+    fn person_views(&self) -> Vec<PersonView> {
+        let mut ids = self.people.ids();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter()
+            .filter_map(|id| self.people.get(id))
+            .map(|p| PersonView {
+                id: p.id,
+                x: p.x,
+                y: p.y,
+                speed: p.speed,
+                vx: p.vx,
+                vy: p.vy,
+            })
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------
 // 测试
 // ---------------------------------------------------------------------------
 
@@ -771,5 +1105,245 @@ mod tests {
         assert_eq!(from_sim, from_net, "view_static 必须等价于 from_network(&net, dt)");
         assert_eq!(from_sim.dt, sim.dt());
         assert_eq!(from_sim.end_time, net.end_time);
+    }
+
+    // ---- FrameView ----
+
+    /// 给路网挂一个 RSU，并给路段 1 的 1 号车道打上 `acceleration` 标记 ——
+    /// 后者是 VSL 控制区的**唯一**判据（`vsl_zone_edges`），用来让
+    /// `has_vsl_zone` 断言真的走「为真」那一支（否则两边都是 `false`，断言形同虚设）。
+    fn net_with_rsu_and_acceleration_lane() -> Network {
+        let mut net = highm_topology_net(true);
+        net.rsu = Some(crate::network::Rsu {
+            name: "RSU_1".to_string(),
+            rsu_no: 1,
+            x: 0.0,
+            y: 0.0,
+            radius: 300.0,
+            road_no: 1,
+            enabled: true,
+        });
+        if let Some(road) = net.roads.get_mut(&1) {
+            if let Some(lane) = road.lanes.iter_mut().find(|l| l.no == 1) {
+                lane.acceleration = true;
+            }
+        }
+        net
+    }
+
+    #[test]
+    fn frame_header_fields_come_straight_from_the_kernel() {
+        let net = highm_topology_net(true);
+        let mut sim = Simulator::new(net, 0.1);
+        for _ in 0..5 {
+            sim.step();
+        }
+        let f = sim.view_frame(7);
+        assert_eq!(f.schema_version, VIEW_SCHEMA_VERSION);
+        assert_eq!(f.seq, 7, "seq 由调用方传入并原样带出（内核不持有帧计数器）");
+        assert_eq!(f.sim_time, sim.current_time(), "sim_time = current_time()");
+    }
+
+    #[test]
+    fn frame_vehicles_mirror_the_observer_seam_and_are_sorted_by_id() {
+        let net = highm_topology_net(true);
+        let mut sim = Simulator::new(net, 0.1);
+        for (id, lane, pos) in [("v3", 1, 10.0), ("v1", 2, 20.0), ("v2", 3, 30.0)] {
+            put_car(&mut sim, id, 1, lane, pos);
+        }
+        let f = sim.view_frame(1);
+        let samples = sim.vehicle_samples();
+        assert_eq!(f.vehicles.len(), sim.vehicle_count());
+        assert_eq!(f.vehicles.len(), samples.len());
+        let ids: Vec<&str> = f.vehicles.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(ids, vec!["v1", "v2", "v3"], "vehicles 按 id 字典序升序");
+        for (fv, s) in f.vehicles.iter().zip(samples.iter()) {
+            assert_eq!(fv.id, s.id, "两侧顺序必须逐项对应");
+            let (x, y) = s.x_y();
+            assert_eq!(fv.x, x, "x 必须与观察者 seam 逐位相等");
+            assert_eq!(fv.y, y, "y 必须与观察者 seam 逐位相等");
+            assert_eq!(fv.heading, s.heading_radian(), "heading 必须逐位相等");
+            assert_eq!(fv.edge, s.vehicle.edge);
+            assert_eq!(fv.lane, s.vehicle.lane);
+            assert_eq!(fv.pos, s.vehicle.pos);
+            assert_eq!(fv.speed, s.vehicle.speed);
+            assert_eq!(fv.accel, s.vehicle.accel);
+            assert_eq!(fv.type_id, s.vehicle.params.type_id);
+            assert_eq!(fv.length, s.vehicle.params.length);
+            assert_eq!(fv.width, s.vehicle.params.width);
+            assert_eq!(
+                fv.on_connector,
+                s.vehicle.pos < 0.0,
+                "on_connector 必须等价于 pos < 0"
+            );
+        }
+    }
+
+    #[test]
+    fn frame_vehicle_on_a_connector_keeps_a_negative_pos() {
+        let net = highm_topology_net(true);
+        let mut sim = Simulator::new(net, 0.1);
+        put_car(&mut sim, "c1", 2, 1, -5.0);
+        let f = sim.view_frame(1);
+        let v = f.vehicles.iter().find(|v| v.id == "c1").expect("车在帧里");
+        assert_eq!(v.pos, -5.0, "连接器上的 pos 原样为负，不得夹到 0");
+        assert!(v.on_connector, "pos < 0 ⇒ on_connector");
+        assert!(v.x.is_finite() && v.y.is_finite(), "连接器上坐标仍然有限");
+    }
+
+    #[test]
+    fn frame_events_are_the_kernel_tick_increments() {
+        let net = net_with_points(300.0, 2, &[]);
+        let mut sim = Simulator::new(net, 0.1);
+        // 刚建好、没步进：本步增量表为空。
+        let f0 = sim.view_frame(0);
+        assert!(f0.events.departed.is_empty(), "未步进 ⇒ 无驶入");
+        assert!(f0.events.arrived.is_empty(), "未步进 ⇒ 无驶出");
+        assert_eq!(f0.events.departed, sim.test_departed_tick());
+        assert_eq!(f0.events.arrived, sim.test_arrived_tick());
+        // 步进后仍必须与内核本步增量表逐元素相等（不是累计）。
+        sim.step();
+        let f1 = sim.view_frame(1);
+        assert_eq!(f1.events.departed, sim.test_departed_tick());
+        assert_eq!(f1.events.arrived, sim.test_arrived_tick());
+    }
+
+    #[test]
+    fn frame_signals_report_the_current_light_per_link() {
+        let net = highm_topology_net(true);
+        let sim = Simulator::new(net, 0.1);
+        let f = sim.view_frame(1);
+        assert_eq!(f.signals.len(), 2, "两个信控节点");
+        let ids: Vec<i32> = f.signals.iter().map(|s| s.node_id).collect();
+        assert_eq!(ids, vec![1, 2], "signals 按 node_id 升序");
+        for s in &f.signals {
+            let inter = sim
+                .test_signals()
+                .intersection(s.node_id)
+                .expect("节点在表里");
+            assert_eq!(s.phase, inter.now_phase(), "phase = now_phase()");
+            assert_eq!(s.lights.len(), inter.now_light().len(), "灯位数一致");
+            for l in &s.lights {
+                let expect = match inter.now_light().get(&l.link_index).expect("灯位存在") {
+                    crate::signal::Light::Red => "red",
+                    crate::signal::Light::Yellow => "yellow",
+                    crate::signal::Light::Green => "green",
+                };
+                assert_eq!(l.light, expect, "灯色映射与 now_light() 一致");
+                assert!(
+                    matches!(l.light.as_str(), "red" | "yellow" | "green"),
+                    "灯色取值域严格为 red/yellow/green，实得 {}",
+                    l.light
+                );
+            }
+            // 灯位升序。
+            let links: Vec<i32> = s.lights.iter().map(|l| l.link_index).collect();
+            let mut sorted = links.clone();
+            sorted.sort_unstable();
+            assert_eq!(links, sorted, "lights 按 link_index 升序");
+        }
+    }
+
+    #[test]
+    fn frame_lane_overlays_carry_only_written_fields_as_none_or_some() {
+        let net = highm_topology_net(true);
+        let mut sim = Simulator::new(net, 0.1);
+        assert!(
+            sim.view_frame(0).lane_overlays.is_empty(),
+            "没写过 ⇒ 空表（不是「全默认值」）"
+        );
+        sim.lanes.set_speed_limit(2, 3, 17.5);
+        sim.lanes.set_open(1, 1, false);
+        let f = sim.view_frame(1);
+        assert_eq!(f.lane_overlays.len(), 2, "只输出被写过的 (edge, lane)");
+        let keys: Vec<(i32, i32)> = f.lane_overlays.iter().map(|o| (o.edge, o.lane)).collect();
+        assert_eq!(keys, vec![(1, 1), (2, 3)], "lane_overlays 按 (edge, lane) 升序");
+        let a = &f.lane_overlays[0];
+        assert_eq!(a.open, Some(false), "写入的开闭覆盖值原样带出");
+        assert_eq!(a.speed_limit, None, "未写字段必须是 None（不得填默认值）");
+        assert_eq!(a.banned_types, None);
+        let b = &f.lane_overlays[1];
+        assert_eq!(b.speed_limit, Some(17.5));
+        assert_eq!(b.open, None);
+    }
+
+    #[test]
+    fn frame_rsu_state_matches_the_kernel_rsu_status() {
+        let net = net_with_rsu_and_acceleration_lane();
+        let sim = Simulator::new(net, 0.1);
+        let f = sim.view_frame(0);
+        let v = f.rsu.as_ref().expect("路网有 RSU ⇒ 帧里必须是 Some");
+        let s = sim.rsu_status();
+        assert_eq!(v.has_target, s.has_target);
+        assert_eq!(v.target_kmh, s.target_kmh);
+        assert_eq!(v.has_broadcast, s.has_broadcast);
+        assert_eq!(v.last_broadcast_kmh, s.last_broadcast_kmh);
+        assert_eq!(v.last_broadcast_time, s.last_broadcast_time);
+    }
+
+    #[test]
+    fn frame_rsu_state_is_none_without_an_rsu() {
+        let net = highm_topology_net(true);
+        let sim = Simulator::new(net, 0.1);
+        assert!(sim.view_frame(0).rsu.is_none(), "无 RSU ⇒ 帧里为 None");
+    }
+
+    #[test]
+    fn frame_dynamic_tables_are_empty_and_sorted_on_a_plain_net() {
+        let net = net_with_points(300.0, 2, &[]);
+        let mut sim = Simulator::new(net, 0.1);
+        sim.step();
+        let f = sim.view_frame(1);
+        assert!(f.obstacles.is_empty(), "默认路网无落石");
+        assert!(f.people.is_empty(), "默认路网无外部行人");
+        assert!(f.detectors.is_empty(), "默认路网无采集点");
+        assert!(f.lane_overlays.is_empty(), "默认路网无车道覆盖");
+    }
+
+    #[test]
+    fn frame_obstacles_people_detectors_follow_their_tables() {
+        let net = net_with_points(300.0, 2, &[(30, 1, 1, 100.0), (10, 1, 2, 50.0)]);
+        let mut sim = Simulator::new(net, 0.1);
+        sim.people.push_add(5, 1.0, 2.0);
+        sim.people.process_pending();
+        sim.place_rock([10.0, 20.0], 3.0);
+        let f = sim.view_frame(0);
+
+        assert_eq!(f.detectors.len(), 2, "采集点按定义带出");
+        let d_ids: Vec<i32> = f.detectors.iter().map(|d| d.id).collect();
+        assert_eq!(d_ids, vec![10, 30], "detectors 按 id 升序");
+
+        assert_eq!(f.people.len(), 1, "一个外部行人");
+        let p = &f.people[0];
+        assert_eq!(p.id, 5);
+        assert_eq!((p.x, p.y), (1.0, 2.0), "行人坐标原样带出");
+
+        assert_eq!(f.obstacles.len(), 1, "一块落石");
+        let o = &f.obstacles[0];
+        assert_eq!(o.center, [10.0, 20.0], "落石中心原样带出");
+        assert!(!o.id.is_empty(), "落石 id 非空（表按 id 取值）");
+        assert_eq!(o.obstacle_type, "落石", "落石类型原样带出（源码字面量）");
+        assert!(
+            o.points.len() >= 3,
+            "落石轮廓是多边形（≥3 顶点），实得 {}",
+            o.points.len()
+        );
+        assert!(
+            o.points.iter().all(|p| p[0].is_finite() && p[1].is_finite()),
+            "落石轮廓顶点必须全部有限"
+        );
+    }
+
+    #[test]
+    fn frame_people_are_deduplicated_and_sorted_by_id() {
+        let net = net_with_points(300.0, 2, &[]);
+        let mut sim = Simulator::new(net, 0.1);
+        for id in [9, 3, 3, 7] {
+            sim.people.push_add(id, 0.0, 0.0);
+        }
+        sim.people.process_pending();
+        let f = sim.view_frame(0);
+        let ids: Vec<i32> = f.people.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![3, 7, 9], "people 按 id 升序且去重（重复 id 取首个）");
     }
 }

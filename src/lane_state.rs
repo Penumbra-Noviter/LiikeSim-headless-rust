@@ -73,6 +73,19 @@ impl LaneOverlay {
         self.map.is_empty()
     }
 
+    /// 全量只读迭代：`((edge, lane), &LaneState)`，按 `(edge, lane)` 升序。
+    ///
+    /// **只读投影的唯一入口**（`sim::view::FrameView.lane_overlays`）：投影必须能枚举
+    /// 「到底哪些车道被运行期写过」，而三个读访问器（`speed_limit` / `is_open` /
+    /// `banned_types`）只做**单点查询**且会对未写入项返回调用方给的默认值 ⇒
+    /// 投影分不清「写过 `Some`」与「没写过」。`LaneState` 的三字段都是 `Option`，
+    /// 投影要**原样带出 `None`**，只能走这张表的直接迭代。
+    ///
+    /// 顺序是结构性的（`BTreeMap` 键升序），不是「碰巧」：投影的排序契约直接依赖它。
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&(i32, i32), &LaneState)> {
+        self.map.iter()
+    }
+
     /// 读车道限速：有覆盖值则返回覆盖值，否则返回 `default`（调用方给的 XML 默认）。
     ///
     /// 对应原版读面 `Lane.getSpeed()`（`entity/Lane.java:81`），与写面

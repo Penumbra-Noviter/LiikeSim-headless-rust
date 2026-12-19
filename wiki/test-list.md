@@ -123,13 +123,13 @@
 | `falsify_non_string_attribute_element` | `src/lane_api.rs:1451` |
 | `falsify_closing_lane_does_not_evict_vehicles` | `src/lane_api.rs:1466` |
 | `falsify_hostile_params_never_panic` | `src/lane_api.rs:1492` |
-| `empty_overlay_returns_caller_defaults` | `src/lane_state.rs:184` |
-| `set_speed_limit_round_trips_and_isolates_lanes` | `src/lane_state.rs:196` |
-| `set_open_round_trips_and_isolates_lanes` | `src/lane_state.rs:208` |
-| `banned_types_and_is_banned_semantics` | `src/lane_state.rs:222` |
-| `speed_limit_stores_hostile_values_verbatim` | `src/lane_state.rs:244` |
-| `partial_write_keeps_other_fields_on_caller_defaults` | `src/lane_state.rs:267` |
-| `hostile_keys_do_not_collide` | `src/lane_state.rs:286` |
+| `empty_overlay_returns_caller_defaults` | `src/lane_state.rs:197` |
+| `set_speed_limit_round_trips_and_isolates_lanes` | `src/lane_state.rs:209` |
+| `set_open_round_trips_and_isolates_lanes` | `src/lane_state.rs:221` |
+| `banned_types_and_is_banned_semantics` | `src/lane_state.rs:235` |
+| `speed_limit_stores_hostile_values_verbatim` | `src/lane_state.rs:257` |
+| `partial_write_keeps_other_fields_on_caller_defaults` | `src/lane_state.rs:280` |
+| `hostile_keys_do_not_collide` | `src/lane_state.rs:299` |
 | `simulation_speed_and_time_texts_are_locked` | `src/legacy_api.rs:321` |
 | `get_single_vehicle_info_missing_vehicle_returns_legacy_error` | `src/legacy_api.rs:336` |
 | `set_rsu_speed_limit_success_submits_target` | `src/legacy_api.rs:346` |
@@ -744,16 +744,27 @@
 | `stat_edge_time_series_uses_explicit_ids_slice_not_step_ids_field` | `src/sim/tests.rs:4444` |
 | `step_publishes_sorted_snapshot_for_post_step_reads_and_skips_removed_ids` | `src/sim/tests.rs:4496` |
 | `update_vehicles_returns_sorted_snapshot_and_leaves_step_ids_to_step` | `src/sim/tests.rs:4526` |
-| `static_view_carries_the_schema_version_and_is_deterministic` | `src/sim/view.rs:566` |
-| `roads_lanes_connectors_nodes_are_sorted_by_their_contract_keys` | `src/sim/view.rs:576` |
-| `connector_path_endpoints_match_the_kernel_lane_points` | `src/sim/view.rs:601` |
-| `lane_edges_are_half_width_from_the_centerline` | `src/sim/view.rs:633` |
-| `bounds_cover_every_centerline_point` | `src/sim/view.rs:669` |
-| `signals_match_the_kernel_intersection_table` | `src/sim/view.rs:688` |
-| `rsu_view_has_vsl_zone_matches_the_kernel_predicate` | `src/sim/view.rs:714` |
-| `vehicle_types_are_deduplicated_and_sorted` | `src/sim/view.rs:735` |
-| `capture_points_are_sorted_and_empty_on_a_net_without_them` | `src/sim/view.rs:748` |
-| `view_static_is_a_pure_projection_of_the_simulator` | `src/sim/view.rs:765` |
+| `static_view_carries_the_schema_version_and_is_deterministic` | `src/sim/view.rs:900` |
+| `roads_lanes_connectors_nodes_are_sorted_by_their_contract_keys` | `src/sim/view.rs:910` |
+| `connector_path_endpoints_match_the_kernel_lane_points` | `src/sim/view.rs:935` |
+| `lane_edges_are_half_width_from_the_centerline` | `src/sim/view.rs:967` |
+| `bounds_cover_every_centerline_point` | `src/sim/view.rs:1003` |
+| `signals_match_the_kernel_intersection_table` | `src/sim/view.rs:1022` |
+| `rsu_view_has_vsl_zone_matches_the_kernel_predicate` | `src/sim/view.rs:1048` |
+| `vehicle_types_are_deduplicated_and_sorted` | `src/sim/view.rs:1069` |
+| `capture_points_are_sorted_and_empty_on_a_net_without_them` | `src/sim/view.rs:1082` |
+| `view_static_is_a_pure_projection_of_the_simulator` | `src/sim/view.rs:1099` |
+| `frame_header_fields_come_straight_from_the_kernel` | `src/sim/view.rs:1134` |
+| `frame_vehicles_mirror_the_observer_seam_and_are_sorted_by_id` | `src/sim/view.rs:1147` |
+| `frame_vehicle_on_a_connector_keeps_a_negative_pos` | `src/sim/view.rs:1182` |
+| `frame_events_are_the_kernel_tick_increments` | `src/sim/view.rs:1194` |
+| `frame_signals_report_the_current_light_per_link` | `src/sim/view.rs:1211` |
+| `frame_lane_overlays_carry_only_written_fields_as_none_or_some` | `src/sim/view.rs:1247` |
+| `frame_rsu_state_matches_the_kernel_rsu_status` | `src/sim/view.rs:1270` |
+| `frame_rsu_state_is_none_without_an_rsu` | `src/sim/view.rs:1284` |
+| `frame_dynamic_tables_are_empty_and_sorted_on_a_plain_net` | `src/sim/view.rs:1291` |
+| `frame_obstacles_people_detectors_follow_their_tables` | `src/sim/view.rs:1303` |
+| `frame_people_are_deduplicated_and_sorted_by_id` | `src/sim/view.rs:1337` |
 | `trim_bsms_drops_oldest_when_over_capacity` | `src/sim/vsl.rs:577` |
 | `build_vsl_zone_tail_is_capped_at_100m` | `src/sim/vsl.rs:598` |
 | `build_vsl_zone_tail_is_clamped_to_a_short_upstream_road` | `src/sim/vsl.rs:628` |
@@ -827,5 +838,5 @@
 | `placement_keeps_upstream_edge_on_connector_phase` | `src/vehicle_attrs.rs:305` |
 | `next_edge_id_falls_back_to_minus_one` | `src/vehicle_attrs.rs:330` |
 
-共 **816** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/command_table.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/stats.rs`, `src/sim/tests.rs`, `src/sim/tests/capture_points.rs`, `src/sim/tests/chain.rs`, `src/sim/tests/config.rs`, `src/sim/tests/demand.rs`, `src/sim/tests/halt_counter.rs`, `src/sim/tests/history.rs`, `src/sim/tests/lane_change.rs`, `src/sim/tests/motion.rs`, `src/sim/tests/routing.rs`, `src/sim/tests/vehicle.rs`, `src/sim/tests/zipper.rs`, `src/sim/view.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`, `src/vehicle_attrs.rs`。
+共 **827** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/command_table.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/stats.rs`, `src/sim/tests.rs`, `src/sim/tests/capture_points.rs`, `src/sim/tests/chain.rs`, `src/sim/tests/config.rs`, `src/sim/tests/demand.rs`, `src/sim/tests/halt_counter.rs`, `src/sim/tests/history.rs`, `src/sim/tests/lane_change.rs`, `src/sim/tests/motion.rs`, `src/sim/tests/routing.rs`, `src/sim/tests/vehicle.rs`, `src/sim/tests/zipper.rs`, `src/sim/view.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`, `src/vehicle_attrs.rs`。
 <!-- doc_sync:end -->
