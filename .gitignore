@@ -16,3 +16,7 @@ __pycache__/
 /TO-TICKETS.md
 /TECH_DEBT.md
 /devlog/
+# 一次性调研产物 / 原型（不入库；research/ 仅保留已入库的调研报告）
+/research/prototype-view-snapshot-build.py
+/research/prototype-view-snapshot.html
+/research/view-snapshot-interface-2026-12.md
