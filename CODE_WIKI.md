@@ -122,7 +122,7 @@ src/
                  驱动 `dispatch`（批次 128 / T-128H）一个入口，落盘根 `C:\simfiles\` 由构造期注入、协议参数不参与
   server.rs      socket 传输层（accept loop、请求行帧 seam `read_request_line`：读时限/64 KiB 行上限/UTF-8、响应写帧、`serve`、`resolve_result_dir`）
   server_state.rs 服务端共享状态（`ServerState`：仿真内核锁 + 结果记账观察者 + 构造期落盘目录）
-  protocol.rs    协议分派层：`Family`（10 族，`Family::ALL` + `claims`）、`dispatch`（JSON 解析 →
+  protocol.rs    协议分派层：`Family`（10 族，`Family::ALL` 由穷尽 `match` 派生 + `claims`）、`dispatch`（JSON 解析 →
                  逐族查 `COMMANDS` 命令表 → 族入口 → 兜底串）；路由由 10 张族表派生，无手写 68 行
                  路由表（批次 128 / T-128G / T-128H）；
                  **失败串契约清单的唯一 owner**（测试期 `EXPECTED_PREFIXES` + `Family::prefix_table`，
@@ -171,7 +171,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/people_api.rs` | 1611 |
 | `src/prof.rs` | 144 |
 | `src/proto_util.rs` | 949 |
-| `src/protocol.rs` | 974 |
+| `src/protocol.rs` | 1013 |
 | `src/queue_stat.rs` | 429 |
 | `src/result.rs` | 601 |
 | `src/result_api.rs` | 1316 |
@@ -213,7 +213,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim.rs` | 1135 |
 | `src/vehicle_api.rs` | 3383 |
 | `src/vehicle_attrs.rs` | 337 |
-| **合计** | **49340** |
+| **合计** | **49379** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
