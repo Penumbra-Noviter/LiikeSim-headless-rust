@@ -396,11 +396,13 @@ pub(crate) fn lane_edge_polyline(road: &Road, lane: i32, side: LaneSide) -> Vec<
         .collect()
 }
 
-/// 二次 Bezier 上参数 `t` 处的点（与 [`quadratic_bezier_len`] 的采样公式同式）。
+/// 二次 Bezier 上参数 `t` 处的点 —— **全模块唯一的取点实现**。
 ///
-/// **只用于显示折线采样，不参与长度计算**：长度必须走 [`quadratic_bezier_len`] 的
-/// `t += 0.1` 累加口径（源码伪影，见该函数文档），本函数按 `i/10` 取点只为让端点精确落在
-/// `t = 1` 上。
+/// 两个消费者共用本函数：显示折线采样（[`connector_curve`] 按 `i/10` 取 11 点，让端点精确
+/// 落在 `t = 1` 上）与长度积分（[`quadratic_bezier_len`] 按 `t += 0.1` 累加，源码伪影见该
+/// 函数文档）。**两者只是采样策略不同，取点公式必须同源**：本文件开头定的单一来源纪律
+/// （方向/法向算术与退化判据只维护一处）对这条公式同样适用 —— 抄两份的话，改一处漏一处
+/// 就会让显示折线与长度口径悄悄分叉。
 fn bezier_point_at(p0: (f64, f64), ctrl: (f64, f64), p2: (f64, f64), t: f64) -> (f64, f64) {
     let u = 1.0 - t;
     (
@@ -481,13 +483,8 @@ fn axis_intersection(
 /// 与源码的已知非同一性均 **≤ 1 ulp**（远低于 1e-6 验收容差）：`Math.pow(1-t, 2.0)` → `u * u`
 /// （同为正确舍入）；`Point2D.distance` 的 `sqrt(dx²+dy²)` 形态保留（与 [`seg_normal`] 同源）。
 fn quadratic_bezier_len(p0: (f64, f64), ctrl: (f64, f64), p2: (f64, f64)) -> f64 {
-    let point_at = |t: f64| -> (f64, f64) {
-        let u = 1.0 - t;
-        (
-            u * u * p0.0 + 2.0 * u * t * ctrl.0 + t * t * p2.0,
-            u * u * p0.1 + 2.0 * u * t * ctrl.1 + t * t * p2.1,
-        )
-    };
+    // 取点公式走 [`bezier_point_at`]（唯一实现）：这里只保留「`t += 0.1` 累加」这一采样策略。
+    let point_at = |t: f64| -> (f64, f64) { bezier_point_at(p0, ctrl, p2, t) };
     let mut total = 0.0;
     let mut prev = point_at(0.0);
     let mut t = 0.0;

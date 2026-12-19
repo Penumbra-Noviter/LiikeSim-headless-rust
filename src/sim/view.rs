@@ -42,6 +42,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::geom::{connector_curve, lane_centerline, lane_edge_polyline, LaneSide};
 use crate::network::{ConnKind, Network};
+#[cfg(test)]
+use crate::network::VehicleType;
 
 /// 视图 DTO 的 **schema 版本**。
 ///
@@ -52,14 +54,36 @@ use crate::network::{ConnKind, Network};
 /// 语义：同一个数字 = 同一份字段集合与语义；数字变大 = 消费者必须升级。
 pub const VIEW_SCHEMA_VERSION: u32 = 1;
 
+/// 反序列化侧拒绝不认识的 schema 版本（挂在两个顶层 DTO 的 `schema_version` 上）。
+///
+/// 序列化契约要求「版本不符**或**出现未知字段 ⇒ 报错」。`deny_unknown_fields` 只兑现了
+/// 后半条，前半条必须由本函数兑现：`deny_unknown_fields` 挡「多字段」、serde 的类型检查挡
+/// 「少字段」，**两者都挡不住「字段集合不变但语义变了」**（例如 `pos` 的口径改了）——
+/// 那种升级只能靠版本号，而版本号若不校验，消费者就会静默按旧语义解释新帧。
+fn expect_view_schema_version<'de, D>(de: D) -> Result<u32, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::de::Error as _;
+    let v = u32::deserialize(de)?;
+    if v != VIEW_SCHEMA_VERSION {
+        return Err(D::Error::custom(format!(
+            "不支持的视图 schema 版本 {v}（本实现只认 {VIEW_SCHEMA_VERSION}）"
+        )));
+    }
+    Ok(v)
+}
+
 // ---------------------------------------------------------------------------
 // 路网骨架
 // ---------------------------------------------------------------------------
 
 /// 路网外包框（米，世界坐标）。
 ///
-/// 取自**全部车道中心线顶点**的极值 —— 不是路段折线顶点：横向偏移可能把最外侧车道
-/// 推到路段中心线之外（半宽量级），按折线算会裁掉最外侧车道的一部分。
+/// 取自**全部车道左右边界顶点**（并显式含中心线）的极值 —— 不是路段折线顶点：
+/// 横向偏移可能把最外侧车道推到路段中心线之外，按折线算会裁掉最外侧车道的一部分。
+/// 同理也**不能只收中心线**：3 车道 × 3.5 m 时中心线 `y ∈ {-3.5, 0, 3.5}` 而边界达
+/// `±5.25`，只框中心线会让最外侧车道的**外边界**越框 1.75 m。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Bounds {
@@ -201,7 +225,12 @@ pub struct SignalPhaseView {
 pub struct SignalNodeView {
     /// 节点编号。
     pub node_id: i32,
-    /// 环总时长（秒）—— 与内核 `Intersection::cycle_time()` 同值。
+    /// 环总时长（秒）—— **取自路网 XML 的相位构型**，即 `reset()` 之后、任何运行期命令之前
+    /// 内核 `Intersection::cycle_time()` 的值。
+    ///
+    /// 它与内核**不是恒等式**：`setSignalDuration`（协议层 `protocol_signal_apply_duration`）
+    /// 会改写内核的 `cycle_time` / 相位 `duration`，而本结构是 `&Network` 上的纯函数产物，
+    /// 看不到那次改写。需要「此刻」的相位时钟请看 [`FrameView::signals`] 的 `phase`。
     pub cycle_time: i32,
     /// 相位偏移（秒，XML `offset`；本实现只存不用于对齐）。
     pub offset: i32,
@@ -265,6 +294,11 @@ pub struct CapturePointView {
 /// 消费者在**加载/重置后抓一次**即可长期缓存（`reset()` 不改变它，因为 `reset()` 走
 /// `new_with_config` 重建同一个路网）。运行期会变的东西一律在 `FrameView`（T-139B）。
 ///
+/// **「加载后不变」指路网 XML 不变**，不等于「内核状态永不改变」：`setSignalDuration` 这类
+/// 运行期命令会改写内核的相位时长（见 [`SignalNodeView::cycle_time`] 的说明）。这类改动
+/// **不**回写本结构 —— 它是 `&Network` 上的纯函数产物（[`StaticView::from_network`]），
+/// 看不到内核。缓存本结构的消费者若要反映运行期信号改写，需自行重抓或改看 `FrameView`。
+///
 /// # 排序契约（结构性保证，不是「碰巧」）
 ///
 /// 所有集合都按稳定键升序：`roads` 按 `edge`、`lanes` 按 `no`、`connectors` 按
@@ -274,7 +308,8 @@ pub struct CapturePointView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StaticView {
-    /// schema 版本（= [`VIEW_SCHEMA_VERSION`]）。
+    /// schema 版本（= [`VIEW_SCHEMA_VERSION`]）；反序列化时不符即报错。
+    #[serde(deserialize_with = "expect_view_schema_version")]
     pub schema_version: u32,
     /// 物理步长（秒）。
     pub dt: f64,
@@ -350,7 +385,13 @@ fn push_point(acc: &mut Option<Bounds>, x: f64, y: f64) {
     }
 }
 
-/// 全部车道中心线顶点的极值。路网无车道（退化输入）时退化为路段折线顶点。
+/// 全部车道**边界**顶点的极值 —— 也就是整张路网的可视外接框。
+///
+/// **必须收 `left_edge` / `right_edge` 而不只是 `centerline`**：车道边界沿法向偏出半宽
+/// （3 车道 × 3.5 m 时中心线 `y ∈ {-3.5, 0, 3.5}`、边界 `±5.25`），只框中心线会让最外侧
+/// 车道的**外边界**越框 1.75 m —— 消费者拿本框定视口就会把那条边裁掉，正是本 DTO 要避免的失效。
+///
+/// 路网无车道（退化输入）时退化为路段折线顶点。
 fn bounds_of(net: &Network) -> Bounds {
     let mut acc: Option<Bounds> = None;
     let mut edges: Vec<i32> = net.roads.keys().copied().collect();
@@ -358,6 +399,13 @@ fn bounds_of(net: &Network) -> Bounds {
     for edge in &edges {
         let Some(road) = net.roads.get(edge) else { continue };
         for lane in lane_numbers(road) {
+            for side in [LaneSide::Left, LaneSide::Right] {
+                for p in lane_edge_polyline(road, lane, side) {
+                    push_point(&mut acc, p[0], p[1]);
+                }
+            }
+            // 边界已含中心线的包络（`|offset| = 半宽`），但显式再收一遍中心线，
+            // 保证「零车道宽」的退化路上（边界与中心线重合）也不依赖该推理。
             for p in lane_centerline(road, lane) {
                 push_point(&mut acc, p[0], p[1]);
             }
@@ -717,7 +765,8 @@ pub struct DetectorView {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrameView {
-    /// schema 版本（= [`VIEW_SCHEMA_VERSION`]）。
+    /// schema 版本（= [`VIEW_SCHEMA_VERSION`]）；反序列化时不符即报错。
+    #[serde(deserialize_with = "expect_view_schema_version")]
     pub schema_version: u32,
     /// 调用方自增的帧序号（本模块不持有计数器）。
     pub seq: u64,
@@ -728,6 +777,15 @@ pub struct FrameView {
     /// 本步进出场事件。
     pub events: FrameEvents,
     /// 各信控节点当前灯色，按 `node_id` 升序。
+    ///
+    /// **与 [`StaticView::signals`] 的节点集不同**：这里列**全部**信控节点
+    /// （`IntersectionTable::build` 对每个 `num > 0` 的节点都插一条，哪怕它没有任何
+    /// `<signalPhases>`），而静态侧只列有相位的节点。两者按 `node_id` 关联时，帧侧可能
+    /// 多出静态侧没有的节点 —— 这些节点的 `phase` 为 `0`、`lights` 为空，语义就是
+    /// 「这个节点没有相位环」（见 [`SignalStateView::phase`]）。
+    ///
+    /// 不在这里过滤空相位，是因为「无相位」本身是运行期可观测状态，而过滤会让两层的
+    /// 节点数在路网换入换出时悄悄变化。
     pub signals: Vec<SignalStateView>,
     /// 车道运行期覆盖层（只含被写过的项），按 `(edge, lane)` 升序。
     pub lane_overlays: Vec<LaneOverlayView>,
@@ -932,6 +990,74 @@ mod tests {
         assert_eq!(v.connectors.len(), 9, "highM 构型是 9 条连接器");
     }
 
+    /// 弯曲连接器路网：上游沿 +x、下游沿 +y，末段与首段夹角 90° ⇒ `control` 必为 `Some`。
+    ///
+    /// **下游起点必须故意偏移**（`y = 50`）：`connector_endpoints` 里 `seg_normal(a, b)?` 对
+    /// 零长弦返回 `None`，于是整条连接器退化为「无折线」——两条路首尾相接（`a == b`）时
+    /// 根本走不到 Bezier 分支。既有全部夹具都是共线路（夹角 0°），本函数是**唯一**让
+    /// `connector_curve` 的 `Some(ctrl)` 分支被执行到的入口。
+    fn bent_connector_net() -> Network {
+        let mut net = Network::default();
+        let mut up = straight_road_t102(1, 300.0, 1);
+        up.points = vec![(0.0, 0.0), (300.0, 0.0)];
+        let mut down = straight_road_t102(2, 300.0, 1);
+        down.points = vec![(300.0, 50.0), (300.0, 350.0)];
+        net.roads.insert(1, up);
+        net.roads.insert(2, down);
+        net.edge_order = vec![1, 2];
+        net.connectors.push(crate::network::Connector {
+            from_edge: 1,
+            from_lane: 1,
+            to_edge: 2,
+            to_lane: 1,
+            node_id: 1,
+            speed: 20.0,
+            length: 50.0,
+            link_index: 0,
+            kind: ConnKind::Connection,
+        });
+        net
+    }
+
+    /// 曲面连接器必须真的被采成 11 点 Bezier 折线 —— 覆盖 `connector_curve` 的 `Some(ctrl)` 分支。
+    ///
+    /// 这条测试存在的理由：`bezier_point_at` 曾被改坏（两坐标各 `+1.0`）而全部测试仍绿，
+    /// 因为夹具路网全共线、夹角恒 0° ⇒ `control` 恒 `None` ⇒ 取点公式从未被执行。
+    #[test]
+    fn curved_connector_is_sampled_as_an_eleven_point_bezier() {
+        let net = bent_connector_net();
+        let v = StaticView::from_network(&net, 0.1);
+        assert_eq!(v.connectors.len(), 1);
+        let c = &v.connectors[0];
+
+        let ctrl = c.control.expect("90° 夹角必须给控制点（不是直线连接器）");
+        assert!(ctrl[0].is_finite() && ctrl[1].is_finite(), "控制点有限");
+        assert_eq!(c.path.len(), 11, "Bezier 连接器采 11 个点（含两端点）");
+
+        let from = net.roads.get(&c.from_edge).expect("上游路段存在");
+        let to = net.roads.get(&c.to_edge).expect("下游路段存在");
+        let a = crate::geom::lane_point_at(from, c.from_lane, from.length).expect("上游末端点可算");
+        let b = crate::geom::lane_point_at(to, c.to_lane, 0.0).expect("下游起点可算");
+        let first = c.path.first().expect("折线非空");
+        let last = c.path.last().expect("折线非空");
+        assert!(
+            (first[0] - a.0).abs() < 1e-9 && (first[1] - a.1).abs() < 1e-9,
+            "Bezier 首点必须精确落在 t=0（与内核取的上游末端点逐位一致）：{first:?} vs {a:?}"
+        );
+        assert!(
+            (last[0] - b.0).abs() < 1e-9 && (last[1] - b.1).abs() < 1e-9,
+            "Bezier 末点必须精确落在 t=1（与内核取的下游起点逐位一致）：{last:?} vs {b:?}"
+        );
+        // 中段必须真的被曲线「拉偏」：直线连接器的中点会落在弦上，Bezier 不会。
+        let mid = &c.path[5];
+        let chord_mid = ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+        let off = ((mid[0] - chord_mid.0).powi(2) + (mid[1] - chord_mid.1).powi(2)).sqrt();
+        assert!(
+            off > 1.0,
+            "第 5 点必须偏离弦中点（否则说明取点公式退化成线性插值）：偏移 {off} m"
+        );
+    }
+
     #[test]
     fn connector_path_endpoints_match_the_kernel_lane_points() {
         let net = highm_topology_net(true);
@@ -993,8 +1119,22 @@ mod tests {
                         "右边界到中心线的距离必须等于半宽：{dr} vs {half}"
                     );
                     // 左右对称：中点必须落回中心线。
-                    assert!((l[0] + r[0]) / 2.0 - c[0] < 1e-9, "左右边界关于中心线对称（x）");
-                    assert!((l[1] + r[1]) / 2.0 - c[1] < 1e-9, "左右边界关于中心线对称（y）");
+                    //
+                    // **必须取 `.abs()`**：少了它，判据是「中点 ≤ 中心线」单侧不等式，
+                    // 两侧边界一起偏到负向仍然通过 —— 变异 `LaneSide::Right` 的 sign
+                    // `1.0 → -1.0`（左右边界叠到同一侧）实测过：不带 `.abs()` 时 28/28 全绿。
+                    assert!(
+                        ((l[0] + r[0]) / 2.0 - c[0]).abs() < 1e-9,
+                        "左右边界关于中心线对称（x）：中点 {} vs 中心线 {}",
+                        (l[0] + r[0]) / 2.0,
+                        c[0]
+                    );
+                    assert!(
+                        ((l[1] + r[1]) / 2.0 - c[1]).abs() < 1e-9,
+                        "左右边界关于中心线对称（y）：中点 {} vs 中心线 {}",
+                        (l[1] + r[1]) / 2.0,
+                        c[1]
+                    );
                 }
             }
         }
@@ -1068,15 +1208,35 @@ mod tests {
 
     #[test]
     fn vehicle_types_are_deduplicated_and_sorted() {
-        let net = net_with_points(300.0, 2, &[]);
+        // **夹具必须带 ≥2 个车型且含重复 id**：`net_with_points` 只注入 1 个
+        // `VehicleType::default()`，在长度 1 的 `Vec` 上 `dedup()` / `sort()` 都是空转，
+        // 断言恒真 —— 把去重分支改成 `if false && …` 实测过：仍然全绿。
+        let mut net = net_with_points(300.0, 2, &[]);
+        let first = VehicleType::default(); // id = 3
+        let mut bigger = VehicleType::default();
+        bigger.id = 7;
+        bigger.class_name = "大货车".to_string();
+        bigger.max_speed = 22.22;
+        bigger.length = 12.0;
+        // 与 id = 3 重复，但字段不同：去重必须「首个胜出」，不能取到这一份。
+        let mut duplicate = VehicleType::default();
+        duplicate.max_speed = 11.11;
+        duplicate.length = 99.0;
+        net.car_inputs[0].vehicle_types = vec![bigger, first, duplicate];
+
         let v = StaticView::from_network(&net, 0.1);
         let ids: Vec<i32> = v.vehicle_types.iter().map(|t| t.id).collect();
-        let mut unique = ids.clone();
-        unique.dedup();
-        assert_eq!(ids, unique, "车型 id 必须去重");
-        let mut sorted = ids.clone();
-        sorted.sort_unstable();
-        assert_eq!(ids, sorted, "vehicle_types 按 id 升序");
+        assert_eq!(ids, vec![3, 7], "车型 id 去重后按升序");
+
+        let three = v.vehicle_types.iter().find(|t| t.id == 3).expect("3 号在表里");
+        assert_eq!(
+            three.max_speed, 33.33,
+            "重复 id 必须首个胜出（不是后出现的那份）"
+        );
+        assert_eq!(three.class_name, "家用小轿车");
+        let seven = v.vehicle_types.iter().find(|t| t.id == 7).expect("7 号在表里");
+        assert_eq!(seven.class_name, "大货车");
+        assert_eq!(seven.length, 12.0);
     }
 
     #[test]
@@ -1610,14 +1770,19 @@ mod tests {
             }
             structs += 1;
             // 向前找最近的非空、非文档注释行：必须看到 deny_unknown_fields 在 derive 组里。
+            //
+            // **跳过判据必须排在 `contains` 之前**：反过来的话，窗口里任何一行文档注释只要
+            // 提到 `deny_unknown_fields` 这四个字就会被当成「已挂属性」—— 本文件里就有这种
+            // 写法（`VIEW_SCHEMA_VERSION` 附近的结构说明），漏挂也能通过。
             let mut found = false;
             for back in lines[..i].iter().rev().take(4) {
-                if back.contains("deny_unknown_fields") {
+                let t = back.trim();
+                if t.is_empty() || t.starts_with("///") || t.starts_with("//") {
+                    continue;
+                }
+                if t.contains("deny_unknown_fields") {
                     found = true;
                     break;
-                }
-                if back.trim().is_empty() || back.trim().starts_with("///") {
-                    continue;
                 }
             }
             assert!(
