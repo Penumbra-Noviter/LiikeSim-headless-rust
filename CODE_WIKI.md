@@ -65,7 +65,9 @@ src/
                                       `StaticView::from_network(&Network, dt)` / `Simulator::view_static(&self)` /
                                       `Simulator::view_frame(&self, seq)`；DTO 全部 `pub` 字段 + serde
                                       + `deny_unknown_fields`，`VIEW_SCHEMA_VERSION` 随帧带出；几何与车辆位姿
-                                      走 `geom` seam 与 `sim/observer.rs`，不另算一套
+                                      走 `geom` seam 与 `sim/observer.rs`，不另算一套；**静态 DTO ↔ `network.rs`
+                                      源类型字段集绑定**：测试侧 `SOURCE_FIELD_BINDINGS`（8 条 projected/ignored/derived）
+                                      + 源码扫描测试（批次 142 / TD-216）
                    sim/test_support.rs 共享测试夹具 + `#[cfg(test)]` 字段访问器（批次 133 / T-133D 起；批次 134 / T-134E 扩夹具，T-134D 增访问器）
                    sim/tests/fixtures.rs 共享夹具片段（17 个夹具；`include!` 嵌入 `sim/test_support.rs` 的 `mod fixtures`；批次 134 / T-134E 整块搬移）
                    sim/tests.rs       内核核心测试套件（115 条；`include!` 嵌入 `mod tests`；T-125A；批次 133/134 剪出 9 个 owner 片段与夹具）
@@ -207,13 +209,13 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/tests/zipper.rs` | 622 |
 | `src/sim/tests.rs` | 4537 |
 | `src/sim/vehicle.rs` | 557 |
-| `src/sim/view.rs` | 1797 |
+| `src/sim/view.rs` | 2113 |
 | `src/sim/vsl.rs` | 870 |
 | `src/sim/zipper.rs` | 330 |
 | `src/sim.rs` | 1135 |
 | `src/vehicle_api.rs` | 3383 |
 | `src/vehicle_attrs.rs` | 337 |
-| **合计** | **49403** |
+| **合计** | **49719** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
