@@ -38,7 +38,7 @@ src/
   sim.rs         仿真内核（Krauss、逐秒泊松需求、LC2013、zipper 合流、VSL 共享开关、BSM）
                  + M2 起持 `signals: IntersectionTable`（`new()` 建 / `reset()` 重建 /
                  整秒分支推进相位 / 速度循环信号停线 / zipper 绿灯过滤）
-                 + 15 个生产子模块（见 `wiki/modules.md`；批次 110 / 120 / 125 / 128 / 130 / 133 / 134 与 TD-186/187/189 抽出）：
+                 + 16 个生产子模块（见 `wiki/modules.md`；批次 110 / 120 / 125 / 128 / 130 / 133 / 134 / 139 与 TD-186/187/189 抽出）：
                    sim/vehicle.rs     车辆实体类型唯一 owner：`VehicleParams` / `LaneChange` / `Conn` / `Landing` / `RouteEdge` /
                                       `SpawnHold` / `Vehicle` / `Bsm` 与私有几何 helper（批次 134 / T-134B；`sim.rs` 经 `pub use` 重导出）
                    sim/demand.rs 需求/投放子系统（λ 口径、需求源、整秒投放、受阻顺延、投放流水线
@@ -60,6 +60,12 @@ src/
                                       `from_lookup`）、`env_flag` / `env_flag_default_on`、`validate_dt` / `parse_dt_arg` /
                                       `parse_port_arg`、`parse_seed` / `DEFAULT_SIM_SEED`（批次 133 / T-133C；批次 134 / T-134A 收 seed 解析；
                                       `sim.rs` 经 `pub use` 重导出；测试片段 `sim/tests/config.rs` 11 条）
+                   sim/view.rs        只读投影唯一 owner（`pub mod view`，批次 139 / T-139A–C）：`StaticView`（路网骨架 +
+                                      静态状态表）+ `FrameView`（每步一帧全部运行期状态）；入口
+                                      `StaticView::from_network(&Network, dt)` / `Simulator::view_static(&self)` /
+                                      `Simulator::view_frame(&self, seq)`；DTO 全部 `pub` 字段 + serde
+                                      + `deny_unknown_fields`，`VIEW_SCHEMA_VERSION` 随帧带出；几何与车辆位姿
+                                      走 `geom` seam 与 `sim/observer.rs`，不另算一套
                    sim/test_support.rs 共享测试夹具 + `#[cfg(test)]` 字段访问器（批次 133 / T-133D 起；批次 134 / T-134E 扩夹具，T-134D 增访问器）
                    sim/tests/fixtures.rs 共享夹具片段（17 个夹具；`include!` 嵌入 `sim/test_support.rs` 的 `mod fixtures`；批次 134 / T-134E 整块搬移）
                    sim/tests.rs       内核核心测试套件（115 条；`include!` 嵌入 `mod tests`；T-125A；批次 133/134 剪出 9 个 owner 片段与夹具）
