@@ -126,7 +126,9 @@ src/
                  逐族查 `COMMANDS` 命令表 → 族入口 → 兜底串）；路由由 10 张族表派生，无手写 68 行
                  路由表（批次 128 / T-128G / T-128H）；
                  **失败串契约清单的唯一 owner**（测试期 `EXPECTED_PREFIXES` + `Family::prefix_table`，
-                 各族 `PREFIXES` 的并集必须与之双向相等；批次 140 / TD-214）
+                 各族 `PREFIXES` 的并集必须与之双向相等；批次 140 / TD-214）；**生产段失败串字面量
+                 统一守卫** `no_production_failure_literal_outside_prefix_declarations`（扫 9 族 + 本文件，
+                 `pub const` 声明行外不得有含「失败」的前缀字面量；批次 140 T-140C）
   legacy_api.rs  legacy 族 11 条命令（回合/时钟/RSU/车辆快照）的参数解析与响应装配、BSM 投影
                  （`COMMANDS` 命令表驱动 `dispatch`，批次 128 / T-128H）；失败串前缀唯一组织点
                  `mod prefix`（`REQUEST` + `RSU_SET_SPEED` + `PREFIXES` 表，批次 140 / TD-214）
@@ -169,7 +171,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/people_api.rs` | 1611 |
 | `src/prof.rs` | 144 |
 | `src/proto_util.rs` | 949 |
-| `src/protocol.rs` | 724 |
+| `src/protocol.rs` | 974 |
 | `src/queue_stat.rs` | 429 |
 | `src/result.rs` | 601 |
 | `src/result_api.rs` | 1316 |
@@ -177,7 +179,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/server.rs` | 2220 |
 | `src/server_state.rs` | 140 |
 | `src/signal.rs` | 2382 |
-| `src/signal_api.rs` | 1860 |
+| `src/signal_api.rs` | 1765 |
 | `src/sim/chain.rs` | 364 |
 | `src/sim/config.rs` | 649 |
 | `src/sim/demand.rs` | 687 |
@@ -211,7 +213,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim.rs` | 1135 |
 | `src/vehicle_api.rs` | 3383 |
 | `src/vehicle_attrs.rs` | 337 |
-| **合计** | **49185** |
+| **合计** | **49340** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
