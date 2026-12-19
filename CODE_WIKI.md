@@ -86,11 +86,13 @@ src/
   signal.rs      M2 信号族相位内核（交叉口构型 / 相位环 `phaseTime` / 整秒 `phase_change` 时钟 /
                  连接器灯色查询 `light_of`）；纯逻辑，可脱离仿真单测
   signal_api.rs  M2 信号族 7 条命令装配（参数解析 → `IntersectionTable` 调用 → 响应串）；
-                 协议侧只经 `dispatch` 一个入口（`COMMANDS` 命令表驱动，批次 128 / T-128G）
+                 协议侧只经 `dispatch` 一个入口（`COMMANDS` 命令表驱动，批次 128 / T-128G）；
+                 失败串前缀唯一组织点 `mod prefix`（4 个族前缀 + `PREFIXES` 表，批次 140 / TD-214）
   lane_state.rs  M3 车道动态覆盖层 `LaneOverlay`（限速/开闭/限行）；**旁挂**而非就地改 `Network`，
                  `reset()` 清空即恢复 XML 默认；三个惰性访问器不复制默认值
   road_api.rs    M3 路段族 4 条命令装配（参数解析 → `Simulator` 读 → 响应串）；协议侧只经自己
-                 的 `dispatch`（表内 4 条，由 `server.rs` 的 `Family::Road` 分派）
+                 的 `dispatch`（表内 4 条，由 `server.rs` 的 `Family::Road` 分派）；
+                 失败串前缀唯一组织点 `mod prefix`（`REQUEST` + `GET` + `PREFIXES` 表，批次 140 / TD-214）
   lane_api.rs    M3 车道族 6 条命令装配（3 读 + 3 写 → `LaneOverlay`）；协议侧只经自己的 `dispatch`
   detector.rs    M4 采集点表：路网采集点**定义** + 逐秒统计状态（`CapturePoint` 的
                  `vehicleNum` / `vehicleAverageSpeed` 两张逐秒表）；`rebuild()` 整表重建即丢弃写入
@@ -122,9 +124,12 @@ src/
   server_state.rs 服务端共享状态（`ServerState`：仿真内核锁 + 结果记账观察者 + 构造期落盘目录）
   protocol.rs    协议分派层：`Family`（10 族，`Family::ALL` + `claims`）、`dispatch`（JSON 解析 →
                  逐族查 `COMMANDS` 命令表 → 族入口 → 兜底串）；路由由 10 张族表派生，无手写 68 行
-                 路由表（批次 128 / T-128G / T-128H）
+                 路由表（批次 128 / T-128G / T-128H）；
+                 **失败串契约清单的唯一 owner**（测试期 `EXPECTED_PREFIXES` + `Family::prefix_table`，
+                 各族 `PREFIXES` 的并集必须与之双向相等；批次 140 / TD-214）
   legacy_api.rs  legacy 族 11 条命令（回合/时钟/RSU/车辆快照）的参数解析与响应装配、BSM 投影
-                 （`COMMANDS` 命令表驱动 `dispatch`，批次 128 / T-128H）
+                 （`COMMANDS` 命令表驱动 `dispatch`，批次 128 / T-128H）；失败串前缀唯一组织点
+                 `mod prefix`（`REQUEST` + `RSU_SET_SPEED` + `PREFIXES` 表，批次 140 / TD-214）
   main.rs        CLI（serve / diag）
   lib.rs         库入口，只做 `pub mod` 声明
   bin/
@@ -147,32 +152,32 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/bin/traj_diag.rs` | 213 |
 | `src/command_table.rs` | 100 |
 | `src/detector.rs` | 477 |
-| `src/detector_api.rs` | 1277 |
+| `src/detector_api.rs` | 1286 |
 | `src/geom.rs` | 1469 |
 | `src/halt.rs` | 124 |
 | `src/java_number.rs` | 668 |
-| `src/lane_api.rs` | 1515 |
+| `src/lane_api.rs` | 1530 |
 | `src/lane_state.rs` | 315 |
-| `src/legacy_api.rs` | 461 |
+| `src/legacy_api.rs` | 489 |
 | `src/lib.rs` | 32 |
 | `src/main.rs` | 432 |
 | `src/network.rs` | 2172 |
-| `src/nmv_api.rs` | 759 |
+| `src/nmv_api.rs` | 768 |
 | `src/obstacle.rs` | 463 |
-| `src/obstacle_api.rs` | 1194 |
+| `src/obstacle_api.rs` | 1203 |
 | `src/people.rs` | 405 |
-| `src/people_api.rs` | 1597 |
+| `src/people_api.rs` | 1611 |
 | `src/prof.rs` | 144 |
 | `src/proto_util.rs` | 949 |
-| `src/protocol.rs` | 479 |
+| `src/protocol.rs` | 724 |
 | `src/queue_stat.rs` | 429 |
 | `src/result.rs` | 601 |
 | `src/result_api.rs` | 1316 |
-| `src/road_api.rs` | 1938 |
+| `src/road_api.rs` | 1962 |
 | `src/server.rs` | 2220 |
 | `src/server_state.rs` | 140 |
 | `src/signal.rs` | 2382 |
-| `src/signal_api.rs` | 1686 |
+| `src/signal_api.rs` | 1860 |
 | `src/sim/chain.rs` | 364 |
 | `src/sim/config.rs` | 649 |
 | `src/sim/demand.rs` | 687 |
@@ -204,9 +209,9 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/vsl.rs` | 870 |
 | `src/sim/zipper.rs` | 330 |
 | `src/sim.rs` | 1135 |
-| `src/vehicle_api.rs` | 3362 |
+| `src/vehicle_api.rs` | 3383 |
 | `src/vehicle_attrs.rs` | 337 |
-| **合计** | **48637** |
+| **合计** | **49185** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
