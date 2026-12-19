@@ -86,7 +86,7 @@ pub fn dispatch(func: &str, params: &Value, sim: &mut Simulator) -> Option<Strin
 /// 逐字比对，改一个字就是行为差异。注意 `LANE_LIST` 与 `LANE_INFO` **不同**——
 /// 原版 `getLaneIdList` 用「获取车道**列表**失败」，其余车道读用「获取车道**信息**失败」
 /// （golden `negatives.lane_id_list_edge99.note` 专门记了这一点）。
-mod prefix {
+pub(crate) mod prefix {
     /// `getLaneIdList` 的失败前缀。
     pub const LANE_LIST: &str = "获取车道列表失败：";
     /// `getSingleLaneInfo` / `getAllLanesInfo` 的失败前缀。
@@ -97,6 +97,21 @@ mod prefix {
     pub const SET_OPEN: &str = "设置车道开闭状态失败：";
     /// `setLaneVehicleTypeRestriction` 的失败前缀。
     pub const SET_RESTRICT: &str = "设置车道限行类型失败：";
+
+    /// **全族前缀表**：`(名字, 文本)`。协议层 `protocol.rs` 的契约审计从这里枚举
+    /// （TD-214 / 批次 140）。新增前缀必须同时登记到此表与协议层中央契约清单。
+    /// 表内**只放族内前缀**，不含 `REQUEST`（共享前缀由协议层单独断言一次）。
+    ///
+    /// `#[cfg_attr(not(test), allow(dead_code))]`：本票内唯一消费者是测试，
+    /// 而 `^warning:` 的硬门是 0 —— 与 `obstacle.rs:183` / `people.rs:236` / `signal_api.rs` 同处置。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const PREFIXES: &[(&str, &str)] = &[
+        ("LANE_LIST", LANE_LIST),
+        ("LANE_INFO", LANE_INFO),
+        ("SET_SPEED", SET_SPEED),
+        ("SET_OPEN", SET_OPEN),
+        ("SET_RESTRICT", SET_RESTRICT),
+    ];
 }
 
 // ---------------------------------------------------------------- 参数与序列化小工具

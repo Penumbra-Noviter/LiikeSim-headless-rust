@@ -47,7 +47,7 @@ use crate::sim::Simulator;
 ///
 /// 本票首次声明 —— 因为本票是它的**首个写入点**（`getSingleDataCaptureInfo` 的 5 段校验）。
 /// `getDataCaptureIdList` 无失败路径，不使用它。
-mod prefix {
+pub(crate) mod prefix {
     /// `getSingleDataCaptureInfo` / `getMultipleDataCapturesInfo` / `getAllDataCapturesInfo`
     /// 的**域内**失败前缀（`获取数据采集点信息失败：`，全角冒号）。
     ///
@@ -66,6 +66,15 @@ mod prefix {
     /// 常量本体已上提到 [`crate::proto_util::REQUEST`]，本行只做再导出 ⇒
     /// 调用点 `prefix::REQUEST` **一字未改**（本文件 + 另三族共 4 处引用面）。
     pub use crate::proto_util::REQUEST;
+
+    /// **全族前缀表**：`(名字, 文本)`。协议层 `protocol.rs` 的契约审计从这里枚举
+    /// （TD-214 / 批次 140）。新增前缀必须同时登记到此表与协议层中央契约清单。
+    /// 表内**只放族内前缀**，不含 `REQUEST`（共享前缀由协议层单独断言一次）。
+    ///
+    /// `#[cfg_attr(not(test), allow(dead_code))]`：本票内唯一消费者是测试，
+    /// 而 `^warning:` 的硬门是 0 —— 与 `obstacle.rs:183` / `people.rs:236` / `signal_api.rs` 同处置。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const PREFIXES: &[(&str, &str)] = &[("DC_INFO", DC_INFO)];
 }
 
 /// 内层错误的**类别** —— 决定外层加哪个前缀（`spec.md` §3.2 第 3 行 / D3 裁决）。

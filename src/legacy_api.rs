@@ -5,8 +5,36 @@
 
 use serde_json::Value;
 
+use crate::proto_util::fail_with;
 use crate::server_state::ServerState;
 use crate::vehicle_api;
+
+// ---------------------------------------------------------------- 失败串（TD-214）
+
+/// 本族失败前缀的唯一组织点，正文由 [`fail_with`] 拼接（TD-214 / 批次 140）。
+///
+/// 前缀文本是**契约文本**：`proto_smoke.py` 的 211 项断言会逐字节对齐实际输出，
+/// 改动任何一个字都是行为差异。本次只把「前缀放哪」从闭包/内联字面量换成 `mod prefix`，
+/// **文本一字未改**。
+pub(crate) mod prefix {
+    /// **参数解析失败**的前缀（`请求失败：`，全角冒号；不带族前缀）。
+    ///
+    /// 常量本体在 [`crate::proto_util::REQUEST`]，本行只做再导出（与
+    /// `people_api` / `obstacle_api` / `detector_api` / `nmv_api` 同处置）。
+    pub use crate::proto_util::REQUEST;
+
+    /// `setRsuSpeedLimit` 的族内失败前缀（`legacy_api.rs` 的 `fail` 闭包里内联的文本）。
+    pub const RSU_SET_SPEED: &str = "设置RSU目标限速失败：";
+
+    /// **全族前缀表**：`(名字, 文本)`。协议层 `protocol.rs` 的契约审计从这里枚举
+    /// （TD-214 / 批次 140）。新增前缀必须同时登记到此表与协议层中央契约清单。
+    /// 表内**只放族内前缀**，不含 `REQUEST`（共享前缀由协议层单独断言一次）。
+    ///
+    /// `#[cfg_attr(not(test), allow(dead_code))]`：本票内唯一消费者是测试，
+    /// 而 `^warning:` 的硬门是 0 —— 与 `obstacle.rs:183` / `people.rs:236` / `signal_api.rs` 同处置。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const PREFIXES: &[(&str, &str)] = &[("RSU_SET_SPEED", RSU_SET_SPEED)];
+}
 
 /// 本族命令处理函数的统一签名：`(参数对象, 服务端共享状态) -> 响应文本`。
 pub(crate) type Handler = fn(&Value, &ServerState) -> String;
@@ -60,7 +88,7 @@ fn get_simulation_speed(_params: &Value, _state: &ServerState) -> String {
 fn set_rsu_speed_limit(params: &Value, state: &ServerState) -> String {
     let rsu_id = params.get("rsuId").and_then(|v| v.as_str()).unwrap_or("");
     let kmh = params.get("speedLimitKmh").and_then(|v| v.as_f64());
-    let fail = |msg: String| format!("设置RSU目标限速失败：{msg}");
+    let fail = |msg: String| fail_with(prefix::RSU_SET_SPEED, msg);
     let Some(kmh) = kmh else {
         return fail("speedLimitKmh must be finite and non-negative".to_string());
     };
@@ -249,7 +277,7 @@ fn handle_get_single_vehicle(params: &serde_json::Value, state: &ServerState) ->
 
     state.with_sim(|sim| {
         let Some(v) = sim.protocol_vehicle(&vid) else {
-            return "请求失败：车辆不存在".to_string();
+            return fail_with(prefix::REQUEST, "车辆不存在");
         };
         let m = vehicle_api::vehicle_attrs(&sim, v, &attributes, vehicle_api::AttrMode::Legacy)
             .unwrap_or_default();

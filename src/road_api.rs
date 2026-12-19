@@ -21,7 +21,7 @@ use crate::attr_query::{attr_names, UnknownPolicy};
 use crate::command_table::{dispatch as command_dispatch, CommandHandler};
 use crate::network::Road;
 use crate::java_number::{float_text, round_float};
-use crate::proto_util::{int_param, java_int_value, java_list};
+use crate::proto_util::{fail_with, int_param, java_int_value, java_list};
 use crate::sim::Simulator;
 
 /// 本族**命令表**：`命令名 → (效果, 处理函数)`（`spec.md` §5.1 前两类），[`dispatch`] 的唯一分派来源（T-128G / T-130A）。
@@ -35,8 +35,32 @@ pub(crate) const COMMANDS: &[(&str, CommandHandler)] = &[
     ("getAllEdgesInfo", CommandHandler::Read(get_all_edges_info)),
 ];
 
-/// 三条读取命令共用的失败前缀（`spec.md` §6：`获取路段信息失败：` + 内层串）。
-const PREFIX_GET: &str = "获取路段信息失败：";
+// ---------------------------------------------------------------- 失败串（TD-214）
+
+/// 本族失败前缀的唯一组织点，正文由 [`fail_with`] 拼接（TD-214 / 批次 140）。
+///
+/// 前缀文本是**契约文本**：`tools/golden/m3_roads.json` 与 `proto_smoke.py` 的断言会把
+/// 它们与实际输出逐字节对齐，改动任何一个字都是行为差异。本次只把「前缀放哪」从模块级
+/// `const PREFIX_GET` 换成 `mod prefix`（与 `lane_api` / `vehicle_api` 同形态），**文本一字未改**。
+pub(crate) mod prefix {
+    /// **参数解析失败**的前缀（`请求失败：`，全角冒号；不带族前缀）。
+    ///
+    /// 常量本体在 [`crate::proto_util::REQUEST`]，本行只做再导出（与
+    /// `people_api` / `obstacle_api` / `detector_api` / `nmv_api` 同处置）。
+    pub use crate::proto_util::REQUEST;
+
+    /// 三条读取命令的族内失败前缀（`spec.md` §6：`获取路段信息失败：` + 内层串）。
+    pub const GET: &str = "获取路段信息失败：";
+
+    /// **全族前缀表**：`(名字, 文本)`。协议层 `protocol.rs` 的契约审计从这里枚举
+    /// （TD-214 / 批次 140）。新增前缀必须同时登记到此表与协议层中央契约清单。
+    /// 表内**只放族内前缀**，不含 `REQUEST`（共享前缀由协议层单独断言一次）。
+    ///
+    /// `#[cfg_attr(not(test), allow(dead_code))]`：本票内唯一消费者是测试，
+    /// 而 `^warning:` 的硬门是 0 —— 与 `obstacle.rs:183` / `people.rs:236` / `signal_api.rs` 同处置。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const PREFIXES: &[(&str, &str)] = &[("GET", GET)];
+}
 
 /// 路段属性白名单：**恰好 9 项**（`EdgeValueRetrieval.java:176-240` 的 switch 全集）。
 ///
@@ -89,7 +113,7 @@ fn get_edge_id_list(_params: &Value, sim: &Simulator) -> String {
 fn get_single_edge_info(params: &Value, sim: &Simulator) -> String {
     let edge = match int_param(params, "edgeId") {
         Ok(v) => v,
-        Err(e) => return format!("请求失败：{e}"),
+        Err(e) => return fail_with(prefix::REQUEST, e),
     };
     let Some(road) = sim.protocol_road(edge) else {
         return fail(format_args!("路段{edge}不存在"));
@@ -408,7 +432,7 @@ fn int_list(params: &Value, key: &str) -> Result<Vec<i32>, String> {
 
 /// 失败串的唯一构造点：`获取路段信息失败：` + 内层串。
 fn fail(body: impl std::fmt::Display) -> String {
-    format!("{PREFIX_GET}{body}")
+    fail_with(prefix::GET, body)
 }
 
 /// JSON 对象 → 响应串（`serde_json` 失败时回 `{}`：顶层只有字符串键与 JSON 值，不会失败）。

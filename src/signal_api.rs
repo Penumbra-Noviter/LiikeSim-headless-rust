@@ -30,7 +30,10 @@ use crate::sim::Simulator;
 ///
 /// `请求失败：` **不在**本表声明 —— 它已由 [`crate::proto_util::REQUEST`] 单一持有，
 /// 本模块直接 `use` 使用（再声明一份就是两处 owner）。
-mod prefix {
+///
+/// T-140B 起本模块为 `pub(crate)`：协议层 `protocol.rs` 的中央契约清单从这里枚举
+/// （`Family::prefix_table` 的 `Signal` 臂）。
+pub(crate) mod prefix {
     /// `getSingle|Multiple|AllTrafficLightsInfo` 的域内失败前缀。
     pub const GET_INFO: &str = "获取信号灯信息失败：";
     /// `setCurrentPhaseId` 的族内失败前缀。
@@ -1789,7 +1792,12 @@ mod tests {
         let mut in_table = false;
         let mut depth = 0usize;
         for (i, line) in production.lines().enumerate() {
-            if !in_table && line.trim_start().starts_with("mod prefix {") {
+            // T-140B 起前缀表模块是 `pub(crate) mod prefix {`（协议层契约清单要枚举它），
+            // 故先剥掉可选的可见性前缀再比 **声明形态** —— 不用 `contains`：那样文档注释里
+            // 写到 `mod prefix {` 的字样也会被当成块起始（假起始 ⇒ 扫描面错位）。
+            let t = line.trim_start();
+            let decl = t.strip_prefix("pub(crate) ").unwrap_or(t);
+            if !in_table && decl.starts_with("mod prefix {") {
                 in_table = true;
                 depth = 1;
                 table.push_str(line);

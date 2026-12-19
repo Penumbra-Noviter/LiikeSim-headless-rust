@@ -51,8 +51,17 @@ use crate::sim::Simulator;
 /// **T-801-09a 起改为 `pub use`**（原为 4 份逐字副本之一，TD-51 第二阶段收敛）：
 /// 常量本体在 [`crate::proto_util::REQUEST`]，本模块只做再导出 ⇒ 调用点
 /// `prefix::REQUEST` **一字未改**（本文件 7 处 `fail_with(prefix::REQUEST, ..)`）。
-mod prefix {
+pub(crate) mod prefix {
     pub use crate::proto_util::REQUEST;
+
+    /// **全族前缀表**：本族**没有族内前缀**（5 条命令的唯一失败出口是 [`REQUEST`] +
+    /// 「尚未绑定」内层串，见 [`unbound`]）⇒ 表为空。协议层契约审计用它区分
+    /// 「本族确实无族内前缀」与「忘了写表」（TD-214 / 批次 140）。
+    ///
+    /// `#[cfg_attr(not(test), allow(dead_code))]`：本票内唯一消费者是测试，
+    /// 而 `^warning:` 的硬门是 0 —— 与 `obstacle.rs:183` / `people.rs:236` / `signal_api.rs` 同处置。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const PREFIXES: &[(&str, &str)] = &[];
 }
 
 /// 未绑定时的内层串（`NonMotorRuntimeRegistry.java:29-35` 的 ISE 消息，逐字）。

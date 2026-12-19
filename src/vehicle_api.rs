@@ -91,7 +91,7 @@ fn get_multiple_vehicles_info(params: &Value, sim: &Simulator) -> String {
 /// 同一前缀被多条命令共用时只声明**一次**（`ADD` 供 3 条添加命令、`GET` 供 3 条垂距命令 +
 /// 前推点命令、`SET_TARGET_LANE` / `SET_ROUTE` / `MOVE` 各供单/多车两条命令），于是
 /// 「加一条同族命令」只需要新增命令本身，不必再动前缀表。
-mod prefix {
+pub(crate) mod prefix {
     /// `getMultipleVehiclesInfo` 的失败前缀。
     pub const GET_INFO: &str = "获取车辆信息失败：";
     /// `setSingle|MultipleVehiclesSpeed` 的失败前缀。
@@ -114,6 +114,27 @@ mod prefix {
     pub const GET_STATS: &str = "获取车辆统计信息失败：";
     /// 三条垂距命令与 `getSingleVehicleForwardPathPoints` 的失败前缀。
     pub const GET: &str = "获取失败：";
+
+    /// **全族前缀表**：`(名字, 文本)`。协议层 `protocol.rs` 的契约审计从这里枚举
+    /// （TD-214 / 批次 140）。新增前缀必须同时登记到此表与协议层中央契约清单。
+    /// 表内**只放族内前缀**，不含 `REQUEST`（本族不声明共享前缀，见 `protocol_prefixes_are_locked_verbatim`）。
+    ///
+    /// `#[cfg_attr(not(test), allow(dead_code))]`：本票内唯一消费者是测试，
+    /// 而 `^warning:` 的硬门是 0 —— 与 `obstacle.rs:183` / `people.rs:236` / `signal_api.rs` 同处置。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const PREFIXES: &[(&str, &str)] = &[
+        ("GET_INFO", GET_INFO),
+        ("SET_SPEED", SET_SPEED),
+        ("SET_ACCEL", SET_ACCEL),
+        ("SET_MAX_SPEED", SET_MAX_SPEED),
+        ("SET_TARGET_LANE", SET_TARGET_LANE),
+        ("SET_ROUTE", SET_ROUTE),
+        ("ADD", ADD),
+        ("MOVE", MOVE),
+        ("REMOVE", REMOVE),
+        ("GET_STATS", GET_STATS),
+        ("GET", GET),
+    ];
 }
 
 /// 命令失败串的唯一构造点：`{前缀}{正文}`。

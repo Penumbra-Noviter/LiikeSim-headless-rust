@@ -476,4 +476,249 @@ pub(crate) mod tests {
             "本文件对结果族入口的字面命中数必须恰好为 1（与前 8 族同口径）"
         );
     }
+
+    // ============ TD-214 / 批次 140：失败前缀的中央契约清单 ============
+
+    impl Family {
+        /// 本族 `prefix::PREFIXES` 表（协议层契约审计的**唯一枚举点**，TD-214 / 批次 140）。
+        ///
+        /// `match self` 对 10 个变体**穷尽**（不写 `_` 臂）：给 `Family` 新增一个变体时，
+        /// 这里会编译失败而不是静默漏登记 —— 与 `claims` / `command_names` 同口径。
+        fn prefix_table(self) -> &'static [(&'static str, &'static str)] {
+            match self {
+                Family::Vehicle => crate::vehicle_api::prefix::PREFIXES,
+                Family::Signal => crate::signal_api::prefix::PREFIXES,
+                Family::Road => crate::road_api::prefix::PREFIXES,
+                Family::Lane => crate::lane_api::prefix::PREFIXES,
+                Family::Detector => crate::detector_api::prefix::PREFIXES,
+                Family::Obstacle => crate::obstacle_api::prefix::PREFIXES,
+                Family::People => crate::people_api::prefix::PREFIXES,
+                Family::Nmv => crate::nmv_api::prefix::PREFIXES,
+                Family::Legacy => crate::legacy_api::prefix::PREFIXES,
+                // 结果族不含族前缀：`result_api` 的失败走内部拼串 / 日志，没有协议前缀表。
+                Family::Result => &[],
+            }
+        }
+    }
+
+    /// 全仓协议失败前缀的**唯一契约清单**（逐字期望，TD-214 / 批次 140）。
+    ///
+    /// 新增/修改任何族前缀都必须同时改这里与那个族的 `prefix::PREFIXES` ——
+    /// 这是本仓「失败串契约单一 owner」的落点。清单与各族表的并集必须**双向相等**
+    /// （`every_protocol_failure_prefix_is_registered_and_verbatim` 的判据）。
+    ///
+    /// 条数：**30** = 29 条族内 + 1 条共享（`proto_util::REQUEST`）。
+    const EXPECTED_PREFIXES: &[&str] = &[
+        // 共享前缀（10 族里 7 族经 `pub use crate::proto_util::REQUEST` 使用）
+        crate::proto_util::REQUEST, // "请求失败："
+        // vehicle_api（11）
+        "获取车辆信息失败：",
+        "设置车辆速度失败：",
+        "设置车辆加速度失败：",
+        "设置车辆最大速度失败：",
+        "设置车辆目标车道失败：",
+        "设置车辆路径失败：",
+        "添加车辆失败：",
+        "移动车辆失败：",
+        "移除车辆失败：",
+        "获取车辆统计信息失败：",
+        "获取失败：",
+        // signal_api（4，T-140A 建表）
+        "获取信号灯信息失败：",
+        "设置信号灯相位失败：",
+        "设置信号灯相位状态失败：",
+        "设置信号灯相位持续时间失败：",
+        // road_api（1）
+        "获取路段信息失败：",
+        // lane_api（5）
+        "获取车道列表失败：",
+        "获取车道信息失败：",
+        "设置车道限速失败：",
+        "设置车道开闭状态失败：",
+        "设置车道限行类型失败：",
+        // detector_api（1）
+        "获取数据采集点信息失败：",
+        // obstacle_api（2）
+        "添加障碍物失败：",
+        "获取障碍物信息失败：",
+        // people_api（4）
+        "添加行人失败：",
+        "移动行人失败：",
+        "移除行人失败：",
+        "获取行人信息失败：",
+        // legacy_api（1）
+        "设置RSU目标限速失败：",
+        // nmv_api（0）与 result_api（0）：无族内前缀，见 `prefix_table` 的对应臂。
+    ];
+
+    /// 各族表里的前缀文本（**不含**共享的 `REQUEST`）。
+    fn family_local_prefixes() -> Vec<(&'static str, &'static str)> {
+        let mut out = Vec::new();
+        for family in Family::ALL {
+            for (name, text) in family.prefix_table() {
+                out.push((*name, *text));
+            }
+        }
+        out
+    }
+
+    /// **全族失败前缀的中央契约断言**：各族 `PREFIXES` 的并集 + `REQUEST` == [`EXPECTED_PREFIXES`]。
+    ///
+    /// 三条判据（每条各自可失败）：
+    /// 1. 集合相等（双向）：缺一条 ⇒ 该族新增前缀未登记；多一条 ⇒ 清单里写了不存在的串。
+    /// 2. 每条以**全角冒号**收尾且不含半角冒号（半角会静默改变协议文本）。
+    /// 3. 族内前缀在清单里**恰好一次**、且在**全部族表里恰好一次** —— 跨族重复 = 契约冲突
+    ///    （两族抢同一个前缀，改了其中一族的措辞就会同时改掉另一族的输出）。
+    ///
+    /// 可失败性：从 `EXPECTED_PREFIXES` 删一条 ⇒ 判据 1 报「清单缺失」；把某族某前缀改一个字
+    /// ⇒ 判据 1 报「清单缺失 + 多余」两条。两者都由本测试独立捕获，不依赖 `proto_smoke.py`。
+    #[test]
+    fn every_protocol_failure_prefix_is_registered_and_verbatim() {
+        let local = family_local_prefixes();
+
+        // ---- 判据 1：双向集合相等（排序后逐项比，报缺失与多余）----
+        let mut actual: Vec<&str> = local.iter().map(|(_, text)| *text).collect();
+        actual.push(crate::proto_util::REQUEST);
+        actual.sort_unstable();
+        let mut expected: Vec<&str> = EXPECTED_PREFIXES.to_vec();
+        expected.sort_unstable();
+
+        let missing: Vec<&str> = expected
+            .iter()
+            .copied()
+            .filter(|p| !actual.contains(p))
+            .collect();
+        let extra: Vec<&str> = actual
+            .iter()
+            .copied()
+            .filter(|p| !expected.contains(p))
+            .collect();
+        assert!(
+            missing.is_empty() && extra.is_empty(),
+            "中央契约清单与各族 prefix::PREFIXES 的并集必须双向相等；\
+             清单有、族表无（缺失）={missing:?}；族表有、清单无（多余）={extra:?}"
+        );
+        assert_eq!(
+            actual.len(),
+            expected.len(),
+            "并集与清单必须逐条一一对应（条数不等说明有重复登记：actual={}, expected={}）",
+            actual.len(),
+            expected.len()
+        );
+
+        // ---- 判据 2：全角冒号收尾、无半角冒号 ----
+        for prefix in &actual {
+            assert!(
+                prefix.ends_with('：'),
+                "{prefix:?} 必须以全角冒号收尾（原版契约形态）"
+            );
+            assert!(!prefix.contains(':'), "{prefix:?} 不得含半角冒号");
+        }
+
+        // ---- 判据 3：族内前缀在清单里恰好一次 ----
+        for (name, text) in &local {
+            let in_list = EXPECTED_PREFIXES.iter().filter(|p| **p == *text).count();
+            assert_eq!(
+                in_list, 1,
+                "{name} 的前缀 {text:?} 在 EXPECTED_PREFIXES 里出现了 {in_list} 次（必须恰好 1 次）"
+            );
+            // ---- 判据 3b：跨族不得重复（两族共用同一个前缀 = 契约冲突）----
+            let across = local.iter().filter(|(_, t)| t == text).count();
+            assert_eq!(
+                across, 1,
+                "{name} 的前缀 {text:?} 在全部族表里出现了 {across} 次（跨族重复 = 契约冲突）"
+            );
+        }
+    }
+
+    /// 每族 `PREFIXES` 的 `(名字, 文本)` 必须与该族**同名常量**一致（表不是手抄副本）。
+    ///
+    /// 实现口径：右侧的文本取自常量本身（`prefix::GET_INFO` 等），左侧的**名字**是手写期望
+    /// ⇒ 表里改错名字 / 绑错常量 / 漏项 / 多项 / 顺序漂移都会红。文本本身是否等于协议契约，
+    /// 由 [`every_protocol_failure_prefix_is_registered_and_verbatim`] 判据 1 独立锁住。
+    ///
+    /// 可失败性：把 `road_api::prefix::PREFIXES` 的 `("GET", GET)` 改成 `("GET", "x")` ⇒
+    /// 本测试红（T-140B 的证伪实验之一）；把 nmv 的空表填上一项 ⇒ 本测试红。
+    #[test]
+    fn every_family_prefix_table_matches_its_constant() {
+        use crate::detector_api::prefix as detector;
+        use crate::lane_api::prefix as lane;
+        use crate::legacy_api::prefix as legacy;
+        use crate::nmv_api::prefix as nmv;
+        use crate::obstacle_api::prefix as obstacle;
+        use crate::people_api::prefix as people;
+        use crate::road_api::prefix as road;
+        use crate::signal_api::prefix as signal;
+        use crate::vehicle_api::prefix as vehicle;
+
+        // 每族一张 (名字, 常量) 表：名字手写，文本取常量。
+        let vehicle_want: &[(&str, &str)] = &[
+            ("GET_INFO", vehicle::GET_INFO),
+            ("SET_SPEED", vehicle::SET_SPEED),
+            ("SET_ACCEL", vehicle::SET_ACCEL),
+            ("SET_MAX_SPEED", vehicle::SET_MAX_SPEED),
+            ("SET_TARGET_LANE", vehicle::SET_TARGET_LANE),
+            ("SET_ROUTE", vehicle::SET_ROUTE),
+            ("ADD", vehicle::ADD),
+            ("MOVE", vehicle::MOVE),
+            ("REMOVE", vehicle::REMOVE),
+            ("GET_STATS", vehicle::GET_STATS),
+            ("GET", vehicle::GET),
+        ];
+        let signal_want: &[(&str, &str)] = &[
+            ("GET_INFO", signal::GET_INFO),
+            ("SET_PHASE", signal::SET_PHASE),
+            ("SET_PHASE_STATE", signal::SET_PHASE_STATE),
+            ("SET_PHASE_DURATION", signal::SET_PHASE_DURATION),
+        ];
+        let road_want: &[(&str, &str)] = &[("GET", road::GET)];
+        let lane_want: &[(&str, &str)] = &[
+            ("LANE_LIST", lane::LANE_LIST),
+            ("LANE_INFO", lane::LANE_INFO),
+            ("SET_SPEED", lane::SET_SPEED),
+            ("SET_OPEN", lane::SET_OPEN),
+            ("SET_RESTRICT", lane::SET_RESTRICT),
+        ];
+        let detector_want: &[(&str, &str)] = &[("DC_INFO", detector::DC_INFO)];
+        let obstacle_want: &[(&str, &str)] = &[
+            ("ADD", obstacle::ADD),
+            ("OBSTACLE_INFO", obstacle::OBSTACLE_INFO),
+        ];
+        let people_want: &[(&str, &str)] = &[
+            ("ADD", people::ADD),
+            ("MOVE", people::MOVE),
+            ("REMOVE", people::REMOVE),
+            ("INFO", people::INFO),
+        ];
+        let legacy_want: &[(&str, &str)] = &[("RSU_SET_SPEED", legacy::RSU_SET_SPEED)];
+        // nmv 与 result 无族内前缀：空表是**声明**（「本族确实没有」），不是「忘了写」。
+        let nmv_want: &[(&str, &str)] = &[];
+        let result_want: &[(&str, &str)] = &[];
+
+        for (family, want) in [
+            (Family::Vehicle, vehicle_want),
+            (Family::Signal, signal_want),
+            (Family::Road, road_want),
+            (Family::Lane, lane_want),
+            (Family::Detector, detector_want),
+            (Family::Obstacle, obstacle_want),
+            (Family::People, people_want),
+            (Family::Nmv, nmv_want),
+            (Family::Result, result_want),
+            (Family::Legacy, legacy_want),
+        ] {
+            assert_eq!(
+                family.prefix_table(),
+                want,
+                "{family:?} 族的 prefix::PREFIXES 必须与同名常量逐项一致（名字 + 顺序）"
+            );
+        }
+
+        // 10 族全部被上面的循环覆盖（`Family::ALL` 与循环列表是同一集合）。
+        assert_eq!(Family::ALL.len(), 10, "Family::ALL 必须是 10 个族");
+
+        // 空表断言：nmv / result 明确无族内前缀（表允许为空，且空得有意义）。
+        assert!(nmv::PREFIXES.is_empty(), "nmv_api 没有族内前缀 ⇒ 表必须为空");
+        assert!(nmv_want.is_empty(), "nmv 的期望表也是空的（防上面循环写错）");
+    }
 }

@@ -51,7 +51,7 @@ use crate::sim::Simulator;
 ///
 /// 终态 3 个：外层解析（[`REQUEST`]）、`addObstacle` 族内分派（[`ADD`]）、
 /// `getAllObstaclesInfo` 族内分派（[`OBSTACLE_INFO`]）。三个都有写入点 ⇒ 无 `dead_code`。
-mod prefix {
+pub(crate) mod prefix {
     /// **参数解析失败**的前缀（`请求失败：`，全角冒号；**不带**族前缀）。
     ///
     /// 与 `server.rs` 的兜底 `请求失败：未实现 <func>`、`detector_api::prefix::REQUEST`
@@ -79,6 +79,15 @@ mod prefix {
     /// **本命令没有 [`REQUEST`] 分支**：外层零解析（`ClientRequest.java:1635` 只 `get()`），
     /// 所有失败都在 `FutureTask` 之内 ⇒ 一律带本前缀（`CONSENSUS.md` 否证 10）。
     pub const OBSTACLE_INFO: &str = "获取障碍物信息失败：";
+
+    /// **全族前缀表**：`(名字, 文本)`。协议层 `protocol.rs` 的契约审计从这里枚举
+    /// （TD-214 / 批次 140）。新增前缀必须同时登记到此表与协议层中央契约清单。
+    /// 表内**只放族内前缀**，不含 `REQUEST`（共享前缀由协议层单独断言一次）。
+    ///
+    /// `#[cfg_attr(not(test), allow(dead_code))]`：本票内唯一消费者是测试，
+    /// 而 `^warning:` 的硬门是 0 —— 与 `obstacle.rs:183` / `people.rs:236` / `signal_api.rs` 同处置。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const PREFIXES: &[(&str, &str)] = &[("ADD", ADD), ("OBSTACLE_INFO", OBSTACLE_INFO)];
 }
 
 /// 内层错误的**类别** —— 决定外层加哪个前缀（与 `detector_api::InfoError` 同构）。

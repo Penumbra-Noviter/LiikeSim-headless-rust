@@ -39,7 +39,7 @@ use crate::sim::Simulator;
 /// 行人族失败串前缀的**唯一声明点**。
 ///
 /// 终态 5 个（`T-601c` 补齐读侧那一个）；每个都有写入点 ⇒ 无 `dead_code`。
-mod prefix {
+pub(crate) mod prefix {
     /// **参数解析失败**的前缀（`请求失败：`，全角冒号；**不带**族前缀）。
     ///
     /// 与 `server.rs` 的兜底、`obstacle_api::prefix::REQUEST`、`detector_api::prefix::REQUEST`
@@ -75,6 +75,20 @@ mod prefix {
     /// —— 实现只是遍历 `ArrayList` 拼 `String.valueOf(Integer)`，抛不出异常
     /// （`CONSENSUS.md` §1.3 第 1 行）⇒ 不声明、不实现，避免造投机面。
     pub const INFO: &str = "获取行人信息失败：";
+
+    /// **全族前缀表**：`(名字, 文本)`。协议层 `protocol.rs` 的契约审计从这里枚举
+    /// （TD-214 / 批次 140）。新增前缀必须同时登记到此表与协议层中央契约清单。
+    /// 表内**只放族内前缀**，不含 `REQUEST`（共享前缀由协议层单独断言一次）。
+    ///
+    /// `#[cfg_attr(not(test), allow(dead_code))]`：本票内唯一消费者是测试，
+    /// 而 `^warning:` 的硬门是 0 —— 与 `obstacle.rs:183` / `people.rs:236` / `signal_api.rs` 同处置。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) const PREFIXES: &[(&str, &str)] = &[
+        ("ADD", ADD),
+        ("MOVE", MOVE),
+        ("REMOVE", REMOVE),
+        ("INFO", INFO),
+    ];
 }
 
 /// 内层错误的**类别** —— 决定外层加哪个前缀（与 `obstacle_api::ObstacleError` 同构）。
