@@ -290,19 +290,20 @@
 | `java_double_text_keeps_java_double_to_string_shape` | `src/proto_util.rs:834` |
 | `java_number_text_entries_are_not_interchangeable` | `src/proto_util.rs:863` |
 | `java_number_text_non_finite_forms` | `src/proto_util.rs:907` |
-| `family_all_lists_every_variant_exactly_once` | `src/protocol.rs:244` |
-| `detector_family_entry_appears_exactly_once_in_this_file` | `src/protocol.rs:347` |
-| `obstacle_family_entry_appears_exactly_once_in_this_file` | `src/protocol.rs:356` |
-| `people_family_entry_appears_exactly_once_this_file` | `src/protocol.rs:366` |
-| `nmv_family_entry_appears_exactly_once_this_file` | `src/protocol.rs:375` |
-| `family_command_tables_cover_68_commands_grouped_by_family` | `src/protocol.rs:394` |
-| `family_command_tables_have_no_duplicate_command_names` | `src/protocol.rs:422` |
-| `every_command_name_is_claimed_by_exactly_one_family` | `src/protocol.rs:446` |
-| `dispatch_uses_family_tables_and_has_no_or_else_chain` | `src/protocol.rs:480` |
-| `result_family_entry_appears_exactly_once_this_file` | `src/protocol.rs:509` |
-| `every_protocol_failure_prefix_is_registered_and_verbatim` | `src/protocol.rs:616` |
-| `every_family_prefix_table_matches_its_constant` | `src/protocol.rs:683` |
-| `no_production_failure_literal_outside_prefix_declarations` | `src/protocol.rs:956` |
+| `family_all_lists_every_variant_exactly_once` | `src/protocol.rs:245` |
+| `all_match_arm_lists_every_variant_not_wildcard` | `src/protocol.rs:262` |
+| `detector_family_entry_appears_exactly_once_in_this_file` | `src/protocol.rs:371` |
+| `obstacle_family_entry_appears_exactly_once_in_this_file` | `src/protocol.rs:380` |
+| `people_family_entry_appears_exactly_once_this_file` | `src/protocol.rs:390` |
+| `nmv_family_entry_appears_exactly_once_this_file` | `src/protocol.rs:399` |
+| `family_command_tables_cover_68_commands_grouped_by_family` | `src/protocol.rs:418` |
+| `family_command_tables_have_no_duplicate_command_names` | `src/protocol.rs:446` |
+| `every_command_name_is_claimed_by_exactly_one_family` | `src/protocol.rs:470` |
+| `dispatch_uses_family_tables_and_has_no_or_else_chain` | `src/protocol.rs:504` |
+| `result_family_entry_appears_exactly_once_this_file` | `src/protocol.rs:533` |
+| `every_protocol_failure_prefix_is_registered_and_verbatim` | `src/protocol.rs:640` |
+| `every_family_prefix_table_matches_its_constant` | `src/protocol.rs:707` |
+| `no_production_failure_literal_outside_prefix_declarations` | `src/protocol.rs:980` |
 | `queue_rows_only_cover_signalized_lanes_and_render_float_text` | `src/queue_stat.rs:187` |
 | `queue_rows_are_one_per_lane_per_step_in_ascending_order` | `src/queue_stat.rs:214` |
 | `queue_length_ignores_vehicles_at_or_above_the_speed_threshold` | `src/queue_stat.rs:258` |
@@ -851,5 +852,5 @@
 | `placement_keeps_upstream_edge_on_connector_phase` | `src/vehicle_attrs.rs:305` |
 | `next_edge_id_falls_back_to_minus_one` | `src/vehicle_attrs.rs:330` |
 
-共 **840** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/command_table.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/stats.rs`, `src/sim/tests.rs`, `src/sim/tests/capture_points.rs`, `src/sim/tests/chain.rs`, `src/sim/tests/config.rs`, `src/sim/tests/demand.rs`, `src/sim/tests/halt_counter.rs`, `src/sim/tests/history.rs`, `src/sim/tests/lane_change.rs`, `src/sim/tests/motion.rs`, `src/sim/tests/routing.rs`, `src/sim/tests/vehicle.rs`, `src/sim/tests/zipper.rs`, `src/sim/view.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`, `src/vehicle_attrs.rs`。
+共 **841** 个测试，分布在 `src/attr_query.rs`, `src/bin/traj_diag.rs`, `src/command_table.rs`, `src/detector.rs`, `src/detector_api.rs`, `src/geom.rs`, `src/halt.rs`, `src/java_number.rs`, `src/lane_api.rs`, `src/lane_state.rs`, `src/legacy_api.rs`, `src/main.rs`, `src/network.rs`, `src/nmv_api.rs`, `src/obstacle.rs`, `src/obstacle_api.rs`, `src/people.rs`, `src/people_api.rs`, `src/proto_util.rs`, `src/protocol.rs`, `src/queue_stat.rs`, `src/result.rs`, `src/result_api.rs`, `src/road_api.rs`, `src/server.rs`, `src/server_state.rs`, `src/signal.rs`, `src/signal_api.rs`, `src/sim/demand.rs`, `src/sim/lane_change.rs`, `src/sim/protocol.rs`, `src/sim/stats.rs`, `src/sim/tests.rs`, `src/sim/tests/capture_points.rs`, `src/sim/tests/chain.rs`, `src/sim/tests/config.rs`, `src/sim/tests/demand.rs`, `src/sim/tests/halt_counter.rs`, `src/sim/tests/history.rs`, `src/sim/tests/lane_change.rs`, `src/sim/tests/motion.rs`, `src/sim/tests/routing.rs`, `src/sim/tests/vehicle.rs`, `src/sim/tests/zipper.rs`, `src/sim/view.rs`, `src/sim/vsl.rs`, `src/vehicle_api.rs`, `src/vehicle_attrs.rs`。
 <!-- doc_sync:end -->
