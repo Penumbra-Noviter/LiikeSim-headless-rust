@@ -1814,7 +1814,8 @@ mod tests {
 
     /// 8 条静态投影绑定。
     ///
-    /// `SignalPhaseView` 的字段经 `signal::Phase` 中转（`signal.rs:755`：`Phase.no/name/state/next/duration`
+    /// `SignalPhaseView` 的字段经 `signal::Phase` 中转（`signal.rs` 的 `build_one` 里 `Phase { … }` 构造：
+    /// `Phase.no/name/state/next/duration`
     /// 由 `network::SignalPhase` 的 `phase_no/phase_name/phase_state/next_phase/duration` 构造）；
     /// 本表按 `network::SignalPhase` 的字段名声明。
     const SOURCE_FIELD_BINDINGS: &[FieldBinding] = &[
@@ -1959,24 +1960,26 @@ mod tests {
                     continue;
                 }
                 if let Some(rest) = line.strip_prefix("    pub ") {
-                    if let Some(field) = rest.split(':').next() {
-                        if !field.is_empty()
-                            && field
-                                .chars()
-                                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-                        {
-                            fields.push(field);
-                        }
+                    // `split(..).next()` 恒 `Some`；保留空串/字符集守卫（畸形或多余空格的行不算合法字段）。
+                    let field = rest.split(':').next().unwrap_or("");
+                    if !field.is_empty()
+                        && field
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        fields.push(field);
                     }
                 }
                 continue;
             }
             if let Some(rest) = line.strip_prefix("pub struct ") {
                 if rest.contains('{') {
-                    if let Some(name) = rest.split(|c: char| c == ' ' || c == '{').next() {
-                        if !name.is_empty() {
-                            cur = Some((name, Vec::new()));
-                        }
+                    let name = rest
+                        .split(|c: char| c == ' ' || c == '{')
+                        .next()
+                        .unwrap_or("");
+                    if !name.is_empty() {
+                        cur = Some((name, Vec::new()));
                     }
                 }
             }
@@ -1987,7 +1990,7 @@ mod tests {
     /// `view.rs` 的**生产段**行（DTO 定义所在；测试段不算）：切在行首 `#[cfg(test)]` 且**下一行**
     /// `trim_start()` 以 `mod tests` 开头的**行对**之前。
     ///
-    /// 不用 `split("#[cfg(test)]")`：本文件第 45 行有 `#[cfg(test)] use crate::network::VehicleType;`
+    /// 不用 `split("#[cfg(test)]")`：本文件第 45–46 行有 `#[cfg(test)]` + `use crate::network::VehicleType;`
     /// （测试专用 import），字符串切分会把切点前移到那里、丢掉全部 DTO 定义。
     fn view_production_lines<'a>(src: &'a str) -> Vec<&'a str> {
         let lines: Vec<&'a str> = src.lines().collect();

@@ -53,10 +53,7 @@ fn log_req(req: &str, resp: &str) {
     }
 }
 
-/// 调试请求日志的相对路径（进程 CWD 下的 `_req.log`；去硬编码，批次 144 / TD-218）。
-///
-/// 可失败性：改回 `PathBuf::from(r"D:\Desktop\ai-course\liikesim-rs\_req.log")` ⇒
-/// `req_log_path_is_cwd_relative_not_hardcoded` 红。
+/// 调试请求日志的相对路径（进程 CWD 下的 `_req.log`）；`log_req` 的路径来源，单列成函数供测试断言。
 fn req_log_path() -> PathBuf {
     PathBuf::from("_req.log")
 }

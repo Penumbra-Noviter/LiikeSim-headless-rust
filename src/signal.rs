@@ -114,8 +114,8 @@ impl Intersection {
 
     /// 当前相位下某灯位的灯色（该灯位没有映射 ⇒ `None`）。
     ///
-    /// **唯一**的单点灯色查询实现：仿真内核 [`IntersectionTable::light_of`] 与
-    /// 视图/协议读面都经它（不再各自读 `now_light` 内部表）。
+    /// 单点灯色查询的**唯一**实现：仿真内核 [`IntersectionTable::light_of`] 经它
+    /// （视图读面经 [`Self::now_lights`]；两者都不再外露/直读私有 `now_light` 表）。
     pub fn light_at(&self, link_index: i32) -> Option<Light> {
         self.now_light.get(&link_index).copied()
     }

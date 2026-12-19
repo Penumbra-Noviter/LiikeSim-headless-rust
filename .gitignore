@@ -5,7 +5,7 @@
 # 原版 jar 在 CWD 的副作用（communication_log/ 与 conf/），见 AGENTS.md §6
 /communication_log/
 /conf/
-# 调试请求日志（LIIKESIM_LOG_REQ=1 时写进程 CWD；批次 144 / T-144B 起路径相对化）
+# 调试请求日志（LIIKESIM_LOG_REQ=1 时写进程 CWD；批次 144 / T-144A 起路径相对化，T-144B 加本忽略项）
 /_req.log
 /.scratch
 /.worktrees

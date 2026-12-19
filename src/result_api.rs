@@ -42,8 +42,8 @@ use crate::result::ResultRecorder;
 /// 生产环境的落盘根目录（`SimResultUtilsV3.java:870` 的 `path` 静态字段，逐字）。
 ///
 /// 它不是环境变量、也不是协议参数：`CONSENSUS.md` P1（命令即触发面、不设 `LS_*`）+
-/// 威胁模型 R3（写入路径只由服务端决定）。测试注入临时目录的唯一入口是
-/// `server::ServerState::new` 的构造期参数。
+/// 威胁模型 R3（写入路径只由服务端决定）。注入入口是 `server::ServerState::new` 的构造期参数
+/// （CLI 覆盖经 [`resolve_result_dir`] 解析后走同一注入点；测试亦从该参数注入临时目录）。
 pub const DEFAULT_RESULT_DIR: &str = r"C:\simfiles\";
 
 /// 解析本次进程的**结果文件落盘根**：CLI 覆盖优先，否则生产默认值（[`DEFAULT_RESULT_DIR`]）。
