@@ -60,7 +60,7 @@
 | `result_api.rs` | T-801 结果族 1 条命令（`showSimulationResult`）：表头 + 行文本 → 两份文件（命名让位 / 各自独立容错 / 写失败仍回成功串）；`COMMANDS` 命令表驱动的 `dispatch` 是族入口（批次 128 / T-128H）；**落盘根概念的单一 owner**：`DEFAULT_RESULT_DIR` + `resolve_result_dir`（CLI 覆盖优先；批次 144 / TD-218） | 不聚合（只问 `ResultRecorder` 要文本）；**不读客户端参数**（落盘根是构造期注入的 `C:\simfiles\`） |
 | `main.rs` | CLI 参数解析、起服务或跑诊断 | 不含业务逻辑 |
 
-依赖方向单向：`main → server → protocol → {legacy_api, result_api, vehicle_api, signal_api, road_api, lane_api, detector_api, obstacle_api, people_api, nmv_api} → {geom, signal, lane_state, detector, obstacle, people, proto_util} → network`，其中 `server` / `protocol` / `legacy_api` 共享 `server_state::ServerState`；
+依赖方向单向：`main → server → protocol → {legacy_api, result_api, vehicle_api, signal_api, road_api, lane_api, detector_api, obstacle_api, people_api, nmv_api} → {geom, signal, lane_state, detector, obstacle, people, proto_util} → network`，其中 `server` / `protocol` / `legacy_api` 共享 `server_state::ServerState`；`server → result_api` 另有直连边（`serve` 调 `result_api::resolve_result_dir`，批次 144）；
 `result`（记账容器）**在 `server` 与 `sim` 之间**：它依赖 `sim`（只读 `&Simulator`）与 `geom` / `proto_util`，
 `result_api` 依赖 `result`，二者都不反过来被 `sim` 依赖（同「协议层调内核」方向）。
 `obstacle.rs` / `detector.rs` / `people.rs` 同层：**内核（`sim`）依赖它们、它们不依赖内核**（`rock_polygon` 只收 `&mut u64` 种子，
