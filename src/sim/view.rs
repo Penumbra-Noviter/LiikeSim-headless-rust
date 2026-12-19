@@ -1794,4 +1794,320 @@ mod tests {
         }
         assert!(structs >= 12, "至少应扫到 12 个 DTO，实得 {structs}");
     }
+
+    // ============ TD-216 / 批次 142：静态投影 DTO ↔ 源类型字段集绑定 ============
+
+    /// 一条 DTO ↔ 源类型的字段集绑定声明（TD-216 / 批次 142）。
+    ///
+    /// - `projected`：`(源字段, DTO 字段)` —— **同名也要显式写出**；
+    /// - `ignored`：源类型有、DTO **有意不投影** 的字段（不在这声明就红）；
+    /// - `derived`：DTO 有、由投影**计算派生**（不取自源字段）的字段。
+    ///
+    /// 两侧并集必须**双向精确相等**（[`view_dto_field_sets_are_bound_to_network_sources`]）：
+    /// 源类型加字段 ⇒ 红（必须在此声明 `projected` 还是 `ignored`）；DTO 加字段 ⇒ 红（必须声明
+    /// `projected` 还是 `derived`）。本表是这些字段关系的**唯一 owner**（不要另抄字段清单）。
+    struct FieldBinding {
+        source: &'static str,
+        view: &'static str,
+        projected: &'static [(&'static str, &'static str)],
+        ignored: &'static [&'static str],
+        derived: &'static [&'static str],
+    }
+
+    /// 8 条静态投影绑定。
+    ///
+    /// `SignalPhaseView` 的字段经 `signal::Phase` 中转（`signal.rs:755`：`Phase.no/name/state/next/duration`
+    /// 由 `network::SignalPhase` 的 `phase_no/phase_name/phase_state/next_phase/duration` 构造）；
+    /// 本表按 `network::SignalPhase` 的字段名声明。
+    const SOURCE_FIELD_BINDINGS: &[FieldBinding] = &[
+        FieldBinding {
+            source: "Road",
+            view: "RoadView",
+            projected: &[
+                ("edge", "edge"),
+                ("name", "name"),
+                ("length", "length"),
+                ("width", "width"),
+                ("speed_limit", "speed_limit"),
+                ("lanes", "lanes"),
+            ],
+            // 源有、视图有意不投影：车道号的冗余副本 / 路段折线点 / 逐车道宽度表 / 车道号表。
+            ignored: &["lane_num", "points", "lane_widths", "lane_numbers"],
+            derived: &[],
+        },
+        FieldBinding {
+            source: "LaneInfo",
+            view: "LaneView",
+            projected: &[
+                ("no", "no"),
+                ("width", "width"),
+                ("speed", "speed"),
+                ("acceleration", "acceleration"),
+                ("node_id", "node_id"),
+                ("solid_left", "solid_left"),
+                ("solid_right", "solid_right"),
+            ],
+            ignored: &[],
+            // 几何投影（`view.rs` 生产段的 `lane_centerline` / `lane_edge_polyline`）。
+            derived: &["centerline", "left_edge", "right_edge"],
+        },
+        FieldBinding {
+            source: "Connector",
+            view: "ConnectorView",
+            projected: &[
+                ("from_edge", "from_edge"),
+                ("from_lane", "from_lane"),
+                ("to_edge", "to_edge"),
+                ("to_lane", "to_lane"),
+                ("node_id", "node_id"),
+                ("speed", "speed"),
+                ("length", "length"),
+                ("link_index", "link_index"),
+                ("kind", "kind"),
+            ],
+            ignored: &[],
+            // 曲线（`connector_curve`）。
+            derived: &["path", "control"],
+        },
+        FieldBinding {
+            source: "Node",
+            view: "NodeView",
+            projected: &[("num", "num"), ("tl", "tl"), ("node_type", "node_type")],
+            ignored: &[],
+            derived: &[],
+        },
+        FieldBinding {
+            source: "Rsu",
+            view: "RsuView",
+            projected: &[
+                ("name", "name"),
+                ("radius", "radius"),
+                ("road_no", "road_no"),
+                ("enabled", "enabled"),
+            ],
+            // 源有、视图有意不投影：RSU 内部编号与几何位置（视图只用名字/覆盖半径/路段/开关）。
+            ignored: &["rsu_no", "x", "y"],
+            // 由 `vsl_zone_edges` 判据派生（`rsu_view` 生产段）。
+            derived: &["has_vsl_zone"],
+        },
+        FieldBinding {
+            source: "VehicleType",
+            view: "VehicleTypeView",
+            projected: &[
+                ("id", "id"),
+                ("class_name", "class_name"),
+                ("max_speed", "max_speed"),
+                ("length", "length"),
+                ("width", "width"),
+            ],
+            // 源有、视图有意不投影：除 id/class_name/max_speed/length/width 之外的 12 个字段
+            // （加速度/速度/间距等动力学参数 + load_obu）。
+            ignored: &[
+                "max_accel",
+                "norm_accel",
+                "max_decel",
+                "norm_decel",
+                "apparent_decel",
+                "emergency_decel",
+                "norm_speed",
+                "desired_speed",
+                "min_gap",
+                "tau",
+                "ratio",
+                "load_obu",
+            ],
+            derived: &[],
+        },
+        FieldBinding {
+            source: "CapturePointSpec",
+            view: "CapturePointView",
+            projected: &[
+                ("dc_no", "id"),
+                ("dc_name", "name"),
+                ("road_no", "road_no"),
+                ("lane_no", "lane_no"),
+                ("location", "location"),
+            ],
+            ignored: &["node_id"],
+            derived: &[],
+        },
+        FieldBinding {
+            source: "SignalPhase",
+            view: "SignalPhaseView",
+            projected: &[
+                ("phase_no", "phase_no"),
+                ("phase_name", "phase_name"),
+                ("phase_state", "phase_state"),
+                ("next_phase", "next_phase"),
+                ("duration", "duration"),
+            ],
+            ignored: &["node_id", "offset"],
+            derived: &[],
+        },
+    ];
+
+    /// 从源码行里提取全部顶格 `pub struct <Name> { … }` 的 `pub` 字段名。
+    ///
+    /// 只认两种行形态：列 0 的 `pub struct <Name> {` 起、列 0 的 `}` 止；结构体内只收 4 空格缩进的
+    /// `    pub <field>:`（字段名须为 `[A-Za-z0-9_]+`）。`network.rs` / `view.rs` 生产段均满足该格式。
+    fn pub_struct_fields<'a>(lines: &[&'a str]) -> Vec<(&'a str, Vec<&'a str>)> {
+        let mut out: Vec<(&'a str, Vec<&'a str>)> = Vec::new();
+        let mut cur: Option<(&'a str, Vec<&'a str>)> = None;
+        for line in lines {
+            if let Some((name, fields)) = cur.as_mut() {
+                if *line == "}" {
+                    out.push((*name, std::mem::take(fields)));
+                    cur = None;
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("    pub ") {
+                    if let Some(field) = rest.split(':').next() {
+                        if !field.is_empty()
+                            && field
+                                .chars()
+                                .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                        {
+                            fields.push(field);
+                        }
+                    }
+                }
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("pub struct ") {
+                if rest.contains('{') {
+                    if let Some(name) = rest.split(|c: char| c == ' ' || c == '{').next() {
+                        if !name.is_empty() {
+                            cur = Some((name, Vec::new()));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `view.rs` 的**生产段**行（DTO 定义所在；测试段不算）：切在行首 `#[cfg(test)]` 且**下一行**
+    /// `trim_start()` 以 `mod tests` 开头的**行对**之前。
+    ///
+    /// 不用 `split("#[cfg(test)]")`：本文件第 45 行有 `#[cfg(test)] use crate::network::VehicleType;`
+    /// （测试专用 import），字符串切分会把切点前移到那里、丢掉全部 DTO 定义。
+    fn view_production_lines<'a>(src: &'a str) -> Vec<&'a str> {
+        let lines: Vec<&'a str> = src.lines().collect();
+        for i in 0..lines.len().saturating_sub(1) {
+            if lines[i].trim() == "#[cfg(test)]" && lines[i + 1].trim_start().starts_with("mod tests") {
+                return lines[..i].to_vec();
+            }
+        }
+        panic!("view.rs 里找不到 `#[cfg(test)]` + `mod tests` 边界 ⇒ 生产段边界不确定");
+    }
+
+    /// **静态投影 DTO ↔ 源类型字段集绑定**（TD-216 / 批次 142，架构审查 C3）。
+    ///
+    /// 可失败性（各条独立可红，均已实测）：
+    /// - 源类型加字段未声明处置 ⇒「源字段集不匹配 · missing」红（批次 142 证伪 (a)）；
+    /// - DTO 加字段未声明来源 ⇒「DTO 字段集不匹配 · missing」红（证伪 (b)）；
+    /// - 声明表漏/错一项 ⇒「extra」红（证伪 (c)）；
+    /// - 同一字段在两处置之间重复 ⇒ 重复守卫红。
+    #[test]
+    fn view_dto_field_sets_are_bound_to_network_sources() {
+        let view_structs = pub_struct_fields(&view_production_lines(include_str!("view.rs")));
+        let net_lines: Vec<&str> = include_str!("../network.rs").lines().collect();
+        let net_structs = pub_struct_fields(&net_lines);
+
+        let find = |structs: &[(&str, Vec<&str>)], name: &str| -> Vec<String> {
+            structs
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|(_, fs)| fs.iter().map(|s| s.to_string()).collect())
+                .unwrap_or_else(|| panic!("找不到 `pub struct {name} {{ … }}`（源或 DTO 是否被改名/删除？）"))
+        };
+
+        for b in SOURCE_FIELD_BINDINGS {
+            let src_fields = find(&net_structs, b.source);
+            let dto_fields = find(&view_structs, b.view);
+
+            // ---- 源侧：projected.src ∪ ignored == 源字段集（重复 / 缺 / 多都红）----
+            let mut src_seen: Vec<&str> = Vec::new();
+            for (s, _) in b.projected {
+                assert!(
+                    !src_seen.contains(s),
+                    "{} 绑定的源字段 {s} 在 projected / ignored 里重复出现",
+                    b.source
+                );
+                src_seen.push(s);
+            }
+            for s in b.ignored {
+                assert!(
+                    !src_seen.contains(s),
+                    "{} 绑定的源字段 {s} 在 projected / ignored 里重复出现",
+                    b.source
+                );
+                src_seen.push(s);
+            }
+            let src_missing: Vec<&str> = src_fields
+                .iter()
+                .map(String::as_str)
+                .filter(|f| !src_seen.contains(f))
+                .collect();
+            let src_extra: Vec<&str> = src_seen
+                .iter()
+                .copied()
+                .filter(|s| !src_fields.iter().any(|f| f == s))
+                .collect();
+            assert!(
+                src_missing.is_empty() && src_extra.is_empty(),
+                "{} → {} 的源字段集不匹配：源新增字段必须在 projected / ignored 声明处置；\
+                 missing(源有、表无)={src_missing:?}；extra(表有、源无)={src_extra:?}",
+                b.source,
+                b.view
+            );
+
+            // ---- DTO 侧：projected.dto ∪ derived == DTO 字段集 ----
+            let mut dto_seen: Vec<&str> = Vec::new();
+            for (_, d) in b.projected {
+                assert!(
+                    !dto_seen.contains(d),
+                    "{} 绑定的 DTO 字段 {d} 在 projected / derived 里重复出现",
+                    b.view
+                );
+                dto_seen.push(d);
+            }
+            for d in b.derived {
+                assert!(
+                    !dto_seen.contains(d),
+                    "{} 绑定的 DTO 字段 {d} 在 projected / derived 里重复出现",
+                    b.view
+                );
+                dto_seen.push(d);
+            }
+            let dto_missing: Vec<&str> = dto_fields
+                .iter()
+                .map(String::as_str)
+                .filter(|f| !dto_seen.contains(f))
+                .collect();
+            let dto_extra: Vec<&str> = dto_seen
+                .iter()
+                .copied()
+                .filter(|d| !dto_fields.iter().any(|f| f == d))
+                .collect();
+            assert!(
+                dto_missing.is_empty() && dto_extra.is_empty(),
+                "{} → {} 的 DTO 字段集不匹配：DTO 新增字段必须在 projected / derived 声明来源；\
+                 missing(DTO 有、表无)={dto_missing:?}；extra(表有、DTO 无)={dto_extra:?}",
+                b.source,
+                b.view
+            );
+        }
+
+        // 表自检：条数与 DTO 唯一性（8 条已知静态投影；同一条 DTO 不得被两条绑定重复声明）。
+        assert_eq!(
+            SOURCE_FIELD_BINDINGS.len(),
+            8,
+            "静态投影绑定应为 8 条（Road / LaneInfo / Connector / Node / Rsu / VehicleType / CapturePointSpec / SignalPhase）"
+        );
+        let mut views: Vec<&str> = SOURCE_FIELD_BINDINGS.iter().map(|b| b.view).collect();
+        views.sort_unstable();
+        views.dedup();
+        assert_eq!(views.len(), SOURCE_FIELD_BINDINGS.len(), "同一 DTO 被多条绑定重复声明");
+    }
 }
