@@ -127,18 +127,37 @@ fn table_claims<T>(table: &[(&str, T)], func: &str) -> bool {
 /// 「命令名只在族表出现一次」由表级断言守卫（总 68 / 每族条数 / 全局无重名）。
 impl Family {
     /// 全部 10 族（路由候选与测试枚举的唯一族清单；顺序固定）。
-    pub(crate) const ALL: [Family; 10] = [
-        Family::Vehicle,
-        Family::Signal,
-        Family::Road,
-        Family::Lane,
-        Family::Detector,
-        Family::Obstacle,
-        Family::People,
-        Family::Nmv,
-        Family::Result,
-        Family::Legacy,
-    ];
+    ///
+    /// **由穷尽 `match` 派生**（TD-215 / 批次 141）：`match Family::Vehicle { … }` 的 or-pattern 臂
+    /// 逐个列出全部 10 个变体，新增 `Family` 变体时**本处编译失败**（non-exhaustive patterns）——
+    /// 报错点正好落在注册表旁边，而不是只在 `claims` / `entry` / `command_names` / `prefix_table` 里。
+    /// ⇒ `ALL` 不再是「自己证明自己」的数组字面量，而是穷尽匹配的产物。
+    ///
+    /// **禁止**把 or-pattern 臂改写成 `_ => …`：那等于放弃本机制（`CONSENSUS.md` §8 的判伪条件）。
+    /// 数组元素仍逐项写出 —— 本机制要避免的是「没有编译器把作者拽回这一处」，不是避免写 10 行。
+    pub(crate) const ALL: [Family; 10] = match Family::Vehicle {
+        Family::Vehicle
+        | Family::Signal
+        | Family::Road
+        | Family::Lane
+        | Family::Detector
+        | Family::Obstacle
+        | Family::People
+        | Family::Nmv
+        | Family::Result
+        | Family::Legacy => [
+            Family::Vehicle,
+            Family::Signal,
+            Family::Road,
+            Family::Lane,
+            Family::Detector,
+            Family::Obstacle,
+            Family::People,
+            Family::Nmv,
+            Family::Result,
+            Family::Legacy,
+        ],
+    };
 
     /// 本族是否认领 `func`：查该族 `COMMANDS` 命令表。
     pub(crate) fn claims(self, func: &str) -> bool {
@@ -211,6 +230,26 @@ pub(crate) fn dispatch(req: &str, state: &ServerState) -> String {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    // ============ TD-215 / 批次 141：`Family::ALL` 注册表 ============
+
+    /// 注册表**无重复**：`ALL` 的穷尽 `match` 只保证「每个变体都被某个臂匹配」，
+    /// 不保证数组里**不重复、不缺项**。与「长度 = 变体数」合起来 ⇒ `ALL` 恰好是枚举
+    /// 变体集的一个排列。
+    ///
+    /// 为什么必须有这条（`SPEC.md` §1 第二处缺口）：`ALL` 的长度写在类型里（`[Family; 10]`），
+    /// 删一项 + 加一项重复项后长度仍是 10，而表级守卫未必都红（某族条数翻倍、总数同时变化）。
+    /// 可失败性：把数组最后一项 `Family::Legacy` 改成 `Family::Result` ⇒ 本测试点名
+    /// `Family::Result` 重复（T-141A 验收 4 实测）。
+    #[test]
+    fn family_all_lists_every_variant_exactly_once() {
+        let mut seen = std::collections::BTreeSet::new();
+        for f in Family::ALL {
+            assert!(seen.insert(format!("{f:?}")), "Family::ALL 出现重复变体：{f:?}");
+        }
+        assert_eq!(seen.len(), Family::ALL.len(), "Family::ALL 条目数必须等于去重后的变体数");
+        assert_eq!(Family::ALL.len(), 10, "Family::ALL 条目数 = 枚举变体数（新增变体须同步）");
+    }
 
     // ============ 票 24（TD-93）：族臂宏化后的接线判据 ============
     //
