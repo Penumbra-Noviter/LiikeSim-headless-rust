@@ -34,6 +34,7 @@
 use std::collections::{HashMap, VecDeque};
 
 use super::{Bsm, Simulator, VehicleParams};
+use crate::network::Network;
 
 /// RSU / VSL / BSM 三个互锁子系统的状态（仿真核经 `pub(crate) vsl` 持有）。
 ///
@@ -124,16 +125,29 @@ pub struct RsuStatus {
 /// BSM 缓存上限（原版 RSU 缓存 100000 条，docs/06）
 const BSM_CAP: usize = 100_000;
 
+/// VSL 控制区路段表（原版：带**加速车道**的路段整幅受控），按 `edge` 升序去重。
+///
+/// **全库唯一判据**：`build_vsl_zone`（运行期派生）与只读投影
+/// （`sim::view::StaticView.rsu.has_vsl_zone`）都调本函数，判据只在这里维护一处 ——
+/// 否则「投影说这个网没有 VSL 区、内核说车辆正在受控」这类分叉无从发现。
+///
+/// 返回 `Vec<i32>` 而非借用切片：调用方一个要存进状态、一个要直接比空，owned 更省事
+/// （路网路段数是个位到百位量级，不是热路径）。
+pub(crate) fn vsl_zone_edges(net: &Network) -> Vec<i32> {
+    let mut zone_edges: Vec<i32> = Vec::new();
+    for road in net.roads.values() {
+        if road.lanes.iter().any(|l| l.acceleration) {
+            zone_edges.push(road.edge);
+        }
+    }
+    zone_edges.sort_unstable();
+    zone_edges
+}
+
 impl Simulator {
     /// 推导 VSL 控制区（原版：加速车道所在路段整幅 + 上游 100 m 延伸）。
     pub(super) fn build_vsl_zone(&mut self) {
-        let mut zone_edges: Vec<i32> = Vec::new();
-        for road in self.net.roads.values() {
-            if road.lanes.iter().any(|l| l.acceleration) {
-                zone_edges.push(road.edge);
-            }
-        }
-        zone_edges.sort_unstable();
+        let zone_edges = vsl_zone_edges(&self.net);
         let mut upstream: Vec<(i32, f64)> = Vec::new();
         for from in self.net.connectors.iter() {
             if zone_edges.contains(&from.to_edge) && from.from_edge > 0 {

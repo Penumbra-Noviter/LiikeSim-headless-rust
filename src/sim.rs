@@ -62,6 +62,11 @@ pub use self::vehicle::{
     Bsm, Conn, Landing, LaneChange, RouteEdge, SpawnHold, Vehicle, VehicleParams,
 };
 
+/// 视图快照只读投影（批次 139 / T-139A–C：`StaticView` + `FrameView`，供 GUI 消费；
+/// 详见该文件头）。它是 `sim` 的**后代模块** ⇒ 可直读父模块私有字段，不扩 `Simulator`
+/// 的字段可见性；默认路径不调用 ⇒ G1 逐字节不变。
+pub mod view;
+
 // 批次 125 / T-125B（C2）之后，`first_seen_candidates` / `lane_change_allowance` /
 // `pick_lane_candidate` / `LaneTieBreak` 的唯一消费点已随 `preferred_change_lane` 落回
 // `lane_change.rs` 内部 ⇒ 父模块不再需要它们。

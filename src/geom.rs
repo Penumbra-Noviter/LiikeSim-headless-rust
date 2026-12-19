@@ -322,26 +322,91 @@ fn corridor_geometry(net: &Network, conn: &Connector) -> Option<(Segment, f64)> 
 /// 源码侧不可判（原版顶点由边界多边形顶点的中点生成，角点处取哪一段取决于上游边界生成方式）；
 /// 本路网 5 条路全是单段直线 ⇒ 该选择不可观测。
 ///
-/// 退化为私有：唯一消费者是本文件的 [`connector_endpoint_len`]，不扩协议面。
+/// 退化为私有：唯一消费者是本文件的 [`connector_endpoint_len`] 与视图投影
+/// （[`lane_centerline`] / [`lane_edge_polyline`]），不扩协议面。
 ///
 /// **两条退化分支是防御性的，当前调用方触不到**（`connector_endpoint_len` 已先保证
 /// `points.len() ≥ 2` 且只传 `n-2` / `n-1` / `0` / `1`）：`idx >= n ⇒ None` 与单点几何 ⇒ 返回该点。
 /// 保留它们是为了让本函数对「将来出现的新调用方」不 panic；**故意不为它们写单测**
 /// （测试不可达代码只会制造伪覆盖）。`None` 语义与调用方的回落路径一致（回落 XML 属性 + `[net-warn]`）。
 fn lane_vertex_at(road: &Road, lane: i32, idx: usize) -> Option<(f64, f64)> {
+    lane_vertex_frame(road, lane, idx).map(|(p, _)| p)
+}
+
+/// 车道中心折线上第 `idx` 个顶点，**连同该顶点所用段的单位法向**：`(点, (nx, ny))`。
+///
+/// [`lane_vertex_at`] 与视图投影（[`lane_centerline`] / [`lane_edge_polyline`]）共用本函数 ⇒
+/// 「顶点位置」与「顶点法向」只有一份算术。法向选择与 [`lane_vertex_at`] 的文档同口径
+/// （第 0 顶点用出段、其余用入段）。
+///
+/// 单点几何没有方向可谈 ⇒ 法向返回 `(0.0, 0.0)`（调用方据此得「边界 == 中心线」，
+/// 不 panic 也不编造方向）。
+fn lane_vertex_frame(road: &Road, lane: i32, idx: usize) -> Option<((f64, f64), (f64, f64))> {
     let n = road.points.len();
     if idx >= n {
         return None;
     }
     if n < 2 {
-        return road.points.first().copied();
+        return road.points.first().copied().map(|p| (p, (0.0, 0.0)));
     }
     let seg = idx.saturating_sub(1);
     let (a, b) = (road.points[seg], road.points[seg + 1]);
     let (_, nx, ny) = seg_normal(a, b)?;
     let off = lane_center_offset(road, lane);
     let p = road.points[idx];
-    Some((p.0 + nx * off, p.1 + ny * off))
+    Some(((p.0 + nx * off, p.1 + ny * off), (nx, ny)))
+}
+
+/// 车道边界相对中心线的哪一侧（`LaneSide::Left` = 车道号减小侧，`Right` = 增大侧）。
+///
+/// 语义来源同 [`lane_center_offset`]：车道号 1 = 最左、号增则右移 ⇒
+/// [`seg_normal`] 的 `(-dy, dx)/len` 指向**右**侧。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LaneSide {
+    Left,
+    Right,
+}
+
+/// 车道中心折线的**顶点序列**（owned，供只读投影使用）。
+///
+/// 与 [`lane_point_at`] 的区别：本函数输出**顶点**（`pointsMid` 口径，与
+/// [`connector_endpoint_len`] 取端点的方式同源），不按里程插值。长度与 `road.points` 相同。
+pub(crate) fn lane_centerline(road: &Road, lane: i32) -> Vec<[f64; 2]> {
+    (0..road.points.len())
+        .filter_map(|idx| lane_vertex_frame(road, lane, idx).map(|(p, _)| [p.0, p.1]))
+        .collect()
+}
+
+/// 车道**边界**折线的顶点序列：中心线顶点沿该顶点法向偏移半宽。
+///
+/// 半宽取 [`lane_half_width`]（与 [`lane_boundary_distance`] 的判据同源）。单点几何的法向是
+/// `(0.0, 0.0)` ⇒ 边界与中心线重合（没有方向可施加偏移）。
+pub(crate) fn lane_edge_polyline(road: &Road, lane: i32, side: LaneSide) -> Vec<[f64; 2]> {
+    let half = lane_half_width(road, lane);
+    let sign = match side {
+        LaneSide::Left => -1.0,
+        LaneSide::Right => 1.0,
+    };
+    (0..road.points.len())
+        .filter_map(|idx| {
+            lane_vertex_frame(road, lane, idx).map(|(p, (nx, ny))| {
+                [p.0 + nx * sign * half, p.1 + ny * sign * half]
+            })
+        })
+        .collect()
+}
+
+/// 二次 Bezier 上参数 `t` 处的点（与 [`quadratic_bezier_len`] 的采样公式同式）。
+///
+/// **只用于显示折线采样，不参与长度计算**：长度必须走 [`quadratic_bezier_len`] 的
+/// `t += 0.1` 累加口径（源码伪影，见该函数文档），本函数按 `i/10` 取点只为让端点精确落在
+/// `t = 1` 上。
+fn bezier_point_at(p0: (f64, f64), ctrl: (f64, f64), p2: (f64, f64), t: f64) -> (f64, f64) {
+    let u = 1.0 - t;
+    (
+        u * u * p0.0 + 2.0 * u * t * ctrl.0 + t * t * p2.0,
+        u * u * p0.1 + 2.0 * u * t * ctrl.1 + t * t * p2.1,
+    )
 }
 
 /// 两向量夹角（度，值域 `[0,180]`）—— 复刻 JavaFX `Point2D.angle` 的**语义**。
@@ -467,6 +532,35 @@ fn quadratic_bezier_len(p0: (f64, f64), ctrl: (f64, f64), p2: (f64, f64)) -> f64
 ///
 /// **不解析 `<shape>`**（原版不用它算长度；`Connection` 里 `<shape>` 是死字段）。
 pub fn connector_endpoint_len(net: &Network, conn: &Connector) -> Option<f64> {
+    let ep = connector_endpoints(net, conn)?;
+    let len = match ep.control {
+        None => ep.chord,
+        Some(ctrl) => quadratic_bezier_len(ep.a, ctrl, ep.b),
+    };
+    if !len.is_finite() || len <= 0.0 {
+        return None;
+    }
+    Some(len)
+}
+
+/// 连接器的**端点帧**：弦端点 + 夹角 + 控制点（`< 10°` 分支无控制点）。
+///
+/// 抽出来是为了让 [`connector_endpoint_len`]（内核长度）与 [`connector_curve`]（只读投影的
+/// 显示折线）**共用同一套端点/夹角/控制点算术**：显示折线的端点必须与内核认定的连接器端点
+/// 逐位一致，否则画面上车会在车道接缝处跳变。
+#[derive(Debug, Clone, Copy)]
+struct ConnectorEndpoints {
+    /// 上游车道末端中心点（弦起点，也是 Bezier 曲线端点）。
+    a: (f64, f64),
+    /// 下游车道起点中心点（弦终点，也是 Bezier 曲线端点）。
+    b: (f64, f64),
+    /// `a` → `b` 的弦长。
+    chord: f64,
+    /// `< 10°` 分支为 `None`（直线连接），其余分支为二次 Bezier 控制点。
+    control: Option<(f64, f64)>,
+}
+
+fn connector_endpoints(net: &Network, conn: &Connector) -> Option<ConnectorEndpoints> {
     let from = net.roads.get(&conn.from_edge)?;
     let to = net.roads.get(&conn.to_edge)?;
     if !lane_exists(from, conn.from_lane) || !lane_exists(to, conn.to_lane) {
@@ -484,22 +578,56 @@ pub fn connector_endpoint_len(net: &Network, conn: &Connector) -> Option<f64> {
     let ts = lane_vertex_at(to, conn.to_lane, 0)?;
     let te = lane_vertex_at(to, conn.to_lane, 1)?;
     let angle = vector_angle_deg((fe.0 - fs.0, fe.1 - fs.1), (te.0 - ts.0, te.1 - ts.1))?;
-    let len = if angle < 10.0 {
-        chord
+    let control = if angle < 10.0 {
+        None
+    } else if angle > 175.0 {
+        Some(third_point(fe, ts))
     } else {
-        // 曲线端点取弦端点（同一对端点），控制点由车道轴线/等边三角形给出 —— 与源码三点同源。
-        let ctrl = if angle > 175.0 {
-            third_point(fe, ts)
-        } else {
-            axis_intersection(fs, fe, ts, te)
-        };
-        quadratic_bezier_len(a, ctrl, b)
+        Some(axis_intersection(fs, fe, ts, te))
     };
-    if !len.is_finite() || len <= 0.0 {
+    Some(ConnectorEndpoints {
+        a,
+        b,
+        chord,
+        control,
+    })
+}
+
+/// 连接器的**显示折线**：`(顶点序列, 控制点)`，与内核 [`connector_endpoint_len`] 同源。
+///
+/// - `< 10°` 分支：两个端点（直线连接），控制点 `None`；
+/// - 其余分支：二次 Bezier 按 `t = i/10` 采 11 个点（含两端点），控制点 `Some`。
+///
+/// **端点与内核逐位一致**：`a` / `b` 就是 [`connector_endpoint_len`] 用来量长度的同两个点
+/// （`lane_point_at(from, from.length)` / `lane_point_at(to, 0.0)`）⇒ 消费者把车辆在
+/// 连接器相位（`pos < 0`）按本折线插值时，接缝处不会跳变。
+///
+/// **采样点数不进长度**：长度只由 [`quadratic_bezier_len`] 的 `t += 0.1` 累加口径决定
+/// （源码伪影，见其文档）；这里按 `i/10` 取点只为端点精确落在 `t = 1`。
+///
+/// 退化（引用的边/车道不存在、几何不足两顶点、坐标非有限、弦退化）⇒ `None`，交调用方回落
+/// （投影侧的做法是整条连接器不带折线，而不是画一条假的直线）。
+pub(crate) fn connector_curve(
+    net: &Network,
+    conn: &Connector,
+) -> Option<(Vec<[f64; 2]>, Option<[f64; 2]>)> {
+    let ep = connector_endpoints(net, conn)?;
+    let path: Vec<[f64; 2]> = match ep.control {
+        None => vec![[ep.a.0, ep.a.1], [ep.b.0, ep.b.1]],
+        Some(ctrl) => (0..=10)
+            .map(|i| {
+                let p = bezier_point_at(ep.a, ctrl, ep.b, i as f64 / 10.0);
+                [p.0, p.1]
+            })
+            .collect(),
+    };
+    if path.iter().any(|p| !p[0].is_finite() || !p[1].is_finite()) {
         return None;
     }
-    Some(len)
+    Some((path, ep.control.map(|c| [c.0, c.1])))
 }
+
+
 
 /// 点 → 连接器落位：返回命中的连接器与走廊进度（米，夹在 `[0, conn.length]`）。
 ///

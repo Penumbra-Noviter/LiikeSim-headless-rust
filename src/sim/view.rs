@@ -1,0 +1,775 @@
+//! 视图快照投影（只读）：把内核状态投影成**与 UI 无关、可序列化**的 DTO。
+//!
+//! 目的：让 GUI（独立进程，`Penumbra-Noviter/LiikeSim-rust` 已取消「不做 GUI」的定位）
+//! 不必自己重算几何、不必读内核私有字段，只需消费一层稳定的数据契约。调研依据与
+//! 接口取舍见 `research/view-snapshot-interface-2026-12.md`（外部生态对标：CARLA
+//! `WorldSnapshot`、SUMO TraCI 订阅式每步整帧）。
+//!
+//! # 为什么是 `sim` 的后代模块
+//!
+//! 投影要读的是「加载后不变的静态构型」，其中一部分只存在于内核私有字段里
+//! （`signals` / `detector` / `obstacles` / `people` / `lanes`）。作为 `sim` 的**后代模块**
+//! （与 `vsl` / `observer` / `protocol` 同构），本模块可直接读父模块私有字段，而**不必**
+//! 把 `Simulator` 的字段扩成 `pub`（T-134D / TD-208 才刚把 25 个字段全部收私）。
+//! 反过来说：本模块不得成为「再开一条直读字段的通道」——除本文件与 `sim` 本体，
+//! 外部仍只能经 `Simulator` 的方法读状态。
+//!
+//! # 只读契约（**G1 结构性护栏**）
+//!
+//! 全部构建函数取 `&self`（或 `&Network`），**不调 RNG、不写任何状态、不触发 `step()`**。
+//! 默认路径（`traj_diag` / `proto_smoke` / 语料）从不调用本模块 ⇒ 轨迹逐字节不变，
+//! 由 `tools/gate.py --full` 的 `g1` 段做物理判据（不是「差不多」）。
+//! 「抓帧不改变仿真」另有**行为证据**：`src/sim/view.rs` 的
+//! `view_frame_is_read_only_against_a_parallel_simulator`（同 seed 双 `Simulator`，
+//! 一方每步抓帧、一方不抓，100 步后逐字段全等）。
+//!
+//! # 两种消费姿势，同一份 DTO
+//!
+//! - **同进程**：直接读结构体（本模块的 DTO 全部 `pub` 字段，无访问器开销）。
+//! - **跨进程 / Web**：`serde_json` 序列化同一份结构（`serde` / `serde_json` 已是现有依赖，
+//!   本模块**零新增 Cargo 依赖**）。
+//!
+//! **不把 JSON 当内部唯一表示**：原型实测默认路网一帧紧凑 JSON 约 8.9 KB（53–59 辆车），
+//! 10 Hz 约 89 KB/s —— 同进程消费没有理由付这份编解码开销。
+//!
+//! # 时钟由消费者驱动
+//!
+//! 本模块**不持有**帧计数器：`view_frame(&self, seq: u64)` 的 `seq` 由调用方自增。
+//! 理由与 `CONSENSUS.md` 一致 —— 内核不该为「观察者节拍」新增状态（那会让 `reset()`
+//! 多一个必须记得清理的字段，而 `reset()` 的历史教训正是「靠人肉登记清理项会漏」）。
+
+use serde::{Deserialize, Serialize};
+
+use crate::geom::{connector_curve, lane_centerline, lane_edge_polyline, LaneSide};
+use crate::network::{ConnKind, Network};
+
+/// 视图 DTO 的 **schema 版本**。
+///
+/// 消费者拿到的每一份 `StaticView` / `FrameView` 都带这个数字。**不兼容的字段增删
+/// 必须抬版本号**（消费者按它拒绝不认识的帧，而不是静默按旧语义解释新字段 ——
+/// `deny_unknown_fields` 只在「新消费者读旧帧」方向有效，反向靠本字段）。
+///
+/// 语义：同一个数字 = 同一份字段集合与语义；数字变大 = 消费者必须升级。
+pub const VIEW_SCHEMA_VERSION: u32 = 1;
+
+// ---------------------------------------------------------------------------
+// 路网骨架
+// ---------------------------------------------------------------------------
+
+/// 路网外包框（米，世界坐标）。
+///
+/// 取自**全部车道中心线顶点**的极值 —— 不是路段折线顶点：横向偏移可能把最外侧车道
+/// 推到路段中心线之外（半宽量级），按折线算会裁掉最外侧车道的一部分。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Bounds {
+    /// 最小 x。
+    pub min_x: f64,
+    /// 最小 y。
+    pub min_y: f64,
+    /// 最大 x。
+    pub max_x: f64,
+    /// 最大 y。
+    pub max_y: f64,
+}
+
+/// 一条车道的静态几何与属性。
+///
+/// 三组折线的语义必须分清（画错了车会「贴边」或「穿墙」）：
+/// - `centerline`：车道**中心**折线的顶点序列（`pointsMid` 口径，与内核
+///   `connector_endpoint_len` 取端点的方式同源）；
+/// - `left_edge` / `right_edge`：中心线沿各顶点法向偏移**半宽**得到的边界折线。
+///
+/// 顶点口径（不是按里程插值）是刻意的：`connector_endpoint_len` 取连接器端点用的就是
+/// 顶点，投影若改用插值点，连接器与车道的接缝处会有亚毫米级错位。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LaneView {
+    /// 车道号（1 = 最左，号增则右移）。
+    pub no: i32,
+    /// 车道宽（米）。
+    pub width: f64,
+    /// 车道自由流限速（m/s，XML `<lane speed>`；**不含**运行期覆盖值 ——
+    /// 覆盖值在 `FrameView.lane_overlays`）。
+    pub speed: f64,
+    /// 是否加速车道（`acceleration="true"`；LC2013 会强制换出，也是 VSL 控制区的判据）。
+    pub acceleration: bool,
+    /// 所属信控节点编号（`0` = 无节点）。
+    pub node_id: i32,
+    /// 车道中心折线顶点序列。
+    pub centerline: Vec<[f64; 2]>,
+    /// 左边界折线顶点序列（车道号减小侧）。
+    pub left_edge: Vec<[f64; 2]>,
+    /// 右边界折线顶点序列（车道号增大侧）。
+    pub right_edge: Vec<[f64; 2]>,
+    /// 左侧实线禁换区间 `[start, end)`（米，沿车道里程）。
+    pub solid_left: Vec<(f64, f64)>,
+    /// 右侧实线禁换区间 `[start, end)`（米）。
+    pub solid_right: Vec<(f64, f64)>,
+}
+
+/// 一条路段的静态视图。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RoadView {
+    /// 路段编号（XML `edge`）。
+    pub edge: i32,
+    /// 路线名（XML `<route name="...">`；缺属性 ⇒ 空串）。
+    pub name: String,
+    /// 路段几何长（米）。**注意**：这是几何折线长，不是 XML 的 `length` 属性
+    /// （TD-38 起两者同口径，但取几何值仍是本实现的唯一来源）。
+    pub length: f64,
+    /// 路段总宽（米）。
+    pub width: f64,
+    /// 自由流速度（m/s，从车道 speed 取）。
+    pub speed_limit: f64,
+    /// 各车道，按 `no` 升序。
+    pub lanes: Vec<LaneView>,
+}
+
+/// 一条连接器的静态视图。
+///
+/// `path` 的端点与内核**逐位一致**：`path[0] == lane_point_at(from, from.length)`、
+/// `path[last] == lane_point_at(to, 0.0)`（`connector_curve` 与 `connector_endpoint_len`
+/// 共用同一套端点算术）。消费者据此在连接器相位（车辆 `pos < 0`）插值时，
+/// 接缝处不会跳变。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConnectorView {
+    /// 上游路段编号。
+    pub from_edge: i32,
+    /// 上游车道号。
+    pub from_lane: i32,
+    /// 下游路段编号。
+    pub to_edge: i32,
+    /// 下游车道号。
+    pub to_lane: i32,
+    /// 所属信控节点编号（`0` = 无）。
+    pub node_id: i32,
+    /// 连接器限速（m/s）。
+    pub speed: f64,
+    /// 连接器长度（米；原版运行时现算，口径见 `geom::connector_endpoint_len`）。
+    pub length: f64,
+    /// 信号灯位号（XML `linkIndex`，1 基；`0` = 无灯位）。
+    pub link_index: i32,
+    /// 连接器类别：`"connection"`（交叉口内部，参与信号判定）或
+    /// `"rdConnector"`（路段间衔接，**不参与**信号判定）。
+    ///
+    /// 用字符串而非枚举：DTO 要能被不依赖本 crate 的消费者反序列化。
+    pub kind: String,
+    /// 显示折线：`< 10°` 为两个端点（直线），其余为二次 Bezier 的 11 个采样点。
+    pub path: Vec<[f64; 2]>,
+    /// 二次 Bezier 控制点；`< 10°` 的直线连接器为 `None`。
+    pub control: Option<[f64; 2]>,
+}
+
+/// 一个路网节点（交叉口）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct NodeView {
+    /// 节点编号。
+    pub num: i32,
+    /// 信号节点号（`0` = 非信控）。
+    pub tl: i32,
+    /// 节点类型（XML `nodeType` 原样）。
+    pub node_type: String,
+}
+
+// ---------------------------------------------------------------------------
+// 静态状态表（加载后不变）
+// ---------------------------------------------------------------------------
+
+/// 一个相位的静态构型（**不含**「当前是不是这个相位」——那是 `FrameView` 的事）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalPhaseView {
+    /// 相位号。
+    pub phase_no: i32,
+    /// 相位名（XML `phaseName`）。
+    pub phase_name: String,
+    /// 逐字符灯色串（XML `phaseState`；字符位 = `link_index - 1`）。
+    pub phase_state: String,
+    /// 下一个相位号。
+    pub next_phase: i32,
+    /// 相位时长（秒）。
+    pub duration: i32,
+}
+
+/// 一个信控节点的静态相位构型。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignalNodeView {
+    /// 节点编号。
+    pub node_id: i32,
+    /// 环总时长（秒）—— 与内核 `Intersection::cycle_time()` 同值。
+    pub cycle_time: i32,
+    /// 相位偏移（秒，XML `offset`；本实现只存不用于对齐）。
+    pub offset: i32,
+    /// 各相位，按 `phase_no` 升序。
+    pub phases: Vec<SignalPhaseView>,
+}
+
+/// 主 RSU 的静态属性（训练只用一个 RSU，故不是列表）。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RsuView {
+    /// RSU 名（XML `rsuName`）。
+    pub name: String,
+    /// 覆盖半径（米）。
+    pub radius: f64,
+    /// 所在路段编号。
+    pub road_no: i32,
+    /// 是否启用。
+    pub enabled: bool,
+    /// 本路网**有没有 VSL 控制区**（判据 = 是否存在加速车道；
+    /// 与内核 `Simulator::has_vsl_zone()` 同一判据 `vsl_zone_edges`）。
+    pub has_vsl_zone: bool,
+}
+
+/// 一个车型的静态参数。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct VehicleTypeView {
+    /// 车型 id。
+    pub id: i32,
+    /// 车型类名（`class_name`）。
+    pub class_name: String,
+    /// 最高速度（m/s）。
+    pub max_speed: f64,
+    /// 车长（米）。
+    pub length: f64,
+    /// 车宽（米）。
+    pub width: f64,
+}
+
+/// 一个采集点（断面检测器）的静态定义。
+///
+/// **不含统计状态**（逐秒车数/均速）——那是运行期数据，且默认路网没有采集点。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CapturePointView {
+    /// 采集点编号（XML `dcNo`）。
+    pub id: i32,
+    /// 采集点名（XML `dcName`）。
+    pub name: String,
+    /// 所属路段编号。
+    pub road_no: i32,
+    /// 所属车道号。
+    pub lane_no: i32,
+    /// 纵向位置（米，沿车道里程）。
+    pub location: f64,
+}
+
+/// 静态视图：路网骨架 + 「加载后不变」的状态表。
+///
+/// 消费者在**加载/重置后抓一次**即可长期缓存（`reset()` 不改变它，因为 `reset()` 走
+/// `new_with_config` 重建同一个路网）。运行期会变的东西一律在 `FrameView`（T-139B）。
+///
+/// # 排序契约（结构性保证，不是「碰巧」）
+///
+/// 所有集合都按稳定键升序：`roads` 按 `edge`、`lanes` 按 `no`、`connectors` 按
+/// `(from_edge, from_lane, to_edge, to_lane)`、`nodes` 按 `num`、`signals` 按 `node_id`、
+/// 各节点的 `phases` 按 `phase_no`、`vehicle_types` 按 `id`、`capture_points` 按 `id`。
+/// 底层 `HashMap` 的迭代序**不进**任何输出顺序 —— 消费者可以逐帧 diff 而不必先排序。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StaticView {
+    /// schema 版本（= [`VIEW_SCHEMA_VERSION`]）。
+    pub schema_version: u32,
+    /// 物理步长（秒）。
+    pub dt: f64,
+    /// 仿真结束时刻（秒，XML `endTime`）。
+    pub end_time: f64,
+    /// 路网外包框。
+    pub bounds: Bounds,
+    /// 各路段，按 `edge` 升序。
+    pub roads: Vec<RoadView>,
+    /// 各连接器，按 `(from_edge, from_lane, to_edge, to_lane)` 升序。
+    pub connectors: Vec<ConnectorView>,
+    /// 各节点，按 `num` 升序。
+    pub nodes: Vec<NodeView>,
+    /// 各信控节点，按 `node_id` 升序。**只列有相位的节点**（无相位 = 无灯，列出来只是噪声）。
+    pub signals: Vec<SignalNodeView>,
+    /// 主 RSU；路网没有 RSU 时为 `None`。
+    pub rsu: Option<RsuView>,
+    /// 各车型，按 `id` 升序去重。
+    pub vehicle_types: Vec<VehicleTypeView>,
+    /// 各采集点，按 `id` 升序。
+    pub capture_points: Vec<CapturePointView>,
+}
+
+impl StaticView {
+    /// 从路网构建静态视图（**纯函数**：只取 `&Network`，不碰任何运行期状态）。
+    ///
+    /// `dt` 由调用方传入而不是从 `Network` 推 —— 步长是**仿真配置**不是路网属性
+    /// （`Simulator::dt()` 才是权威来源）。
+    ///
+    /// 相位环总长（`cycle_time`）由 [`crate::signal::IntersectionTable::build`] 现算：
+    /// XML 没直接给环总长，而该建表函数是**公开的纯函数**、不打印也不改任何全局状态
+    /// （它把降级原因收进自己的 `warnings` 字段，由协议层决定怎么报）。
+    pub fn from_network(net: &Network, dt: f64) -> StaticView {
+        StaticView {
+            schema_version: VIEW_SCHEMA_VERSION,
+            dt,
+            end_time: net.end_time,
+            bounds: bounds_of(net),
+            roads: road_views(net),
+            connectors: connector_views(net),
+            nodes: node_views(net),
+            signals: signal_views(net),
+            rsu: rsu_view(net),
+            vehicle_types: vehicle_type_views(net),
+            capture_points: capture_point_views(net),
+        }
+    }
+}
+
+/// 把一个点并入外包框累加器（`None` ⇒ 用它初始化；非有限点直接忽略）。
+///
+/// 写成自由函数而不是闭包：闭包会长期可变借用累加器，后面 `acc.is_none()` 的只读
+/// 判断就与之冲突（E0502）。
+fn push_point(acc: &mut Option<Bounds>, x: f64, y: f64) {
+    if !x.is_finite() || !y.is_finite() {
+        return;
+    }
+    match acc.as_mut() {
+        None => {
+            *acc = Some(Bounds {
+                min_x: x,
+                min_y: y,
+                max_x: x,
+                max_y: y,
+            })
+        }
+        Some(b) => {
+            b.min_x = b.min_x.min(x);
+            b.min_y = b.min_y.min(y);
+            b.max_x = b.max_x.max(x);
+            b.max_y = b.max_y.max(y);
+        }
+    }
+}
+
+/// 全部车道中心线顶点的极值。路网无车道（退化输入）时退化为路段折线顶点。
+fn bounds_of(net: &Network) -> Bounds {
+    let mut acc: Option<Bounds> = None;
+    let mut edges: Vec<i32> = net.roads.keys().copied().collect();
+    edges.sort_unstable();
+    for edge in &edges {
+        let Some(road) = net.roads.get(edge) else { continue };
+        for lane in lane_numbers(road) {
+            for p in lane_centerline(road, lane) {
+                push_point(&mut acc, p[0], p[1]);
+            }
+        }
+    }
+    if acc.is_none() {
+        // 退化：没有任何可用车道（无车道宽表 / 空折线）⇒ 退回路段折线顶点。
+        for edge in &edges {
+            let Some(road) = net.roads.get(edge) else { continue };
+            for p in &road.points {
+                push_point(&mut acc, p.0, p.1);
+            }
+        }
+    }
+    acc.unwrap_or(Bounds {
+        min_x: 0.0,
+        min_y: 0.0,
+        max_x: 0.0,
+        max_y: 0.0,
+    })
+}
+
+/// 路段的车道号列表（升序）。`road.lanes` 已按 `no` 升序，但仍显式排序 ——
+/// 排序契约不该依赖解析层的附带性质。
+fn lane_numbers(road: &crate::network::Road) -> Vec<i32> {
+    let mut nums: Vec<i32> = road.lanes.iter().map(|l| l.no).collect();
+    nums.sort_unstable();
+    nums
+}
+
+fn road_views(net: &Network) -> Vec<RoadView> {
+    let mut edges: Vec<i32> = net.roads.keys().copied().collect();
+    edges.sort_unstable();
+    edges
+        .into_iter()
+        .filter_map(|edge| net.roads.get(&edge))
+        .map(|road| RoadView {
+            edge: road.edge,
+            name: road.name.clone(),
+            length: road.length,
+            width: road.width,
+            speed_limit: road.speed_limit,
+            lanes: lane_numbers(road)
+                .into_iter()
+                .filter_map(|no| road.lanes.iter().find(|l| l.no == no))
+                .map(|lane| LaneView {
+                    no: lane.no,
+                    width: lane.width,
+                    speed: lane.speed,
+                    acceleration: lane.acceleration,
+                    node_id: lane.node_id,
+                    centerline: lane_centerline(road, lane.no),
+                    left_edge: lane_edge_polyline(road, lane.no, LaneSide::Left),
+                    right_edge: lane_edge_polyline(road, lane.no, LaneSide::Right),
+                    solid_left: lane.solid_left.clone(),
+                    solid_right: lane.solid_right.clone(),
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn connector_views(net: &Network) -> Vec<ConnectorView> {
+    let mut conns: Vec<&crate::network::Connector> = net.connectors.iter().collect();
+    conns.sort_by_key(|c| (c.from_edge, c.from_lane, c.to_edge, c.to_lane));
+    conns
+        .into_iter()
+        .map(|c| {
+            let (path, control) = connector_curve(net, c).unwrap_or_default();
+            ConnectorView {
+                from_edge: c.from_edge,
+                from_lane: c.from_lane,
+                to_edge: c.to_edge,
+                to_lane: c.to_lane,
+                node_id: c.node_id,
+                speed: c.speed,
+                length: c.length,
+                link_index: c.link_index,
+                kind: match c.kind {
+                    ConnKind::Connection => "connection",
+                    ConnKind::RdConnector => "rdConnector",
+                }
+                .to_string(),
+                path,
+                control,
+            }
+        })
+        .collect()
+}
+
+fn node_views(net: &Network) -> Vec<NodeView> {
+    let mut nums: Vec<i32> = net.nodes.keys().copied().collect();
+    nums.sort_unstable();
+    nums.into_iter()
+        .filter_map(|num| net.nodes.get(&num))
+        .map(|n| NodeView {
+            num: n.num,
+            tl: n.tl,
+            node_type: n.node_type.clone(),
+        })
+        .collect()
+}
+
+fn signal_views(net: &Network) -> Vec<SignalNodeView> {
+    let table = crate::signal::IntersectionTable::build(net);
+    table
+        .intersections()
+        .iter()
+        .filter(|(_, inter)| !inter.phases().is_empty())
+        .map(|(node_id, inter)| SignalNodeView {
+            node_id: *node_id,
+            cycle_time: inter.cycle_time(),
+            offset: inter.offset(),
+            phases: inter
+                .phases()
+                .iter()
+                .map(|(no, p)| SignalPhaseView {
+                    phase_no: *no,
+                    phase_name: p.name.clone(),
+                    phase_state: p.state.clone(),
+                    next_phase: p.next,
+                    duration: p.duration,
+                })
+                .collect(),
+        })
+        .collect()
+}
+
+fn rsu_view(net: &Network) -> Option<RsuView> {
+    let rsu = net.rsu.as_ref()?;
+    Some(RsuView {
+        name: rsu.name.clone(),
+        radius: rsu.radius,
+        road_no: rsu.road_no,
+        enabled: rsu.enabled,
+        has_vsl_zone: !crate::sim::vsl::vsl_zone_edges(net).is_empty(),
+    })
+}
+
+fn vehicle_type_views(net: &Network) -> Vec<VehicleTypeView> {
+    let mut out: Vec<VehicleTypeView> = Vec::new();
+    for input in &net.car_inputs {
+        for t in &input.vehicle_types {
+            if out.iter().any(|v| v.id == t.id) {
+                continue;
+            }
+            out.push(VehicleTypeView {
+                id: t.id,
+                class_name: t.class_name.clone(),
+                max_speed: t.max_speed,
+                length: t.length,
+                width: t.width,
+            });
+        }
+    }
+    out.sort_by_key(|v| v.id);
+    out
+}
+
+fn capture_point_views(net: &Network) -> Vec<CapturePointView> {
+    let mut points: Vec<&crate::network::CapturePointSpec> = net.capture_points.iter().collect();
+    points.sort_by_key(|p| p.dc_no);
+    points
+        .into_iter()
+        .map(|p| CapturePointView {
+            id: p.dc_no,
+            name: p.dc_name.clone(),
+            road_no: p.road_no,
+            lane_no: p.lane_no,
+            location: p.location,
+        })
+        .collect()
+}
+
+impl super::Simulator {
+    /// 静态视图（`&self`）：路网骨架 + 静态状态表。
+    ///
+    /// 每次调用都重新构建（纯函数、无缓存）：默认路网 5 路段 × 3 车道量级，实测耗时可忽略；
+    /// 加缓存的代价是「`reset()` 必须记得失效」这一类会漏的登记项，不值得。
+    /// 需要长期缓存的消费者在**自己那边**缓存。
+    pub fn view_static(&self) -> StaticView {
+        StaticView::from_network(&self.net, self.dt)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 测试
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::test_support::*;
+    use crate::sim::Simulator;
+
+    /// 车道半宽（与 `geom::lane_half_width` 同一索引口径，测试侧独立重算 ——
+    /// 直接用私有函数会让本断言变成「拿被测代码证明被测代码」）。
+    fn half_width(road: &crate::network::Road, lane: i32) -> f64 {
+        if road.lane_widths.is_empty() {
+            return 0.0;
+        }
+        let idx = road.lane_numbers.iter().position(|&l| l == lane).unwrap_or(0);
+        road.lane_widths[idx.min(road.lane_widths.len() - 1)] / 2.0
+    }
+
+    #[test]
+    fn static_view_carries_the_schema_version_and_is_deterministic() {
+        let net = highm_topology_net(true);
+        let a = StaticView::from_network(&net, 0.1);
+        let b = StaticView::from_network(&net, 0.1);
+        assert_eq!(a.schema_version, VIEW_SCHEMA_VERSION);
+        assert_eq!(a.dt, 0.1, "dt 由调用方传入，原样带出");
+        assert_eq!(a, b, "同一路网两次构建必须逐字段相等（HashMap 迭代序不得泄漏）");
+    }
+
+    #[test]
+    fn roads_lanes_connectors_nodes_are_sorted_by_their_contract_keys() {
+        let net = highm_topology_net(true);
+        let v = StaticView::from_network(&net, 0.1);
+        let edges: Vec<i32> = v.roads.iter().map(|r| r.edge).collect();
+        assert_eq!(edges, vec![1, 2, 3, 4, 5], "roads 按 edge 升序");
+        for road in &v.roads {
+            let nos: Vec<i32> = road.lanes.iter().map(|l| l.no).collect();
+            let mut sorted = nos.clone();
+            sorted.sort_unstable();
+            assert_eq!(nos, sorted, "lanes 按 no 升序（edge {}）", road.edge);
+        }
+        let keys: Vec<(i32, i32, i32, i32)> = v
+            .connectors
+            .iter()
+            .map(|c| (c.from_edge, c.from_lane, c.to_edge, c.to_lane))
+            .collect();
+        let mut sorted = keys.clone();
+        sorted.sort_unstable();
+        assert_eq!(keys, sorted, "connectors 按 (from_edge, from_lane, to_edge, to_lane) 升序");
+        let nums: Vec<i32> = v.nodes.iter().map(|n| n.num).collect();
+        assert_eq!(nums, vec![1, 2], "nodes 按 num 升序");
+        assert_eq!(v.connectors.len(), 9, "highM 构型是 9 条连接器");
+    }
+
+    #[test]
+    fn connector_path_endpoints_match_the_kernel_lane_points() {
+        let net = highm_topology_net(true);
+        let v = StaticView::from_network(&net, 0.1);
+        for c in &v.connectors {
+            let from = net.roads.get(&c.from_edge).expect("上游路段存在");
+            let to = net.roads.get(&c.to_edge).expect("下游路段存在");
+            let a = crate::geom::lane_point_at(from, c.from_lane, from.length)
+                .expect("上游末端点可算");
+            let b = crate::geom::lane_point_at(to, c.to_lane, 0.0).expect("下游起点可算");
+            let first = c.path.first().expect("折线非空");
+            let last = c.path.last().expect("折线非空");
+            assert!(
+                (first[0] - a.0).abs() < 1e-9 && (first[1] - a.1).abs() < 1e-9,
+                "首点必须与内核取的上游末端点逐位一致：{:?} vs {:?}",
+                first,
+                a
+            );
+            assert!(
+                (last[0] - b.0).abs() < 1e-9 && (last[1] - b.1).abs() < 1e-9,
+                "末点必须与内核取的下游起点逐位一致：{:?} vs {:?}",
+                last,
+                b
+            );
+            // 直线连接器 = 两点且无控制点；Bezier = 11 点且有控制点。
+            match c.control {
+                None => assert_eq!(c.path.len(), 2, "直线连接器只有两个端点"),
+                Some(_) => assert_eq!(c.path.len(), 11, "Bezier 连接器采 11 个点（含两端点）"),
+            }
+        }
+    }
+
+    #[test]
+    fn lane_edges_are_half_width_from_the_centerline() {
+        let net = highm_topology_net(true);
+        let v = StaticView::from_network(&net, 0.1);
+        for road_view in &v.roads {
+            let road = net.roads.get(&road_view.edge).expect("路段存在");
+            for lane in &road_view.lanes {
+                let half = half_width(road, lane.no);
+                assert!(!lane.centerline.is_empty(), "中心线非空");
+                assert_eq!(lane.centerline.len(), road.points.len(), "中心线顶点数与路段折线同长");
+                assert_eq!(lane.left_edge.len(), lane.centerline.len(), "左边界顶点数一致");
+                assert_eq!(lane.right_edge.len(), lane.centerline.len(), "右边界顶点数一致");
+                for ((c, l), r) in lane
+                    .centerline
+                    .iter()
+                    .zip(lane.left_edge.iter())
+                    .zip(lane.right_edge.iter())
+                {
+                    let dl = ((l[0] - c[0]).powi(2) + (l[1] - c[1]).powi(2)).sqrt();
+                    let dr = ((r[0] - c[0]).powi(2) + (r[1] - c[1]).powi(2)).sqrt();
+                    assert!(
+                        (dl - half).abs() < 1e-9,
+                        "左边界到中心线的距离必须等于半宽：{dl} vs {half}"
+                    );
+                    assert!(
+                        (dr - half).abs() < 1e-9,
+                        "右边界到中心线的距离必须等于半宽：{dr} vs {half}"
+                    );
+                    // 左右对称：中点必须落回中心线。
+                    assert!((l[0] + r[0]) / 2.0 - c[0] < 1e-9, "左右边界关于中心线对称（x）");
+                    assert!((l[1] + r[1]) / 2.0 - c[1] < 1e-9, "左右边界关于中心线对称（y）");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bounds_cover_every_centerline_point() {
+        let net = highm_topology_net(true);
+        let v = StaticView::from_network(&net, 0.1);
+        let b = &v.bounds;
+        assert!(b.min_x <= b.max_x && b.min_y <= b.max_y, "极值不自相矛盾");
+        for road in &v.roads {
+            for lane in &road.lanes {
+                for p in &lane.centerline {
+                    assert!(
+                        p[0] >= b.min_x && p[0] <= b.max_x && p[1] >= b.min_y && p[1] <= b.max_y,
+                        "中心线点 {p:?} 越出外包框 {b:?}"
+                    );
+                }
+            }
+        }
+        assert!(b.max_x - b.min_x > 0.0, "非退化路网的外包框有正宽度");
+    }
+
+    #[test]
+    fn signals_match_the_kernel_intersection_table() {
+        let net = highm_topology_net(true);
+        let v = StaticView::from_network(&net, 0.1);
+        let table = crate::signal::IntersectionTable::build(&net);
+        assert_eq!(v.signals.len(), 2, "highM 有两个信控节点");
+        for s in &v.signals {
+            let inter = table.intersection(s.node_id).expect("节点在表里");
+            assert_eq!(s.cycle_time, inter.cycle_time(), "环总长与内核同值");
+            assert_eq!(s.offset, inter.offset(), "偏移与内核同值");
+            assert_eq!(s.phases.len(), inter.phases().len(), "相位条数与内核一致");
+            for p in &s.phases {
+                let kp = inter.phases().get(&p.phase_no).expect("相位号在表里");
+                assert_eq!(p.phase_name, kp.name);
+                assert_eq!(p.phase_state, kp.state);
+                assert_eq!(p.next_phase, kp.next);
+                assert_eq!(p.duration, kp.duration);
+            }
+            // 相位号升序。
+            let nos: Vec<i32> = s.phases.iter().map(|p| p.phase_no).collect();
+            let mut sorted = nos.clone();
+            sorted.sort_unstable();
+            assert_eq!(nos, sorted, "phases 按 phase_no 升序");
+        }
+    }
+
+    #[test]
+    fn rsu_view_has_vsl_zone_matches_the_kernel_predicate() {
+        let net = highm_topology_net(true);
+        let sim = Simulator::new(net.clone(), 0.1);
+        let v = StaticView::from_network(&net, 0.1);
+        match (&v.rsu, net.rsu.as_ref()) {
+            (Some(view), Some(rsu)) => {
+                assert_eq!(view.name, rsu.name);
+                assert_eq!(view.radius, rsu.radius);
+                assert_eq!(view.enabled, rsu.enabled);
+                assert_eq!(
+                    view.has_vsl_zone,
+                    sim.has_vsl_zone(),
+                    "has_vsl_zone 必须与内核判据同值"
+                );
+            }
+            (None, None) => {}
+            _ => panic!("投影与路网的 RSU 存在性必须一致"),
+        }
+    }
+
+    #[test]
+    fn vehicle_types_are_deduplicated_and_sorted() {
+        let net = net_with_points(300.0, 2, &[]);
+        let v = StaticView::from_network(&net, 0.1);
+        let ids: Vec<i32> = v.vehicle_types.iter().map(|t| t.id).collect();
+        let mut unique = ids.clone();
+        unique.dedup();
+        assert_eq!(ids, unique, "车型 id 必须去重");
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted, "vehicle_types 按 id 升序");
+    }
+
+    #[test]
+    fn capture_points_are_sorted_and_empty_on_a_net_without_them() {
+        let plain = net_with_points(300.0, 2, &[]);
+        assert!(
+            StaticView::from_network(&plain, 0.1).capture_points.is_empty(),
+            "无采集点的路网 ⇒ 空表"
+        );
+        let with_points = net_with_points(300.0, 2, &[(30, 1, 1, 100.0), (10, 1, 2, 50.0)]);
+        let v = StaticView::from_network(&with_points, 0.1);
+        let ids: Vec<i32> = v.capture_points.iter().map(|p| p.id).collect();
+        assert_eq!(ids, vec![10, 30], "capture_points 按 id 升序（不是插入序）");
+        let p = v.capture_points.iter().find(|p| p.id == 30).expect("30 号在表里");
+        assert_eq!(p.road_no, 1);
+        assert_eq!(p.lane_no, 1);
+        assert_eq!(p.location, 100.0);
+    }
+
+    #[test]
+    fn view_static_is_a_pure_projection_of_the_simulator() {
+        let net = highm_topology_net(true);
+        let sim = Simulator::new(net.clone(), 0.1);
+        let from_sim = sim.view_static();
+        let from_net = StaticView::from_network(&net, 0.1);
+        assert_eq!(from_sim, from_net, "view_static 必须等价于 from_network(&net, dt)");
+        assert_eq!(from_sim.dt, sim.dt());
+        assert_eq!(from_sim.end_time, net.end_time);
+    }
+}
