@@ -1346,4 +1346,287 @@ mod tests {
         let ids: Vec<i32> = f.people.iter().map(|p| p.id).collect();
         assert_eq!(ids, vec![3, 7, 9], "people 按 id 升序且去重（重复 id 取首个）");
     }
+
+    // ---- 只读等价性（G1 的行为证据） ----
+
+    /// 有真实交通的合成路网：一条 300 m 双车道路 + 需求源。
+    ///
+    /// `volume = 33` ⇒ λ = 33/11 = 3 辆/秒（`straight_net` 的 λ 口径），10 s 内落地约 30 辆
+    /// —— 足够让「步进 → 换道 → 到达」整条链路跑起来，同时不至于把路挤死。
+    fn traffic_net() -> Network {
+        straight_net(1, 300.0, 2, 33.0)
+    }
+
+    /// **把两个 `Simulator` 的全部可观测状态压成一个可比较的字符串。**
+    ///
+    /// `SimStats` / `SpawnStats` 只派生 `Debug, Default, Clone`（没有 `PartialEq`），
+    /// 所以这里走 `{:?}` 而不是 `==`：`Debug` 输出对同一份状态是逐字节确定的，
+    /// 用作等价性判据足够强（任何计数器差 1 都会体现出来）。
+    fn fingerprint(sim: &Simulator) -> String {
+        let mut s = String::new();
+        s.push_str(&format!("time={:?}\n", sim.current_time()));
+        s.push_str(&format!("n={}\n", sim.vehicle_count()));
+        s.push_str(&format!("stats={:?}\n", sim.stats()));
+        s.push_str(&format!("spawn={:?}\n", sim.spawn_stats()));
+        for sample in sim.vehicle_samples() {
+            let (x, y) = sample.x_y();
+            let v = sample.vehicle;
+            s.push_str(&format!(
+                "v {} {} {} {:?} {:?} {:?} {:?} {:?} {:?} {:?} {:?}\n",
+                sample.id,
+                v.edge,
+                v.lane,
+                v.pos,
+                x,
+                y,
+                v.speed,
+                v.accel,
+                v.distance,
+                v.route_edge,
+                v.change.is_some(),
+            ));
+        }
+        s
+    }
+
+    /// **本模块的核心只读证据**：抓帧不改变仿真。
+    ///
+    /// 同参数起两个 `Simulator`（`new` 完全确定性：种子、投放、动力学全部由 `net` + `dt`
+    /// 决定），A 每步抓一帧、B 一步不抓，100 步后逐字段比较终态。
+    ///
+    /// 为什么这条比「G1 不变」更强：G1 只覆盖 `traj_diag` 这一条默认路径（它根本不调
+    /// `view_frame`），而本测试直接证明「调用 `view_frame` 本身没有副作用」。
+    ///
+    /// 反自欺守卫（**这条测试自己必须能红**）：
+    /// - 断言 A 抓到的帧**真的非空**（有车、有驶入事件）—— 否则「两边都空」也能通过；
+    /// - 断言 A 的车辆位置在 100 步里**真的变了** —— 否则「静止不动」也能通过。
+    #[test]
+    fn view_frame_is_read_only_against_a_parallel_simulator() {
+        let net = traffic_net();
+        let mut watched = Simulator::new(net.clone(), 0.1);
+        let mut control = Simulator::new(net, 0.1);
+
+        let mut frames: Vec<FrameView> = Vec::with_capacity(100);
+        for seq in 0..100u64 {
+            watched.step();
+            frames.push(watched.view_frame(seq));
+            control.step();
+        }
+
+        // --- 反自欺守卫：这批帧必须是有内容的 ---
+        assert!(
+            frames.iter().any(|f| !f.vehicles.is_empty()),
+            "100 帧里必须至少有一帧有车（否则本测试形同虚设）"
+        );
+        assert!(
+            frames.iter().any(|f| !f.events.departed.is_empty()),
+            "100 步里必须有驶入事件（否则投放链路没被覆盖）"
+        );
+        let first_nonempty = frames
+            .iter()
+            .find(|f| !f.vehicles.is_empty())
+            .expect("已断言存在");
+        let last = frames.last().expect("100 帧非空");
+        let moved = first_nonempty
+            .vehicles
+            .iter()
+            .any(|a| last.vehicles.iter().any(|b| b.id == a.id && b.x != a.x));
+        assert!(moved, "车辆位置必须在 100 步里真的变化（否则『静止』也能通过）");
+
+        // --- 等价性判据 ---
+        assert_eq!(
+            fingerprint(&watched),
+            fingerprint(&control),
+            "每步抓帧不得改变仿真的任何可观测状态"
+        );
+        assert_eq!(
+            watched.vehicle_samples().len(),
+            control.vehicle_samples().len(),
+            "在网车辆数必须相同"
+        );
+    }
+
+    /// `reset()` 之后「抓帧与否」仍然不影响仿真 —— 证明投影没有往内核里塞
+    /// 「必须记得清理」的观察者状态。
+    #[test]
+    fn view_frame_is_read_only_across_a_reset() {
+        let net = traffic_net();
+        let mut watched = Simulator::new(net.clone(), 0.1);
+        let mut control = Simulator::new(net.clone(), 0.1);
+
+        // 先各自跑一段（watched 抓帧），把两边都推进到非初始态。
+        for seq in 0..40u64 {
+            watched.step();
+            let _ = watched.view_frame(seq);
+            control.step();
+        }
+        assert_eq!(fingerprint(&watched), fingerprint(&control), "reset 之前先确认等价");
+
+        watched.reset();
+        control.reset();
+        assert_eq!(
+            fingerprint(&watched),
+            fingerprint(&control),
+            "reset 之后两边必须回到同一个初始态"
+        );
+        assert_eq!(watched.current_time(), 0.0, "reset 把时钟归零");
+        assert_eq!(watched.vehicle_count(), 0, "reset 清空在网车辆");
+
+        // 再跑一段，继续验证抓帧无副作用。
+        for seq in 0..40u64 {
+            watched.step();
+            let _ = watched.view_frame(seq);
+            control.step();
+        }
+        assert_eq!(
+            fingerprint(&watched),
+            fingerprint(&control),
+            "reset 后再抓帧仍不得改变仿真"
+        );
+    }
+
+    /// 抓帧不改变仿真**轨迹**：A 抓帧、B 不抓，两边逐帧的车辆 id 序列完全相同。
+    #[test]
+    fn view_frame_does_not_perturb_the_vehicle_id_sequence() {
+        let net = traffic_net();
+        let mut watched = Simulator::new(net.clone(), 0.1);
+        let mut control = Simulator::new(net, 0.1);
+        for seq in 0..60u64 {
+            watched.step();
+            let f = watched.view_frame(seq);
+            control.step();
+            let ids_watched: Vec<&str> = f.vehicles.iter().map(|v| v.id.as_str()).collect();
+            let mut ids_control: Vec<String> =
+                control.vehicle_samples().iter().map(|s| s.id.to_string()).collect();
+            ids_control.sort();
+            assert_eq!(
+                ids_watched, ids_control,
+                "第 {seq} 步的在网车辆集合必须与对照仿真器完全一致"
+            );
+        }
+    }
+
+    // ---- 序列化契约 ----
+
+    /// 两个视图都必须能 `to_string` → `from_str` 还原成**逐字段相等**的值。
+    ///
+    /// 这是「跨进程消费」的地基：GUI 拿到的 JSON 必须能还原成与内核侧同一份结构。
+    #[test]
+    fn static_view_and_frame_view_survive_a_json_round_trip() {
+        let net = net_with_rsu_and_acceleration_lane();
+        let static_view = StaticView::from_network(&net, 0.1);
+        let json = serde_json::to_string(&static_view).expect("StaticView 可序列化");
+        let back: StaticView = serde_json::from_str(&json).expect("StaticView 可反序列化");
+        assert_eq!(back, static_view, "StaticView 往返必须逐字段相等");
+
+        let mut sim = Simulator::new(net, 0.1);
+        for _ in 0..20 {
+            sim.step();
+        }
+        let frame = sim.view_frame(3);
+        let json = serde_json::to_string(&frame).expect("FrameView 可序列化");
+        let back: FrameView = serde_json::from_str(&json).expect("FrameView 可反序列化");
+        assert_eq!(back, frame, "FrameView 往返必须逐字段相等");
+    }
+
+    /// **未知字段必须被拒**（`deny_unknown_fields`）。
+    ///
+    /// 语义：消费者拿着旧 schema 的代码去解新内核发的帧时，宁可直接报错，
+    /// 也不要静默丢掉不认识的字段然后按旧语义画出一幅错的图。
+    #[test]
+    fn deserialization_rejects_unknown_fields() {
+        let good = r#"{"schema_version":1,"seq":0,"sim_time":0.0,"vehicles":[],
+            "events":{"departed":[],"arrived":[]},"signals":[],"lane_overlays":[],
+            "rsu":null,"obstacles":[],"people":[],"detectors":[]}"#;
+        // 阳性对照：不带多余字段时必须能解析（否则下面的「被拒」可能只是 JSON 本身写错了）。
+        serde_json::from_str::<FrameView>(good).expect("干净 JSON 必须可解析");
+
+        let with_unknown = good.replace(r#""seq":0"#, r#""seq":0,"bogus":1"#);
+        assert!(
+            serde_json::from_str::<FrameView>(&with_unknown).is_err(),
+            "顶层未知字段必须被拒"
+        );
+
+        let nested_unknown = good.replace(r#""departed":[]"#, r#""departed":[],"extra":[]"#);
+        assert!(
+            serde_json::from_str::<FrameView>(&nested_unknown).is_err(),
+            "嵌套结构体里的未知字段同样必须被拒（deny_unknown_fields 逐层生效）"
+        );
+
+        // StaticView 同理。
+        let net = highm_topology_net(true);
+        let json = serde_json::to_string(&StaticView::from_network(&net, 0.1)).expect("可序列化");
+        let with_unknown = json.replace(r#""schema_version":1"#, r#""schema_version":1,"bogus":1"#);
+        assert!(
+            serde_json::from_str::<StaticView>(&with_unknown).is_err(),
+            "StaticView 的未知字段必须被拒"
+        );
+    }
+
+    /// **数值可读性**：整数语义的字段在 JSON 里必须是整数，不能变成 `1.0`。
+    ///
+    /// 消费者可能用静态类型语言解析（`u32` / `u64` / `i32` 字段拿到 `1.0` 会直接失败）。
+    /// 这条断言锁的是「字段类型选对了」，而不是某个具体实现细节。
+    #[test]
+    fn integer_typed_fields_serialize_without_a_decimal_point() {
+        let net = highm_topology_net(true);
+        let static_view = StaticView::from_network(&net, 0.1);
+        let json = serde_json::to_string(&static_view).expect("可序列化");
+        assert!(
+            json.contains(r#""schema_version":1"#),
+            "schema_version 必须序列化成整数 1，实得 JSON 片段：{}",
+            &json[..json.len().min(120)]
+        );
+        assert!(
+            !json.contains(r#""schema_version":1.0"#),
+            "schema_version 不得带小数点"
+        );
+        // 相位号 / 灯位号 / 车型 id 都是整数语义。
+        assert!(json.contains(r#""phase_no":1"#), "phase_no 必须是整数");
+        assert!(json.contains(r#""link_index":1"#), "link_index 必须是整数");
+
+        let sim = Simulator::new(net, 0.1);
+        let json = serde_json::to_string(&sim.view_frame(0)).expect("可序列化");
+        assert!(json.contains(r#""seq":0"#), "seq 必须是整数 0");
+        assert!(!json.contains(r#""seq":0.0"#), "seq 不得带小数点");
+    }
+
+    /// `deny_unknown_fields` 必须**真的挂在每个 DTO 上**，不是只挂在顶层。
+    ///
+    /// 直接扫源码：本模块里每个 `pub struct` 的 derive 上方都必须有该属性。
+    /// 为什么要结构锁：漏挂一个嵌套 DTO 时，顶层测试仍然全绿（未知字段只在那一层被吞），
+    /// 而这正是最危险的静默降级 —— 所以用源码扫描把「逐个挂上」变成机械判据。
+    #[test]
+    fn every_dto_declares_deny_unknown_fields() {
+        let src = include_str!("view.rs");
+        // 先收成 `Vec` 再反向索引：`src.lines().take(i).rev()` 不行 —— `Take<Lines>` 既不是
+        // `DoubleEndedIterator` 也不是 `ExactSizeIterator`（E0277/E0599）。
+        let lines: Vec<&str> = src.lines().collect();
+        let mut structs = 0usize;
+        for (i, line) in lines.iter().enumerate() {
+            let trimmed = line.trim();
+            if !trimmed.starts_with("pub struct ") {
+                continue;
+            }
+            structs += 1;
+            // 向前找最近的非空、非文档注释行：必须看到 deny_unknown_fields 在 derive 组里。
+            let mut found = false;
+            for back in lines[..i].iter().rev().take(4) {
+                if back.contains("deny_unknown_fields") {
+                    found = true;
+                    break;
+                }
+                if back.trim().is_empty() || back.trim().starts_with("///") {
+                    continue;
+                }
+            }
+            assert!(
+                found,
+                "第 {} 行的 `{}` 缺少 `#[serde(deny_unknown_fields)]`（必须紧邻 derive 组）",
+                i + 1,
+                trimmed
+            );
+        }
+        assert!(structs >= 12, "至少应扫到 12 个 DTO，实得 {structs}");
+    }
 }
