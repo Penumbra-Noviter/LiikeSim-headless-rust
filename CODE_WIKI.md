@@ -184,7 +184,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/result.rs` | 601 |
 | `src/result_api.rs` | 1351 |
 | `src/road_api.rs` | 1962 |
-| `src/server.rs` | 2245 |
+| `src/server.rs` | 2242 |
 | `src/server_state.rs` | 140 |
 | `src/signal.rs` | 2454 |
 | `src/signal_api.rs` | 1779 |
@@ -215,7 +215,7 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/tests/zipper.rs` | 622 |
 | `src/sim/tests.rs` | 4537 |
 | `src/sim/vehicle.rs` | 557 |
-| `src/sim/view.rs` | 2111 |
+| `src/sim/view.rs` | 2114 |
 | `src/sim/vsl.rs` | 870 |
 | `src/sim/zipper.rs` | 330 |
 | `src/sim.rs` | 1135 |
