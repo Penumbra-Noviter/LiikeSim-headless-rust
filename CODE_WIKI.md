@@ -86,7 +86,9 @@ src/
                  `Placement` / `placement` / `attr_value` / `num`（crate 私有 `mod`；
                  批次 133 / T-133A 自 `vehicle_api.rs` 抽出；`vehicle_api` / `legacy_api` 两个 adapter 共用）
   signal.rs      M2 信号族相位内核（交叉口构型 / 相位环 `phaseTime` / 整秒 `phase_change` 时钟 /
-                 连接器灯色查询 `light_of`）；纯逻辑，可脱离仿真单测
+                 连接器灯色查询 `light_of`）；纯逻辑，可脱离仿真单测；`Intersection` 只读面 =
+                 语义读面 `has_phases` / `phase` / `phases_in_order` / `phase_deadlines` /
+                 `phase_lights` / `light_at` / `now_lights`（不再外露 `&BTreeMap`，批次 143 / TD-217）
   signal_api.rs  M2 信号族 7 条命令装配（参数解析 → `IntersectionTable` 调用 → 响应串）；
                  协议侧只经 `dispatch` 一个入口（`COMMANDS` 命令表驱动，批次 128 / T-128G）；
                  失败串前缀唯一组织点 `mod prefix`（4 个族前缀 + `PREFIXES` 表，批次 140 / TD-214）
@@ -180,8 +182,8 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/road_api.rs` | 1962 |
 | `src/server.rs` | 2220 |
 | `src/server_state.rs` | 140 |
-| `src/signal.rs` | 2382 |
-| `src/signal_api.rs` | 1765 |
+| `src/signal.rs` | 2454 |
+| `src/signal_api.rs` | 1779 |
 | `src/sim/chain.rs` | 364 |
 | `src/sim/config.rs` | 649 |
 | `src/sim/demand.rs` | 687 |
@@ -209,13 +211,13 @@ runs/          实测产物（轨迹/统计/日志，勿提交、勿删基准）
 | `src/sim/tests/zipper.rs` | 622 |
 | `src/sim/tests.rs` | 4537 |
 | `src/sim/vehicle.rs` | 557 |
-| `src/sim/view.rs` | 2113 |
+| `src/sim/view.rs` | 2111 |
 | `src/sim/vsl.rs` | 870 |
 | `src/sim/zipper.rs` | 330 |
 | `src/sim.rs` | 1135 |
 | `src/vehicle_api.rs` | 3383 |
 | `src/vehicle_attrs.rs` | 337 |
-| **合计** | **49719** |
+| **合计** | **49803** |
 <!-- doc_sync:end -->
 
 ### 模块职责边界
