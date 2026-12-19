@@ -237,8 +237,9 @@ pub(crate) mod tests {
     /// 不保证数组里**不重复、不缺项**。与「长度 = 变体数」合起来 ⇒ `ALL` 恰好是枚举
     /// 变体集的一个排列。
     ///
-    /// 为什么必须有这条（`SPEC.md` §1 第二处缺口）：`ALL` 的长度写在类型里（`[Family; 10]`），
-    /// 删一项 + 加一项重复项后长度仍是 10，而表级守卫未必都红（某族条数翻倍、总数同时变化）。
+    /// 为什么必须有这条（`SPEC.md` §1 第二处缺口）：`ALL` 的长度写在类型里（`[Family; 10]`）——
+    /// **删一项**由类型抓（E0308），但**换一项**（长度不变、内容重复）编译器无感，而表级守卫
+    /// 未必都红（某族条数翻倍、总数同时变化）。
     /// 可失败性：把数组最后一项 `Family::Legacy` 改成 `Family::Result` ⇒ 本测试点名
     /// `Family::Result` 重复（T-141A 验收 4 实测）。
     #[test]
@@ -247,8 +248,31 @@ pub(crate) mod tests {
         for f in Family::ALL {
             assert!(seen.insert(format!("{f:?}")), "Family::ALL 出现重复变体：{f:?}");
         }
-        assert_eq!(seen.len(), Family::ALL.len(), "Family::ALL 条目数必须等于去重后的变体数");
         assert_eq!(Family::ALL.len(), 10, "Family::ALL 条目数 = 枚举变体数（新增变体须同步）");
+    }
+
+    /// 机制自守卫：`ALL` 的 match 臂**不得退化成 `_` 通配**（`CONSENSUS.md` §8 判伪条件），
+    /// 也不得退回裸数组字面量 —— 两者都会让「新增变体时编译器在此处报错」这个机制静默失效，
+    /// 而 `family_all_lists_every_variant_exactly_once` 仍然全绿（T-141B：审查 F1 实测确认）。
+    ///
+    /// 判据（对 `include_str!("protocol.rs")` 自扫）：`ALL` 的声明**必须**是
+    /// `= match …` 形态（不是数组字面量），且从声明到 `\n    };` 收尾之间不得出现 `_ =>`。
+    /// `concat!` 拆分判据字面量 ⇒ 本测试不会数到自己；文档注释里**不得**写出完整注册
+    /// 声明串（否则声明退回数组时 `find` 会命中注释里的字面量，出现假绿 —— T-141B 自查）。
+    #[test]
+    fn all_match_arm_lists_every_variant_not_wildcard() {
+        let src = include_str!("protocol.rs");
+        let start = src
+            .find(concat!("pub(crate) const ALL: [Family; ", "10] = match"))
+            .expect("`Family::ALL` 必须是穷尽 match 的产物（不是裸数组字面量）");
+        let end = start
+            + src[start..]
+                .find("\n    };")
+                .expect("`ALL` 定义未在预期的 `\\n    };` 收尾 ⇒ 判据面不确定");
+        assert!(
+            !src[start..end].contains(concat!("_", " =>")),
+            "`ALL` 的 match 臂被写成通配符 `_ =>` ⇒ TD-215 机制失效（or-pattern 必须逐个列出变体）"
+        );
     }
 
     // ============ 票 24（TD-93）：族臂宏化后的接线判据 ============
