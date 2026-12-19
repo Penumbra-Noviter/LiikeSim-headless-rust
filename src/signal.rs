@@ -84,24 +84,45 @@ pub struct Intersection {
 }
 
 impl Intersection {
-    /// 相位表只读视图（键 = 相位号；批次 134 / T-134C）。
-    pub fn phases(&self) -> &BTreeMap<i32, Phase> {
-        &self.phases
+    /// 本节点是否配置了相位（相位表非空）。
+    pub fn has_phases(&self) -> bool {
+        !self.phases.is_empty()
     }
 
-    /// 各相位起点累计末时刻只读视图（秒）。
-    pub fn phase_time(&self) -> &BTreeMap<i32, i32> {
-        &self.phase_time
+    /// 按相位号取一个相位（键即 [`Phase::no`]；不存在 ⇒ `None`）。
+    pub fn phase(&self, no: i32) -> Option<&Phase> {
+        self.phases.get(&no)
     }
 
-    /// 各相位灯位映射只读视图（`相位号 → (灯位号 → 灯)`）。
-    pub fn phase_light(&self) -> &BTreeMap<i32, BTreeMap<i32, Light>> {
-        &self.phase_light
+    /// 相位号**升序**枚举全部相位（不外露内部 `BTreeMap`；相位号取 [`Phase::no`]）。
+    pub fn phases_in_order(&self) -> impl Iterator<Item = &Phase> + '_ {
+        self.phases.values()
     }
 
-    /// 当前相位灯位映射只读视图（`灯位号 → 灯`）。
-    pub fn now_light(&self) -> &BTreeMap<i32, Light> {
-        &self.now_light
+    /// 相位号升序枚举 `(相位号, 该相位起点累计末时刻秒)`。
+    pub fn phase_deadlines(&self) -> impl Iterator<Item = (i32, i32)> + '_ {
+        self.phase_time.iter().map(|(no, t)| (*no, *t))
+    }
+
+    /// 某相位下各灯位 `(灯位号, 灯)`，按灯位号升序；该相位不存在 ⇒ 空迭代。
+    pub fn phase_lights(&self, phase_no: i32) -> impl Iterator<Item = (i32, Light)> + '_ {
+        self.phase_light
+            .get(&phase_no)
+            .into_iter()
+            .flat_map(|m| m.iter().map(|(link, light)| (*link, *light)))
+    }
+
+    /// 当前相位下某灯位的灯色（该灯位没有映射 ⇒ `None`）。
+    ///
+    /// **唯一**的单点灯色查询实现：仿真内核 [`IntersectionTable::light_of`] 与
+    /// 视图/协议读面都经它（不再各自读 `now_light` 内部表）。
+    pub fn light_at(&self, link_index: i32) -> Option<Light> {
+        self.now_light.get(&link_index).copied()
+    }
+
+    /// 当前相位下全部灯位 `(灯位号, 灯)`，按灯位号升序。
+    pub fn now_lights(&self) -> impl Iterator<Item = (i32, Light)> + '_ {
+        self.now_light.iter().map(|(link, light)| (*link, *light))
     }
 
     /// 环总时长（秒）。
@@ -545,7 +566,7 @@ impl IntersectionTable {
             return None;
         }
         let inter = self.map.get(&conn.node_id)?;
-        inter.now_light.get(&conn.link_index).copied()
+        inter.light_at(conn.link_index)
     }
 
     /// 某灯位**此刻的剩余绿灯时间**（秒）；[`None`] = 该节点不在表内。
@@ -993,6 +1014,57 @@ mod tests {
         assert_eq!(table.light_of(&conn(1, 9, ConnKind::Connection)), None, "不存在的灯位号");
         assert_eq!(table.light_of(&conn(1, 0, ConnKind::Connection)), None, "灯位号 0 = 无灯位");
         assert_eq!(table.light_of(&conn(1, -2, ConnKind::Connection)), None, "负灯位号");
+    }
+
+    /// 语义读面的顺序与限定契约（TD-217 / 批次 143）：相位按相位号升序、灯位按灯位号升序，
+    /// `phase_lights(no)` 只给该相位自己的灯映射（无该相位 ⇒ 空迭代）。
+    ///
+    /// 可失败性：`phases_in_order` 改成逆序 / `now_lights`/`phase_lights` 逆序 / `now_lights`
+    /// 取错相位 / `phase_deadlines` 的秒数改错 / `light_at` 对未知灯位返回 `Some` 都会红。
+    #[test]
+    fn semantic_readers_keep_phase_and_link_order() {
+        let mut net = net_with_nodes(&[1]);
+        net.signal_phases = vec![
+            phase(1, 2, "GG", 1, 30, 0),
+            phase(1, 1, "RG", 2, 20, 0),
+        ];
+        net.connectors = vec![
+            conn(1, 1, ConnKind::Connection),
+            conn(1, 2, ConnKind::Connection),
+        ];
+        let table = IntersectionTable::build(&net);
+        let inter = table.intersection(1).expect("交叉口 1");
+
+        assert!(inter.has_phases());
+        assert_eq!(
+            inter.phases_in_order().map(|p| p.no).collect::<Vec<_>>(),
+            vec![1, 2],
+            "相位按相位号升序"
+        );
+        assert_eq!(inter.phase(1).map(|p| p.duration), Some(20));
+        assert_eq!(inter.phase(2).map(|p| p.duration), Some(30));
+        assert_eq!(inter.phase(3), None, "不存在的相位号 ⇒ None");
+
+        // 相位 1 = "RG"（1→红、2→绿），相位 2 = "GG"（全绿）
+        assert_eq!(
+            inter.phase_lights(1).collect::<Vec<_>>(),
+            vec![(1, Light::Red), (2, Light::Green)]
+        );
+        assert_eq!(
+            inter.phase_lights(2).collect::<Vec<_>>(),
+            vec![(1, Light::Green), (2, Light::Green)]
+        );
+        assert_eq!(inter.phase_lights(9).count(), 0, "不存在的相位 ⇒ 空迭代");
+
+        assert_eq!(inter.phase_deadlines().collect::<Vec<_>>(), vec![(1, 20), (2, 50)]);
+        // 当前相位 = min(phases) = 1 ⇒ now_lights 是相位 1 的灯映射
+        assert_eq!(
+            inter.now_lights().collect::<Vec<_>>(),
+            vec![(1, Light::Red), (2, Light::Green)]
+        );
+        assert_eq!(inter.light_at(1), Some(Light::Red));
+        assert_eq!(inter.light_at(2), Some(Light::Green));
+        assert_eq!(inter.light_at(9), None, "不存在的灯位 ⇒ None");
     }
 
     /// `phaseState` 逐字符按 **1 基** `linkIndex` 对齐：`"RGY"` ⇒ 1=红、2=绿、3=黄。

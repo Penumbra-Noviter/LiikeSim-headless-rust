@@ -2132,9 +2132,9 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
         let ids: Vec<i32> = sim.signals.intersections().keys().copied().collect();
         assert_eq!(ids, vec![1, 2], "节点集合 = 全部 num>0 的 <node>（与 tl 无关）");
         let inter = sim.signals.intersection(1).expect("节点 1 有配时");
-        assert_eq!(inter.phases().len(), 2);
+        assert_eq!(inter.phases_in_order().count(), 2);
         assert_eq!(inter.cycle_time(), 40, "phaseTime 累计 = 20 + 20");
-        assert!(sim.signals.intersection(2).expect("节点 2 在表内").phases().is_empty(),
+        assert!(!sim.signals.intersection(2).expect("节点 2 在表内").has_phases(),
                 "节点 2 无 <signalTiming> ⇒ 空相位（存在但不门控）");
         assert!(sim.signals.warnings().is_empty(), "本构型合法：{:?}", sim.signals.warnings());
     }
@@ -2215,8 +2215,8 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
             assert_eq!(inter.now_phase(), 1, "回 min(phases)");
             assert_eq!(inter.now_cycle_time(), 0, "时钟归零");
             assert_eq!(inter.cycle_time(), 40, "环总时长回 XML 构型");
-            assert_eq!(inter.phases()[&1].duration, 20, "相位时长回 XML 构型");
-            assert_eq!(inter.phases()[&2].duration, 20);
+            assert_eq!(inter.phase(1).expect("相位 1 在表内").duration, 20, "相位时长回 XML 构型");
+            assert_eq!(inter.phase(2).expect("相位 2 在表内").duration, 20);
         }
         sim.reset();
         let inter = sim.signals.intersection(1).expect("交叉口 1");
@@ -2245,8 +2245,8 @@ chain_final_centi: 35, chain_cut_steps: 36 }",
             "全绿相位下 100 次 tick 后仍恒绿"
         );
         let inter = sim.signals.intersection(1).expect("交叉口 1");
-        assert!(inter.now_light().values().all(|&l| l == crate::signal::Light::Green),
-                "now_light 与初值逐元素相同：{:?}", inter.now_light());
+        assert!(inter.now_lights().all(|(_, l)| l == crate::signal::Light::Green),
+                "now_lights 与初值逐元素相同：{:?}", inter.now_lights().collect::<Vec<_>>());
     }
 
     // ================== T-209：信号门控（红/黄停线，G6） ==================

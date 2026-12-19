@@ -514,16 +514,15 @@ fn signal_views(net: &Network) -> Vec<SignalNodeView> {
     table
         .intersections()
         .iter()
-        .filter(|(_, inter)| !inter.phases().is_empty())
+        .filter(|(_, inter)| inter.has_phases())
         .map(|(node_id, inter)| SignalNodeView {
             node_id: *node_id,
             cycle_time: inter.cycle_time(),
             offset: inter.offset(),
             phases: inter
-                .phases()
-                .iter()
-                .map(|(no, p)| SignalPhaseView {
-                    phase_no: *no,
+                .phases_in_order()
+                .map(|p| SignalPhaseView {
+                    phase_no: p.no,
                     phase_name: p.name.clone(),
                     phase_state: p.state.clone(),
                     next_phase: p.next,
@@ -887,10 +886,9 @@ impl super::Simulator {
                 node_id: *node_id,
                 phase: inter.now_phase(),
                 lights: inter
-                    .now_light()
-                    .iter()
+                    .now_lights()
                     .map(|(link_index, light)| LinkLightView {
-                        link_index: *link_index,
+                        link_index,
                         light: match light {
                             crate::signal::Light::Red => "red",
                             crate::signal::Light::Yellow => "yellow",
@@ -1169,9 +1167,9 @@ mod tests {
             let inter = table.intersection(s.node_id).expect("节点在表里");
             assert_eq!(s.cycle_time, inter.cycle_time(), "环总长与内核同值");
             assert_eq!(s.offset, inter.offset(), "偏移与内核同值");
-            assert_eq!(s.phases.len(), inter.phases().len(), "相位条数与内核一致");
+            assert_eq!(s.phases.len(), inter.phases_in_order().count(), "相位条数与内核一致");
             for p in &s.phases {
-                let kp = inter.phases().get(&p.phase_no).expect("相位号在表里");
+                let kp = inter.phase(p.phase_no).expect("相位号在表里");
                 assert_eq!(p.phase_name, kp.name);
                 assert_eq!(p.phase_state, kp.state);
                 assert_eq!(p.next_phase, kp.next);
@@ -1382,14 +1380,14 @@ mod tests {
                 .intersection(s.node_id)
                 .expect("节点在表里");
             assert_eq!(s.phase, inter.now_phase(), "phase = now_phase()");
-            assert_eq!(s.lights.len(), inter.now_light().len(), "灯位数一致");
+            assert_eq!(s.lights.len(), inter.now_lights().count(), "灯位数一致");
             for l in &s.lights {
-                let expect = match inter.now_light().get(&l.link_index).expect("灯位存在") {
+                let expect = match inter.light_at(l.link_index).expect("灯位存在") {
                     crate::signal::Light::Red => "red",
                     crate::signal::Light::Yellow => "yellow",
                     crate::signal::Light::Green => "green",
                 };
-                assert_eq!(l.light, expect, "灯色映射与 now_light() 一致");
+                assert_eq!(l.light, expect, "灯色映射与 light_at() 一致");
                 assert!(
                     matches!(l.light.as_str(), "red" | "yellow" | "green"),
                     "灯色取值域严格为 red/yellow/green，实得 {}",

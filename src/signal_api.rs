@@ -105,7 +105,7 @@ fn get_multiple_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
         let Some(inter) = sim.protocol_signal_intersection(id) else {
             continue; // 部分成功：静默跳过
         };
-        if inter.phases().is_empty() {
+        if !inter.has_phases() {
             continue;
         }
         out.insert(id.to_string(), Value::Object(light_attrs(inter, &names)));
@@ -128,7 +128,7 @@ fn get_all_traffic_lights_info(params: &Value, sim: &Simulator) -> String {
     };
     let mut out = Map::new();
     for (id, inter) in sim.protocol_signal_intersections() {
-        if inter.phases().is_empty() {
+        if !inter.has_phases() {
             continue;
         }
         out.insert(id.to_string(), Value::Object(light_attrs(inter, &names)));
@@ -206,8 +206,8 @@ fn light_attrs(inter: &Intersection, names: &[String]) -> Map<String, Value> {
             "isCyclePoint" => json!(i32::from(inter.now_cycle_time() == inter.cycle_time())),
             "phases" => {
                 let mut phases = Map::new();
-                for (no, phase) in inter.phases() {
-                    phases.insert(no.to_string(), json!({
+                for phase in inter.phases_in_order() {
+                    phases.insert(phase.no.to_string(), json!({
                         "phaseNo": phase.no,
                         "phaseName": phase.name,
                         "phaseState": phase.state,
@@ -250,7 +250,7 @@ fn get_single_traffic_light_info(params: &Value, sim: &Simulator) -> String {
         Ok(n) => n,
         Err(e) => return fail_with(prefix::GET_INFO, e),
     };
-    if inter.phases().is_empty() {
+    if !inter.has_phases() {
         return fail_with(prefix::GET_INFO, format_args!("交叉口{id}当前相位为空"));
     }
     let out = light_attrs(inter, &names);
@@ -457,6 +457,20 @@ mod tests {
     use crate::network::{ConnKind, Connector, Network, Node, Road, SignalPhase};
     use crate::sim::SpawnHold;
     use serde_json::json;
+
+    /// 相位表整表快照（相位号升序逐项克隆）—— 「命令被拒/成功不改/改相位表」的整表比较
+    /// （TD-217 / 批次 143：读面不再外露 `&BTreeMap`）。
+    fn phases_snapshot(inter: &Intersection) -> Vec<crate::signal::Phase> {
+        inter.phases_in_order().cloned().collect()
+    }
+
+    /// 各相位灯位映射快照：`[(相位号, [(灯位号, 灯)])]`（相位号/灯位号升序；TD-217）。
+    fn phase_lights_snapshot(inter: &Intersection) -> Vec<(i32, Vec<(i32, crate::signal::Light)>)> {
+        inter
+            .phases_in_order()
+            .map(|p| (p.no, inter.phase_lights(p.no).collect()))
+            .collect()
+    }
 
     /// 合成路网：两节点（`tl` 均为 0）+ 两节点各两相位 + 各三条带灯位的连接器。
     ///
@@ -1300,7 +1314,7 @@ mod tests {
 
         // 反向断言：相位表确实被改了（否则上两条是「什么都没做」的恒真断言）
         assert_eq!(s.test_signals().intersection(1).expect("交叉口").now_phase(), 2);
-        assert_eq!(s.test_signals().intersection(1).expect("交叉口").phases()[&2].state, "RRR");
+        assert_eq!(s.test_signals().intersection(1).expect("交叉口").phase(2).expect("相位 2 在表内").state, "RRR");
     }
 
     /// 验收 6（**安全红线**，共识 §13.3 / 用户裁决 D3+D4）：坏参数 ⇒ 一律错误串，
@@ -1416,9 +1430,9 @@ mod tests {
 
         // ---- 全部被拒 ⇒ 状态一位不变 ----
         let after = s.test_signals().intersection(1).expect("交叉口");
-        assert_eq!(after.phases(), before.phases(), "被拒的命令不得改相位表");
-        assert_eq!(after.phase_light(), before.phase_light(), "不得改灯映射");
-        assert_eq!(after.now_light(), before.now_light(), "不得改当前灯");
+        assert_eq!(phases_snapshot(after), phases_snapshot(&before), "被拒的命令不得改相位表");
+        assert_eq!(phase_lights_snapshot(after), phase_lights_snapshot(&before), "不得改灯映射");
+        assert_eq!(after.now_lights().collect::<Vec<_>>(), before.now_lights().collect::<Vec<_>>(), "不得改当前灯");
         assert_eq!((after.now_phase(), after.now_cycle_time()), (before.now_phase(), before.now_cycle_time()),
                    "不得改时钟");
     }
@@ -1447,7 +1461,7 @@ mod tests {
                      &json!({"trafficLightId": 1.0, "phaseId": 1.0, "duration": 30.0}), &mut s),
             Some("设置信号灯相位持续时间成功".to_string())
         );
-        assert_eq!(s.test_signals().intersection(1).expect("交叉口").phases()[&1].duration, 30);
+        assert_eq!(s.test_signals().intersection(1).expect("交叉口").phase(1).expect("相位 1 在表内").duration, 30);
     }
 
     // ============ T-208：写入 setPhaseDuration ============
@@ -1472,7 +1486,7 @@ mod tests {
             );
         }
         // 被拒后时长不得被改
-        assert_eq!(s.test_signals().intersection(1).expect("交叉口").phases()[&1].duration, 20,
+        assert_eq!(s.test_signals().intersection(1).expect("交叉口").phase(1).expect("相位 1 在表内").duration, 20,
                    "被拒不改变时长");
     }
 
@@ -1526,9 +1540,9 @@ mod tests {
             "probe: set.dur.30"
         );
         let inter = s.test_signals().intersection(1).expect("交叉口");
-        assert_eq!(inter.phases()[&1].duration, 30);
-        assert_eq!(inter.phases()[&2].duration, 20, "另一相位时长不变");
-        assert_eq!(inter.phase_time().iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+        assert_eq!(inter.phase(1).expect("相位 1 在表内").duration, 30);
+        assert_eq!(inter.phase(2).expect("相位 2 在表内").duration, 20, "另一相位时长不变");
+        assert_eq!(inter.phase_deadlines().collect::<Vec<_>>(),
                    vec![(1, 30), (2, 50)]);
         assert_eq!(inter.cycle_time(), 50);
 
@@ -1549,7 +1563,7 @@ mod tests {
         );
         let inter = s.test_signals().intersection(1).expect("交叉口");
         assert_eq!(inter.cycle_time(), 40, "改回后环总时长复原");
-        assert_eq!(inter.phase_time().iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+        assert_eq!(inter.phase_deadlines().collect::<Vec<_>>(),
                    vec![(1, 20), (2, 40)]);
     }
 
@@ -1581,7 +1595,7 @@ mod tests {
             "时钟必须保持在 5：写 0 的实现得 0、按比例缩放的实现得 7.5 或 6.25，都会被抓住"
         );
         assert_eq!(inter.cycle_time(), 50);
-        assert_eq!(inter.phase_time().iter().map(|(k, v)| (*k, *v)).collect::<Vec<_>>(),
+        assert_eq!(inter.phase_deadlines().collect::<Vec<_>>(),
                    vec![(1, 30), (2, 50)]);
     }
 
@@ -1633,18 +1647,18 @@ mod tests {
         );
         assert_eq!(s.test_signals().light_of(&link1), Some(green),
                    "前置：now_light 仍是旧的全绿（setPhaseState 不刷）");
-        let before = s.test_signals().intersection(1).expect("交叉口").now_light().clone();
+        let before: Vec<(i32, crate::signal::Light)> = s.test_signals().intersection(1).expect("交叉口").now_lights().collect();
 
         assert_eq!(
             dispatch("setPhaseDuration",
                      &json!({"trafficLightId": 1, "phaseId": 1, "duration": 30}), &mut s),
             Some("设置信号灯相位持续时间成功".to_string())
         );
-        assert_eq!(s.test_signals().intersection(1).expect("交叉口").now_light(), &before,
+        assert_eq!(s.test_signals().intersection(1).expect("交叉口").now_lights().collect::<Vec<_>>(), before,
                    "now_light 必须逐元素不变（顺手刷的实现会换成全红）");
         assert_eq!(s.test_signals().light_of(&link1), Some(green), "车辆看到的灯没变");
         // 反向断言：时长确实改了
-        assert_eq!(s.test_signals().intersection(1).expect("交叉口").phases()[&1].duration, 30);
+        assert_eq!(s.test_signals().intersection(1).expect("交叉口").phase(1).expect("相位 1 在表内").duration, 30);
     }
 
     /// 验收 7（协议层，安全红线）：`duration` / `trafficLightId` / `phaseId` 的坏形态
@@ -1692,10 +1706,10 @@ mod tests {
 
         // 全部被拒 ⇒ 状态一位不变
         let after = s.test_signals().intersection(1).expect("交叉口");
-        assert_eq!(after.phases(), before.phases(), "被拒不得改相位表");
-        assert_eq!(after.phase_time(), before.phase_time(), "被拒不得改 phase_time");
+        assert_eq!(phases_snapshot(after), phases_snapshot(&before), "被拒不得改相位表");
+        assert_eq!(after.phase_deadlines().collect::<Vec<_>>(), before.phase_deadlines().collect::<Vec<_>>(), "被拒不得改 phase_time");
         assert_eq!(after.cycle_time(), before.cycle_time(), "被拒不得改 cycle_time");
-        assert_eq!(after.now_light(), before.now_light(), "被拒不得改灯");
+        assert_eq!(after.now_lights().collect::<Vec<_>>(), before.now_lights().collect::<Vec<_>>(), "被拒不得改灯");
 
         // `i32::MAX`：**T-801-09b（TD-79）起必须被拒** —— 它完全在 i32 范围内，但原版
         // `Double.toString(2147483647.0)` = `"2.147483647E9"` ⇒ `parseInt` 抛
