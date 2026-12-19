@@ -2201,6 +2201,29 @@ mod tests {
         );
     }
 
+    /// `serve` 的 `--result-dir` 接线守卫（批次 144 审查 P1 / T-144B）：`serve` 必须把 `result_dir`
+    /// 原样交给 `result_api::resolve_result_dir(result_dir)` 再注入 `ServerState`，不得自己拼默认值或丢参。
+    ///
+    /// 为什么是源码扫描（`include_str!`）而不是端到端单测：`serve` 会 `TcpListener::bind` 并阻塞
+    /// `accept_loop`，单测不拉起真实服务；审查实测过，把 `serve` 改成 `resolve_result_dir(None)`
+    /// 既有单测仍全绿 —— 接线层外部由 `tools/proto_smoke.py --result-dir` 注入并读回落盘文件兜底。
+    ///
+    /// 可失败性：`serve` 改 `resolve_result_dir(None)` ⇒ 本测试红。
+    #[test]
+    fn serve_wires_result_dir_through_resolve_result_dir() {
+        // 工作区是 CRLF、git 对象是 LF：先归一化换行，区间收尾才能用 `\n}\n` 匹配。
+        let src = include_str!("server.rs").replace("\r\n", "\n");
+        let start = src.find("pub fn serve(").expect("找不到 `pub fn serve(` 定义");
+        let end = start
+            + src[start..]
+                .find("\n}\n")
+                .expect("`serve` 定义未在列 0 的 `}` 收尾 ⇒ 判据面不确定");
+        assert!(
+            src[start..end].contains(concat!("result_api::resolve_result_dir(", "result_dir)")),
+            "`serve` 必须经 `result_api::resolve_result_dir(result_dir)` 解析落盘根（不得自己拼默认值或丢参）"
+        );
+    }
+
     /// 波次 B 审核 F2：`serve` 是**库级**的 choke point —— 非法步长必须在
     /// 「读路网 / 绑端口」之前就返回 `Err`，不能先起服务再让矛盾读数暴露给客户端。
     ///
