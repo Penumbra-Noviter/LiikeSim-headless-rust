@@ -58,9 +58,9 @@ pub(crate) mod prefix {
     /// 「尚未绑定」内层串，见 [`unbound`]）⇒ 表为空。协议层契约审计用它区分
     /// 「本族确实无族内前缀」与「忘了写表」（TD-214 / 批次 140）。
     ///
-    /// `#[cfg_attr(not(test), allow(dead_code))]`：本票内唯一消费者是测试，
-    /// 而 `^warning:` 的硬门是 0 —— 与 `obstacle.rs:183` / `people.rs:236` / `signal_api.rs` 同处置。
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// **测试期常量**：协议层 `protocol.rs` 的契约审计（`Family::prefix_table`）在测试里
+    /// 枚举本表；生产构建不编译它 ⇒ 用 `#[cfg(test)]`，不需要 `allow(dead_code)`。
+    #[cfg(test)]
     pub(crate) const PREFIXES: &[(&str, &str)] = &[];
 }
 

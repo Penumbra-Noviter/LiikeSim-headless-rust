@@ -5,6 +5,7 @@
 
 use serde_json::Value;
 
+use crate::proto_util::{fail_with, REQUEST};
 use crate::server_state::ServerState;
 
 // ============ 命令族规范表（TD-84 / T-801-01）============
@@ -188,16 +189,16 @@ fn sorted_table_names<T>(table: &[(&'static str, T)]) -> Vec<&'static str> {
 pub(crate) fn dispatch(req: &str, state: &ServerState) -> String {
     let parsed: Value = match serde_json::from_str(req) {
         Ok(v) => v,
-        Err(e) => return format!("请求失败：JSON 解析错误 {e}"),
+        Err(e) => return fail_with(REQUEST, format_args!("JSON 解析错误 {e}")),
     };
     let func = parsed.get("clientRequestFunction").and_then(|v| v.as_str()).unwrap_or("");
     let params = parsed.get("clientRequestParameter").cloned().unwrap_or(Value::Null);
     let Some(family) = Family::ALL.iter().copied().find(|family| family.claims(func)) else {
-        return format!("请求失败：未实现 {func}");
+        return fail_with(REQUEST, format_args!("未实现 {func}"));
     };
     family
         .entry(func, &params, state)
-        .unwrap_or_else(|| format!("请求失败：未实现 {func}"))
+        .unwrap_or_else(|| fail_with(REQUEST, format_args!("未实现 {func}")))
 }
 
 /// 协议层不变量断言的测试模块（TD-166 / T-110D：从 `server.rs` 搬入）。
@@ -509,7 +510,8 @@ pub(crate) mod tests {
     ///
     /// 条数：**30** = 29 条族内 + 1 条共享（`proto_util::REQUEST`）。
     const EXPECTED_PREFIXES: &[&str] = &[
-        // 共享前缀（10 族里 7 族经 `pub use crate::proto_util::REQUEST` 使用）
+        // 共享前缀（各族 `mod prefix` 经 `pub use crate::proto_util::REQUEST` 复用；
+        // `signal_api` 直接 `use` 不转出）
         crate::proto_util::REQUEST, // "请求失败："
         // vehicle_api（11）
         "获取车辆信息失败：",
@@ -720,5 +722,253 @@ pub(crate) mod tests {
         // 空表断言：nmv / result 明确无族内前缀（表允许为空，且空得有意义）。
         assert!(nmv::PREFIXES.is_empty(), "nmv_api 没有族内前缀 ⇒ 表必须为空");
         assert!(nmv_want.is_empty(), "nmv 的期望表也是空的（防上面循环写错）");
+    }
+
+    // ============ TD-214 / 批次 140 T-140C：统一生产段失败串守卫 ============
+
+    /// 本守卫的扫描目标：9 个族文件 + `protocol.rs`，各带该族 `prefix::PREFIXES` 的文本。
+    ///
+    /// `protocol.rs` 的允许集为**空**（它没有 `mod prefix`）⇒ 严格模式：生产段出现任何含
+    /// 「失败」的字面量都算违规。
+    const PREFIX_SCAN_TARGETS: [(&str, &str, &[(&str, &str)]); 10] = [
+        ("vehicle_api.rs", include_str!("vehicle_api.rs"), crate::vehicle_api::prefix::PREFIXES),
+        ("signal_api.rs", include_str!("signal_api.rs"), crate::signal_api::prefix::PREFIXES),
+        ("road_api.rs", include_str!("road_api.rs"), crate::road_api::prefix::PREFIXES),
+        ("lane_api.rs", include_str!("lane_api.rs"), crate::lane_api::prefix::PREFIXES),
+        ("people_api.rs", include_str!("people_api.rs"), crate::people_api::prefix::PREFIXES),
+        (
+            "obstacle_api.rs",
+            include_str!("obstacle_api.rs"),
+            crate::obstacle_api::prefix::PREFIXES,
+        ),
+        (
+            "detector_api.rs",
+            include_str!("detector_api.rs"),
+            crate::detector_api::prefix::PREFIXES,
+        ),
+        ("nmv_api.rs", include_str!("nmv_api.rs"), crate::nmv_api::prefix::PREFIXES),
+        ("legacy_api.rs", include_str!("legacy_api.rs"), crate::legacy_api::prefix::PREFIXES),
+        // 无 `mod prefix` ⇒ 空允许集（见上方文档）。
+        ("protocol.rs", include_str!("protocol.rs"), &[]),
+    ];
+
+    /// 一个源文件的**生产段**：`(1 起行号, 行文本)`，止于 `#[cfg(test)]` + `mod tests` 行对。
+    ///
+    /// **为什么按行对切、而不是 `split("#[cfg(test)]")`**：生产段的文档注释里只要出现该字样
+    /// （例如「本文件的测试都在 `#[cfg(test)]` 段内」），字符串切分就会把切点前移到注释处，
+    /// 扫描面静默缩小、守卫假绿。行对判据要求下一行是模块声明，注释行天然不满足。
+    /// `vehicle_api.rs` 另有 `#[cfg(test)] pub(crate) use …`，同样被行对判据跳过。
+    ///
+    /// 找不到行对 ⇒ panic。**不许**退化成「扫整文件」：那样测试代码里的失败串会变成假红。
+    fn production_lines<'a>(file: &str, src: &'a str) -> Vec<(usize, &'a str)> {
+        let lines: Vec<&str> = src.lines().collect();
+        let mut cut = None;
+        for i in 0..lines.len().saturating_sub(1) {
+            if lines[i].trim() != "#[cfg(test)]" {
+                continue;
+            }
+            let next = lines[i + 1].trim_start();
+            if next.starts_with("mod tests") || next.starts_with("pub(crate) mod tests") {
+                cut = Some(i);
+                break;
+            }
+        }
+        let cut = cut.unwrap_or_else(|| {
+            panic!(
+                "{file} 里找不到 `#[cfg(test)]` + `mod tests` 行对 ⇒ 生产段边界不明；\
+                 拒绝静默扫整文件（测试段里的失败串会造成假红）"
+            )
+        });
+        lines[..cut]
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (i + 1, *l))
+            .collect()
+    }
+
+    /// 一行里所有**字符串字面量**的内容（不含引号）。逐字符扫：`"` 定界、`\` 转义
+    /// （`\"` 不算闭合）；不在字面量内时遇到 `//` 即止（其后是注释）。
+    ///
+    /// 这覆盖 `concat!("获取信号灯信息失败", "：")` 这类拆分：两个片段分别成为独立字面量，
+    /// 带「失败」的那个片段既不在声明行、也不是任何已登记前缀 ⇒ 被判违规。
+    fn string_literals(line: &str) -> Vec<String> {
+        let chars: Vec<char> = line.chars().collect();
+        let mut out = Vec::new();
+        let mut buf = String::new();
+        let mut in_lit = false;
+        let mut escaped = false;
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            if in_lit {
+                if escaped {
+                    buf.push(c);
+                    escaped = false;
+                } else if c == '\\' {
+                    escaped = true;
+                } else if c == '"' {
+                    out.push(std::mem::take(&mut buf));
+                    in_lit = false;
+                } else {
+                    buf.push(c);
+                }
+            } else if c == '"' {
+                in_lit = true;
+            } else if c == '/' && chars.get(i + 1) == Some(&'/') {
+                break;
+            }
+            i += 1;
+        }
+        out
+    }
+
+    /// 若该行是 `pub const <NAME>: &str = "<text>";` 形态，返回 `(NAME, text)`。
+    ///
+    /// 名字限定 `[A-Z0-9_]+`、文本不含引号与反斜杠：这两条把「一条前缀一个声明」的形态
+    /// 与任何别的常量声明区分开（前缀文本是纯中文 + 全角冒号）。
+    fn declared_prefix(line: &str) -> Option<(&str, &str)> {
+        let t = line.trim();
+        let rest = t.strip_prefix("pub const ")?;
+        let (name, rest) = rest.split_once(": &str = \"")?;
+        if name.is_empty()
+            || !name
+                .chars()
+                .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+        {
+            return None;
+        }
+        let text = rest.strip_suffix("\";")?;
+        if text.contains('"') || text.contains('\\') {
+            return None;
+        }
+        Some((name, text))
+    }
+
+    /// 生产段里 `mod prefix { … }` 块内各行的 1 起行号（按花括号配平；`pub(crate)` 可见性可选）。
+    ///
+    /// 返回空 ⇒ 本文件没有前缀表块（当前唯一这种文件是 `protocol.rs`）。
+    fn prefix_block_lines(lines: &[(usize, &str)]) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut depth = 0usize;
+        for (lineno, line) in lines {
+            let t = line.trim_start();
+            let decl = t.strip_prefix("pub(crate) ").unwrap_or(t);
+            if depth == 0 {
+                if decl.starts_with("mod prefix {") {
+                    depth = 1;
+                    out.push(*lineno);
+                }
+                continue;
+            }
+            out.push(*lineno);
+            depth += line.matches('{').count();
+            depth -= line.matches('}').count();
+        }
+        assert_eq!(depth, 0, "`mod prefix` 块未闭合 ⇒ 守卫的扫描面不确定");
+        out
+    }
+
+    /// 字面量是不是**前缀形态**（而不是失败串的内层正文）。
+    ///
+    /// 判据取字面量第一个 `{` 之前的部分（`format!("…{body}")` 的占位符不参与判断）：
+    /// - 以**全角冒号**收尾 —— 前缀契约形态（30 条已登记前缀全部如此）；
+    /// - 或它是某条已登记前缀的**子串** —— 抓 `concat!` 拆出来的前缀片段。
+    ///
+    /// 两条都不满足 ⇒ 内层正文（例如 `"车辆[{}]设置失败，可能是因为…"`，它是传给
+    /// `fail_with` 的正文，不是前缀）。**正文豁免是必要的**：这类文本本身是协议响应内容，
+    /// 由 `proto_smoke.py` 逐字断言，守卫若要求它搬进 `mod prefix` 就只能改协议文本。
+    fn is_prefix_shaped(lit: &str, registered: &[&str]) -> bool {
+        let head = lit.split('{').next().unwrap_or(lit);
+        if head.is_empty() {
+            return false;
+        }
+        head.ends_with('：') || registered.iter().any(|p| p.contains(head))
+    }
+
+    /// **统一源码守卫**：9 个族文件 + `protocol.rs` 的**生产段**里，含「失败」的字符串字面量
+    /// 只允许出现在该族 `mod prefix` 的 `pub const <NAME>: &str = "<text>";` 声明行上，
+    /// 且 `<text>` 已登记在该族 `PREFIXES` 的文本里；`protocol.rs` 的允许集为空。
+    ///
+    /// # 这条守卫补的是哪个洞
+    ///
+    /// `PREFIXES` 只列**已登记**的前缀，所以「新写一个前缀常量但不登记」在表级判据下完全
+    /// 不可见（四轴审查 B1/C2 实测：新增常量 + 不登记，831 测试全绿、`^warning:` 仍是 0）。
+    /// 本守卫反过来扫**字面量本身**、不看表，因此新写的失败串无论登不登记都会被抓到。
+    /// 它同时是「`fail_with(前缀常量, 正文)` 是生产段唯一拼接形态」的唯一 owner —— 此前这条
+    /// 不变量只写在 `signal_api` 里（10 个文件里 1 个有守卫），其余 9 个文件逐字内联
+    /// `format!("获取路段信息失败：{body}")` 依然全绿（C5/D3）。
+    ///
+    /// # 判据（每条都各自可失败）
+    ///
+    /// 1. 生产段边界 = `#[cfg(test)]` + `mod tests` **行对**（不是字符串切分，见
+    ///    [`production_lines`]）。
+    /// 2. 跳过空行与 `//` 注释行（文档注释大量逐字引用失败串，不跳过全是假红）；注释**之后**
+    ///    的代码若还有字面量，照常判定。
+    /// 3. 字面量按逐字符扫提取，`concat!` 拆分同样被抓（见 [`string_literals`]）。
+    /// 4. 合法归属 = 前缀表块内的 `pub const …: &str = "…";` 且文本已登记；其余「前缀形态」
+    ///    字面量一律违规；内层正文豁免（见 [`is_prefix_shaped`]）。
+    /// 5. 每个文件被扫的非空非注释行必须 `> 50` —— 跳过判据若被写成「跳过一切」，扫描面会
+    ///    塌成 0 而守卫永远绿，那种守卫等于没有。
+    ///
+    /// # 已知盲区（有意保留，都配了断言）
+    ///
+    /// 逐字符扫描器假定生产段没有原始字符串与 `'"'` 字符字面量。两条假设各配一条 `assert!`：
+    /// 以后真出现了会在本测试里报错（提示扩展扫描器），而不是被静默误判成「没有失败字面量」。
+    #[test]
+    fn no_production_failure_literal_outside_prefix_declarations() {
+        let mut violations: Vec<String> = Vec::new();
+
+        for (file, src, table) in PREFIX_SCAN_TARGETS {
+            let lines = production_lines(file, src);
+
+            let production: String =
+                lines.iter().map(|(_, l)| *l).collect::<Vec<_>>().join("\n");
+            assert!(
+                !production.contains("r#\""),
+                "{file} 的生产段出现原始字符串 `r#\"` ⇒ 字面量扫描器需要扩展后再启用本守卫"
+            );
+            assert!(
+                !production.contains("'\"'"),
+                "{file} 的生产段出现 `'\"'` 字符字面量 ⇒ 字面量扫描器需要扩展后再启用本守卫"
+            );
+
+            let table_lines = prefix_block_lines(&lines);
+            let registered: Vec<&str> = table.iter().map(|(_, text)| *text).collect();
+            // 没有 `mod prefix` 块 ⇒ 允许集为空 ⇒ 严格模式（不豁免内层正文）。
+            let strict = table_lines.is_empty();
+
+            let mut scanned = 0usize;
+            for &(lineno, line) in &lines {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with("//") {
+                    continue;
+                }
+                scanned += 1;
+                for lit in string_literals(line) {
+                    if !lit.contains("失败") {
+                        continue;
+                    }
+                    let on_declaration = table_lines.contains(&lineno)
+                        && declared_prefix(line).map_or(false, |(_, text)| text == lit)
+                        && registered.contains(&lit.as_str());
+                    if on_declaration || (!strict && !is_prefix_shaped(&lit, &registered)) {
+                        continue;
+                    }
+                    violations.push(format!("{file}:{lineno}: \"{lit}\""));
+                }
+            }
+            assert!(
+                scanned > 50,
+                "{file} 真正被扫的生产段代码行只有 {scanned} 行 ⇒ 生产段边界或跳过判据写错了（防扫空）"
+            );
+        }
+
+        assert!(
+            violations.is_empty(),
+            "生产段有 {} 处失败串字面量不在 `mod prefix` 的登记声明行上 ——\n\
+             失败串必须以 `fail_with(前缀常量, 正文)` 拼接；新增前缀还要同时登记进该族 \
+             `PREFIXES` 与协议层 `EXPECTED_PREFIXES`：{violations:#?}",
+            violations.len()
+        );
     }
 }

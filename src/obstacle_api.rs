@@ -84,9 +84,9 @@ pub(crate) mod prefix {
     /// （TD-214 / 批次 140）。新增前缀必须同时登记到此表与协议层中央契约清单。
     /// 表内**只放族内前缀**，不含 `REQUEST`（共享前缀由协议层单独断言一次）。
     ///
-    /// `#[cfg_attr(not(test), allow(dead_code))]`：本票内唯一消费者是测试，
-    /// 而 `^warning:` 的硬门是 0 —— 与 `obstacle.rs:183` / `people.rs:236` / `signal_api.rs` 同处置。
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// **测试期常量**：协议层 `protocol.rs` 的契约审计（`Family::prefix_table`）在测试里
+    /// 枚举本表；生产构建不编译它 ⇒ 用 `#[cfg(test)]`，不需要 `allow(dead_code)`。
+    #[cfg(test)]
     pub(crate) const PREFIXES: &[(&str, &str)] = &[("ADD", ADD), ("OBSTACLE_INFO", OBSTACLE_INFO)];
 }
 
